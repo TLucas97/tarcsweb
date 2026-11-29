@@ -722,8 +722,6 @@ function LanguagePane({ s }: { s: SettingsView | null }) {
   );
 }
 
-// Bypass is never offered: a new session must not start running everything unasked.
-const NEW_MODES = PM.filter(([m]) => m !== 'bypassPermissions');
 const BROWSER_OPTIONS: [BrowserDefault, string][] = [['ask', 'Ask'], ['background', 'Always background'], ['chrome', 'Always my Chrome']];
 const BROWSER_HINT: Record<BrowserDefault, string> = {
   ask: 'The first browser task asks',
@@ -764,8 +762,6 @@ function NewSessionsPane({ s }: { s: SettingsView | null }) {
   const pick = (patch: Partial<SessionSettings>) => {
     if (!d || st.saving) return;
     const next = { ...d, ...patch };
-    // Bypass is not offered here, so a hand-set one becomes Ask on the first change.
-    if (next.mode === 'bypassPermissions') next.mode = 'default';
     const previous = s?.providerDefaults;
     const providerDefaults = previous ? { ...previous, [provider]: next } : undefined;
     const active = s?.defaults && providerOf(s.defaults.model) === provider;
@@ -794,15 +790,15 @@ function NewSessionsPane({ s }: { s: SettingsView | null }) {
   if (provider === 'codex') models.unshift(['', 'Provider default']);
   if (d && !models.some(([id]) => id === d.model)) models.push([d.model, d.model === OPENCODE_DEFAULT ? 'Provider default' : d.model]);
   const modelsError = { claude: claudeError, codex: codexError, opencode: opencodeError }[provider];
-  const mode = NEW_MODES.find(([m]) => m === d?.mode);
+  const mode = PM.find(([m]) => m === d?.mode);
   return (
     <>
       <PaneHead id="sessions" desc="What a new session starts with. Each tab can still change its own." side={<SaveNote st={st} />} />
       <Field label="Provider">{(id) => <Seg<Provider> labelledBy={id} value={provider} options={[['claude', 'Claude'], ['codex', 'Codex'], ['opencode', 'OpenCode']]} onPick={setProvider} />}</Field>
       {s && !d ? <p className="set-hint">Restart tarcsweb to edit these here.</p> : (
         <>
-          <Field label="Permission mode" hint={d ? mode?.[2] ?? 'Bypass, set by hand in the config file. Any change here replaces it with Ask.' : undefined}>
-            {(id) => d ? <Seg<Mode> labelledBy={id} value={d.mode} options={NEW_MODES.map(([m, n]): [Mode, string] => [m, n])} onPick={(v) => pick({ mode: v })} /> : <Sk w={320} h={36} />}
+          <Field label="Permission mode" hint={d?.mode === 'bypassPermissions' ? 'Every new session runs all tools without asking. Each tab can still switch to another mode.' : mode?.[2]}>
+            {(id) => d ? <Seg<Mode> labelledBy={id} value={d.mode} options={PM.map(([m, n]): [Mode, string] => [m, n])} onPick={(v) => pick({ mode: v })} /> : <Sk w={320} h={36} />}
           </Field>
           <Field label="Model" hint={current?.desc}>
             {(id) => d ? <MenuPick<string> labelledBy={id} value={d.model} options={models} disabled={st.saving} onPick={(v) => {
@@ -987,7 +983,7 @@ function ContextPane({ s }: { s: SettingsView | null }) {
         />
         <Switch
           label="Code Mode"
-          hint="Claude writes one JavaScript program that runs several shell, read and search calls in a single step, so fewer rounds re-read the conversation. Every call inside still goes through your hooks and permission rules. Grep and Glob are off. In Bypass, Bash only starts background processes; in other modes, commands that need your approval run through Bash as usual. Applies to new sessions, or after Reload on a tab."
+          hint="Claude writes one JavaScript program that runs several shell, read and search calls in a single step, so fewer rounds re-read the conversation. Every call inside still goes through your hooks and permission rules. Grep and Glob are off in the main conversation; subagents keep them. In Bypass, Bash only starts background processes and read-only commands; in other modes, commands that need your approval run through Bash as usual. Applies to new sessions, or after Reload on a tab."
           on={code} disabled={!s} busy={st.saving} onFlip={flipCode}
         />
         {code && <Switch

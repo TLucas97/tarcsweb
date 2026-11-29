@@ -15,8 +15,8 @@ function tier(query: string) {
 const narrow = tier('(max-width: 719px)');
 // Under 1024px: Work and Agents fold into the joined pill group and open as sheets.
 const pills = tier('(max-width: 1023px)');
-// From 1552px the commander's tab fits both side cards beside a 720px column: 2 × (380 + 36) + 720.
-const cmdrWide = tier('(min-width: 1552px)');
+// From 1616px the commander's tab fits both side cards beside a 720px column: (380 + 36) + 720 + (380 + 64 rail + 36).
+const cmdrWide = tier('(min-width: 1616px)');
 
 export const isNarrow = narrow.is;
 export const useNarrow = narrow.use;

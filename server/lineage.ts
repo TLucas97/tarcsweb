@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { CACHE_DIR } from './config.ts';
@@ -15,6 +15,10 @@ export type Worktree = { path: string; repo: string; branch: string; sourceCwd?:
 
 // One branch made here, keyed by the fork's transcript id; parent is the source transcript, at the message it was cut after.
 export type Lineage = { child: string; parent: string; parentName: string; name: string; at: string; worktree: Worktree | null; createdAt: number };
+
+// A tab opened on an existing branch in its own worktree (the GitHub pane's Open), by its first tab id; saved is its
+// transcript or thread id once it has one, so a tab reopened from the saved list still finds it.
+export type OpenedWorktree = { tab: string; saved: string | null; worktree: Worktree };
 
 const str = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 4096;
 
@@ -33,10 +37,18 @@ function lineageOf(v: unknown): Lineage | null {
   };
 }
 
+function openedOf(v: unknown): OpenedWorktree | null {
+  const o = v as Record<string, unknown> | null;
+  const worktree = o && typeof o === 'object' ? worktreeOf(o.worktree) : null;
+  return worktree && str(o!.tab) ? { tab: o!.tab, saved: str(o!.saved) ? o!.saved : null, worktree } : null;
+}
+
 // Which tab was branched from which, kept at CACHE_DIR/branches.json (capped at MAX, oldest out) so it survives a restart.
 export class LineageStore {
   private byChild = new Map<string, Lineage>();
   private kids = new Map<string, Set<string>>();
+  // Capped at MAX, except records whose worktree folder still exists (see addOpened).
+  private opened = new Map<string, OpenedWorktree>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private writing: Promise<void> = Promise.resolve();
   private dirty = false;
@@ -45,11 +57,16 @@ export class LineageStore {
   constructor() {
     if (!LIVE_SERVER) return;
     try {
-      const raw = JSON.parse(readFileSync(FILE, 'utf8')) as { version?: unknown; branches?: unknown };
+      const raw = JSON.parse(readFileSync(FILE, 'utf8')) as { version?: unknown; branches?: unknown; opened?: unknown };
       if (raw.version !== VERSION || !Array.isArray(raw.branches)) return;
       for (const v of raw.branches.slice(-MAX)) {
         const l = lineageOf(v);
         if (l) this.put(l);
+      }
+      // Optional and additive, so files written before it still load under the same version.
+      for (const v of Array.isArray(raw.opened) ? raw.opened : []) {
+        const o = openedOf(v);
+        if (o) this.opened.set(o.tab, o);
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') console.log(`lineage: ${FILE} is unreadable, starting empty (${(err as Error).message})`);
@@ -61,7 +78,47 @@ export class LineageStore {
   }
 
   worktrees() {
-    return [...this.byChild.values()].flatMap((l) => l.worktree ?? []);
+    return [...[...this.byChild.values()].flatMap((l) => l.worktree ?? []), ...[...this.opened.values()].map((o) => o.worktree)];
+  }
+
+  // Past MAX, only records whose folder is gone are dropped (oldest first): a live worktree keeps its delete path.
+  addOpened(tab: string, worktree: Worktree) {
+    this.opened.set(tab, { tab, saved: null, worktree });
+    for (const [k, o] of this.opened) {
+      if (this.opened.size <= MAX) break;
+      if (!existsSync(o.worktree.path)) this.opened.delete(k);
+    }
+    this.changed();
+  }
+
+  // The worktree of an opened tab that never got a transcript or thread id, so no saved row can delete it later.
+  unsavedOpened(tab: string) {
+    const o = this.opened.get(tab);
+    return o && !o.saved ? o.worktree : undefined;
+  }
+
+  // The worktree of an opened tab, looked up by its first tab id or its saved id.
+  openedWorktree(id: string | null | undefined) {
+    if (!id) return undefined;
+    return (this.opened.get(id) ?? [...this.opened.values()].find((o) => o.saved === id))?.worktree;
+  }
+
+  bindOpened(tab: string, saved: string | null) {
+    const o = this.opened.get(tab);
+    if (!o || !saved || o.saved === saved) return;
+    o.saved = saved;
+    this.changed();
+  }
+
+  forgetOpened(...ids: (string | null | undefined)[]) {
+    let hit = false;
+    for (const [k, o] of this.opened) {
+      if (ids.some((id) => id && (o.tab === id || o.saved === id))) {
+        this.opened.delete(k);
+        hit = true;
+      }
+    }
+    if (hit) this.changed();
   }
 
   childrenOf(parent: string | null): Lineage[] {
@@ -109,7 +166,7 @@ export class LineageStore {
   }
 
   private json() {
-    return JSON.stringify({ version: VERSION, branches: [...this.byChild.values()] });
+    return JSON.stringify({ version: VERSION, branches: [...this.byChild.values()], opened: [...this.opened.values()] });
   }
 
   // At shutdown: anything changed this run goes out now, and async writes still in flight never land over it.

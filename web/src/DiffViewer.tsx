@@ -38,6 +38,9 @@ type Piece = { hunk: number } | { ctx: string[]; a: number; b: number } | Gap;
 // Gap lines loaded per click.
 const GAP_STEP = 300;
 const NO_GAPS: Gaps = [];
+const NO_AT = () => {};
+// Line widths (%) of the loading skeleton: code-like ragged lines.
+const SKEL = [62, 48, 74, 30, 0, 56, 82, 44, 68, 36, 0, 52, 70, 40];
 
 function piecesOf(d: FileDiff, gaps: Gaps): Piece[] {
   const out: Piece[] = [];
@@ -286,7 +289,8 @@ function GapRow({ g, onGap }: { g: Gap; onGap: ((g: Gap) => void) | null }) {
 }
 
 // Keep measured placeholders for distant chunks, including wrapped lines and expanded gaps.
-const DiffBody = memo(function DiffBody({ d, gaps, layout, jump, onAt, onGap }: {
+// The GitHub pane's full-screen view draws its diffs with it too, inside its own .dv-main box.
+export const DiffBody = memo(function DiffBody({ d, gaps, layout, jump, onAt, onGap }: {
   d: FileDiff; gaps: Gaps; layout: Layout; jump: Jump | null; onAt: (i: number) => void; onGap: ((g: Gap) => void) | null;
 }) {
   const pieces = useMemo(() => piecesOf(d, gaps), [d, gaps]);
@@ -462,14 +466,15 @@ function FileRow({ f, on, pick }: { f: ChangeFile; on: boolean; pick: () => void
   );
 }
 
-export function DiffViewer({ source, close }: { source: DiffSource; close: ReactNode }) {
+// only: show just that file of the card, without the file list, title bar or file keys (the side card's Files pane).
+export function DiffViewer({ source, close, only }: { source: DiffSource; close: ReactNode; only?: string }) {
   const card = useStore((s) => {
     const it = s.items[source.item];
     return it?.kind === 'changes' ? it.cards.find((c) => c.id === source.card) ?? null : null;
   });
   const files = card?.files ?? [];
   const [path, setPath] = useState<string | null>(null);
-  const idx = Math.max(0, files.findIndex((f) => f.path === path));
+  const idx = only !== undefined ? files.findIndex((f) => f.path === only) : Math.max(0, files.findIndex((f) => f.path === path));
   const file = files[idx] ?? null;
   const key = file ? diffKey(source.sessionId, source.card, file.path) : '';
   const diff = useDiffs((s) => (key ? s.byKey[key] : undefined));
@@ -503,6 +508,14 @@ export function DiffViewer({ source, close }: { source: DiffSource; close: React
   const line = hunks.length ? lineOf(hunks[hunk]) : undefined;
 
   const gaps = useGaps((s) => (key ? s.byKey[key] : undefined)) ?? NO_GAPS;
+  // Embedded (only), a file switch keeps the last diff dimmed while the next one loads, instead of a spinner.
+  const [shown, setShown] = useState<{ key: string; d: FileDiff } | null>(null);
+  useEffect(() => {
+    if (only !== undefined && diff) setShown({ key, d: diff });
+  }, [diff]);
+  useEffect(() => {
+    if (only !== undefined) main.current?.scrollTo({ top: 0 });
+  }, [key]);
   const onGap = file && diff?.lines !== undefined ? (g: Gap) => {
     const n = Math.min(g.gap, GAP_STEP);
     send({ type: 'changes-context', sessionId: source.sessionId, id: source.card, path: file.path, from: g.up ? g.from + g.gap - n : g.from, count: n });
@@ -513,7 +526,8 @@ export function DiffViewer({ source, close }: { source: DiffSource; close: React
   const last = useRevert((s) => (s.last?.sessionId === source.sessionId ? s.last : null));
   const pending = last?.state === 'pending';
   const canRevert = !!diff?.revertable && !working && !pending;
-  useEffect(() => clearRevert, []);
+  // Embedded (only), the Files pane clears it when full screen closes, so Undo survives picking another file.
+  useEffect(() => (only === undefined ? clearRevert : undefined), []);
   const revert = (h: number | null) => {
     if (!file || !canRevert) return;
     const req = newReq();
@@ -550,7 +564,7 @@ export function DiffViewer({ source, close }: { source: DiffSource; close: React
       return toHunk(hunk + (e.key === 'n' ? 1 : -1));
     }
     const step = e.key === 'ArrowDown' || e.key === 'j' ? 1 : e.key === 'ArrowUp' || e.key === 'k' ? -1 : 0;
-    if (!step) return;
+    if (!step || only !== undefined) return;
     e.preventDefault();
     go(step);
   });
@@ -560,25 +574,16 @@ export function DiffViewer({ source, close }: { source: DiffSource; close: React
     return () => document.removeEventListener('keydown', h);
   }, []);
 
-  return (
-    <div className="fx-body" ref={root}>
-      <div className="fx-top">
-        <span className="fx-label"><b className="dv-who">{card?.name ?? 'Changes'}</b> · {files.length} file{files.length === 1 ? '' : 's'}</span>
-        {card && <span className="mono dv-tot"><span className="dv-add">+{card.add}</span> <span className="dv-rm">−{card.rm}</span></span>}
-        <span className="sp"></span>
-        {close}
-      </div>
-      <div className="fx-stage dv-stage" tabIndex={-1}>
-        <div className="dv">
-          <nav className="dv-files" aria-label="Changed files">
-            {files.map((f, i) => <FileRow key={f.path} f={f} on={i === idx} pick={() => choose(f.path)} />)}
-            {card && card.more > 0 && <div className="dv-fmore">{card.more} more files not tracked</div>}
-          </nav>
+  const body = (
           <section className="dv-main" ref={main}>
             {file ? (
               <>
                 <header className={`dv-head${last ? ' has-rev' : ''}`}>
-                  <span className="dv-path mono">{file.path}</span>
+                  {/* Name first, then its folder, which is cut at its end; the tooltip has the whole path. */}
+                  <span className="dv-path mono" title={file.path}>
+                    <b>{baseOf(file.path)}</b>
+                    {dirOf(file.path) && <span className="dv-dir">{dirOf(file.path)}</span>}
+                  </span>
                   <CopyBtn text={file.path} what="path" label={false} />
                   {file.created && <span className="dv-tag">new</span>}
                   {card?.kind === 'shell' && <span className="dv-tag dv-shell" title="Changed by a command or another program, so it shows against the last commit">no file tool</span>}
@@ -617,7 +622,7 @@ export function DiffViewer({ source, close }: { source: DiffSource; close: React
                     <button type="button" aria-pressed={layout === 'split'} onClick={() => pick('split')} title="Old and new side by side">Split</button>
                     <button type="button" aria-pressed={layout === 'unified'} onClick={() => pick('unified')} title="One column, removed lines above added ones">Unified</button>
                   </div>
-                  {files.length > 1 && (
+                  {files.length > 1 && only === undefined && (
                     <span className="dv-nav">
                       <button onClick={() => go(-1)} aria-label="Previous file" title="Previous file (↑)">
                         <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M2.5 7.5 6 4l3.5 3.5" /></svg>
@@ -644,7 +649,14 @@ export function DiffViewer({ source, close }: { source: DiffSource; close: React
                     </div>
                   )}
                 </header>
-                {diff === undefined ? <div className="dv-empty"><span className="spin"></span><span className="sr" role="status">Loading…</span></div>
+                {diff === undefined && only !== undefined ? (
+                  <div className="dv-wait" aria-busy="true">
+                    <span className="sr" role="status">Loading…</span>
+                    {shown ? <DiffBody key={shown.key} d={shown.d} gaps={NO_GAPS} layout={layout} jump={null} onGap={null} onAt={NO_AT} />
+                      : <div className="dv-skel" aria-hidden="true">{SKEL.map((w, i) => <i key={i} style={{ width: `${w}%` }} />)}</div>}
+                  </div>
+                )
+                  : diff === undefined ? <div className="dv-empty"><span className="spin"></span><span className="sr" role="status">Loading…</span></div>
                   : diff === null ? <div className="dv-empty">This diff is no longer available</div>
                   : (
                     <DiffBody
@@ -653,9 +665,27 @@ export function DiffViewer({ source, close }: { source: DiffSource; close: React
                   )}
               </>
             ) : (
-              <div className="dv-empty">No changed files</div>
+              <div className="dv-empty">{only !== undefined ? 'This file is no longer in its change card' : 'No changed files'}</div>
             )}
           </section>
+  );
+  if (only !== undefined) return <div className="dv-pane" ref={root}>{body}</div>;
+
+  return (
+    <div className="fx-body" ref={root}>
+      <div className="fx-top">
+        <span className="fx-label"><b className="dv-who">{card?.name ?? 'Changes'}</b> · {files.length} file{files.length === 1 ? '' : 's'}</span>
+        {card && <span className="mono dv-tot"><span className="dv-add">+{card.add}</span> <span className="dv-rm">−{card.rm}</span></span>}
+        <span className="sp"></span>
+        {close}
+      </div>
+      <div className="fx-stage dv-stage" tabIndex={-1}>
+        <div className="dv">
+          <nav className="dv-files" aria-label="Changed files">
+            {files.map((f, i) => <FileRow key={f.path} f={f} on={i === idx} pick={() => choose(f.path)} />)}
+            {card && card.more > 0 && <div className="dv-fmore">{card.more} more files not tracked</div>}
+          </nav>
+          {body}
         </div>
       </div>
       <div className="fx-foot"><kbd>↑</kbd><kbd>↓</kbd>switch files · <kbd>p</kbd><kbd>n</kbd>previous or next change</div>

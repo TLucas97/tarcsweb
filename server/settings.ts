@@ -104,14 +104,15 @@ function merge(raw: Raw, p: SavedPatch): Raw {
   if (p.commander !== undefined) next.commander = p.commander;
   if (p.defaults) {
     const { mode, model, effort, speed = 'standard', codexAgentSpeed } = p.defaults;
-    // Bypass is never saved as a default: a pick made in Bypass keeps the saved mode.
-    next.defaults = { ...obj(raw.defaults), ...(mode === 'bypassPermissions' ? {} : { mode }), model, effort, speed, ...(codexAgentSpeed && { codexAgentSpeed }) };
+    // A mode-menu pick in Bypass keeps the saved mode; only Settings › New sessions saves Bypass (as providerDefaults).
+    next.defaults ={ ...obj(raw.defaults), ...(mode === 'bypassPermissions' ? {} : { mode }), model, effort, speed, ...(codexAgentSpeed && { codexAgentSpeed }) };
   }
   if (p.providerDefaults || p.defaults) {
     const providers = { ...normalize(raw).providerDefaults };
-    for (const [key, d] of Object.entries({ ...p.providerDefaults, ...(p.defaults ? { [providerOf(p.defaults.model)]: p.defaults } : {}) })) {
+    for (const [key, d] of Object.entries({ ...(p.defaults ? { [providerOf(p.defaults.model)]: p.defaults } : {}), ...p.providerDefaults })) {
       const provider = key as keyof typeof providers;
-      providers[provider] = { ...d, mode: d.mode === 'bypassPermissions' ? providers[provider].mode : d.mode, codexAgentSpeed: d.codexAgentSpeed ?? providers[provider].codexAgentSpeed };
+      const menuBypass = d.mode === 'bypassPermissions' && !p.providerDefaults?.[provider];
+      providers[provider] = { ...d, mode: menuBypass ? providers[provider].mode : d.mode, codexAgentSpeed: d.codexAgentSpeed ?? providers[provider].codexAgentSpeed };
     }
     next.providerDefaults = providers;
   }

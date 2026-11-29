@@ -20,6 +20,7 @@ import { codexAccount } from './codex/account.ts';
 import { PHONE_NOTE, type PhoneMessage } from './remote.ts';
 import { WatchTimeline, readSubRecord, subNoted, transcriptPath } from './watch.ts';
 import { codeBroker, type CodeBroker } from './codeMode/run.ts';
+import { plainReadOnly } from './codeMode/gate.ts';
 import { WAKE_MAX, earlierMessages, historyOf, resumePoint, subagentChecks } from './history.ts';
 import { BROWSER_TOOLS, MODS, PANEL_PACKS, browserToolOf, modDir, panelServersFor, saveMcp, savedMcp, serversFor } from './mcp.ts';
 import { browser } from './browser.ts';
@@ -1947,7 +1948,8 @@ export class Session {
   }
 
   // A checkout during the turn moves the dock's branch, so this skips gitBranch's 30 s cache: one async git call per turn.
-  private refreshBranch() {
+  // The GitHub pane calls it too after a checkout.
+  refreshBranch() {
     void gitBranch(this.cwd, 2000, true).then((b) => {
       if (this.closed || b === this.branch) return;
       this.branch = b;
@@ -2961,8 +2963,18 @@ export class Session {
   private codeBashHook: HookCallback = async (input) => {
     if (input.hook_event_name !== 'PreToolUse' || input.agent_id) return {};
     if ((input.permission_mode ?? this.mode) !== 'bypassPermissions') return {};
-    if ((input.tool_input as { run_in_background?: unknown } | null)?.run_in_background === true) return {};
+    const ti = input.tool_input as { run_in_background?: unknown; command?: unknown } | null;
+    // Monitor only waits on a condition; bouncing a single read costs a whole extra round.
+    if (input.tool_name !== 'Bash' || ti?.run_in_background === true) return {};
+    if (typeof ti?.command === 'string' && await plainReadOnly(ti.command, input.cwd || this.cwd).catch(() => false)) return {};
     const why = `Code Mode is on: run this inside ${CODE_TOOL} with $\`…\`. Bash is only for background processes (run_in_background: true).`;
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } };
+  };
+
+  // Code Mode: the main thread searches inside the code tool; subagents keep Grep and Glob (researcher has no Bash).
+  private codeSearchHook: HookCallback = async (input) => {
+    if (input.hook_event_name !== 'PreToolUse' || input.agent_id) return {};
+    const why = `Code Mode is on: search with grep() or glob() inside ${CODE_TOOL}.`;
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } };
   };
 
@@ -2979,10 +2991,17 @@ export class Session {
 
   // Subagents report their steps so the Work panel can check them off; no decision, so permissions stay as they are.
   private agentHook: HookCallback = async (input) => {
-    if (input.hook_event_name !== 'PreToolUse') return {};
+    if (input.hook_event_name !== 'PreToolUse' || this.autoMode(input)) return {};
     const ti = input.tool_input as Record<string, unknown> | null;
     if (!ti || typeof ti.prompt !== 'string' || ti.prompt.includes(PROGRESS_TOOL)) return {};
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', updatedInput: { ...ti, prompt: ti.prompt + PROGRESS_NOTE } } };
+  };
+
+  // Auto mode refuses a call whose input a hook changed after its classifier review, so the note rides in as context there.
+  private autoMode = (input: { permission_mode?: string }) => (input.permission_mode ?? this.mode) === 'auto';
+  private subStartHook: HookCallback = async (input) => {
+    if (input.hook_event_name !== 'SubagentStart' || !this.autoMode(input)) return {};
+    return { hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: PROGRESS_NOTE.trim() } };
   };
 
   // A subagent's visual_mode card would land in the main chat, and background would spawn yet another agent.
@@ -2994,7 +3013,7 @@ export class Session {
 
   // A subagent resumed with SendMessage that never got PROGRESS_NOTE (spawned outside this app) gets it with the message.
   private sendHook: HookCallback = async (input) => {
-    if (input.hook_event_name !== 'PreToolUse') return {};
+    if (input.hook_event_name !== 'PreToolUse' || this.autoMode(input)) return {};
     const ti = input.tool_input as Record<string, unknown> | null;
     const tid = this.transcriptId;
     if (!ti || typeof ti.to !== 'string' || typeof ti.message !== 'string' || ti.message.includes(PROGRESS_TOOL) || !tid) return {};
@@ -3007,6 +3026,13 @@ export class Session {
 
   changeDetail(id: string, path: string) {
     return this.changes.detail(id, path);
+  }
+
+  // Why the GitHub pane must not change this checkout now (same test as busy(), split for its message), or null.
+  get gitWork(): 'turn' | 'agents' | 'busy' | null {
+    if (this.status === 'working' || this.turnOpen) return 'turn';
+    if (this.tracker.hasRunning()) return 'agents';
+    return this.busy() ? 'busy' : null;
   }
 
   // Reverts wait for the turn and its agents, which may still be writing the same files.
@@ -3086,8 +3112,6 @@ export class Session {
       // A fresh server per process: an MCP server instance connects to one transport only. Charts are ```ui blocks now.
       // Without the Codex CLI its tools stay out, like their part of the prompt.
       mcpServers: { app: appServer(this.cliCodeMode ? { ...brokers, code } : brokers, ['show_chart', ...(this.cliCodex ? [] : CODEX_ONLY)]) },
-      // Code Mode: searches go through the code tool; subagents lose them too and search with rg in Bash.
-      ...(this.cliCodeMode ? { disallowedTools: ['Grep', 'Glob'] } : {}),
       // Part of the Agent tool's description, so forks keep the live CLI's list too.
       ...(this.cliAgents ? { agents: this.cliAgents } : {}),
       cwd: this.cwd,
@@ -3159,7 +3183,7 @@ export class Session {
           ...(this.kind === 'commander' ? [{ matcher: `^${PERMISSION_ANSWER}$`, hooks: [this.commanderAnswerHook] }] : []),
           { matcher: '^(Agent|Task)$', hooks: [this.agentHook] }, { matcher: '^SendMessage$', hooks: [this.sendHook] }, { matcher: `^${VISUAL_MODE}$`, hooks: [this.visualModeHook] },
           { matcher: BROWSER_TOOLS, hooks: [this.gate.preHook], timeout: BROWSER_HOOK_SEC },
-          ...(this.cliCodeMode ? [{ matcher: '^Bash$', hooks: [this.codeBashHook] }] : []),
+          ...(this.cliCodeMode ? [{ matcher: '^Bash$', hooks: [this.codeBashHook] }, { matcher: '^(Grep|Glob)$', hooks: [this.codeSearchHook] }] : []),
         ],
         PostToolUse: [
           { matcher: 'Edit|MultiEdit|Write|NotebookEdit', hooks: [this.fileHook] },
@@ -3168,6 +3192,7 @@ export class Session {
         PostToolUseFailure: [{ matcher: BROWSER_TOOLS, hooks: [this.gate.doneHook] }],
         PermissionDenied: [{ matcher: BROWSER_TOOLS, hooks: [this.gate.doneHook] }],
         UserPromptSubmit: [{ hooks: [this.promptHook] }],
+        SubagentStart: [{ hooks: [this.subStartHook] }],
       },
       permissionMode: this.mode,
       // Lets the mode menu switch to Bypass at runtime.

@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { pref } from './bits.tsx';
 
-export type SideTab = 'tasks' | 'agents' | 'files' | 'call';
+export type SideTab = 'tasks' | 'agents' | 'files' | 'call' | 'github';
 
 // Kept separate so the card and its panels share counts without an import cycle.
 type Side = {
@@ -11,8 +11,8 @@ type Side = {
 
 export const MIN_KEY = 'side.min.sessions';
 const TAB_KEY = 'side.tab';
-// Tabs that come and go with their source (a call now, later pull requests or tickets) are never saved as the last tab.
-const SAVED: readonly SideTab[] = ['tasks', 'agents', 'files'];
+// Tabs that come and go with their source (a call) are never saved as the last tab.
+const SAVED: readonly SideTab[] = ['tasks', 'agents', 'files', 'github'];
 
 export function savedTab(): SideTab {
   const t = pref.get<string>(TAB_KEY, 'tasks');

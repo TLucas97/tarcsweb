@@ -236,7 +236,7 @@ export async function runProcess(file: string, args: string[], options: ProcessO
 }
 
 let rg: Promise<string | undefined> | undefined;
-function findRg() {
+export function findRg() {
   rg ??= (async () => {
     for (const dir of (process.env.PATH ?? '').split(delimiter)) {
       if (!isAbsolute(dir)) continue;

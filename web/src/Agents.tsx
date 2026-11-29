@@ -1,4 +1,5 @@
-import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { create } from 'zustand';
 import type { AgentRow, FileTouch, ProcRow, Steps } from '../../server/protocol.ts';
 import { useStore, type ProcLog as ProcLogState } from './store.ts';
@@ -202,8 +203,14 @@ function StateIcon({ a, still = false }: { a: AgentRow; still?: boolean }) {
   if (quiet) return <span className="g gled" title={`Quiet for ${roughDur(quiet)}`}><span className="dot qled"></span></span>;
   if (live(a.state)) return <span className="g gled"><Robot size={GLYPH} state={a.state === 'waiting' ? 'needs' : activityOf(a.now)} still={still} /></span>;
   if (a.state === 'done') return <span className="ic ok"><Check /></span>;
-  // The fault X at rest: a finished row never animates.
-  if (a.state === 'failed') return <span className="g gled" title="Failed"><Robot size={GLYPH} state="fault" still /></span>;
+  // A red "!" like the rail's failed badge, so failure never reads as the running dot grid.
+  if (a.state === 'failed') {
+    return (
+      <span className="ic bad" title="Failed">
+        <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="6" fill="currentColor" /><path d="M7 3.6v4.2" stroke="var(--surface)" strokeWidth="1.6" strokeLinecap="round" /><circle cx="7" cy="10.3" r=".95" fill="var(--surface)" /></svg>
+      </span>
+    );
+  }
   return <span className="ic off" title="Stopped"><Stop /></span>;
 }
 
@@ -348,15 +355,30 @@ function AgentsFull({ agents, procs, sessionId, sel, onSel }: {
     onSel(`proc:${p.id}`);
     openLog(sessionId, p.id, true);
   };
+  // Arrow keys walk the agent rows and open what they land on; focus stays in the list while the detail swaps.
+  const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const d = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+    const row = (e.target as Element).closest<HTMLElement>('.tlr:not(.proc)');
+    if (!d || !row || !order.length) return;
+    e.preventDefault();
+    // From the focused row, which Tab may have moved away from the selected one.
+    const at = order.findIndex((a) => a.id === row.dataset.id);
+    const next = order[Math.max(0, Math.min(order.length - 1, (at >= 0 ? at : picked ? order.indexOf(picked) : -1) + d))];
+    onSel(next.id);
+    e.currentTarget.querySelector<HTMLElement>(`.tlr[data-id="${CSS.escape(next.id)}"]`)?.focus();
+  };
   return (
     <div className="afull">
-      <div className="tline">
+      <div className="tline" aria-label="Agents" role="group" onKeyDown={onKey}>
         {order.map((a) => {
           const i = subs.indexOf(a);
           const left = ((a.startedAt - t0) / span) * 100;
           const width = (((a.endedAt ?? now) - a.startedAt) / span) * 100;
           return (
-            <button key={a.id} className={`tlr${a === picked ? ' sel' : ''}${live(a.state) ? ' run' : ''}${a.parent ? ' kid' : ''}`} onClick={() => onSel(a.id)}>
+            <button
+              key={a.id} className={`tlr${a === picked ? ' sel' : ''}${live(a.state) ? ' run' : ''}${a.state === 'waiting' ? ' hot' : ''}${a.parent ? ' kid' : ''}`} title={a.name}
+              aria-current={a === picked || undefined} data-id={a.id} onClick={() => onSel(a.id)}
+            >
               <span className="no">{a.main ? '' : i + 1}</span>
               <span className="st"><StateIcon a={a} /></span>
               <span className="nm"><b>{a.name}</b><small>{a.kind === 'workflow' ? `workflow · ${modelLine(a)}` : modelLine(a)}</small>{live(a.state) && <small>{a.steps && <><StepsText s={a.steps} /> · </>}{a.now}</small>}</span>
@@ -604,7 +626,8 @@ const SearchIcon = () => (
 
 // The Agents tab of SideCard; on is its tab showing, full the card in full screen.
 // head and others, on the commander's tab only: the count over every session, and the other sessions' agents under its own.
-export function Agents({ on, full, head, others }: { on: boolean; full: boolean; head?: string; others?: ReactNode }) {
+// slot: the card header's spot for this tab's search and Stop all.
+export function Agents({ on, full, head, others, slot }: { on: boolean; full: boolean; head?: string; others?: ReactNode; slot?: HTMLElement | null }) {
   const sessionId = useStore((s) => s.current);
   const panel = useStore((s) => (s.current ? s.panels[s.current] : undefined));
   const [sel, setSel] = useState<string | null>(null);
@@ -679,6 +702,10 @@ export function Agents({ on, full, head, others }: { on: boolean; full: boolean;
     setSearch(false);
     if (!full && useStore.getState().log?.inline) closeLog();
   }, [full]);
+  // The search lives in the shared header, so leaving the tab closes it.
+  useEffect(() => {
+    if (!on) setSearch(false);
+  }, [on]);
 
   // A heads-up's "Open agent" (pickAgent in store.ts) opens the full view on it; a pick made before mount is ignored.
   const pick = useStore((s) => s.agentPick?.n ?? 0);
@@ -730,15 +757,12 @@ export function Agents({ on, full, head, others }: { on: boolean; full: boolean;
     return () => ro.disconnect();
   }, [full, active, subRows.length, openRows, q]);
 
-  return (
-    <>
-      <section className={`panel${full ? ' full' : ''}${searching ? ' searching' : ''}`} id="sc-agents" role="tabpanel" aria-labelledby="sc-t-agents" hidden={!on}>
-        <div className="ph">
-          {head !== undefined && <span className="now">{head}</span>}
-          <span className="sp1"></span>
+  // Search and Stop all live in the card's header while this tab shows, so the list starts right under it.
+  const tools = (
+    <div className={`ph-x${searching ? ' searching' : ''}`}>
           {sessionId && stoppable.length >= 2 && (
-            <button className={`btnx ph-stopall${armed ? ' armed' : ''}`} title="Stop every running agent" onClick={(e) => { e.stopPropagation(); stopAll(); }}>
-              <Stop /> {armed ? `Stop ${stoppable.length} agents?` : 'Stop all'}
+            <button className={`btnx ph-stopall${armed ? ' armed' : ''}`} aria-label={armed ? `Stop ${stoppable.length} agents?` : 'Stop all running agents'} title={armed ? `Click again to stop ${stoppable.length} agents` : 'Stop every running agent'} onClick={(e) => { e.stopPropagation(); stopAll(); }}>
+              <Stop /><span className="lbl">{armed ? `Stop ${stoppable.length} agents?` : 'Stop all'}</span>
             </button>
           )}
           <label className="srch">
@@ -761,7 +785,14 @@ export function Agents({ on, full, head, others }: { on: boolean; full: boolean;
             <SearchIcon />
             <svg className="x" width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" /></svg>
           </button>
-        </div>
+    </div>
+  );
+
+  return (
+    <>
+      {on && slot && createPortal(tools, slot)}
+      <section className={`panel${full ? ' full' : ''}`} id="sc-agents" role="tabpanel" aria-labelledby="sc-t-agents" hidden={!on}>
+        {head !== undefined && <div className="ph"><span className="now">{head}</span></div>}
         <div className="body"><div>
           {head !== undefined && <div className="pr-h cmd-sec"><span>This session</span>{runningCount > 0 && <span><Flap text={`${runningCount} running`} /></span>}</div>}
           {full && sessionId && active ? (

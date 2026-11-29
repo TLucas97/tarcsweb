@@ -70,6 +70,29 @@ export async function addWorktree(cwd: string, short: string, sourceCwd = cwd): 
   return { worktree: { path, repo: repo.top, branch, sourceCwd }, cwd: (await isDir(inner)) ? inner : path };
 }
 
+// A new worktree on an existing local branch the caller checked is free; no branch is made, so undo with removeWorktree only.
+export async function addBranchWorktree(cwd: string, branch: string, short: string, sourceCwd = cwd): Promise<{ worktree: Worktree; cwd: string }> {
+  const repo = await repoOf(cwd);
+  if (!repo) throw new Error('This folder is not in a git repository with a commit.');
+  const base = await root();
+  const name = basename(repo.top).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 60) || 'repo';
+  // A slash would nest the folder, and only direct children of WORKTREES can be removed later.
+  const path = join(base, `${name}-${branch.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 40)}-${short}`);
+  try {
+    // -q, so the error's first line is git's reason rather than "Preparing worktree".
+    await git(repo.top, ['worktree', 'add', '-q', path, branch], ADD_MS);
+  } catch (e) {
+    // git can fail after registering the worktree (a failing post-checkout hook); remove it so the branch is free again.
+    const listed = await git(repo.top, ['worktree', 'list', '--porcelain', '-z']).catch(() => '');
+    if (listed.split('\0').includes(`worktree ${path}`)) {
+      await removeWorktree({ path, repo: repo.top, branch }).catch((err) => console.log(`worktree: could not undo ${path}: ${errText(err)}`));
+    }
+    throw new Error(`git worktree add failed: ${errText(e)}`);
+  }
+  const inner = repo.sub ? join(path, repo.sub) : path;
+  return { worktree: { path, repo: repo.top, branch, sourceCwd }, cwd: (await isDir(inner)) ? inner : path };
+}
+
 // Persisted ancestors keep grouping stable after an intermediate session closes.
 export function sourceFolder(cwd: string, worktrees: ReadonlyMap<string, Worktree>) {
   let folder = cwd;
