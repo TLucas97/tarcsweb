@@ -359,6 +359,15 @@ export const ClipIcon = icon('M11.2 6.4 6.6 11a2.6 2.6 0 0 1-3.7-3.7l4.9-4.9a1.7
 export const SlashIcon = icon('M3.4 1.9h7.2a1.5 1.5 0 0 1 1.5 1.5v7.2a1.5 1.5 0 0 1-1.5 1.5H3.4a1.5 1.5 0 0 1-1.5-1.5V3.4a1.5 1.5 0 0 1 1.5-1.5zM8.3 4.6 5.7 9.4');
 export const PlugIcon = icon('M5 1.8v2.6M9 1.8v2.6M3.4 4.4h7.2v2.1a3.6 3.6 0 0 1-7.2 0zM7 10.1v2.1');
 export const GaugeIcon = icon('M2.3 10.2a4.9 4.9 0 1 1 9.4 0M7 8.6l2.3-2.6');
+// The side card's rail and the GitHub pane.
+export const FilesIcon = icon('M3.4 1.8h4.8l2.4 2.4v8H3.4zM8 1.8v2.6h2.6');
+export const PrIcon = icon('M4.8 2.9a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM4.8 11.1a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM11.8 11.1a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM3.5 4.2v5.6M10.5 9.8V5.6a1.4 1.4 0 0 0-1.4-1.4H7M8.3 2.9 7 4.2l1.3 1.3');
+export const IssueIcon = icon('M12 7A5 5 0 1 1 2 7a5 5 0 0 1 10 0zM7.6 7a.6.6 0 1 1-1.2 0 .6.6 0 0 1 1.2 0z');
+export const GitBranchIcon = icon('M5.3 2.9a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM5.3 11.1a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM11.3 4.4a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM4 4.2v5.6M10 5.7c0 2.5-6 1.8-6 4.1');
+export const ExtIcon = icon('M5.6 3.2H3v7.8h7.8V8.4M8.2 2.6h3.2v3.2M11.4 2.6 6.6 7.4', 12);
+export const GitHubIcon = () => (
+  <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 .7a7.3 7.3 0 0 0-2.3 14.2c.4.1.5-.2.5-.4v-1.3c-2 .4-2.5-.9-2.5-.9-.3-.8-.8-1.1-.8-1.1-.7-.5 0-.5 0-.5.7.1 1.1.8 1.1.8.7 1.1 1.7.8 2.1.6.1-.5.3-.8.5-1-1.6-.2-3.3-.8-3.3-3.6 0-.8.3-1.5.8-2-.1-.2-.4-1 .1-2 0 0 .6-.2 2 .8a7 7 0 0 1 3.7 0c1.4-1 2-.8 2-.8.4 1 .2 1.8.1 2 .5.5.8 1.2.8 2 0 2.8-1.7 3.4-3.3 3.6.3.2.5.7.5 1.4v2c0 .2.1.5.5.4A7.3 7.3 0 0 0 8 .7z" /></svg>
+);
 export const KeysIcon = icon('M2.2 3.6h9.6a1 1 0 0 1 1 1v4.8a1 1 0 0 1-1 1H2.2a1 1 0 0 1-1-1V4.6a1 1 0 0 1 1-1zM3.8 5.9h0M5.9 5.9h0M8.1 5.9h0M10.2 5.9h0M4.8 8.1h4.4');
 
 // Two-step confirm: the first press arms an id for a few seconds, a second press on it returns true.

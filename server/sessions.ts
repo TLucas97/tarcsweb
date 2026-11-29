@@ -28,7 +28,7 @@ import type { Thread } from './codex/types.ts';
 import { LineageStore, type Worktree } from './lineage.ts';
 import { forkPoint, moveTranscript } from './branch.ts';
 import { transcriptCwd, transcriptPath } from './watch.ts';
-import { addWorktree, blockedRemove, dropFreshWorktree, removeWorktree, repoKey, sourceFolder, worktreeSource } from './worktree.ts';
+import { addBranchWorktree, addWorktree, blockedRemove, dropFreshWorktree, removeWorktree, repoKey, sourceFolder, worktreeSource } from './worktree.ts';
 import { saveHandoff, visualContext, type HandoffDoc } from './session/handoff.ts';
 import type { ManageArgs, SessionTransfer } from './appTools.ts';
 import { GroupStore } from './groups.ts';
@@ -317,6 +317,11 @@ export class SessionManager {
     return this.sessions.get(id);
   }
 
+  // Every open session; the GitHub pane checks whether another one is working in the same checkout.
+  openSessions() {
+    return this.sessions.values();
+  }
+
   cwdOf(id: string) {
     return this.sessions.get(id)?.cwd ?? this.parked.get(id)?.cwd;
   }
@@ -425,8 +430,8 @@ export class SessionManager {
     return rows.map(([r, tid]) => {
       const g = this.groups.of(r.id);
       const row = this.withLineage(r, tid, names, worktrees);
-      // A sub-session's own worktree, so its menu offers "Delete with its worktree" as a branch's does.
-      const wt = !row.worktree && g ? [g.main, ...g.children].find((m) => m.id === r.id)?.worktree : null;
+      // A sub-session's or opened branch's own worktree, so its menu offers "Delete with its worktree" as a branch's does.
+      const wt = row.worktree ? null : (g && [g.main, ...g.children].find((m) => m.id === r.id)?.worktree) || this.lineage.openedWorktree(r.id) || this.lineage.openedWorktree(tid);
       return { ...row, ...(wt ? { worktree: wt.path, worktreeRepo: worktreeSource(wt, row.cwd, worktrees) } : {}), ...(g ? { group: { id: g.id, mainId: g.main.id } } : {}) };
     }).sort(this.byRank);
   }
@@ -478,7 +483,8 @@ export class SessionManager {
   keepGroup(id: string) { this.groups.keep(id); this.changed(); }
   deleteGroup(id: string) { this.groups.delete(id); this.changed(); }
   // Runs after the tab closed and its roster update went out, so it announces the group change itself.
-  private forgetMember(id: string) { this.groups.forget(id); this.changed(); }
+  // Without a saved id, close() already removed the opened record with its worktree, or kept both on purpose.
+  private forgetMember(id: string, saved?: string | null) { this.groups.forget(id); if (saved) this.lineage.forgetOpened(id, saved); this.changed(); }
 
   // Every session's map reads its peers on each rebuild, so a live peer's summary is rebuilt only when its peerKey changes.
   // Rows skip lineage; one entry per open session.
@@ -535,6 +541,8 @@ export class SessionManager {
       this.workspace.changed();
       if (this.commander) this.rememberCommander(this.commander);
       for (const s of this.sessions.values()) if (!s.kind) this.rememberSides(s);
+      // An opened tab's worktree record learns its transcript or thread id once it has one.
+      for (const s of this.sessions.values()) this.lineage.bindOpened(s.id, savedIdOf(s));
       for (const fn of this.listeners) fn();
       // Other sessions' heads-up list shows this one's state.
       for (const s of this.sessions.values()) s.mapChanged();
@@ -956,6 +964,23 @@ export class SessionManager {
     return tab;
   }
 
+  // A fresh tab with the source's settings in a new worktree on an existing local branch (the GitHub pane's Open).
+  // The branch is the user's, so an undo removes only the worktree.
+  async openBranch(id: string, branch: string) {
+    const src = this.sessions.get(id);
+    if (!src) throw new Error('That session is not open.');
+    const { worktree, cwd } = await addBranchWorktree(src.cwd, branch, randomUUID().slice(0, 8), sourceFolder(src.cwd, this.worktrees()));
+    try {
+      const tab = await this.openNew(cwd, src.settings());
+      this.lineage.addOpened(tab.id, worktree);
+      this.changed();
+      return tab;
+    } catch (err) {
+      await removeWorktree(worktree).catch((e) => console.log(`open branch: could not undo worktree ${worktree.path}: ${String(e)}`));
+      throw err;
+    }
+  }
+
   // A model of the other provider on a tab with messages: it takes the same tab over in place.
   async switchProvider(id: string, model: string, effort: Effort) {
     const s = this.sessions.get(id);
@@ -1220,10 +1245,34 @@ export class SessionManager {
 
   // Frees the CLI process and drops the session from the dock; the transcript stays.
   async close(id: string) {
-    this.dropParkedRead(id);
     const live = this.sessions.get(id);
-    if (live) this.groups.bind(id, savedIdOf(live), live);
     const p = this.parked.get(id);
+    const tab = live ?? p;
+    const orphan = tab && !tabSavedId(tab) ? this.lineage.unsavedOpened(id) : undefined;
+    try {
+      await this.closeTab(id, live, p);
+    } finally {
+      if (orphan && tab) await this.dropUnsavedWorktree(id, tab.name, orphan);
+    }
+  }
+
+  // A tab closed before its first message leaves no saved row to delete it from, so its worktree goes now (the branch stays).
+  private async dropUnsavedWorktree(id: string, name: string, w: Worktree) {
+    try {
+      const why = this.worktreeShared(w, id, id);
+      if (why) throw new Error(why);
+      await removeWorktree(w);
+      this.lineage.forgetOpened(id);
+    } catch (err) {
+      const message = `Closed "${name}". ${err instanceof Error ? err.message : String(err)}`;
+      console.log(`open branch: ${message}`);
+      for (const fn of this.unsentListeners) fn({ type: 'notice', message });
+    }
+  }
+
+  private async closeTab(id: string, live: Session | undefined, p: Tab | undefined) {
+    this.dropParkedRead(id);
+    if (live) this.groups.bind(id, savedIdOf(live), live);
     if (p) {
       this.parked.delete(id);
       this.rank.delete(id);
@@ -1319,7 +1368,7 @@ export class SessionManager {
     const tabId = (this.openFor(id) ?? this.parkedFor(id))?.id ?? id;
     const g = this.groups.of(tabId) ?? this.groups.of(own);
     const member = g && [g.main, ...g.children].find((m) => m.id === tabId || m.id === id || (m.savedId && (m.savedId === id || m.savedId === own)));
-    return { own, wt: this.lineage.of(own)?.worktree ?? member?.worktree ?? null };
+    return { own, wt: this.lineage.of(own)?.worktree ?? member?.worktree ?? this.lineage.openedWorktree(tabId) ?? this.lineage.openedWorktree(own) ?? null };
   }
 
   // Why the worktree cannot go with the session, or null when it can.
@@ -1353,12 +1402,17 @@ export class SessionManager {
     }
     // Its switch record goes too, so the other provider's side lists on its own again.
     switchLinks.forget([id, tabId, tid]);
-    if (!tid) { this.forgetMember(tabId); return forgetMcp([id, tabId]); }
+    // A tab that never sent a message has no transcript but may still have its own worktree.
+    if (!tid) {
+      if (wt) await removeWorktree(wt);
+      this.forgetMember(tabId);
+      return forgetMcp([id, tabId]);
+    }
     if (codexTab) {
       // Before the thread, as on the Claude path: a worktree git refuses to remove leaves the conversation in place.
       if (wt) await removeWorktree(wt);
       await deleteThread(tid);
-      this.forgetMember(tabId);
+      this.forgetMember(tabId, tid);
       this.codexPast.rows = this.codexPast.rows.filter((r) => r.id !== tid);
       return forgetMcp([id, tabId, tid]);
     }
@@ -1367,13 +1421,13 @@ export class SessionManager {
       await opencode.deleteSession(tid).catch((err: unknown) => {
         if (!(err instanceof OpencodeError && err.status === 404)) throw err;
       });
-      this.forgetMember(tabId);
+      this.forgetMember(tabId, tid);
       this.opencodePast.drop(tid);
       return forgetMcp([id, tabId, tid]);
     }
     if (wt) await removeWorktree(wt);
     await deleteSession(tid);
-    this.forgetMember(tabId);
+    this.forgetMember(tabId, tid);
     forgetMcp([id, tabId, tid]);
     this.lineage.forget(tid);
     search.forget(tid);

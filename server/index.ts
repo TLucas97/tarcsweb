@@ -9,7 +9,8 @@ import { pruneImages, saveTab, serveFile } from './files.ts';
 import { serveBoard } from './board/http.ts';
 import { staticServer } from './static.ts';
 import { findMentions, findTree, listMentions, listTree, readTree } from './tree.ts';
-import { oneLine } from './session.ts';
+import { oneLine, type Session } from './session.ts';
+import { repoRoot } from './changes/git.ts';
 import { LogWatch } from './procLog.ts';
 import { config } from './config.ts';
 import { connect } from './connect.ts';
@@ -44,6 +45,8 @@ import { folderMenuView, setFolderMenu } from './folderMenu.ts';
 import { openSurface, openTab } from './appWindow.ts';
 import { IN_TAURI, serveShell, shellAuthorized, watchShellParent } from './shell.ts';
 import { findUserChrome } from './userChrome.ts';
+import { github } from './github/service.ts';
+import { repoDiff } from './github/diff.ts';
 import { isWslHost } from './machine.ts';
 import { runbar, validRun } from './runbar/index.ts';
 import { ASK_UPLOAD_MAX, BROWSER_CHOICES, CHECKLIST_MAX, CLAIM_CHECKERS_MAX, VISUAL_WHERE, PROTO_COMMENTS_MAX, PROTO_COMMENT_LEN, CODEX_EFFORTS, CODEX_MODEL, EFFORTS, MODEL_IDS, OPENCODE_MODEL, MODES, PROTOCOL_VERSION, REPLY_STYLES, TAB_HTML_MAX, codexFast, providerOf, uploadProblem, type ClientMessage, type SeqEvent, type ServerMessage, type WatchTimelineMessage } from './protocol.ts';
@@ -226,6 +229,23 @@ function peekMessage(sessionId: string, e: SeqEvent) {
 
 const str = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
 const short = (v: unknown, max: number) => str(v) && v.length <= max;
+const GH_LISTS = ['prs', 'issues', 'branches', 'changes'];
+const GIT_WORK = {
+  turn: 'The agent is working. Try again when the turn ends.',
+  agents: 'An agent is still running in this session.',
+  busy: 'This session is busy. Try again in a moment.',
+};
+
+// Why the GitHub pane must not change s's checkout now: its own work, or another open session working in the same repo top folder.
+async function gitBlocked(s: Session): Promise<string | null> {
+  if (s.gitWork) return GIT_WORK[s.gitWork];
+  const others = [...manager.openSessions()].filter((o) => o !== s && o.gitWork);
+  if (!others.length) return null;
+  const root = await repoRoot(s.cwd);
+  if (!root) return null;
+  const roots = await Promise.all(others.map((o) => repoRoot(o.cwd)));
+  return roots.includes(root) ? 'Another session in this folder is working.' : null;
+}
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const validStyle = (v: unknown) => v === undefined || REPLY_STYLES.includes(v as never);
 const shortList = (v: unknown) => Array.isArray(v) && v.length <= 50 && v.every((s) => typeof s === 'string' && s.length <= 300);
@@ -442,6 +462,30 @@ function parse(raw: string): ClientMessage | null {
         return str(m.sessionId) && short(m.id, 200) ? m : null;
       case 'changes-load':
         return str(m.sessionId) && short(m.id, 400) && short(m.path, 4096) ? m : null;
+      case 'gh-load':
+        return str(m.sessionId) && (m.fresh === undefined || typeof m.fresh === 'boolean') ? m : null;
+      case 'gh-list':
+        return str(m.sessionId) && GH_LISTS.includes(m.kind) ? m : null;
+      // Paths are checked against the repo in server/github/diff.ts.
+      case 'gh-diff': {
+        const sp = m.spec;
+        const ok = !!sp && typeof sp === 'object' && short(sp.path, 4096) && (sp.oldPath === undefined || short(sp.oldPath, 4096))
+          && (['work', 'staged', 'untracked'].includes(sp.side) || (sp.side === 'commit' && short(sp.sha, 64)));
+        return ok && str(m.sessionId) && short(m.key, 9000) && short(m.req, 100) ? m : null;
+      }
+      // Branch names get git's own check in the GitHub service.
+      case 'gh-action': {
+        const a = m.action;
+        const named = ['checkout', 'create-branch', 'open-branch', 'delete-branch'].includes(a?.kind);
+        const ok = !!a && typeof a === 'object' && (
+          ['fetch', 'pull', 'push'].includes(a.kind)
+          || (named && short(a.branch, 250))
+          || ((a.kind === 'checkout-pr' || a.kind === 'open-pr') && Number.isSafeInteger(a.number) && a.number > 0)
+          || (a.kind === 'create-pr' && typeof a.draft === 'boolean'));
+        if (!str(m.sessionId) || !short(m.req, 100)) return null;
+        // A malformed action is still answered (refused carries the error), so the pane never waits on it.
+        return ok ? m : { ...m, refused: named ? 'That is not a valid branch name.' : 'That action is not valid.' };
+      }
       case 'changes-revert':
         return str(m.sessionId) && short(m.id, 400) && short(m.path, 4096) && short(m.req, 100)
           && (m.hunk === undefined || (Number.isInteger(m.hunk) && m.hunk >= 0 && m.hunk < 100_000)) ? m : null;
@@ -1009,6 +1053,35 @@ wss.on('connection', (ws, req) => {
       case 'changes-load': {
         const s = manager.get(msg.sessionId);
         if (s) sendTo(ws, { type: 'changes-detail', sessionId: msg.sessionId, id: msg.id, path: msg.path, diff: await s.changeDetail(msg.id, msg.path) });
+        return;
+      }
+      case 'gh-load': {
+        const s = manager.get(msg.sessionId);
+        if (s) sendTo(ws, { type: 'gh-state', sessionId: msg.sessionId, state: await github.state(s.cwd, !!(await gitBlocked(s)), msg.fresh === true) });
+        return;
+      }
+      case 'gh-list': {
+        const s = manager.get(msg.sessionId);
+        const list = s ? await github.list(s.cwd, msg.kind) : { kind: msg.kind, error: 'This session is closed.' };
+        sendTo(ws, { type: 'gh-list', sessionId: msg.sessionId, ...list });
+        return;
+      }
+      case 'gh-diff': {
+        const s = manager.get(msg.sessionId);
+        const r = s ? await repoDiff(s.cwd, msg.spec).catch((err) => (console.error('gh diff failed:', err), { diff: null, error: 'Could not read this diff.' })) : { diff: null, error: 'This session is closed.' };
+        sendTo(ws, { type: 'gh-diff', sessionId: msg.sessionId, key: msg.key, req: msg.req, ...r });
+        return;
+      }
+      case 'gh-action': {
+        const refused = (msg as { refused?: string }).refused;
+        if (refused) return sendTo(ws, { type: 'gh-done', sessionId: msg.sessionId, req: msg.req, error: refused });
+        const s = manager.get(msg.sessionId);
+        if (!s) return sendTo(ws, { type: 'gh-done', sessionId: msg.sessionId, req: msg.req, error: 'This session is closed.' });
+        const r = await github.action(s.cwd, () => gitBlocked(s), msg.action, async (branch) => (await manager.openBranch(s.id, branch)).id);
+        if (!r.error && ['checkout', 'checkout-pr', 'create-branch'].includes(msg.action.kind)) s.refreshBranch();
+        sendTo(ws, { type: 'gh-done', sessionId: msg.sessionId, req: msg.req, ...r });
+        // The asking client moves to the new tab, as after a branch.
+        if (r.opened) sendTo(ws, { type: 'opened', sessionId: r.opened });
         return;
       }
       case 'changes-revert':

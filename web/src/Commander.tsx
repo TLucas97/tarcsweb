@@ -473,7 +473,7 @@ const ActivityRow = memo(function ActivityRow({ id }: { id: string }) {
   return item?.kind === 'cmdr' ? <CmdrNoteRow item={item} card /> : null;
 });
 
-// The Activity card: the notes about other sessions, newest first, in the Work card's shell on the left. From 1552px it
+// The Activity card: the notes about other sessions, newest first, in the Work card's shell on the left. From 1616px it
 // docks beside the chat and its minimized state is saved; under that it is a pill that opens it as a sheet.
 export function CommanderActivity() {
   const notes = useStore((s) => s.notes);

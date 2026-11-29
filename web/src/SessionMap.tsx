@@ -1,15 +1,20 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { AgentRow, AgentState, ChangeIndexFile, PlanSpec, StepStatus } from '../../server/protocol.ts';
 import { currentSummary, useStore, type CardRef } from './store.ts';
 import { send } from './socket.ts';
-import { useIndex } from './diffs.ts';
+import { clearRevert, useIndex } from './diffs.ts';
 import { openDiff } from './Focus.tsx';
-import { Check, Chev, reduceMotion, tilde } from './bits.tsx';
+import { Check, Chev, reduceMotion, tickText, tilde } from './bits.tsx';
+import { dur } from './agentActivity.ts';
 import { Led } from './led.tsx';
 import { Flap } from './flap.tsx';
 import { WatchIcon, useWatchable } from './watch/Entry.tsx';
 import { setWatch } from './watch/open.ts';
 import { useSide, type SideTab } from './sideState.ts';
+import { ChunkGuard } from './Stale.tsx';
+
+// Loads the first time Files opens full screen.
+const DiffViewer = lazy(() => import('./DiffViewer.tsx').then((m) => ({ default: m.DiffViewer })));
 
 type Owner = { id: string; chip: string; name: string };
 // item and card are null for a file with no loaded card (older history, or changed before the app restarted).
@@ -48,7 +53,8 @@ function fitScroll(el: Element | null) {
 
 type Step = { text: string; status: StepStatus };
 // end: how a finished group ended; folding is always the reader's choice.
-type Group = { id: string; chip: string; name: string; title: string; steps: Step[]; more: number; done: number; total: number; live: boolean; end: AgentState | null };
+// t0 and t1: an agent's run times, shown in full screen; the plan has none.
+type Group = { id: string; chip: string; name: string; title: string; steps: Step[]; more: number; done: number; total: number; live: boolean; end: AgentState | null; t0?: number; t1?: number | null };
 const isLive = (a: AgentRow) => a.state === 'running' || a.state === 'waiting';
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
@@ -64,7 +70,10 @@ function logGroup(a: AgentRow): Group | null {
   const steps: Step[] = log.map((text, i) => ({ text, status: i < log.length - 1 || ok ? 'done' : live ? 'doing' : 'todo' }));
   const done = Math.min(total, ok ? Math.max(s?.done ?? 0, log.length) : s?.done ?? 0);
   const name = a.main ? 'Main' : a.name;
-  return { id: a.id, chip: chipOf(a), name, title: s?.task || (a.main ? 'Progress' : a.name), steps, more: live ? total - log.length : 0, done, total, live, end: live ? null : a.state };
+  return {
+    id: a.id, chip: chipOf(a), name, title: s?.task || (a.main ? 'Progress' : a.name), steps, more: live ? total - log.length : 0, done, total, live, end: live ? null : a.state,
+    ...(a.main ? {} : { t0: a.startedAt, t1: a.endedAt }),
+  };
 }
 
 // Main first (its plan, else its own progress), then subagents in the order they started.
@@ -170,6 +179,27 @@ export function SessionMap({ tab, full, head, others }: { tab: SideTab; full: bo
   const rel = (p: string) => (root && p.startsWith(root + '/') ? p.slice(root.length + 1) : tilde(p, home));
   const on = tab === 'tasks';
   const toggle = (key: string, now: boolean) => setFlip({ sid: sessionId, open: { ...opened, [key]: !now } });
+  // Full screen, Files is a list beside the picked file's diff; it starts on the newest file that has one.
+  const split = full && tab === 'files' && files.length > 0;
+  // The embedded diff keeps a revert's Undo while files are picked; leaving the split drops it.
+  const wasSplit = useRef(split);
+  useEffect(() => {
+    if (wasSplit.current && !split) clearRevert();
+    wasSplit.current = split;
+  }, [split]);
+  const [pick, setPick] = useState<{ sid: string | null; path: string } | null>(null);
+  const picked = (pick?.sid === sessionId ? files.find((f) => f.path === pick.path) : undefined) ?? files.find((f) => f.card) ?? files[0];
+  const pickFile = (path: string) => setPick({ sid: sessionId, path });
+  const onFileKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const d = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+    if (!d || !picked) return;
+    e.preventDefault();
+    // From the focused row, which Tab may have moved away from the picked one.
+    const at = files.findIndex((f) => f.path === (e.target as HTMLElement).dataset?.path);
+    const next = files[Math.max(0, Math.min(files.length - 1, (at >= 0 ? at : files.indexOf(picked)) + d))];
+    pickFile(next.path);
+    e.currentTarget.querySelector<HTMLElement>(`[data-path="${CSS.escape(next.path)}"]`)?.focus();
+  };
 
   // Watching the content too catches growth inside a region capped by max-height.
   useEffect(() => {
@@ -226,7 +256,7 @@ export function SessionMap({ tab, full, head, others }: { tab: SideTab; full: bo
               <div className="wk-in">
                 {head !== undefined && <div className="pr-h"><span>This session</span>{count && <span>{count}</span>}</div>}
                 {groups.length
-                  ? groups.map((g) => <WorkGroup key={g.id} g={g} open={opened[g.id] ?? true} oldOpen={opened[`${g.id}:old`] ?? true} toggle={toggle} />)
+                  ? groups.map((g) => <WorkGroup key={g.id} g={g} open={opened[g.id] ?? true} oldOpen={opened[`${g.id}:old`] ?? true} toggle={toggle} full={full} />)
                   : <p className="wk-empty">No task list. One shows up on longer jobs.</p>}
                 {others}
               </div>
@@ -240,22 +270,24 @@ export function SessionMap({ tab, full, head, others }: { tab: SideTab; full: bo
           <span className="wk-tot">{fileCount} <span className="add">+{add}</span> <span className="del">−{rm}</span></span>
         </div>
         <div className="sm-body"><div>
-        <div className="wk-body">
+        <div className={`wk-body${split ? ' wk-split' : ''}`}>
             <div className="wk-freg">
               <div ref={filesRef} className="wk-scroll" onScroll={(e) => fitScroll(e.currentTarget)}>
                 <div className="wk-in">
                   {files.length ? (
-                    <div className="wk-files">
+                    <div className="wk-files" role={split ? 'listbox' : undefined} aria-label={split ? 'Changed files' : undefined} onKeyDown={split ? onFileKey : undefined}>
                       {files.map((f) => {
                         const p = rel(f.path);
                         const cut = p.lastIndexOf('/') + 1;
                         const last = f.owners[f.owners.length - 1];
                         const { item, card } = f;
+                        const on = split && f === picked;
                         return (
                           <button
-                            key={f.path} type="button" className="wk-f" disabled={!item || !card}
-                            title={item ? `${tilde(f.path, home)} · open the diff` : `${tilde(f.path, home)} · no change card for it is loaded here, so there is no diff to open`}
-                            onClick={(e) => sessionId && item && card && openDiff({ sessionId, item, card }, f.label, e.currentTarget)}
+                            key={f.path} type="button" className="wk-f" disabled={!split && (!item || !card)}
+                            role={split ? 'option' : undefined} aria-selected={split ? on : undefined} tabIndex={split && !on ? -1 : undefined} data-path={f.path}
+                            title={split ? tilde(f.path, home) : item ? `${tilde(f.path, home)} · open the diff` : `${tilde(f.path, home)} · no change card for it is loaded here, so there is no diff to open`}
+                            onClick={(e) => (split ? pickFile(f.path) : sessionId && item && card && openDiff({ sessionId, item, card }, f.label, e.currentTarget))}
                           >
                             <span className="wk-p">{cut > 0 && <span className="wk-dir">{p.slice(0, cut)}</span>}<b>{p.slice(cut)}</b></span>
                             {last ? <span className="wk-own" title={f.owners.map((o) => o.name).join(', ')}>{last.chip}{f.owners.length > 1 && ` +${f.owners.length - 1}`}</span> : <span></span>}
@@ -268,6 +300,19 @@ export function SessionMap({ tab, full, head, others }: { tab: SideTab; full: bo
                 </div>
               </div>
             </div>
+            {split && (
+              <div className="wk-dv">
+                {picked && sessionId && picked.item && picked.card ? (
+                  <ChunkGuard>
+                    <Suspense fallback={<div className="dv-pane" />}>
+                      <DiffViewer source={{ sessionId, item: picked.item, card: picked.card }} close={null} only={picked.path} />
+                    </Suspense>
+                  </ChunkGuard>
+                ) : (
+                  <p className="wk-dv-note">No change card for this file is loaded here, so there is no diff to show. Older history and changes made before the app restarted have none.</p>
+                )}
+              </div>
+            )}
         </div>
         </div></div>
     </section>
@@ -286,7 +331,23 @@ function EndMark({ end }: { end: AgentState }) {
 }
 
 // One agent's checklist. Folded content stays mounted when the reader hides it.
-function WorkGroup({ g, open, oldOpen, toggle }: { g: Group; open: boolean; oldOpen: boolean; toggle: (key: string, now: boolean) => void }) {
+const hhmm = (t: number) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+// Full screen has room for who ran a group and for how long; a running one ticks without re-rendering.
+function GroupMeta({ g }: { g: Group }) {
+  const t0 = g.t0;
+  const t1 = g.t1 ?? null;
+  return (
+    <p className="wk-gm">
+      {g.name !== g.title && g.name !== g.chip && <span dir="auto">{g.name}</span>}
+      {t0 !== undefined && <span>started {hhmm(t0)}</span>}
+      {t0 !== undefined && <span ref={tickText((now) => `${g.live ? 'running' : 'ran'} ${dur((t1 ?? now) - t0)}`, g.live && t1 === null)}></span>}
+      <span>{plural(g.done, 'step')} done{g.total > g.done ? ` of ${g.total}` : ''}</span>
+    </p>
+  );
+}
+
+function WorkGroup({ g, open, oldOpen, toggle, full }: { g: Group; open: boolean; oldOpen: boolean; toggle: (key: string, now: boolean) => void; full: boolean }) {
   const at = g.live && g.done < g.total ? Math.min(g.done + 1, g.total) : g.done;
   const lead = g.steps.findIndex((s) => s.status !== 'done');
   const doneLead = lead < 0 ? g.steps.length : lead;
@@ -307,6 +368,7 @@ function WorkGroup({ g, open, oldOpen, toggle }: { g: Group; open: boolean; oldO
         <span className="wk-gc">{g.end && !open ? plural(g.total, 'step') : `${at} of ${g.total}`}</span>
         <span className="wk-disclosure" aria-hidden="true"><Chev /></span>
       </button>
+      {full && <GroupMeta g={g} />}
       <div className="wk-fold" inert={!open}>
         <ol className="wk-steps">
           {fold > 0 && (

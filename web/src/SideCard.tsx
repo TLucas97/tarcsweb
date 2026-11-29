@@ -1,9 +1,9 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, type CSSProperties } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { flushSync } from 'react-dom';
-import { folderTabs, onCommander, useStore } from './store.ts';
+import { folderTabs, onCommander, useGh, useStore } from './store.ts';
 import { needsYou } from './DockFolders.tsx';
 import type { WorkRow } from './Commander.tsx';
-import { AgentsIcon, CallIcon, Check, ExpandIcon, WorkIcon, morphBox, pref, useEscape } from './bits.tsx';
+import { AgentsIcon, CallIcon, Check, ExpandIcon, FilesIcon, GitHubIcon, WorkIcon, morphBox, pref, useEscape } from './bits.tsx';
 import { Led } from './led.tsx';
 import { usePills } from './narrow.ts';
 import { useLayoutVars } from './layoutVars.ts';
@@ -16,14 +16,17 @@ import { MIN_KEY, morph, pickTab, savedTab, setFull, setMin, useSide, type SideT
 // Loads with the first call.
 const CallTab = lazy(() => import('./CallTab.tsx'));
 const CommanderWork = lazy(() => import('./Commander.tsx').then((m) => ({ default: m.CommanderWork })));
+// Loads the first time its rail item opens.
+const GitHubPane = lazy(() => import('./GitHubPane.tsx'));
 
 const CALL_STATUS: Record<CallMark, string> = {
   connecting: 'Connecting', live: 'On call', working: 'Codex is working', ended: 'Call ended', error: 'Call failed',
 };
+const NAMES: Record<SideTab, string> = { tasks: 'Tasks', agents: 'Agents', files: 'Files', call: 'Call', github: 'GitHub' };
 
-// Tasks, Agents and Files in one card on the right, one tab at a time, plus tabs that exist only while their source
-// does (Call during a voice call). It stays open until minimized on purpose, then it is one button in the same spot.
-// Full screen morphs the whole card, tabs included.
+// Tasks, Agents, Files and GitHub in one card on the right, picked from a rail on its left (a row on top when narrow),
+// plus items that exist only while their source does (Call during a voice call). It stays open until minimized on
+// purpose, then it is one button in the same spot. Full screen morphs the whole card, rail included.
 export function SideCard() {
   const sessionId = useStore((s) => s.current);
   const started = useStore((s) => s.order.length > 0);
@@ -62,12 +65,20 @@ export function SideCard() {
   const agents = side.agents + all.live;
   const agentState = all.live ? 'running' : side.agentState;
   const call = useCallMark();
-  const tabs: SideTab[] = call ? ['tasks', 'agents', 'files', 'call'] : ['tasks', 'agents', 'files'];
+  const tabs: SideTab[] = call ? ['tasks', 'agents', 'files', 'call', 'github'] : ['tasks', 'agents', 'files', 'github'];
+  // Failing checks on the branch's pull request, known once the GitHub pane has loaded in this session.
+  const ghFail = useGh((s) => (sessionId ? s.by[sessionId]?.fail ?? 0 : 0));
   // A tab whose source went away hands the card back to the last saved tab.
   const shown = tabs.includes(tab) ? tab : savedTab();
   useEffect(() => {
     if (shown !== tab) useSide.setState({ tab: shown });
   }, [shown, tab]);
+  // Once opened, the GitHub pane stays mounted, hidden like the others, so its lists and menus survive a switch.
+  const [ghSeen, setGhSeen] = useState(false);
+  const [hslot, setHslot] = useState<HTMLSpanElement | null>(null);
+  useEffect(() => {
+    if (shown === 'github') setGhSeen(true);
+  }, [shown]);
   // The commander's panes: a header over every session, and the other sessions under its own, built for the open tab only.
   const tasksHead = commander ? `All sessions · ${work ? `${work} steps` : 'no tasks yet'}` : undefined;
   const agentsHead = commander ? `All sessions · ${agents} ${agents === 1 ? 'agent' : 'agents'} running` : undefined;
@@ -121,32 +132,53 @@ export function SideCard() {
     flushSync(() => setMin(false));
     cardRef.current?.querySelector<HTMLElement>('[role=tab][aria-selected=true]')?.focus({ preventScroll: true });
   };
+  // Arrow keys walk the rail and open what they land on; clicks stay the main way in.
+  const onRailKey = (e: KeyboardEvent<HTMLElement>) => {
+    const d = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : 0;
+    if (!d) return;
+    e.preventDefault();
+    const next = tabs[(tabs.indexOf(shown) + d + tabs.length) % tabs.length]!;
+    pickTab(next);
+    cardRef.current?.querySelector<HTMLElement>(`#sc-t-${next}`)?.focus();
+  };
+  const taskLabel = `Tasks · ${taskStatus}${work ? ` · ${work} steps` : ''}`;
+  const ghPanel = <section className="ghp" id="sc-github" role="tabpanel" aria-labelledby="sc-t-github" aria-busy={shown === 'github'} hidden={shown !== 'github'} />;
+  const ghLabel = ghFail ?`GitHub · ${ghFail} ${ghFail === 1 ? 'check' : 'checks'} failing` : 'GitHub';
 
   return (
     <>
-      <aside ref={cardEl} className={`scard${min ? ' tucked' : ''}${full ? ' full' : ''}`} aria-label={call ? 'Tasks, agents, files and call' : 'Tasks, agents and files'} hidden={!visible} inert={min}>
+      <aside ref={cardEl} className={`scard${min ? ' tucked' : ''}${full ? ' full' : ''}`} aria-label={call ? 'Tasks, agents, files, call and GitHub' : 'Tasks, agents, files and GitHub'} hidden={!visible} inert={min}>
+        <nav className="sc-rail sc-tabs" role="tablist" aria-label="Panels" aria-orientation={narrow ? 'horizontal' : 'vertical'} onKeyDown={onRailKey}>
+          <button type="button" role="tab" id="sc-t-tasks" aria-controls="sc-tasks" aria-selected={shown === 'tasks'} tabIndex={shown === 'tasks' ? 0 : -1} aria-label={taskLabel} data-state={busy ? 'running' : tasksDone ? 'done' : 'idle'} title={taskLabel} onClick={() => pickTab('tasks')}>
+            {/* A running item shows its LED in the icon's place, as the minimized button does. */}
+            <span className="sc-ri">{busy ? <Led size="sm" pattern={working ? 'calm' : 'delegating'} /> : <WorkIcon />}{work && <span className="sc-tab-status" aria-hidden="true">{work.replace(' of ', '/')}</span>}</span>
+            <span className="sc-tab-name" aria-hidden="true">Tasks</span>
+          </button>
+          <button type="button" role="tab" id="sc-t-agents" aria-controls="sc-agents" aria-selected={shown === 'agents'} tabIndex={shown === 'agents' ? 0 : -1} aria-label={`Agents · ${agentStatus}`} data-state={agentState} title={`Agents · ${agentStatus}`} onClick={() => pickTab('agents')}>
+            <span className="sc-ri">{agentState === 'running' ? <Led size="sm" pattern="calm" /> : <AgentsIcon />}{agentState === 'failed' && !agents ? <span className="sc-call-dot sc-fail-dot" aria-hidden="true" />
+              : (agentState !== 'idle' && agentState !== 'running') || agents > 0 ? <span className="sc-tab-status" aria-hidden="true">{agentState === 'waiting' ? 'Ⅱ' : agentState === 'done' ? <Check /> : null}{agents > 0 ? agents : null}</span> : null}</span>
+            <span className="sc-tab-name" aria-hidden="true">Agents</span>
+          </button>
+          <button type="button" role="tab" id="sc-t-files" aria-controls="sc-files" aria-selected={shown === 'files'} tabIndex={shown === 'files' ? 0 : -1} aria-label={`Files · ${files} changed this session`} title={`${files} files changed this session`} onClick={() => pickTab('files')}>
+            <span className="sc-ri"><FilesIcon />{files > 0 && <span className="sc-tab-status" aria-hidden="true">{files}</span>}</span>
+            <span className="sc-tab-name" aria-hidden="true">Files</span>
+          </button>
+          {call && (
+            <button type="button" role="tab" id="sc-t-call" aria-controls="sc-call" aria-selected={shown === 'call'} tabIndex={shown === 'call' ? 0 : -1} aria-label={`Call · ${CALL_STATUS[call]}`} data-call={call} title={`Call · ${CALL_STATUS[call]}`} onClick={() => pickTab('call')}>
+              <span className="sc-ri">{call === 'working' ? <Led size="sm" pattern="calm" /> : <><CallIcon /><i className="sc-call-dot" aria-hidden="true" /></>}</span>
+              <span className="sc-tab-name" aria-hidden="true">Call</span>
+            </button>
+          )}
+          <hr className="sc-rail-sep" aria-hidden="true" />
+          <button type="button" role="tab" id="sc-t-github" aria-controls="sc-github" aria-selected={shown === 'github'} tabIndex={shown === 'github' ? 0 : -1} aria-label={ghLabel} title={ghLabel} onClick={() => pickTab('github')}>
+            <span className="sc-ri"><GitHubIcon />{ghFail > 0 && <span className="sc-tab-status sc-bad" aria-hidden="true">{ghFail}</span>}</span>
+            <span className="sc-tab-name" aria-hidden="true">GitHub</span>
+          </button>
+        </nav>
         <div className="sc-head">
-          <div className="wk-view sc-tabs" role="tablist" aria-label="Panels" style={{ '--i': tabs.indexOf(shown), '--n': tabs.length } as CSSProperties}>
-            <span className="wk-pill" aria-hidden="true"></span>
-            <button type="button" role="tab" id="sc-t-tasks" aria-controls="sc-tasks" aria-selected={shown === 'tasks'} aria-label={`Tasks · ${taskStatus}${work ? ` · ${work} steps` : ''}`} data-state={busy ? 'running' : tasksDone ? 'done' : 'idle'} title={`Tasks · ${taskStatus}${work ? ` · ${work} steps` : ''}`} onClick={() => pickTab('tasks')}>
-              <span className="sc-tab-name">Tasks</span>
-              <span className="sc-tab-status" aria-hidden="true">{busy ? <Led size="sm" pattern={working ? 'calm' : 'delegating'} /> : tasksDone ? <Check /> : null}{work ? work.replace(' of ', '/') : !busy ? '—' : null}</span>
-            </button>
-            <button type="button" role="tab" id="sc-t-agents" aria-controls="sc-agents" aria-selected={shown === 'agents'} aria-label={`Agents · ${agentStatus}`} data-state={agentState} title={`Agents · ${agentStatus}`} onClick={() => pickTab('agents')}>
-              <span className="sc-tab-name">Agents</span>
-              <span className="sc-tab-status" aria-hidden="true">{agentState === 'running' ? <Led size="sm" pattern="calm" /> : agentState === 'waiting' ? 'Ⅱ' : agentState === 'done' ? <Check /> : agentState === 'failed' ? '!' : '—'}{agents > 0 ? agents : null}</span>
-            </button>
-            <button type="button" role="tab" id="sc-t-files" aria-controls="sc-files" aria-selected={shown === 'files'} aria-label={`Files · ${files} changed this session`} title={`${files} files changed this session`} onClick={() => pickTab('files')}>
-              <span className="sc-tab-name">Files</span>
-              <span className="sc-tab-status" aria-hidden="true">{files}</span>
-            </button>
-            {call && (
-              <button type="button" role="tab" id="sc-t-call" aria-controls="sc-call" aria-selected={shown === 'call'} aria-label={`Call · ${CALL_STATUS[call]}`} data-call={call} title={`Call · ${CALL_STATUS[call]}`} onClick={() => pickTab('call')}>
-                <span className="sc-tab-name">Call</span>
-                <span className="sc-tab-status" aria-hidden="true">{call === 'working' ? <Led size="sm" pattern="calm" /> : <i className="sc-call-dot" />}</span>
-              </button>
-            )}
-          </div>
+          <b className="sc-title">{NAMES[shown]}</b>
+          {/* The open tab's own tools (Agents: search, Stop all) render here through a portal. */}
+          <span className="sc-hx" ref={setHslot}></span>
           <button
             className="min expand" aria-pressed={full} aria-label={full ? 'Exit full screen' : callFull ? 'Show the call full screen' : 'Full screen'}
             title={full ? 'Exit full screen (esc)' : callFull ? 'Show the call full screen' : 'Full screen'} onClick={() => (callFull ? setCallFull(true) : setFull(!full))}
@@ -158,13 +190,17 @@ export function SideCard() {
           </button>
         </div>
         <SessionMap tab={shown} full={full} head={tasksHead} others={others('tasks')} />
-        <Agents on={shown === 'agents'} full={full} head={agentsHead} others={others('agents')} />
+        <Agents on={shown === 'agents'} full={full} head={agentsHead} others={others('agents')} slot={hslot} />
         {call && <ChunkGuard><Suspense fallback={null}><CallTab on={shown === 'call' && !min && visible} /></Suspense></ChunkGuard>}
+        {/* Until the pane first opens, an empty panel keeps the rail item's aria-controls pointing at something. */}
+        {ghSeen || shown === 'github'
+          ? <ChunkGuard><Suspense fallback={ghPanel}><GitHubPane on={shown === 'github'} live={shown === 'github' && !min && visible} /></Suspense></ChunkGuard>
+          : ghPanel}
       </aside>
       <div className="scrim sc-scrim" aria-hidden="true" onClick={() => (full ? setFull(false) : close())} />
       <button
         ref={miniEl} type="button" className={`sc-mini${min ? ' on' : ''}`} hidden={!visible} inert={!min}
-        aria-label="Open the side panel" title={`Tasks · ${taskStatus}; Agents · ${agentStatus}; ${files} files changed${call ? `; Call · ${CALL_STATUS[call]}` : ''}`} onClick={open}
+        aria-label="Open the side panel" title={`Tasks · ${taskStatus}; Agents · ${agentStatus}; ${files} files changed${call ? `; Call · ${CALL_STATUS[call]}` : ''}${ghFail ? `; ${ghLabel}` : ''}`} onClick={open}
       >
         {busy ? <span className="sm-led"><Led size="sm" pattern={working ? 'calm' : 'delegating'} /></span> : <WorkIcon />}
         <b>Work</b>

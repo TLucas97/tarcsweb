@@ -231,7 +231,7 @@ kbd{font:var(--fs-caption) "CaskaydiaCove Nerd Font Mono",monospace;border:1px s
 /* permission ask */
 .ask{position:relative;display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;font-size:var(--fs-ui);padding-left:12px;border-left:2px solid transparent;max-width:min(1000px,100%);transition:border-color 200ms ease}
 .ask-copy{display:flex;align-items:center;gap:14px;min-width:0;flex:1 1 min(160px,100%)}
-.ask .q{color:var(--muted);min-width:0;max-width:50%;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;white-space:pre-wrap;overflow-wrap:anywhere}
+.ask .q{color:var(--muted);min-width:0;max-width:50%;flex:none;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;white-space:pre-wrap;overflow-wrap:anywhere}
 .ask.done{border-left-color:var(--green)}
 .ask.done .opts{display:none}
 .ask .ok{display:none;color:var(--green);margin-inline-start:auto}
@@ -532,8 +532,10 @@ body:has(.rstrip) .tolatest{bottom:calc(var(--ch,54px) + var(--hh,0px) + var(--g
 .alist.mt{-webkit-mask:linear-gradient(transparent,#000 28px)}
 .alist.mb{-webkit-mask:linear-gradient(#000 calc(100% - 28px),transparent)}
 .alist.mt.mb{-webkit-mask:linear-gradient(transparent,#000 28px,#000 calc(100% - 28px),transparent)}
-.ag{padding:5px 0 5px 10px;margin-bottom:6px;border-left:2px solid var(--soft)}
-.ag.hot{border-left-color:var(--coral)}
+/* Rows are padded boxes, no side stripe; one waiting on the user gets the amber wash the live task step uses */
+.ag{padding:6px 8px;margin:0 -8px 4px;border-radius:8px}
+.ag.hot{background:var(--coral-wash)}
+.ag.hot .act>.t{color:var(--accent-text)}
 .ar{display:flex;align-items:center;gap:8px}
 .ar .md{color:var(--faint);font-size:var(--fs-meta)}
 .act .t{color:var(--faint);font-size:var(--fs-meta);font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -580,8 +582,8 @@ mark{background:var(--coralT);color:var(--ink);border-radius:3px;padding:0 1px}
 .logbody .e{color:var(--red)}.logbody .k{color:var(--ink)}
 
 /* agents panel additions for the live app, built from the same tokens */
-.ag{cursor:var(--hand,pointer);transition:border-color 160ms ease}
-@media (hover:hover){.ag:not(.hot):hover{border-left-color:var(--line2)}}
+.ag{cursor:var(--hand,pointer);transition:background-color 160ms ease}
+@media (hover:hover){.ag:not(.hot):hover{background:var(--soft)}}
 .ar b{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ar>.g{flex:none}
 .ar .ic{display:flex;flex:none}
@@ -762,23 +764,49 @@ mark{background:var(--coralT);color:var(--ink);border-radius:3px;padding:0 1px}
 .ux-details span:last-child,.ux-row>span:last-child{flex:none;font-variant-numeric:tabular-nums}
 @media (prefers-reduced-motion:reduce){.ux-categories .chev{transition:none}}
 
-/* Side card (SideCard.tsx): Tasks, Agents and Files each use the full card above the composer.
-   Its height is fixed, so switching tabs never moves it; the tabs reuse the segmented control (.wk-view).
+/* Side card (SideCard.tsx): Tasks, Agents, Files and GitHub each use the full card above the composer, picked from a
+   rail on its left that adds --rail to the card's width. Its height is fixed, so switching panels never moves it.
    The commander's Activity card (.acard, .ac-mini) shares this shell and the minimized button; see "Activity card". */
-:root{--card:clamp(400px,30vw,480px)}
+:root{--card:clamp(440px,34vw,600px);--rail:64px}
 .scard,.acard{--cardH:min(520px,calc(100vh - var(--ch,54px) - var(--gap) * 3));position:fixed;right:var(--gap);top:var(--gap);bottom:calc(var(--ch,54px) + var(--gap) * 2);margin-block:auto;width:var(--card);height:var(--cardH);display:flex;flex-direction:column;background:var(--surface);border-radius:12px;box-shadow:0 0 0 1px var(--line),0 10px 30px -14px rgb(var(--sh) / calc(.22 * var(--sha)));font-size:var(--fs-ui);z-index:4;overflow:hidden;transform-origin:right center;transition:opacity 200ms ease,transform 240ms var(--out),visibility 0s}
 @starting-style{.scard,.acard{opacity:0;transform:translateY(8px)}}
 /* Minimized on purpose: the card gives way to one button in the same spot; exits are quicker than entrances. */
 .scard.tucked,.acard.tucked{opacity:0;visibility:hidden;transform:translateX(12px) scale(.97);transition:opacity 140ms ease,transform 160ms var(--out),visibility 0s 160ms}
 .scard[hidden],.sc-mini[hidden]{display:none}
 .sc-head{display:flex;align-items:center;gap:2px;flex:none;padding:8px 8px 4px 10px}
-/* --n segments: a tab that comes and goes with its source (Call) resizes the pill with it */
-.sc-head .wk-view{flex:1;min-width:0;margin-right:6px;grid-template-columns:repeat(var(--n,3),minmax(0,1fr));container-type:inline-size}
-.sc-tabs .wk-pill{width:calc((100% - 4px) / var(--n,3))}
-.sc-head .sc-tabs button{display:flex;align-items:center;justify-content:center;gap:6px;min-width:0;padding:6px 4px;white-space:nowrap}
-/* Four tabs on a phone-width card: only the open tab and Call keep their status, which stays in each tab's label */
-@container (max-width:300px){.sc-tabs button:not([aria-selected=true],[data-call]) .sc-tab-status{display:none}}
+/* Rail in column 1; the header and the open panel share column 2 */
+.scard{--cardH:min(760px,calc(100vh - var(--ch,54px) - var(--gap) * 3));display:grid;grid-template-columns:var(--rail) minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);width:calc(var(--card) + var(--rail))}
+.scard>:not(.sc-rail,.sc-head){grid-column:2;grid-row:2;min-height:0}
+.scard .sc-head{grid-column:2;grid-row:1;min-height:44px;padding:8px 8px 4px 14px}
+.sc-title{flex:1;min-width:0;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* The open tab's tools sit before full screen and minimize; an open search takes the title's room */
+@media (min-width:1024px){.scard .sc-head{container:schead / inline-size}}
+.sc-hx{display:flex;align-items:center;min-width:0}
+.sc-hx:empty{display:none}
+.ph-x{display:flex;align-items:center;gap:2px;min-width:0}
+.sc-hx:has(>.ph-x.searching){flex:1;margin-right:4px}
+.ph-x.searching{flex:1}
+.sc-head:has(.ph-x.searching)>.sc-title{display:none}
+.ph-x .srch{height:28px;padding:0 0 0 4px}
+.ph-x .ph-stopall{height:26px;margin-right:4px}
+/* A tight header keeps Stop all as an icon with its tooltip; the armed question still says what it does */
+@container schead (width < 340px){.ph-stopall:not(.armed) .lbl{display:none}.ph-stopall:not(.armed){width:26px;padding:0;justify-content:center}}
+.sc-rail{grid-column:1;grid-row:1/-1;display:flex;flex-direction:column;align-items:center;gap:2px;padding:8px 0;border-right:1px solid var(--line)}
+.sc-rail>button{position:relative;display:grid;justify-items:center;gap:4px;width:52px;padding:8px 0 6px;border-radius:9px;color:var(--muted);user-select:none;transition:background-color 120ms ease,color 120ms ease,transform 160ms var(--out)}
+.sc-rail>button:active{transform:scale(.97)}
+@media (hover:hover){.sc-rail>button:hover{background:var(--soft);color:var(--ink)}}
+.sc-rail>button[aria-selected=true]{background:var(--soft);color:var(--ink)}
+.sc-ri{position:relative;display:grid;place-items:center;width:18px;height:18px}
+.sc-ri>svg{width:16px;height:16px}
+.sc-rail .sc-tab-name{font-size:max(11px,calc(11px * var(--ts,1)));line-height:1.2}
+.sc-rail-sep{width:28px;margin:6px 0;border:0;border-top:1px solid var(--line)}
+/* Status badge on the icon's top right; a --surface ring cuts it out of the icon */
+.sc-tab-status{position:absolute;top:-7px;left:calc(50% + 5px);display:flex;align-items:center;gap:1px;height:15px;min-width:15px;padding:0 4px;border-radius:8px;background:var(--track);color:var(--ink);font-size:max(10px,calc(10px * var(--ts,1)));font-weight:600;line-height:1;font-variant-numeric:tabular-nums;white-space:nowrap;box-shadow:0 0 0 2px var(--surface)}
+.sc-tab-status>svg{width:9px;height:9px;flex:none}
+.sc-rail .sc-tab-status.sc-bad{background:var(--red);color:var(--surface)}
+.sc-ri>.sc-call-dot{position:absolute;top:-2px;right:-3px;box-shadow:0 0 0 2px var(--surface)}
 .sc-call-dot{display:block;width:7px;height:7px;border-radius:50%;background:var(--green)}
+.sc-call-dot.sc-fail-dot{background:var(--red)}
 .sc-tabs [data-call=connecting] .sc-call-dot{background:var(--decor);animation:rc-wait 900ms ease-in-out infinite alternate}
 .sc-tabs [data-call=ended] .sc-call-dot{background:var(--faint)}
 .sc-tabs [data-call=error] .sc-call-dot{background:var(--red)}
@@ -786,17 +814,12 @@ mark{background:var(--coralT);color:var(--ink);border-radius:3px;padding:0 1px}
 .sc-callmk{display:inline-grid;place-items:center;color:var(--green)}
 .sc-callmk:is([data-call=connecting],[data-call=ended]){color:var(--muted)}
 .sc-callmk[data-call=error]{color:var(--red)}
-.sc-tab-name{font-size:var(--fs-ui)}
-.sc-tab-status{display:flex;align-items:center;justify-content:center;gap:2px;flex:none;height:16px;font-size:max(11px,calc(11px * var(--ts,1)));color:var(--muted);font-variant-numeric:tabular-nums}
-.sc-tab-status>.led{flex:none;transform:scale(.85)}
-.sc-tab-status>svg{width:10px;height:10px;flex:none}
 .sc-tabs [data-state=running] .sc-tab-status,.sc-tabs [data-state=waiting] .sc-tab-status{color:var(--accent-text)}
 .sc-tabs [data-state=done] .sc-tab-status{color:var(--green)}
 .sc-tabs [data-state=failed] .sc-tab-status{color:var(--red)}
 .wk-view button em{font-style:normal;margin-left:6px;color:var(--faint);font-size:var(--fs-meta);font-variant-numeric:tabular-nums}
 .scard.full{left:12px;right:12px;top:12px;bottom:12px;width:auto;height:auto;margin:0;z-index:6;border-radius:16px;box-shadow:0 0 0 1px var(--line),0 24px 60px -28px rgb(var(--sh) / calc(.35 * var(--sha)))}
 .scard.full .sc-head{padding:10px 12px 6px 16px}
-.scard.full .sc-head .wk-view{flex:0 1 480px;margin-right:auto}
 .scard.full .sc-fold{display:none}
 .scard.full~.sc-scrim{opacity:1;pointer-events:auto}
 .sc-mini,.ac-mini{position:fixed;right:var(--gap);top:var(--gap);bottom:calc(var(--ch,54px) + var(--gap) * 2);margin-block:auto;height:40px;display:flex;align-items:center;gap:8px;padding:0 14px;background:var(--surface);border-radius:12px;box-shadow:0 0 0 1px var(--line),0 10px 30px -14px rgb(var(--sh) / calc(.22 * var(--sha)));font-size:var(--fs-ui);z-index:4;white-space:nowrap;opacity:0;visibility:hidden;transform:translateX(8px) scale(.96);transform-origin:right center;transition:opacity 140ms ease,transform 160ms var(--out),visibility 0s 160ms}
@@ -808,10 +831,239 @@ mark{background:var(--coralT);color:var(--ink);border-radius:3px;padding:0 1px}
 .sc-ag{display:inline-flex;align-items:center;gap:4px;color:var(--muted);font-size:var(--fs-meta);font-variant-numeric:tabular-nums}
 @media (hover:hover){:is(.sc-mini,.ac-mini):hover{box-shadow:0 0 0 1px var(--line2),0 10px 30px -14px rgb(var(--sh) / calc(.26 * var(--sha)))}}
 @media (prefers-reduced-motion:reduce){
-  .scard.tucked,.sc-mini,.sc-mini.on:active{transform:none}
+  .scard.tucked,.sc-mini,.sc-mini.on:active,.sc-rail>button:active{transform:none}
   @starting-style{.scard,.acard{transform:none}}
   .sc-tabs [data-call=connecting] .sc-call-dot{animation:none;opacity:.6}
 }
+/* Narrow (usePills), the rail is a row of icons beside the header's buttons, and the panel takes the full width under it */
+@media (max-width:1023px){
+  .scard{grid-template-columns:minmax(0,1fr) auto}
+  .sc-rail{grid-column:1;grid-row:1;flex-direction:row;align-items:center;gap:2px;padding:8px 0 4px 8px;border-right:0}
+  .sc-rail>button{width:auto;padding:7px 11px}
+  .sc-rail .sc-tab-name{display:none}
+  .sc-rail-sep{width:0;height:20px;margin:0 4px;border-top:0;border-left:1px solid var(--line)}
+  .scard .sc-head{grid-column:2;gap:4px;min-width:0;padding-left:8px}
+  .sc-title{flex:0 1 auto;margin-right:4px}
+  .scard>:not(.sc-rail,.sc-head){grid-column:1/-1}
+  .ph-stopall:not(.armed) .lbl{display:none}
+  .ph-stopall:not(.armed){width:26px;padding:0;justify-content:center}
+  /* A wide badge reaches over the next item; it paints above that item's selected fill */
+  .sc-rail .sc-tab-status{z-index:1}
+}
+
+/* GitHub pane (GitHubPane.tsx): repo row, the next-step button and its menu, the branch's pull request, then the lists.
+   It mirrors the server's state, so disabled controls always say why in their own text. */
+.ghp{display:flex;flex-direction:column;min-height:0;font-size:var(--fs-ui)}
+.ghp[hidden]{display:none}
+.ghp a{color:inherit;text-decoration:none}
+/* Compact: a head that stays put (it scrolls on its own only when very tall), the list tabs, then one scroll area */
+.ghp-in{flex:1;min-height:0;display:flex;flex-direction:column}
+.ghp-head{container:ghphead / inline-size;flex:none;display:flex;flex-direction:column;gap:8px;max-height:55%;overflow-y:auto;overscroll-behavior:contain;padding:4px 16px 12px}
+.ghp-head>:is(.ghp-pr,.ghp-prl){margin-top:4px}
+.ghp-lists{flex:1;min-height:0;display:flex;flex-direction:column;container-type:inline-size}
+.ghp-pad-x{padding:0 16px}
+.ghp-pad-m{margin:8px}
+.ghp .n{color:var(--faint);font-weight:400;font-variant-numeric:tabular-nums}
+.ghp-wait{display:flex;align-items:center;gap:8px;margin:8px 0;color:var(--muted)}
+.ghp-dim{margin:0;color:var(--muted);font-size:var(--fs-meta);line-height:1.45}
+.ghp-pad{padding:6px 10px}
+.ghp-none{padding:8px}
+.ghp-empty{display:flex;flex-direction:column;gap:6px;padding:10px 16px}
+.ghp-empty p{margin:0;color:var(--muted);line-height:1.45}
+.ghp-note{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:10px;background:var(--soft)}
+.ghp-note p{margin:0;color:var(--muted);line-height:1.45}
+.ghp-note a{display:inline-flex;align-items:center;gap:3px;color:var(--ink);text-decoration:underline;text-decoration-color:var(--decor);text-underline-offset:3px}
+.ghp-note.bad{flex-direction:row;align-items:center;justify-content:space-between;gap:10px;background:var(--redT)}
+.ghp-note.bad p{color:var(--coralD)}
+.ghp-note code,.ghp-cmd code{font-family:"CaskaydiaCove Nerd Font Mono","Intel One Mono",ui-monospace,monospace;font-size:var(--fs-meta);color:var(--ink)}
+.ghp-cmd{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 4px 4px 10px;border-radius:8px;background:var(--surface);box-shadow:0 0 0 1px var(--line)}
+.ghp-repo{display:flex;align-items:center;gap:8px;min-width:0;min-height:24px}
+.ghp-name{min-width:0;max-width:100%;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ghp-name b{color:var(--ink);font-weight:600}
+.ghp-name .sl{margin:0 2px;color:var(--decor)}
+.ghp-br{flex:1 1 160px;display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%;height:36px;padding:0 10px;border-radius:9px;box-shadow:0 0 0 1px var(--line2);color:var(--ink);font-size:var(--fs-meta);user-select:none;transition:background-color 120ms ease}
+.ghp-br>svg{flex:none;color:var(--muted)}
+.ghp-br .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
+.ghp-sync{flex:none;display:inline-flex;gap:8px;margin-left:auto;color:var(--faint);font-size:var(--fs-meta);font-variant-numeric:tabular-nums}
+.ghp-sync .on{color:var(--ink)}
+/* Branch, next step and its menu share a row; a long disabled reason wraps the button to its own line instead of hiding */
+.ghp-act{display:flex;flex-wrap:wrap;gap:6px;min-width:0}
+.ghp-prim .lb{min-width:0;overflow:hidden;text-overflow:ellipsis}
+@container ghphead (max-width:540px){.ghp-prim:not(:disabled) small{display:none}}
+.ghp-prim{flex:0 1 auto;min-width:0;height:36px;display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:0 14px;border-radius:9px;background:var(--fill);color:var(--on-fill);font-weight:600;white-space:nowrap;overflow:hidden;user-select:none;transition:background-color 120ms ease,transform 160ms var(--out)}
+.ghp-prim small{min-width:0;overflow:hidden;text-overflow:ellipsis;font-weight:400;font-size:var(--fs-meta);color:rgb(var(--on-fill-rgb) / .8)}
+.ghp-prim:disabled{background:var(--soft);color:var(--muted);cursor:var(--arrow,default)}
+.ghp-prim:disabled small{color:var(--faint)}
+.ghp-more{flex:none;width:36px;height:36px;display:grid;place-items:center;border-radius:9px;box-shadow:0 0 0 1px var(--line2);color:var(--muted);transition:background-color 120ms ease,color 120ms ease,transform 160ms var(--out)}
+.ghp-more:disabled{opacity:.5;cursor:var(--arrow,default)}
+.ghp-go{flex:none;display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 9px;border-radius:7px;box-shadow:0 0 0 1px var(--line2);color:var(--ink);font-size:var(--fs-meta);white-space:nowrap;user-select:none;transition:background-color 120ms ease,transform 160ms var(--out)}
+.ghp-go:disabled{color:var(--faint);box-shadow:0 0 0 1px var(--line);cursor:var(--arrow,default)}
+/* A row's action and its menu trigger share one outline; each half keeps its own hover and press. */
+.ghp-split{flex:none;display:inline-flex;border-radius:7px;box-shadow:0 0 0 1px var(--line2)}
+.ghp-split:not(:has(.ghp-go:not(:disabled))){box-shadow:0 0 0 1px var(--line)}
+.ghp-split>.ghp-go{box-shadow:none;border-radius:7px 0 0 7px}
+.ghp-split>.ghp-go.ghp-mr{width:22px;padding:0;justify-content:center;border-radius:0 7px 7px 0;box-shadow:inset 1px 0 0 var(--line2);color:var(--muted)}
+.ghp-split>.ghp-mr:disabled{color:var(--faint)}
+@media (pointer:coarse){.ghp-split>.ghp-go.ghp-mr{width:32px}}
+:is(.ghp-prim,.ghp-more,.ghp-go):not(:disabled):active{transform:scale(.97)}
+@media (hover:hover){
+  .ghp-prim:not(:disabled):hover{background:var(--fill-hover)}
+  :is(.ghp-br,.ghp-go:not(:disabled),.ghp-more:not(:disabled)):hover{background:var(--soft);color:var(--ink)}
+  a.ghp-name:hover b,.ghp-pr-t .ttl:hover b,.ghp-row .m>a:hover{text-decoration:underline;text-decoration-color:var(--decor);text-underline-offset:3px}
+  .ghp-ext:hover,.ghp-checks a.nm:hover{color:var(--ink)}
+}
+.pop.ghp-menu{width:300px}
+.pop.ghp-menu .mi small{padding-left:0}
+.pop.ghp-bpick{width:320px}
+.ghp-bpick .mcp-search{margin-bottom:4px;padding-right:10px}
+.ghp-blist{max-height:min(320px,50vh);overflow-y:auto;overscroll-behavior:contain}
+.ghp-blist .nm2{display:flex;align-items:center;gap:6px;min-width:0;font-size:var(--fs-ui)}
+.ghp-blist .mono{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ghp-blist .mi[aria-checked=true]{background:var(--soft)}
+.ghp-tag{flex:none;display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:999px;box-shadow:0 0 0 1px var(--line2);color:var(--muted);font-size:var(--fs-caption);white-space:nowrap}
+.ghp-tag.off{color:var(--faint);box-shadow:0 0 0 1px var(--line);cursor:var(--arrow,default)}
+.ghp-err,.ghp-ok{display:flex;align-items:flex-start;gap:8px;margin:0;padding:7px 6px 7px 10px;border-radius:8px;font-size:var(--fs-meta);line-height:1.45}
+.ghp-err{background:var(--redT);color:var(--coralD)}
+.ghp-err>span{flex:1;min-width:0;overflow-wrap:anywhere}
+.ghp-ok{align-items:center;background:var(--greenT);color:var(--green)}
+.ghp-ok>svg{flex:none}
+.ghp-ok a{display:inline-flex;align-items:center;gap:3px;color:inherit;text-decoration:underline;text-underline-offset:3px}
+.ghp-x{flex:none;margin-left:auto;width:22px;height:22px;display:grid;place-items:center;border-radius:6px;color:inherit;transition:background-color 120ms ease}
+@media (hover:hover){.ghp-x:hover{background:color-mix(in srgb,currentColor 12%,transparent)}}
+/* The pull request: one summary line (title and the status that matters most) that opens in place to the full card */
+.ghp-pr{display:flex;flex-direction:column;min-width:0;border-radius:10px;box-shadow:0 0 0 1px var(--line)}
+.ghp-prl{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:36px;padding:6px 10px 6px 12px;border-radius:10px;text-align:left;color:var(--ink);transition:background-color 120ms ease}
+.ghp-prl>svg:first-child{flex:none;color:var(--muted)}
+.ghp-prl .t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.4}
+.ghp-pr.open .ghp-prl{align-items:flex-start}
+.ghp-pr.open .ghp-prl>:is(svg,.ghp-chip){margin-top:1px}
+.ghp-pr.open .ghp-prl .t{white-space:normal;overflow-wrap:anywhere}
+.ghp-prl .ghp-chip{flex:none}
+.ghp-prl .cv{flex:none;color:var(--muted);transition:transform 160ms var(--out)}
+.ghp-prl[aria-expanded=true] .cv{transform:rotate(180deg)}
+.ghp-prl.none{background:var(--soft);color:var(--muted)}
+.ghp-prl.none>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media (hover:hover){button.ghp-prl:hover{background:var(--soft)}}
+.ghp-prd{display:flex;flex-direction:column;gap:8px;padding:2px 12px 10px 34px;transform-origin:top;animation:ghp-grow 180ms var(--out)}
+@keyframes ghp-grow{from{opacity:0;transform:translateY(-4px)}}
+.ghp-pr.full{gap:10px;padding:12px}
+.ghp-pr.full .ghp-prd{padding:0;animation:none}
+.ghp-chips .ghp-ext{margin:0 0 0 auto;align-self:center}
+.ghp-pr-t{display:flex;align-items:flex-start;gap:8px;min-width:0}
+.ghp-pr-t>svg{flex:none;margin-top:3px;color:var(--muted)}
+.ghp-pr-t .ttl{flex:1;min-width:0;color:var(--ink);line-height:1.4;overflow-wrap:anywhere}
+.ghp-pr-t .ttl b{font-weight:600}
+.ghp-ext{flex:none;display:inline-flex;align-items:center;gap:3px;margin-top:2px;color:var(--muted);font-size:var(--fs-meta)}
+.ghp-chips{display:flex;flex-wrap:wrap;gap:5px}
+.ghp-chip{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:999px;box-shadow:0 0 0 1px var(--line2);color:var(--muted);font-size:var(--fs-caption);white-space:nowrap}
+.ghp-chip.bad{background:var(--redT);color:var(--coralD);box-shadow:none}
+.ghp-chip.ok{background:var(--greenT);color:var(--green);box-shadow:none}
+.ghp-checks{display:flex;flex-direction:column;margin:0;padding:0;list-style:none}
+.ghp-checks li{display:flex;align-items:center;gap:8px;min-height:32px;font-size:var(--fs-meta)}
+.ghp-checks .dot{flex:none;width:7px;height:7px;border-radius:50%;background:var(--decor)}
+.ghp-checks .fail .dot{background:var(--red)}
+.ghp-checks .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
+.ghp-checks .st{color:var(--faint)}
+/* List tabs: underlined, sized to their labels; the head above and the list below never scroll under them */
+.ghp-tabs{flex:none;display:flex;gap:2px;height:40px;padding:0 8px;border-bottom:1px solid var(--line);overflow:hidden}
+.ghp-tabs button{position:relative;flex:none;display:flex;align-items:center;gap:6px;padding:0 8px;color:var(--muted);white-space:nowrap;transition:color 120ms ease}
+.ghp-tabs button[aria-selected=true]{color:var(--ink)}
+.ghp-tabs button::after{content:"";position:absolute;inset:auto 8px -1px;height:2px;border-radius:2px 2px 0 0;background:var(--ink);opacity:0;transform:scaleX(.5);transition:opacity 120ms ease,transform 200ms var(--out)}
+.ghp-tabs button[aria-selected=true]::after{opacity:1;transform:none}
+.ghp-tabs button:focus-visible{outline-offset:-3px;border-radius:8px}
+.ghp-tabs em{font-style:normal;color:var(--faint);font-size:var(--fs-meta);font-variant-numeric:tabular-nums}
+.ghp-tabs .up{color:var(--muted)}
+.ghp-tabs .s{display:none}
+@media (hover:hover){.ghp-tabs button:not([aria-selected=true]):hover{color:var(--ink)}}
+/* A narrow pane takes the short tab names, so four tabs still fit one row; phone width keeps only the needed counts */
+@container (max-width:440px){.ghp-tabs .l{display:none}.ghp-tabs .s{display:inline}}
+@container (max-width:330px){.ghp-tabs{gap:0}.ghp-tabs button:not(:first-child,[aria-selected=true]) em{display:none}}
+.ghp-list{flex:1;min-height:0;overflow-x:clip;overflow-y:auto;overscroll-behavior:contain;padding:4px 8px 16px}
+.ghp-rows{display:flex;flex-direction:column;margin:0;padding:0;list-style:none}
+.ghp-row{display:flex;align-items:center;gap:10px;min-width:0;padding:8px}
+.ghp-row>svg{flex:none;align-self:flex-start;margin-top:3px;color:var(--muted)}
+.ghp-row .m{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.ghp-row .m>:first-child{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;color:var(--ink);line-height:1.4;overflow-wrap:anywhere}
+.ghp-row small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--faint);font-size:var(--fs-meta)}
+.ghp-rows .ghp-err,.ghp-rows .ghp-ok{margin:0 0 6px 26px}
+/* Changes (ChangesView): a toolbar with the totals and the List/Tree switch, then one tree of sections, folders,
+   files and unpushed commits. Rows are flat; --d is the depth, the guides are one gradient per row. */
+.ghp-ch{flex:1;min-height:0;display:flex;flex-direction:column}
+.ghp-tb{flex:none;display:flex;align-items:center;gap:8px;height:36px;padding:0 10px 0 16px}
+.ghp-tb-sum{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:var(--fs-meta)}
+:is(.ghp-tb-sum,.ghp-tr) .ct{display:inline-flex;gap:6px;font-size:var(--fs-meta);font-variant-numeric:tabular-nums;white-space:nowrap}
+.ghp-tb-sum .ct{margin-left:8px}
+:is(.ghp-tb-sum,.ghp-tr) .add{color:var(--green)}
+:is(.ghp-tb-sum,.ghp-tr) .del{color:var(--red)}
+.ghp-view{flex:none;display:flex;gap:2px;padding:2px;border-radius:8px;background:var(--soft)}
+.ghp-view button{width:28px;height:24px;display:grid;place-items:center;border-radius:6px;color:var(--muted);transition:color 120ms ease,background-color 120ms ease}
+.ghp-view button[aria-pressed=true]{background:var(--surface);color:var(--ink);box-shadow:0 0 0 1px var(--line)}
+@media (hover:hover){.ghp-view button:not([aria-pressed=true]):hover{color:var(--ink)}}
+.ghp-tree{display:flex;flex-direction:column}
+.ghp-tr{position:relative;display:grid;grid-template-columns:12px 16px minmax(0,1fr) auto 14px;align-items:center;column-gap:8px;min-height:28px;padding:3px 8px 3px calc(8px + min(var(--d),1) * 20px + max(var(--d) - 1,0) * 14px);border-radius:7px;color:var(--ink);line-height:20px;cursor:var(--hand,pointer);user-select:none;transition:background-color 100ms ease}
+.ghp-tr::before{content:"";position:absolute;top:0;bottom:0;left:34px;width:calc(max(var(--d) - 1,0) * 14px);background:repeating-linear-gradient(90deg,var(--line2) 0 1px,transparent 1px 14px);pointer-events:none}
+@media (hover:hover){.ghp-tr:not([aria-disabled=true]):hover{background:var(--soft)}}
+.ghp-tr:focus-visible{outline:none;box-shadow:inset 0 0 0 2px var(--accent-text)}
+.ghp-tr[aria-selected=true]{background:var(--coralT)}
+.ghp-tr>.cv{width:12px;color:var(--muted);transition:transform 120ms var(--out)}
+.ghp-tr[aria-expanded=true]>.cv{transform:rotate(90deg)}
+.ghp-tr .nm{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ghp-tr em{font-style:normal;color:var(--faint);font-size:var(--fs-meta);font-variant-numeric:tabular-nums}
+.ghp-tr.sec{grid-template-columns:12px auto minmax(0,1fr) auto;min-height:32px;margin-top:4px;font-size:var(--fs-meta);font-weight:600;color:var(--muted)}
+.ghp-tr.sec:first-child{margin-top:0}
+.ghp-tr.sec small{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:400;color:var(--faint)}
+.ghp-tr.dir{grid-template-columns:12px 16px minmax(0,1fr) auto}
+.ghp-tr.commit{grid-template-columns:12px minmax(0,1fr);padding-block:5px}
+.ghp-tr.commit .m{display:flex;flex-direction:column;min-width:0}
+.ghp-tr.commit small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--faint);font-size:var(--fs-meta);line-height:18px}
+.ghp-tr.more{grid-template-columns:12px minmax(0,1fr);color:var(--faint);font-size:var(--fs-meta);cursor:var(--arrow,default)}
+/* File rows: name first in ink, its folder muted after it, cut at the end like VS Code */
+/* relative: the screen-reader spans inside are absolute, so this box must clip them or the list scrolls sideways */
+.ghp-tr .p{position:relative;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ghp-tr .p .dir{margin-left:6px;color:var(--muted);font-size:var(--fs-meta)}
+.ghp-tr .p .from{color:var(--faint)}
+.ghp-tr .ghp-fnote{color:var(--accent-text)}
+.ghp-tr .ub-fl-st{grid-column:auto}
+.ghp-tree.list .ghp-tr.file{grid-template-columns:16px minmax(0,1fr) auto 14px}
+.ghp-tree.list .ghp-tr.file>.cv{display:none}
+.ghp-tr.deleted .nm{color:var(--muted);text-decoration:line-through;text-decoration-color:var(--decor)}
+.ub-fl-st.untracked{color:var(--green)}
+.ub-fl-st.conflict{color:var(--red)}
+/* Rows a click just opened slide out of their folder; closing is instant */
+.ghp-tr.in{animation:ghp-grow 180ms var(--out) both;animation-delay:calc(var(--w,0) * 25ms)}
+:root[data-perf=lite] :is(.ghp-tr.in,.ghp-prd){animation:none}
+@media (prefers-reduced-motion:reduce){.ghp-tr>.cv,.ghp-prl .cv{transition:none}:is(.ghp-tr.in,.ghp-prd){animation:none}}
+/* Full screen: three columns on shared edges, each topped by a 40px header line: the repo, the list, the diff */
+.ghp-in.wide{display:grid;grid-template-columns:300px minmax(380px,460px) minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
+.ghp-in.wide:not(.has-dv){grid-template-columns:300px minmax(0,1fr)}
+.wide .ghp-head{max-height:none;padding:0 16px 20px;border-right:1px solid var(--line);gap:12px}
+.wide .ghp-head>:is(.ghp-pr,.ghp-prl){margin-top:0}
+.ghp-colh{position:sticky;top:0;z-index:1;flex:none;display:flex;align-items:center;height:40px;margin:0 -16px;padding:0 16px;border-bottom:1px solid var(--line);background:var(--surface);font-size:var(--fs-meta);font-weight:600;color:var(--muted)}
+.wide .ghp-br{flex-basis:100%}
+.wide.has-dv .ghp-lists{border-right:1px solid var(--line)}
+.wide .ghp-list{padding:8px 8px 24px}
+/* The 300px summary column wraps the PR line and stacks an error over its button */
+.wide .ghp-prl.none{align-items:flex-start}
+.wide .ghp-prl.none>svg{margin-top:3px}
+.wide .ghp-prl.none>span{white-space:normal;line-height:1.4}
+.wide .ghp-note.bad{flex-direction:column;align-items:flex-start}
+.ghp-dvp{display:flex;flex-direction:column;min-width:0;min-height:0}
+/* A narrow diff column moves the file actions to a second line, kept on the right */
+.ghp-dvh{flex-wrap:wrap;row-gap:8px}
+.ghp-dvh-act{display:flex;align-items:center;gap:8px;margin-left:auto}
+.ghp-dvp>.ghp-colh{margin:0}
+.ghp-dv{flex:1;min-height:0}
+.ghp-dvh{gap:8px;min-width:0}
+.ghp-dvh .dv-path{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ghp-dvh .dv-path span{color:var(--muted)}
+.ghp-dvh>:not(.dv-path){flex:none}
+.ghp-dv-none{flex:1;display:grid;place-items:center;color:var(--muted)}
+.ghp-dv-none p{margin:0}
+.ghp-dim-dv{opacity:.45;transition:opacity 120ms ease}
+.ghp-sk{padding-top:4px}
+.ghp-sk>div{display:flex;align-items:center;height:1.65em;padding-left:calc(10ch + 16px)}
+.ghp-sk i{display:block;height:.7em;border-radius:4px;background:var(--soft)}
+@media (prefers-reduced-motion:reduce){:is(.ghp-prim,.ghp-more,.ghp-go):not(:disabled):active{transform:none}}
 
 /* Tasks and Files each use all the space below the shared tab bar. */
 .smap{display:flex;flex-direction:column;flex:1;min-height:0;font-size:var(--fs-ui)}
@@ -909,8 +1161,9 @@ button[aria-expanded="true"]>.wk-disclosure .chev{transform:rotate(180deg)}
 .wk-old .wk-steps{padding-top:2px}
 .wk-more{margin:4px 0 0;padding-left:26px;font-size:var(--fs-meta);color:var(--faint)}
 .wk-tot{text-transform:none;letter-spacing:0;font-size:var(--fs-meta);color:var(--muted);font-variant-numeric:tabular-nums;flex:none}
-.wk-files{display:flex;flex-direction:column;margin:0 -8px}
-.wk-f{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:10px;padding:7px 8px;border-radius:8px;text-align:left;font-size:var(--fs-meta);transition:background-color 150ms ease,opacity 180ms ease,transform 180ms var(--out)}
+/* Rows share the list's columns (subgrid), so owner chips and counts line up down the list */
+.wk-files{display:grid;grid-template-columns:minmax(0,1fr) auto auto;margin:0 -8px}
+.wk-f{grid-column:1/-1;display:grid;grid-template-columns:subgrid;align-items:center;gap:10px;padding:7px 8px;border-radius:8px;text-align:left;font-size:var(--fs-meta);transition:background-color 150ms ease,opacity 180ms ease,transform 180ms var(--out)}
 @media (hover:hover){.wk-f:hover{background:var(--soft)}}
 .wk-f:active{transform:scale(.99)}
 /* Reduced motion keeps fades and colour changes, nothing moves or resizes. */
@@ -930,6 +1183,45 @@ button[aria-expanded="true"]>.wk-disclosure .chev{transform:rotate(180deg)}
 .wk-n{font-family:"CaskaydiaCove Nerd Font Mono","Intel One Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums;white-space:nowrap}
 .wk-f .add,.wk-tot .add{color:var(--green)}
 .wk-f .del,.wk-tot .del{color:var(--red)}
+/* Tasks full screen: each group is a card in a grid (the other sessions' too, on the commander's tab); a lone group
+   is one centred reading column. Groups keep their header in flow, since a card scrolls with the page. */
+.smap.full .wk-tasks{padding:4px 24px 24px}
+.smap.full .wk-tasks>.wk-in{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr));gap:16px;align-items:start}
+.smap.full .wk-tasks>.wk-in>:not(.wk-g){grid-column:1/-1}
+.smap.full .wk-tasks>.wk-in:not(:has(>.wk-g+.wk-g))>.wk-g{justify-self:center;width:min(100%,820px)}
+.smap.full .wk-tasks>.wk-in>.wk-g,.smap.full .cmd-ol>.wk-g{margin:0;padding:8px 16px 14px;border:0;border-radius:12px;background:var(--surface);box-shadow:0 0 0 1px var(--line)}
+.smap.full .wk-gh{position:static;align-items:flex-start;font-weight:600}
+.smap.full .wk-gh>b{white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
+.smap.full .wk-gh>:not(b){margin-top:2px}
+.smap.full .wk-g.shut .wk-gh b{font-weight:400}
+.wk-gm{display:flex;flex-wrap:wrap;gap:2px 12px;margin:0 0 6px 24px;font-size:var(--fs-meta);color:var(--faint);font-variant-numeric:tabular-nums}
+.wk-gm>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.smap.full .wk-steps li{padding-block:6px}
+.smap.full .wk-tasks>.wk-in>.cmd-others{margin-top:8px;border-top:0}
+.smap.full .cmd-ol{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:12px;align-items:start}
+.smap.full .cmd-wg{padding:8px 14px 12px}
+/* Files full screen: the changed files beside the picked file's diff, under the shared totals line */
+.smap.full .wk-split{display:grid;grid-template-columns:clamp(280px,28%,420px) minmax(0,1fr);padding:0;border-top:1px solid var(--soft)}
+.wk-split>.wk-freg{min-height:0;border-right:1px solid var(--soft)}
+.wk-split .wk-scroll{padding:8px 12px 16px}
+.wk-split .wk-files{margin:0}
+.wk-split .wk-f[aria-selected=true]{background:var(--soft)}
+@media (hover:hover){.wk-split .wk-f:not([aria-selected=true]):hover{background:var(--surface2)}}
+.wk-split .wk-f:focus-visible{outline-offset:-2px}
+.wk-dv{display:flex;flex-direction:column;min-width:0;min-height:0}
+.dv-pane{flex:1;min-height:0;display:flex}
+.dv-pane>.dv-main{min-height:0}
+.dv-pane .dv-head{padding:10px 20px}
+/* A narrow detail wraps the toolbar under the path instead of squeezing the path to nothing */
+.wk-dv{container-type:inline-size}
+@container (width < 760px){.dv-pane .dv-head{flex-wrap:wrap;row-gap:6px}.dv-pane .dv-path{flex:1 1 60%}}
+.wk-dv-note{margin:20px 24px;max-width:60ch;color:var(--muted);font-size:var(--fs-ui)}
+/* Waiting on a diff: the last one dims in place; a first load shows code-shaped lines after 300ms */
+.dv-wait>.dv-code{opacity:.45;transition:opacity 120ms ease}
+.dv-skel{display:flex;flex-direction:column;padding:8px 20px;font-size:var(--fs-meta);line-height:1.65;opacity:0;animation:sk-show 1ms 300ms forwards}
+.dv-skel>i{display:block;height:.7em;margin:.475em 0;border-radius:4px;background:var(--soft)}
+@media (max-width:719px){.smap.full .wk-split{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,2fr) minmax(0,5fr)}.wk-split>.wk-freg{border-right:0;border-bottom:1px solid var(--soft)}}
+@media (min-width:720px) and (max-width:1279px){.smap.full .wk-split{grid-template-columns:minmax(240px,32%) minmax(0,1fr)}.wk-split .wk-own{display:none}.wk-split .wk-files{grid-template-columns:minmax(0,1fr) auto}}
 
 /* reply kinds (mockup verbatim) */
 .btnx{font-size:var(--fs-meta);color:var(--muted);padding:1px 7px;border-radius:6px}
@@ -1394,8 +1686,9 @@ figure.ig-grid{margin:0}
 .aclean .aused{margin-left:auto;align-self:center;color:var(--faint);font-size:var(--fs-meta);font-variant-numeric:tabular-nums;white-space:nowrap}
 .panel.full .aclean{padding:8px 20px;border-top:1px solid var(--soft)}
 /* The list only needs names and a readable bar, so the detail gets the rest of the width. */
-.afull{flex:1;min-height:0;display:grid;grid-template-columns:clamp(380px,32%,560px) minmax(0,1fr);border-top:1px solid var(--soft)}
-.tline{--tl-no:20px;--tl-nm:190px;--tl-t:56px;container-type:inline-size;overflow:auto;padding:10px 12px 16px;border-right:1px solid var(--soft)}
+/* Master-detail: a list column sized for names and a bar, the picked run read like the main chat beside it */
+.afull{flex:1;min-height:0;display:grid;grid-template-columns:clamp(300px,26%,400px) minmax(0,1fr);border-top:1px solid var(--soft)}
+.tline{--tl-no:20px;--tl-nm:190px;--tl-t:74px;container-type:inline-size;overflow:auto;padding:10px 12px 16px;border-right:1px solid var(--soft)}
 .tlr{display:grid;grid-template-columns:var(--tl-no) 16px var(--tl-nm) minmax(0,1fr) var(--tl-t);align-items:center;gap:10px;width:100%;padding:9px 10px;border-radius:9px;text-align:left;font-size:var(--fs-ui)}
 .tlr.sel{background:var(--soft)}
 @media (hover:hover){.tlr:not(.sel):hover{background:var(--surface2)}}
@@ -1404,8 +1697,9 @@ figure.ig-grid{margin:0}
 .tlr .st .ic{display:flex}.tlr .st .ic.ok{color:var(--green)}.tlr .st .ic.bad{color:var(--red)}.tlr .st .ic.off{color:var(--decor)}
 .tlr .nm{min-width:0;display:flex;flex-direction:column}
 .tlr .nm b{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.tlr .nm small{font-size:var(--fs-meta);color:var(--faint)}
-.tlr .t{font-size:var(--fs-meta);color:var(--faint);text-align:right;font-variant-numeric:tabular-nums}
+.tlr .nm small{font-size:var(--fs-meta);color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tlr .t{font-size:var(--fs-meta);color:var(--faint);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.tlr.hot .t{color:var(--accent-text)}
 .gantt{position:relative;height:6px;border-radius:3px;background:var(--soft)}
 .gantt.none{background:none}
 .gantt i{position:absolute;top:0;bottom:0;border-radius:3px;background:var(--ink);opacity:.75}
@@ -1448,33 +1742,37 @@ figure.ig-grid{margin:0}
 .searching .ph-stopall{display:none}
 .ad-h .btnx:disabled{opacity:.6;cursor:var(--arrow,default)}
 /* Agent chat (AgentChat.tsx): one agent run read as a chat, the follow-up box pinned under it */
-.adet.ac-pane{display:flex;flex-direction:column;overflow:hidden;padding:0}
-.ac-head{flex:none;padding:16px 28px 12px;border-bottom:1px solid var(--soft)}
+/* --acp centres every row of the pane on one reading column, the main chat's reply width (~80ch at 18px) */
+.adet.ac-pane{--acp:max(28px,calc((100% - 860px) / 2));display:flex;flex-direction:column;overflow:hidden;padding:0;transition:opacity 160ms ease}
+@starting-style{.adet.ac-pane{opacity:0}}
+:root[data-perf=lite] .adet.ac-pane{transition:none}
+.adet .ac-head{flex:none;min-height:0;padding:18px var(--acp) 14px;border-bottom:1px solid var(--soft)}
 .ac-head .ad-m{margin-bottom:0}
 .ac{flex:1;min-height:0;display:flex;flex-direction:column}
-.ac-scroll{position:relative;flex:1;min-height:0;overflow:auto;padding:20px 28px 24px}
-.ac-col{max-width:860px;display:flex;flex-direction:column;gap:16px}
-/* The prompt and follow-ups are what the agent was told, drawn like the chat's own sent messages */
-.ac-me{align-self:flex-start;max-width:min(720px,100%);min-width:0;padding:8px 14px 10px;border-radius:12px;background:var(--soft);box-shadow:0 0 0 1px var(--line)}
+.ac-scroll{position:relative;flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:24px var(--acp,28px) 32px}
+.ac-col{display:flex;flex-direction:column;gap:16px}
+/* The prompt and follow-ups are what the agent was told, drawn like the chat's own sent messages (.me) */
+.ac-me{align-self:flex-start;max-width:min(760px,100%);min-width:0;padding:8px 14px 10px;border-radius:12px;background:var(--soft);box-shadow:0 0 0 1px var(--line),0 1px 2px rgb(var(--sh) / calc(.06 * var(--sha)))}
 .ac-who{display:flex;align-items:center;gap:8px;min-height:22px;margin-bottom:2px;font-size:var(--fs-caption);color:var(--faint)}
 .ac-who time{font-variant-numeric:tabular-nums}
 .ac-who .stc-txt{margin-left:auto}
 @media (hover:hover){.ac-me:hover .stc-txt{opacity:1}}
-.ac-mb .say{font-size:15px;line-height:1.55;max-width:none}
+.ac-mb .say{font-size:16px;line-height:1.5;max-width:none}
 .ac-mb .say>:first-child{margin-top:0}
 .ac-mb .say>:last-child{margin-bottom:0}
 .ac-mb.clamp{max-height:220px;overflow:hidden;-webkit-mask:linear-gradient(#000 calc(100% - 56px),transparent);mask:linear-gradient(#000 calc(100% - 56px),transparent)}
-.ac-mb.plain{font-size:15px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.ac-mb.plain{font-size:16px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
 .ac-all{margin:4px 0 0 -7px}
 /* Sent but not yet listed by the agent: dashed and dimmed, like a queued message in the chat */
 .ac-me.pend{background:transparent;color:var(--muted);box-shadow:inset 0 0 0 1px var(--line);outline:1px dashed var(--line2);outline-offset:-1px}
-.ac-say .say{font-size:16px;line-height:1.6;max-width:none}
+/* Replies and the report use the main chat's reply type (.say) */
+.ac-say .say{font-size:18px;line-height:1.6;max-width:none}
 .ac-say .say>:first-child{margin-top:0}
 .ac-say .say>:last-child{margin-bottom:0}
 .ac-say.faint .say{color:var(--muted)}
 /* Tool calls: one line each; verb, what it touched, outcome, and a chevron when it opens */
-.ac-steps{list-style:none;margin:0;padding:0;font-size:var(--fs-meta)}
-.ac-row{display:flex;align-items:baseline;gap:8px;width:calc(100% + 12px);min-width:0;margin:0 -6px;padding:3px 6px;border-radius:6px;text-align:left;color:var(--muted)}
+.ac-steps{list-style:none;margin:0;padding:0;font-size:var(--fs-ui)}
+.ac-row{display:flex;align-items:baseline;gap:8px;width:calc(100% + 12px);min-width:0;margin:0 -6px;padding:4px 6px;border-radius:6px;text-align:left;color:var(--muted)}
 button.ac-row{transition:background-color 120ms ease,color 120ms ease}
 @media (hover:hover){button.ac-row:hover{background:var(--soft);color:var(--ink)}}
 .ac-row[aria-expanded=true]{background:var(--soft);color:var(--ink)}
@@ -1498,7 +1796,7 @@ button.ac-row{transition:background-color 120ms ease,color 120ms ease}
 /* The report closes the run: a card the eye can land on, with the same markdown as the chat */
 .ac-col>.ac-rep{margin:4px 0 0;padding:12px 16px 14px;border-radius:10px;background:var(--surface);box-shadow:0 0 0 1px var(--line)}
 @media (hover:hover){.ac-rep:hover>h4 .stc-txt{opacity:1}}
-.ac-rep .say{font-size:16px;line-height:1.6;max-width:none}
+.ac-rep .say{font-size:18px;line-height:1.6;max-width:none}
 .ac-rep .say>:first-child{margin-top:0}
 .ac-rep .say>:last-child{margin-bottom:0}
 .ac-files .ac-det{gap:12px;margin-left:0}
@@ -1512,7 +1810,7 @@ button.ac-row{transition:background-color 120ms ease,color 120ms ease}
 .ac-ts{flex-basis:100%;padding-left:24px;font-size:var(--fs-meta);color:var(--faint)}
 .ac-dot{width:7px;height:7px;flex:none;border-radius:999px;background:var(--coral);box-shadow:0 0 0 3px var(--coralT)}
 /* Follow-up box: the textarea grows with its text, the note says where the message goes */
-.ac-in{flex:none;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:6px 8px;margin:0;padding:12px 28px 14px;border-top:1px solid var(--soft)}
+.ac-in{flex:none;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:6px 8px;margin:0;padding:12px var(--acp,28px) 16px;border-top:1px solid var(--soft)}
 .ac-in textarea{font:inherit;font-size:var(--fs-ui);line-height:1.5;color:var(--ink);resize:none;field-sizing:content;min-height:38px;max-height:160px;padding:8px 12px;border:0;border-radius:8px;background:var(--surface);box-shadow:0 0 0 1px var(--line);outline:none;transition:box-shadow 120ms ease}
 .ac-in textarea:focus{box-shadow:0 0 0 1px var(--muted)}
 .ac-in .btnx{height:38px}
@@ -1520,8 +1818,11 @@ button.ac-row{transition:background-color 120ms ease,color 120ms ease}
 .ac-in small{grid-column:1/-1;font-size:var(--fs-caption);color:var(--faint)}
 .ac-in small.ac-err{color:var(--red)}
 .ac-in.ac-off{display:block;font-size:var(--fs-meta);color:var(--faint)}
-@container (width < 560px){.ac-head,.ac-scroll,.ac-in{padding-left:16px;padding-right:16px}}
+@container (width < 560px){.adet .ac-head,.ac-scroll,.ac-in{padding-left:16px;padding-right:16px}}
 @media (prefers-reduced-motion:reduce){button.ac-row,.ac-row>svg{transition:none}}
+/* Jump back to the newest line of a live run, floating over the chat's bottom edge like the main chat's */
+.ac-latest-at{position:relative;flex:none;height:0;z-index:2}
+.ac .ac-latest-at>.tolatest{position:absolute;bottom:12px;left:50%}
 /* Dock: one folder at a time */
 .tab.fchip-tab{gap:7px;color:var(--ink);font-weight:600;padding-right:11px;margin-right:10px}
 .tab.fchip-tab::after{content:"";position:absolute;right:-7px;top:8px;bottom:8px;width:1px;background:var(--line)}
@@ -2429,6 +2730,11 @@ body:has(.fnd) .title{opacity:0}
 .dv-head{position:sticky;top:0;left:0;z-index:1;display:flex;align-items:center;gap:10px;padding:10px 16px;background:var(--surface);border-bottom:1px solid var(--line);font-size:var(--fs-ui)}
 .dv-head .sp{flex:1}
 .dv-path{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-ui)}
+/* File name in ink first, its folder muted after it and cut at its end (the tooltip has the whole path) */
+.dv-head .dv-path{display:flex;align-items:baseline;gap:10px}
+.dv-head .dv-path>b{flex:none;max-width:100%;font-weight:500;color:var(--ink);overflow:hidden;text-overflow:ellipsis}
+.dv-head>.mono:not(.dv-path){flex:none;white-space:nowrap}
+.dv-head .dv-path>.dv-dir{flex:0 1000 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--muted);font-size:var(--fs-meta)}
 .dv-head .cpb{width:24px;padding:0;justify-content:center;margin-left:-6px}
 .dv-tag{font-size:var(--fs-caption);padding:0 7px;border-radius:999px;background:var(--greenT);color:var(--green)}
 .dv-nav{display:flex;align-items:center;gap:4px;color:var(--muted);font-size:var(--fs-meta);font-variant-numeric:tabular-nums}
@@ -5070,8 +5376,8 @@ body[data-board]>#root{visibility:hidden}
 /* With the large sidebar, centre the conversation and reserve its 64px control lane plus a 16px gap to the card.
    Read and the expand button must stay entirely outside the card. */
 @media (min-width:1024px){
-  .conv{right:calc(max(var(--side),var(--card)) + var(--gap) * 3)}
-  :root[data-dock-mode=side][data-dock-size=large] .conv{padding-left:calc(var(--dw) + 40px);right:calc(var(--card) + var(--gap) + 16px)}
+  .conv{right:calc(max(var(--side),var(--card) + var(--rail)) + var(--gap) * 3)}
+  :root[data-dock-mode=side][data-dock-size=large] .conv{padding-left:calc(var(--dw) + 40px);right:calc(var(--card) + var(--rail) + var(--gap) + 16px)}
   :root[data-dock-mode=side][data-dock-size=large] .conv .col{width:100%;margin-inline:auto}
 }
 
@@ -5086,8 +5392,8 @@ body[data-board]>#root{visibility:hidden}
 }
 @media (min-width:720px) and (max-width:1023px){:is(.input,.rstrip,.hus){--cr:68px}}
 @media (min-width:1024px){
-  :is(.input,.rstrip,.hus){--cr:calc(max(var(--side),var(--card)) + var(--gap) * 3 + 64px)}
-  :root[data-dock-mode=side][data-dock-size=large] :is(.input,.rstrip,.hus){--cl:calc(var(--dw) + 54px);--cr:calc(var(--card) + var(--gap) + 80px);margin-inline:auto}
+  :is(.input,.rstrip,.hus){--cr:calc(max(var(--side),var(--card) + var(--rail)) + var(--gap) * 3 + 64px)}
+  :root[data-dock-mode=side][data-dock-size=large] :is(.input,.rstrip,.hus){--cl:calc(var(--dw) + 54px);--cr:calc(var(--card) + var(--rail) + var(--gap) + 80px);margin-inline:auto}
 }
 .dpanel{position:fixed;left:6px;top:6px;bottom:var(--gap);width:var(--dw);z-index:4;display:flex;flex-direction:column;padding:4px;font-size:var(--fs-ui)}
 .dp-head{flex:none;display:flex;align-items:center;min-width:0;height:36px;margin-bottom:5px;padding-bottom:5px;box-sizing:content-box;border-bottom:1px solid var(--line)}
@@ -5268,7 +5574,7 @@ input.dp-nm{height:22px;margin:0 -4px;padding:0 4px;border:0;outline:0;border-ra
    is at most 960px, centred on the window; --ck is the room kept on each side: a card plus 24px, or the minimized Work card's 200px */
 @media (min-width:1024px){
   :root[data-cmdr] body{--ck:calc(var(--gap) * 2 + 200px)}
-  :root[data-cmdr] body:has(.scard:not([hidden]):not(.tucked),.brw:not(.full)){--ck:calc(max(var(--side),var(--card)) + var(--gap) + 24px)}
+  :root[data-cmdr] body:has(.scard:not([hidden]):not(.tucked),.brw:not(.full)){--ck:calc(max(var(--side),var(--card) + var(--rail)) + var(--gap) + 24px)}
   /* --cd is 0 while a window-centred 720px column fits; below that it moves the centre to the middle of the room left of --ck, 24px in */
   :root[data-cmdr] :is(.conv,.input,.rstrip,.hus,.hin){--cd:clamp(0px,(720px + var(--ck) * 2 - 100vw) * 9999,(var(--ck) - 24px) / 2);--cw:min(960px,100vw - var(--ck) * 2 + var(--cd) * 2);--cl:calc(50vw - var(--cd) - var(--cw) / 2);--cr:calc(50vw + var(--cd) - var(--cw) / 2)}
   :root[data-cmdr] body .conv{left:calc(var(--cl) - 2px);right:var(--cr)}
@@ -5433,13 +5739,18 @@ input.dp-nm{height:22px;margin:0 -4px;padding:0 4px;border:0;outline:0;border-ra
 :root[data-cmdr] .hin[data-bar]:has(.hin-card:not(.merge)) .hin-stack:not(:has(.hin-panel)){display:none}
 :root[data-cmdr] .hin[data-bar] .hin-card.merge{top:-3px;right:auto;left:50%;translate:-50% 0}
 /* Activity card (CommanderActivity in Commander.tsx): the notes about other sessions in the side card's shell (.scard's
-   base rule), mirrored on the left. From 1552px both cards fit beside a 720px column (2 × (380 + 36) + 720; cmdrWide in
-   narrow.ts) and it docks, taking --ck on its side; under that it is a pill under Back to sessions that opens it as a sheet */
+   base rule), mirrored on the left. From 1616px both cards fit beside a 720px column (cmdrWide in narrow.ts) and it
+   docks, taking --ckl on its side; under that it is a pill under Back to sessions that opens it as a sheet */
 .acard{--cardH:min(520px,calc(100vh - var(--ch,54px) - var(--gap) * 3 - 88px));right:auto;left:var(--gap);transform-origin:left center}
 .acard.tucked{transform:translateX(-12px) scale(.97)}
 .ac-mini{right:auto;left:var(--gap);top:56px;bottom:auto;margin:0;transform:translateX(-8px) scale(.96);transform-origin:left center}
-@media (min-width:1552px){:root[data-cmdr] body:has(.acard:not(.tucked)){--ck:calc(var(--card) + var(--gap) + 24px)}}
-@media not all and (min-width:1552px){.acard{--cardH:min(520px,calc(100vh - var(--ch,54px) - var(--gap) * 3 - 44px));top:56px;bottom:auto;margin:0;z-index:6;transform-origin:top left}}
+/* Docked, it keeps its own room on the left (--ckl) while --ck stays the Work card's room on the right, so the column sits
+   between the two: 380 + 36 + 720 + 380 + 64 (rail) + 36 = 1616px */
+@media (min-width:1616px){
+  :root[data-cmdr] body:has(.acard:not(.tucked)){--ckl:calc(var(--card) + var(--gap) + 24px)}
+  :root[data-cmdr] body:has(.acard:not(.tucked)) :is(.conv,.input,.rstrip,.hus,.hin){--cw:min(960px,100vw - var(--ckl) - var(--ck));--cl:calc(var(--ckl) + (100vw - var(--ckl) - var(--ck) - var(--cw)) / 2);--cr:calc(var(--ck) + (100vw - var(--ckl) - var(--ck) - var(--cw)) / 2)}
+}
+@media not all and (min-width:1616px){.acard{--cardH:min(520px,calc(100vh - var(--ch,54px) - var(--gap) * 3 - 44px));top:56px;bottom:auto;margin:0;z-index:6;transform-origin:top left}}
 @media (prefers-reduced-motion:reduce){.acard.tucked,.ac-mini,.ac-mini.on:active{transform:none}}
 .ac-head{min-height:44px;padding-left:20px}
 .ac-head b{flex:1;min-width:0;font-weight:600}

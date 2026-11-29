@@ -1,18 +1,19 @@
-import { lstat, realpath, stat } from 'node:fs/promises';
+import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { readOnlyPaths } from './readOnly.ts';
 import { inside, object, settingsFor } from './settingsFiles.ts';
 import type { Hook, HookEvent, Rule, Settings } from './settingsFiles.ts';
-import { approveRead, failure, normalize, readTarget, resolveToolPath, runProcess, SHELL } from './tools.ts';
+import { approveRead, failure, findRg, normalize, readTarget, resolveToolPath, runProcess, SHELL } from './tools.ts';
 import type { Decision, GateContext, InnerCall, ToolOutput } from './types.ts';
 
 type Kind = 'allow' | 'deny' | 'ask';
 type Match = 'yes' | 'no' | 'unknown' | 'exclude';
-type Shell = { commands: string[]; complex: boolean };
-type Target = { paths: string[]; directory: boolean; unresolved: boolean };
-type Facts = { shell?: Shell; target?: Target; bashPaths: Target[]; uncertainBashPaths: boolean };
+// complex: something can hide a command or path from the parser ($VAR, unknown $(…), backticks, subshells, control flow).
+type Shell = { commands: string[]; complex: boolean; redirects: { path: string; write: boolean }[] };
+type Target = { paths: string[]; directory: boolean; unresolved: boolean; listing?: boolean };
+type Facts = { shell?: Shell; target?: Target; bashPaths: Target[]; uncertainBashPaths: boolean; base?: string };
 type HookResult = {
   decision?: 'allow' | 'deny' | 'ask' | 'defer';
   reason?: string;
@@ -31,9 +32,14 @@ function wildcard(pattern: string, value: string) {
   return new RegExp('^' + pattern.split('*').map(escapeRegex).join('[\\s\\S]*') + '$').test(value);
 }
 
+// Substitutions whose output is a ref, hash or plain value, never a file name.
+const SAFE_SUBST = /^\s*(?:git(?:\s+-C\s+(?:'[^']*'|"[^"$`]*"|[^\s'"`$()]+))?\s+(?:merge-base|describe|symbolic-ref|rev-list\s+--count|branch\s+--show-current|config\s+--get|rev-parse(?!.*--(?:show|git|absolute|path|local|shared|resolve)))|date|whoami|hostname|uname|nproc|id\s+-[ug])(?:\s+(?:[^\s`$();&|<>'"]+|'[^']*'|"[^"$`]*"))*\s*$/;
+
 function splitShell(source: string, depth = 0): Shell {
-  if (depth > 8) return { commands: [], complex: true };
+  if (depth > 8) return { commands: [], complex: true, redirects: [] };
   const commands: string[] = [];
+  const nested: string[] = [];
+  const redirects: Shell['redirects'] = [];
   let quote = '';
   let chunk = '';
   let complex = false;
@@ -41,14 +47,90 @@ function splitShell(source: string, depth = 0): Shell {
   for (let index = 0; index < source.length; index++) {
     const char = source[index];
     const next = source[index + 1];
+    const wordStart = !chunk || /[\s(]$/.test(chunk);
+    if (!quote && (index === 0 || /\s/.test(source[index - 1]))) {
+      // Discarding output or merging stderr reads and writes no file, so it is left out of the analysis.
+      const redirect = /^(?:[12]?>>?[ \t]*\/dev\/null|[12]>&[12])(?=[\s;&|]|$)/.exec(source.slice(index));
+      if (redirect) {
+        index += redirect[0].length - 1;
+        continue;
+      }
+    }
     if (char === '\\' && quote !== "'") {
-      complex = true;
-      chunk += char + (next ?? '');
-      index++;
+      if (next === '\n' && !quote) {
+        index++;
+      } else if (quote || next === '(' || next === ')') {
+        // Inside double quotes an escape only keeps a character literal; `\(` is find's grouping.
+        chunk += char + (next ?? '');
+        index++;
+      } else {
+        // An escaped character at a command's start could dodge a Bash rule (`\rm`); elsewhere it is a quoted letter.
+        if (!chunk.trim() || next === undefined) complex = true;
+        chunk += next === "'" ? `"'"` : `'${next ?? ''}'`;
+        index++;
+      }
     } else if (char === quote) {
       quote = '';
       chunk += char;
-    } else if (quote !== "'" && (char === '$' || char.charCodeAt(0) === 96 || (!quote && /[(){}<>#]/.test(char)))) {
+    } else if (quote !== "'" && char === '$') {
+      if (next === '(' && source[index + 2] === '(') {
+        complex = true;
+      } else if (next === '(') {
+        let level = 1;
+        let end = index + 2;
+        for (; end < source.length && level; end++) {
+          if (source[end] === '(') level++;
+          else if (source[end] === ')') level--;
+        }
+        const inner = source.slice(index + 2, end - 1);
+        if (!level && SAFE_SUBST.test(inner)) {
+          nested.push(inner);
+          chunk += 'SUBST';
+          index = end - 1;
+          continue;
+        }
+        complex = true;
+      } else if (next !== undefined && /[\w{@*#?!$'"-]/.test(next)) {
+        complex = true;
+      }
+      chunk += char;
+    } else if (quote !== "'" && char.charCodeAt(0) === 96) {
+      complex = true;
+      chunk += char;
+    } else if (!quote && char === '#' && wordStart) {
+      // A comment runs to the end of the line.
+      const end = source.indexOf('\n', index);
+      index = (end < 0 ? source.length : end) - 1;
+    } else if (!quote && (char === '<' || char === '>')) {
+      const rest = source.slice(index);
+      const dup = /^[<>]&(?:\d+|-)/.exec(rest);
+      const op = /^(?:>>|>\||<>|>|<)(?![<(&])/.exec(rest);
+      if (dup) {
+        chunk = chunk.replace(/(^|\s)\d+$/, '$1');
+        index += dup[0].length - 1;
+        continue;
+      }
+      if (!op) {
+        // Heredocs, here-strings and process substitution.
+        complex = true;
+        chunk += char;
+        continue;
+      }
+      const target = /^[ \t]*('[^']*'|"[^"$`\\]*"|[^\s;&|<>()'"`$\\*?[{]+)(?=[\s;&|)]|$)/.exec(source.slice(index + op[0].length));
+      if (!target) {
+        complex = true;
+        chunk += char;
+        continue;
+      }
+      chunk = chunk.replace(/(^|\s)\d+$/, '$1');
+      redirects.push({ path: target[1].replace(/^(['"])(.*)\1$/s, '$2'), write: op[0] !== '<' });
+      index += op[0].length + target[0].length - 1;
+    } else if (!quote && (char === '(' || char === ')')) {
+      // Mid-word too: zsh glob qualifiers (`*(e:cmd:)`, `*(+cmd)`) and `=(cmd)` run programs.
+      complex = true;
+      chunk += char;
+    } else if (!quote && (char === '{' || char === '}') && wordStart && (next === undefined || /[\s;&|]/.test(next))) {
+      // A `{ …; }` group; braces inside a word are brace expansion or literal text.
       complex = true;
       chunk += char;
     } else if (!quote && (char === "'" || char === '"')) {
@@ -67,13 +149,15 @@ function splitShell(source: string, depth = 0): Shell {
       if (paired || char === '|') expectsCommand = true;
       if (char === '&' && !paired) complex = true;
     } else {
-      if (!quote && /[*?[\]]/.test(char)) complex = true;
+      // Globs in arguments are expanded and checked by factsFor; one in the command name could be any program.
+      if (!quote && /[*?[\]]/.test(char) && !/\s/.test(chunk.trim())) complex = true;
       chunk += char;
     }
   }
   if (chunk.trim()) commands.push(chunk.trim());
   else if (expectsCommand) complex = true;
   if (quote || commands.length === 0) complex = true;
+  for (const inner of nested) commands.push(...splitShell(inner, depth + 1).commands);
   if (complex) {
     // Nested commands are only candidates for restrictive rule matching.
     for (const match of source.matchAll(/\$\(([^()]*)\)|\(([^()]*)\)|\x60([^\x60]*?)\x60/g)) {
@@ -81,7 +165,120 @@ function splitShell(source: string, depth = 0): Shell {
     }
   }
   if (commands.some((command) => /^(?:if|then|elif|else|for|while|until|do|case|function)\s/.test(command))) complex = true;
-  return { commands, complex };
+  return { commands, complex, redirects };
+}
+
+const GLOB_CHARS = /[*?[]/;
+
+// Brace expansion as bash and zsh do it: `{a,b}` and `{1..3}`; other braces stay literal. Undefined past the cap.
+function braceExpand(word: string, cap = 256): string[] | undefined {
+  for (let open = word.indexOf('{'); open >= 0; open = word.indexOf('{', open + 1)) {
+    let level = 0;
+    let close = -1;
+    const commas: number[] = [];
+    for (let i = open; i < word.length; i++) {
+      if (word[i] === '{') level++;
+      else if (word[i] === '}' && --level === 0) {
+        close = i;
+        break;
+      } else if (word[i] === ',' && level === 1) commas.push(i);
+    }
+    if (close < 0) return [word];
+    const body = word.slice(open + 1, close);
+    let parts: string[] = [];
+    if (commas.length) {
+      let from = open + 1;
+      for (const comma of commas) {
+        parts.push(word.slice(from, comma));
+        from = comma + 1;
+      }
+      parts.push(word.slice(from, close));
+    } else {
+      const range = /^(-?\d+)\.\.(-?\d+)$|^([a-zA-Z])\.\.([a-zA-Z])$/.exec(body);
+      if (!range) continue;
+      const [a, b] = range[1] ? [Number(range[1]), Number(range[2])] : [range[3].charCodeAt(0), range[4].charCodeAt(0)];
+      if (Math.abs(b - a) > cap) return undefined;
+      for (let n = a; a <= b ? n <= b : n >= b; n += a <= b ? 1 : -1) parts.push(range[1] ? String(n) : String.fromCharCode(n));
+    }
+    const out: string[] = [];
+    for (const part of parts) {
+      const more = braceExpand(word.slice(0, open) + part + word.slice(close + 1), cap);
+      if (!more) return undefined;
+      out.push(...more);
+      if (out.length > cap) return undefined;
+    }
+    return out;
+  }
+  return [word];
+}
+
+// Every existing path a glob can expand to, dotfiles included so the check is never narrower than the shell.
+async function globExpand(pattern: string, cap = 2000): Promise<string[] | undefined> {
+  const parts = pattern.split('/');
+  if (parts.some((part) => part === '**' || /\*\*/.test(part))) return undefined;
+  let found = [parts[0] === '' ? '/' : '.'];
+  for (const part of parts.slice(parts[0] === '' ? 1 : 0)) {
+    if (!part) continue;
+    if (!GLOB_CHARS.test(part)) {
+      found = found.map((dir) => join(dir, part));
+      continue;
+    }
+    let source = '';
+    for (let i = 0; i < part.length; i++) {
+      const c = part[i];
+      if (c === '*') source += '[^/]*';
+      else if (c === '?') source += '[^/]';
+      else if (c === '[') {
+        const end = part.indexOf(']', i + 2);
+        if (end < 0) source += '\\[';
+        else {
+          source += '[' + part.slice(i + 1, end).replace(/^!/, '^').replace(/\\/g, '\\\\') + ']';
+          i = end;
+        }
+      } else source += escapeRegex(c);
+    }
+    let match: RegExp;
+    try {
+      match = new RegExp('^' + source + '$');
+    } catch {
+      return undefined;
+    }
+    const next: string[] = [];
+    for (const dir of found) {
+      for (const name of await readdir(dir).catch(() => [] as string[])) if (match.test(name)) next.push(join(dir, name));
+      if (next.length > cap) return undefined;
+    }
+    found = next;
+  }
+  return found;
+}
+
+// Expands brace and glob arguments of one command the way the shell will, quoting each result. Undefined when it cannot.
+async function expandCommand(command: string, base: string): Promise<string | undefined> {
+  const words = command.match(/(?:[^\s'"\\]+|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+/g) ?? [];
+  const out: string[] = [];
+  for (const [index, word] of words.entries()) {
+    const bare = word.replace(/'[^']*'|"(?:[^"\\]|\\.)*"|\\./g, '');
+    const braced = /\{[^}]*(?:,|\.\.)[^}]*\}/.test(bare);
+    if (index === 0 || word.startsWith('-') || (!GLOB_CHARS.test(bare) && !braced)) {
+      out.push(word);
+      continue;
+    }
+    if (bare !== word) return undefined;
+    const variants = braced ? braceExpand(word) : [word];
+    if (!variants) return undefined;
+    for (const variant of variants) {
+      if (!GLOB_CHARS.test(variant)) {
+        out.push(`'${variant.replace(/'/g, `'\\''`)}'`);
+        continue;
+      }
+      const hits = await globExpand(resolveToolPath(base, variant));
+      if (!hits) return undefined;
+      // No match: zsh fails the command and bash passes a name no file has, so nothing is read either way.
+      for (const hit of hits) out.push(`'${hit.replace(/'/g, `'\\''`)}'`);
+    }
+  }
+  return out.join(' ');
 }
 
 function shellVariants(command: string, kind: Kind) {
@@ -152,19 +349,44 @@ async function factsFor(call: InnerCall, cwd: string, settings: Settings): Promi
   }
   if (typeof call.input.command !== 'string') return facts;
   facts.shell = splitShell(call.input.command);
+  // `$`.cwd(dir)` sends `cd 'dir' && …`; later commands run only if the cd worked, so their paths resolve from dir.
+  const leadingCd = !facts.shell.complex && facts.shell.commands.length > 1 &&
+    /^\s*cd[ \t]+(?:'[^']*'|"[^"]*"|[^\s'";&|])+[ \t]*&&/.test(call.input.command) &&
+    /^cd[ \t]+(?:'[^']+'|"[^"]+"|[^\s'"-][^\s'"]*)$/.exec(facts.shell.commands[0]);
+  if (leadingCd) facts.base = resolveToolPath(cwd, facts.shell.commands[0].slice(2).trim().replace(/^(['"])(.*)\1$/, '$2'));
+  const base = facts.base ?? cwd;
+  // Later checks see the globbed names the shell will pass, so a glob can neither hide nor fake a protected path.
+  for (const [index, command] of facts.shell.commands.entries()) {
+    if (facts.shell.complex || (index === 0 && facts.base)) continue;
+    const expanded = await expandCommand(command, base);
+    if (expanded === undefined) facts.shell.complex = true;
+    else facts.shell.commands[index] = expanded;
+  }
   const fileRules = [...settings.rules.deny, ...settings.rules.ask].some(({ text }) => /^(?:Read|Edit)\(/.test(text.trim()));
   if (!settings.blockOutside && !fileRules) return facts;
+  if (facts.shell.complex) facts.uncertainBashPaths = true;
   const candidates = new Map<string, boolean>();
-  for (const command of facts.shell.commands) {
+  const lists = new Set<string>();
+  const read = new Set<string>();
+  if (facts.base) candidates.set(facts.base, false);
+  for (const { path } of facts.shell.redirects) candidates.set(resolveToolPath(base, path), false);
+  for (const [index, command] of facts.shell.commands.entries()) {
+    if (index === 0 && facts.base) continue;
+    // These run commands or open files whose names the parser never sees (`find … | xargs cat`, `sh -c '…'`).
+    if (shellVariants(command, 'deny').some((variant) => /^(?:\S*\/)?(?:xargs|parallel|eval)(?:\s|$)|^(?:\S*\/)?(?:sh|bash|zsh|dash|ksh)\s+(?:-\w+\s+)*-\w*c/.test(variant)) ||
+        /(?:^|\s)(?:\S*\/)?xargs\s/.test(command)) {
+      facts.uncertainBashPaths = true;
+    }
     const inner = shellVariants(command, 'deny').at(-1) ?? command;
     const [program, ...args] = inner.match(/(?:[^\s'"]+|"[^"]*"|'[^']*')+/g) ?? [];
     if (!program) continue;
-    if (/[<>]/.test(inner)) facts.uncertainBashPaths = true;
     const name = basename(program.replace(/^(['"])(.*)\1$/, '$2'));
     const executable = process.platform === 'win32' ? name.replace(/\.exe$/i, '') : name;
     const paths = args.map((arg) => arg.replace(/'([^']*)'|"([^"]*)"/g, (_, single, double) => single ?? double));
     if (!/^(?:cat|head|tail|sed|less|more|wc|stat|ls|cd|grep|rg|find|du|tee|cp|mv|rm|rmdir|touch|mkdir|diff|sort|cut|tr|awk|file|readlink|realpath)$/.test(executable)) {
       // An unknown program may open any argument as a file, so the file rules check each one as a path.
+      // Archivers and sync tools read whole folders, so a folder argument is checked for protected files inside.
+      const tree = /^(?:tar|bsdtar|zip|7z|7za|rsync|scp|rclone)$/.test(executable);
       if (fileRules) {
         let options = true;
         for (const arg of paths) {
@@ -175,23 +397,38 @@ async function factsFor(call: InnerCall, cwd: string, settings: Settings): Promi
           const path = !options || !arg.startsWith('-') ? arg
             : arg.startsWith('--') ? /^--[^=]+=(.*)$/s.exec(arg)?.[1] : arg.slice(2);
           if (!path) continue;
-          const absolute = resolveToolPath(cwd, path);
-          if (!candidates.has(absolute)) candidates.set(absolute, false);
+          // `git show rev:path` prints a file from history.
+          const blob = /^[^:/\s]*:(?!\/\/)(.+)$/.exec(path)?.[1];
+          for (const each of blob ? [path, blob] : [path]) {
+            const absolute = resolveToolPath(base, each);
+            if (tree || !candidates.has(absolute)) candidates.set(absolute, tree || candidates.get(absolute) === true);
+          }
         }
       }
       continue;
     }
     const search = /^(?:grep|rg|find)$/.test(executable);
-    const operands = search ? readOnlyPaths(executable + inner.slice(program.length))?.paths : undefined;
-    if (facts.shell.complex || (search && !operands) || /^(?:cd|tee|cp|mv|rm|rmdir|touch|mkdir)$/.test(executable)) facts.uncertainBashPaths = true;
+    const parsed = search ? readOnlyPaths(executable + inner.slice(program.length)) : undefined;
+    const operands = parsed?.paths;
+    // A listing (find without -exec, rg --files) prints names only, so denied descendants stay unread.
+    const reads = search && !parsed?.listsOnly;
+    // A recursive copy, a move or a recursive removal touches every file under a folder argument.
+    const recursive = executable === 'mv' || (/^(?:cp|rm)$/.test(executable) &&
+      paths.some((arg) => /^-[^-]*[rRa]/.test(arg) || arg === '--recursive' || arg === '--archive'));
+    if (facts.shell.complex || (search && !operands) || executable === 'cd') facts.uncertainBashPaths = true;
     for (const arg of operands ?? paths) {
       // Parsed operands are already paths, including names starting with '-' after `--`.
       if (!arg || (!operands && arg.startsWith('-'))) continue;
-      const absolute = resolveToolPath(cwd, arg);
-      candidates.set(absolute, search || candidates.get(absolute) === true);
+      const absolute = resolveToolPath(base, arg);
+      if (search && !reads) lists.add(absolute);
+      candidates.set(absolute, search || recursive || candidates.get(absolute) === true);
+      if (reads) read.add(absolute);
     }
   }
-  facts.bashPaths = await Promise.all([...candidates].map(([path, search]) => targetFor(path, search)));
+  facts.bashPaths = await Promise.all([...candidates].map(async ([path, search]) => {
+    const target = await targetFor(path, search);
+    return lists.has(path) && !read.has(path) ? { ...target, listing: true } : target;
+  }));
   return facts;
 }
 
@@ -264,13 +501,47 @@ async function matchPath(spec: string, root: string, cwd: string, target: Target
   };
   const matched = kind === 'allow' || negative ? target.paths.every(matches) : target.paths.some(matches);
   if (matched) return negative ? 'exclude' : 'yes';
-  if (shell && kind === 'deny' && target.directory && !negative &&
+  if (shell && kind === 'deny' && target.directory && !target.listing && !negative &&
       target.paths.some((path) => inside(path, fixedPath) || inside(fixedPath, path) ||
         (realAnchor !== undefined && (inside(path, realAnchor) || inside(realAnchor, path))))) {
-    // Shell searches cannot filter denied descendants.
-    return 'yes';
+    // Shell searches cannot filter denied descendants, so the part of the folder the rule covers is walked for any that exist.
+    const roots = new Set(target.paths.map((path) => inside(path, fixedPath) ? fixedPath
+      : realAnchor !== undefined && inside(path, realAnchor) ? realAnchor : path));
+    const folder = raw.endsWith('/') || raw.endsWith('/**');
+    const rest = pattern.split('/').slice(fixed.length).join('/');
+    const last = pattern.split('/').at(-1)!;
+    for (const root of roots) {
+      // rg gets a glob that is never narrower than the rule, relative to where the walk starts; JS then checks each hit.
+      const glob = atAnyDepth ? '**/' + pattern + (folder ? '/**' : '')
+        : root === fixedPath ? (rest ? rest + (folder ? '/**' : '') : undefined)
+        : folder || last.includes('**') ? undefined : last;
+      if (await deniedDescendant(root, matches, glob)) return 'yes';
+    }
   }
   return 'no';
+}
+
+const WALK_MS = 3000;
+
+// Lists files the way `grep -r` reaches them (hidden and ignored included); a slow or failed walk counts as a hit.
+async function deniedDescendant(root: string, matches: (path: string) => boolean, glob?: string): Promise<boolean> {
+  if (!(await stat(root).catch(() => undefined))?.isDirectory()) return false;
+  const rg = await findRg();
+  if (!rg) return true;
+  const found = new AbortController();
+  let rest = '';
+  // Our rule syntax has no braces or leading negation, so both stay literal for rg.
+  const filter = glob ? [process.platform === 'win32' ? '--iglob' : '--glob', glob.replace(/^!|[{}]/g, '\\$&')] : [];
+  const result = await runProcess(rg, ['--no-config', '--no-follow', '--no-ignore', '--hidden', '--files', '--null', ...filter, '--', '.'], {
+    cwd: root, signal: found.signal, timeout: WALK_MS, cap: 4096, async onStdout(chunk) {
+      const files = (rest + chunk).split('\0');
+      rest = files.pop() ?? '';
+      if (files.some((file) => matches(resolve(root, file)))) found.abort();
+    },
+  });
+  if (found.signal.aborted) return true;
+  return result.timedOut || Boolean(result.error) || (result.exitCode !== 0 && result.exitCode !== 1) ||
+    (rest !== '' && matches(resolve(root, rest)));
 }
 
 async function matchRule(rule: Rule, kind: Kind, call: InnerCall, facts: Facts, cwd: string): Promise<Match> {
@@ -296,7 +567,7 @@ async function matchRule(rule: Rule, kind: Kind, call: InnerCall, facts: Facts, 
   }
   if (call.tool === 'Bash' && direct && facts.shell) {
     const hit = kind === 'allow'
-      ? !facts.shell.complex && facts.shell.commands.every((command) => bashMatch(spec, command, kind))
+      ? !facts.shell.complex && !facts.shell.redirects.some((r) => r.write) && facts.shell.commands.every((command) => bashMatch(spec, command, kind))
       : facts.shell.commands.some((command) => bashMatch(spec, command, kind));
     return hit ? 'yes' : 'no';
   }
@@ -316,7 +587,7 @@ async function matchRule(rule: Rule, kind: Kind, call: InnerCall, facts: Facts, 
 async function rulesFor(settings: Settings, kind: Kind, call: InnerCall, facts: Facts, cwd: string): Promise<{ match?: Rule; unknown?: Rule }> {
   if (kind === 'allow' && facts.shell && !facts.shell.complex && facts.shell.commands.length > 1) {
     const each = await Promise.all(facts.shell.commands.map((command) => rulesFor(
-      settings, kind, call, { ...facts, shell: { commands: [command], complex: false } }, cwd,
+      settings, kind, call, { ...facts, shell: { commands: [command], complex: false, redirects: facts.shell!.redirects } }, cwd,
     )));
     return { match: each.every((result) => result.match) ? each[0].match : undefined };
   }
@@ -473,28 +744,32 @@ async function permittedPath(settings: Settings, target: Target | undefined) {
 async function readOnlyBash(call: InnerCall, facts: Facts, cwd: string, settings: Settings): Promise<boolean> {
   const source = call.input.command;
   if (!facts.shell || facts.shell.complex || typeof source !== 'string' || /(?![ \t\n])[\s\p{Cc}]/u.test(source)) return false;
-  if (!SHELL) return false;
-  const paths = new Map<string, boolean>();
-  for (const command of facts.shell.commands) {
+  if (!SHELL || facts.shell.redirects.some((r) => r.write)) return false;
+  const paths = new Map<string, { filesOnly: boolean; reads: boolean }>();
+  if (facts.base) paths.set(facts.base, { filesOnly: false, reads: false });
+  for (const { path } of facts.shell.redirects) paths.set(resolveToolPath(facts.base ?? cwd, path, false), { filesOnly: true, reads: true });
+  for (const [index, command] of facts.shell.commands.entries()) {
+    if (index === 0 && facts.base) continue;
     const read = readOnlyPaths(command);
     if (!read) return false;
     for (const path of read.paths) {
       if (!path) return false;
-      const absolute = resolveToolPath(cwd, path, false);
-      paths.set(absolute, paths.get(absolute) || read.filesOnly === true);
+      const absolute = resolveToolPath(facts.base ?? cwd, path, false);
+      const seen = paths.get(absolute);
+      paths.set(absolute, { filesOnly: seen?.filesOnly || read.filesOnly === true, reads: seen?.reads || !read.listsOnly });
     }
   }
-  const targets = await Promise.all([...paths].map(async ([path, filesOnly]) => {
+  const targets = await Promise.all([...paths].map(async ([path, { filesOnly, reads }]) => {
     const target = await targetFor(path, true, true);
     if (target.unresolved || (filesOnly && !(await stat(path).catch(() => undefined))?.isFile())) return undefined;
-    return target;
+    return reads ? target : { ...target, listing: true };
   }));
   if (!(await Promise.all(targets.map((target) => permittedPath(settings, target)))).every(Boolean)) return false;
   const scopedRules = [...settings.rules.deny, ...settings.rules.ask].some(({ text }) => /^(?:Read|Edit)\(/.test(text.trim()));
   if (!scopedRules) return true;
   const bashPaths = targets.filter((target) => target !== undefined);
   // A directory operand can reach entries that the shell path matcher cannot enumerate.
-  if (bashPaths.some((target) => target.directory)) return false;
+  if (bashPaths.some((target) => target.directory && !target.listing)) return false;
   for (const kind of ['deny', 'ask'] as const) {
     const restrictive = await rulesFor(settings, kind, call, { ...facts, bashPaths }, cwd);
     if (restrictive.match || restrictive.unknown) return false;
@@ -556,10 +831,18 @@ async function evaluate(call: InnerCall, ctx: GateContext, settings: Settings, a
     }) };
   };
   const denied = await rulesFor(settings, 'deny', call, facts, ctx.cwd);
-  if (denied.match) return deny('Denied by rule ' + denied.match.text + '.');
-  const shellDenyMayApply = settings.rules.deny.some(({ text }) => /^(?:Bash|Read|Edit)\(/.test(text.trim()));
-  if (facts.shell && shellDenyMayApply && (facts.shell.complex || facts.uncertainBashPaths)) {
-    return deny('Code Mode could not rule out a deny rule for this shell command.');
+  if (denied.match) {
+    const search = call.tool === 'Bash' && /^(?:Read|Edit)\(/.test(denied.match.text.trim()) &&
+      facts.bashPaths.some((target) => target.directory && !target.listing);
+    return deny('Denied by rule ' + denied.match.text + '.' +
+      (search ? ' This folder holds files that rule protects and a shell search would read them; grep() and glob() skip those files.' : ''));
+  }
+  // A Bash rule can only be dodged by a hidden command; a file rule by a path the parser cannot see.
+  const unsure = (rules: Rule[]) => Boolean(facts.shell && rules.some(({ text }) =>
+    /^Bash\(/.test(text.trim()) ? facts.shell!.complex : /^(?:Read|Edit)\(/.test(text.trim()) && facts.uncertainBashPaths));
+  if (unsure(settings.rules.deny)) {
+    return deny('Code Mode could not rule out a deny rule for this shell command: a variable, $(…), loop or mid-chain cd hides which files it touches.' +
+      ' Write the paths out, or use read(), grep() or glob().');
   }
   const inScope = await permittedPath(settings, facts.target);
   if (call.tool !== 'Bash' && settings.blockOutside && !inScope) return deny('Reads outside the working directories are blocked.');
@@ -587,7 +870,11 @@ async function evaluate(call: InnerCall, ctx: GateContext, settings: Settings, a
     ...settings.gaps,
     facts.target?.unresolved ? 'Code Mode could not verify the file path.' : undefined,
     // In bypass an unparsed command only matters when an ask rule could match it (deny rules were handled above).
-    (facts.shell?.complex || facts.uncertainBashPaths) && (!bypass || settings.rules.ask.some(({ text }) => /^(?:Bash|Read|Edit)\(/.test(text.trim())))
+    // An ask rule's command name that appears nowhere in the text cannot be the hidden part.
+    (facts.shell?.complex || facts.uncertainBashPaths) && (!bypass || unsure(settings.rules.ask.filter(({ text }) => {
+      const name = /^Bash\(\s*([^\s*:)]+)/.exec(text.trim())?.[1];
+      return !name || (call.input.command as string).includes(name);
+    })))
       ? 'Code Mode could not fully analyze the shell command.' : undefined,
     bashOutside ? 'Code Mode could not verify that Bash reads stay inside the working directories.' : undefined,
     // Bypass runs removals like the CLI does; only critical paths still ask there.
@@ -647,6 +934,13 @@ async function askUntilAbort(ctx: GateContext, call: InnerCall, reason: string |
   } finally {
     ctx.signal.removeEventListener('abort', abort);
   }
+}
+
+// A foreground command Code Mode lets through as plain Bash: read-only and clear of every file rule.
+export async function plainReadOnly(command: string, cwd: string): Promise<boolean> {
+  const settings = await settingsFor(cwd);
+  const call = normalize({ id: 'bash', tool: 'Bash', input: { command } }, cwd);
+  return readOnlyBash(call, await factsFor(call, cwd, settings), cwd, settings);
 }
 
 export async function before(call: InnerCall, ctx: GateContext): Promise<Decision> {

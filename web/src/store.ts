@@ -4,7 +4,7 @@ import type {
   RelayFrom, RelayedEvent,
   AiHit, Attachment, DiffDetail, Dir, ExplainEvent, Folder, Limits, LogSource, LogSourceInfo, Panel, PastSession, ReplayInfo, RichDetail, SearchHit, SeqEvent, ServerMessage, SessionMap, SessionSummary,
   Settings, Status, VoiceClip, ReplayVoice, AskReply, Question, Mode, SlashItem, ChangeCard, McpRow, McpPhase, RoundPick, GenImage, BrowserVideo, Wake, TextLink,
-  AskedFile, ProtoAnswer, ReplayPng, ChecklistAnswer, AgentState, ProcState, VisualModeAnswer,
+  AskedFile, ProtoAnswer, ReplayPng, ChecklistAnswer, AgentState, ProcState, VisualModeAnswer, GhState, GhList, GhAction, FileDiff,
 } from '../../server/protocol.ts';
 import { dropDiffs, dropSessionDiffs, putDiff, putGaps, putIndex, putReverted } from './diffs.ts';
 import { applyTree } from './tree.ts';
@@ -413,7 +413,10 @@ export function selectSession(id: string | null) {
 export function setConnected(connected: boolean) {
   // Answers to changes sent on a closed socket never come; the roster after the reconnect settles them.
   // Recaps still preparing are not resent after a reconnect, so they go and Listen works again.
-  if (!connected) listened.clear();
+  if (!connected) {
+    listened.clear();
+    dropGhActs();
+  }
   useStore.setState((s) => (connected ? { connected } : {
     connected, settingsPending: {}, speaker: false, recaps: s.recaps.some((r) => r.state === 'preparing') ? s.recaps.filter((r) => r.state !== 'preparing') : s.recaps,
   }));
@@ -1150,6 +1153,55 @@ export function dropOlder(sessionId: string, limit: number) {
   return true;
 }
 
+// GitHub pane (GitHubPane.tsx), per open session: the latest state, the lists seen so far and the last action.
+// A list goes stale after an action that worked and is fetched again when shown; act.src is the control that started it.
+export type GhListView = GhList | { kind: GhList['kind']; error: string };
+export type GhAct = { req: string; src: string; kind: GhAction['kind']; done: boolean; error?: string | null; url?: string };
+// fail: the branch PR's failing checks, counted once per state so the side card's rail selects a plain number.
+// diffs: the full-screen Changes view's file diffs by request key, newest last; stale ones load again when shown.
+// diffReq: the newest request id per key, so an older answer arriving late is dropped.
+export type GhDiffView = { diff: FileDiff | null; error?: string; stale: boolean };
+export type GhView = {
+  state: GhState | null; fail: number; lists: Partial<Record<GhList['kind'], { list: GhListView; stale: boolean }>>; act: GhAct | null;
+  diffs: Record<string, GhDiffView>; diffReq: Record<string, string>;
+};
+const GH_EMPTY: GhView = { state: null, fail: 0, lists: {}, act: null, diffs: {}, diffReq: {} };
+const GH_DIFFS_MAX = 12;
+// Oldest keys go first once a record passes max.
+const capKeys = <T,>(rec: Record<string, T>, max: number) => {
+  const keys = Object.keys(rec);
+  for (const k of keys.slice(0, Math.max(0, keys.length - max))) delete rec[k];
+  return rec;
+};
+// Records the request before it is sent; its answer is the only one gh-diff accepts for that key.
+export function askGhDiff(sessionId: string, key: string, req: string) {
+  putGh(sessionId, (v) => {
+    const { [key]: _, ...rest } = v.diffReq;
+    return { diffReq: capKeys({ ...rest, [key]: req }, GH_DIFFS_MAX * 2) };
+  });
+}
+export const useGh = create<{ by: Record<string, GhView> }>(() => ({ by: {} }));
+export function putGh(id: string, fn: (v: GhView) => Partial<GhView>) {
+  useGh.setState((s) => {
+    const v = s.by[id] ?? GH_EMPTY;
+    const next = { ...v, ...fn(v) };
+    if (next.state !== v.state) next.fail = next.state?.pr?.checks.filter((c) => c.state === 'fail').length ?? 0;
+    return { by: { ...s.by, [id]: next } };
+  });
+}
+// A closed socket never answers the actions sent on it, so they end with an error; the pane reloads on reconnect.
+function dropGhActs() {
+  const by = useGh.getState().by;
+  const lost = Object.entries(by).filter(([, v]) => v.act && !v.act.done);
+  if (!lost.length) return;
+  const error = 'The connection dropped before an answer came. Check the state, then try again.';
+  useGh.setState({ by: { ...by, ...Object.fromEntries(lost.map(([k, v]) => [k, { ...v, act: { ...v.act!, done: true, error } }])) } });
+}
+function pruneGh(gone: (id: string) => boolean) {
+  const by = useGh.getState().by;
+  if (Object.keys(by).some(gone)) useGh.setState({ by: Object.fromEntries(Object.entries(by).filter(([k]) => !gone(k))) });
+}
+
 // history and history-found replies, for whoever asked (the conversation window, Find).
 type HistoryReply = Extract<ServerMessage, { type: 'history' | 'history-found' }>;
 const historyWaiters = new Set<(msg: HistoryReply) => void>();
@@ -1252,6 +1304,7 @@ function pruneClosed(s: State, roster: SessionSummary[]): Partial<State> {
   const gone = (id: string) => !keep.has(id);
   const closed = new Set([...Object.keys(s.panels), ...Object.keys(s.maps), ...Object.keys(s.commands), ...Object.keys(s.mcpLists), ...Object.keys(s.settingsPending)].filter(gone));
   for (const k of [...Object.keys(s.replays), ...Object.keys(s.replayVoices)]) if (gone(k.slice(0, k.indexOf(':')))) closed.add(k.slice(0, k.indexOf(':')));
+  pruneGh(gone);
   if (!closed.size) return {};
   for (const id of closed) dropSessionDiffs(id);
   const strip = <T,>(rec: Record<string, T>, sid: (k: string) => string) => Object.fromEntries(Object.entries(rec).filter(([k]) => !closed.has(sid(k))));
@@ -1436,6 +1489,37 @@ export function applyMessage(msg: ServerMessage): string | void {
       return;
     case 'changes-context-lines':
       if (msg.lines) putGaps(msg.sessionId, msg.id, msg.path, msg.from, msg.lines);
+      return;
+    case 'gh-state':
+      // A slow load answered after a newer gh-done must not roll the state back.
+      putGh(msg.sessionId, (v) => (v.state && v.state.at > msg.state.at ? {} : { state: msg.state }));
+      return;
+    case 'gh-list': {
+      const { type: _t, sessionId, ...list } = msg;
+      // A new changes list may mean new file contents, so the diffs shown load again (and keep showing until then).
+      putGh(sessionId, (v) => ({
+        lists: { ...v.lists, [list.kind]: { list, stale: false } },
+        ...(list.kind === 'changes' ? { diffs: Object.fromEntries(Object.entries(v.diffs).map(([k, d]) => [k, { ...d, stale: true }])) } : {}),
+      }));
+      return;
+    }
+    case 'gh-diff':
+      putGh(msg.sessionId, (v) => {
+        if (v.diffReq[msg.key] !== msg.req) return {};
+        const { [msg.key]: old, ...rest } = v.diffs;
+        // An unchanged answer keeps the old object, so the viewer does not redraw every poll.
+        const diff = old && JSON.stringify(old.diff) === JSON.stringify(msg.diff) ? old.diff : msg.diff;
+        return { diffs: { ...capKeys(rest, GH_DIFFS_MAX - 1), [msg.key]: { diff, ...(msg.error ? { error: msg.error } : {}), stale: false } } };
+      });
+      return;
+    case 'gh-done':
+      putGh(msg.sessionId, (v) => ({
+        ...(msg.state ? { state: msg.state } : {}),
+        ...(v.act?.req === msg.req ? { act: { ...v.act, done: true, error: msg.error, url: msg.url } } : {}),
+        // Checkouts, pushes and new PRs change every list, so each one reloads when next shown; even a failed pull
+        // or switch can leave the working tree different, so the changes list reloads after any answer.
+        lists: Object.fromEntries(Object.entries(v.lists).map(([k, l]) => [k, msg.error && k !== 'changes' ? l : { ...l, stale: true }])),
+      }));
       return;
     case 'commands':
       useStore.setState((s) => ({ commands: { ...s.commands, [msg.sessionId]: msg.commands }, ...(msg.commands.length ? { lastCommands: msg.commands } : {}) }));

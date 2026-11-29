@@ -343,6 +343,8 @@ export default function AgentChat({ a, sessionId, t }: { a: AgentRow; sessionId:
   const reportRef = useRef<HTMLDivElement>(null);
   // Follows new content while the reader sits at the bottom; a finished run opens on its report instead.
   const stick = useRef(running);
+  // The reader scrolled up from a live run; a button brings them back to its newest line.
+  const [away, setAway] = useState(false);
 
   let report = t?.result?.trim() || null;
   // A Codex run that failed before answering reports its error, which the tail already shows.
@@ -434,6 +436,14 @@ export default function AgentChat({ a, sessionId, t }: { a: AgentRow; sessionId:
     return () => ro.disconnect();
   }, []);
 
+  const toLatest = () => {
+    const el = scroller.current;
+    if (!el) return;
+    stick.current = true;
+    setAway(false);
+    el.scrollTop = el.scrollHeight;
+  };
+
   const sent = (text: string) => {
     const after = follows.at(-1)?.at ?? 0;
     setSends((s) => ({ ...s, pending: [...s.pending.slice(-(PENDING_MAX - 1)), { at: Date.now(), text, after }] }));
@@ -451,6 +461,7 @@ export default function AgentChat({ a, sessionId, t }: { a: AgentRow; sessionId:
         onScroll={(e) => {
           const el = e.currentTarget;
           stick.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
+          if (away === stick.current) setAway(!stick.current);
         }}
       >
         <div className="ac-col" ref={col}>
@@ -473,6 +484,14 @@ export default function AgentChat({ a, sessionId, t }: { a: AgentRow; sessionId:
           <Tail a={a} />
         </div>
       </div>
+      {running && away && (
+        <div className="ac-latest-at">
+          <button type="button" className="tolatest" onClick={toLatest}>
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 2v8M2.5 6.5 6 10l3.5-3.5" /></svg>
+            Jump to live
+          </button>
+        </div>
+      )}
       {a.canMessage ? (
         <Composer a={a} sessionId={sessionId} onSent={sent} />
       ) : (

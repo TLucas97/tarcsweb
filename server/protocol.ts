@@ -167,7 +167,7 @@ export type OpenMode = (typeof OPEN_MODES)[number];
 // chrome is the label of the user's Chrome found on this machine, null when none was found.
 export type ShellInfo = { kind: 'tauri' | 'service'; os: 'linux' | 'mac' | 'windows' | 'other'; chrome: string | null; voiceHelper?: { available: boolean; reason?: 'chrome-missing' } };
 // Only the keys being changed; ntfy true makes a random topic, false clears it. handoffAt false turns it off.
-// defaults never takes Bypass: a new session must not start without asking. callVoice null goes back to Codex's default.
+// defaults never saves Bypass; providerDefaults does, from Settings › New sessions. callVoice null goes back to Codex's default.
 export type SettingsPatch = {
   showReasoning?: boolean;
   providerDefaults?: Partial<ProviderDefaults>;
@@ -803,6 +803,63 @@ export type DesktopShellBuild = { version: string; commit: string | null; dirty:
 export type DesktopShellStatus = { phase: 'idle' | 'building' | 'restarting' | 'failed'; message?: string; logPath?: string };
 export type DesktopShellMessage = { type: 'desktop-shell'; build: DesktopShellBuild; status: DesktopShellStatus };
 
+// GitHub pane of the side card, for the session's folder. Data comes from the user's own `gh` login and local git.
+// gh: 'missing' (not installed), 'logged-out', 'ok'. repo is null outside a git repo or without a GitHub remote.
+export type GhCheck = { name: string; state: 'pass' | 'fail' | 'pending' | 'skipped'; url: string | null };
+export type GhCurrentPr = {
+  number: number; title: string; url: string; state: 'open' | 'draft' | 'merged' | 'closed';
+  checks: GhCheck[]; review: 'approved' | 'changes' | 'required' | null; reviewRequests: number; mergeable: 'yes' | 'conflict' | 'unknown';
+};
+export type GhState = {
+  gh: 'missing' | 'logged-out' | 'ok';
+  repo: { owner: string; name: string; url: string } | null;
+  // remote: the GitHub remote a publish/push without upstream goes to; root: absolute repo top folder (Changes paths are relative to it).
+  remote: string | null; root: string | null;
+  // null when HEAD is detached; upstream null when the branch tracks no remote branch.
+  branch: string | null; defaultBranch: string | null; upstream: string | null;
+  // The upstream's remote name as git config has it (it may contain '/'); null without upstream.
+  upstreamRemote: string | null;
+  ahead: number; behind: number; dirty: number;
+  pr: GhCurrentPr | null;
+  counts: { prs: number; issues: number; branches: number };
+  // The session is mid-turn: checkout and pull are refused until it ends.
+  busy: boolean;
+  at: number;
+  error?: string;
+};
+export type GhPrItem = {
+  number: number; title: string; url: string; branch: string; author: string; draft: boolean;
+  review: 'requested' | 'approved' | 'changes' | null; checks: 'pass' | 'fail' | 'pending' | null; mine: boolean; current: boolean;
+};
+export type GhIssueItem = { number: number; title: string; url: string; labels: string[]; assignedToMe: boolean; comments: number; updatedAt: string };
+// worktree: the folder where this branch is checked out elsewhere (it cannot be checked out here).
+export type GhBranchItem = { name: string; current: boolean; isDefault: boolean; worktree: string | null; updatedAt: string | null };
+// A file in the working tree (staged or not) or in a commit; add/del are null for binary or untracked files.
+export type GhFileChange = {
+  path: string; oldPath?: string; status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflict'; staged: boolean;
+  add: number | null; del: number | null;
+};
+// Commits on this branch the remote does not have: against the upstream, or the default branch when there is none.
+export type GhCommit = { sha: string; subject: string; author: string; at: string; files: GhFileChange[]; moreFiles: number };
+export type GhChanges = { files: GhFileChange[]; moreFiles: number; commits: GhCommit[]; moreCommits: number; base: string | null };
+export type GhList =
+  | { kind: 'changes'; items: GhChanges }
+  | { kind: 'prs'; items: GhPrItem[] } | { kind: 'issues'; items: GhIssueItem[] } | { kind: 'branches'; items: GhBranchItem[] };
+// One file's diff for the full-screen Changes view: work = index to working tree, staged = HEAD to index,
+// untracked = the whole file as added, commit = what that commit changed. Paths are relative to the repo's top folder.
+export type GhDiffSpec = { side: 'work' | 'staged' | 'untracked'; path: string; oldPath?: string } | { side: 'commit'; sha: string; path: string; oldPath?: string };
+export type GhAction =
+  | { kind: 'fetch' | 'pull' | 'push' }
+  | { kind: 'checkout'; branch: string }
+  | { kind: 'create-branch'; branch: string }
+  | { kind: 'checkout-pr'; number: number }
+  | { kind: 'create-pr'; draft: boolean }
+  // A new session in its own worktree on that branch (or on pr/<n> fetched from the PR); this session's folder stays as is.
+  | { kind: 'open-branch'; branch: string }
+  | { kind: 'open-pr'; number: number }
+  // Local branch only, git branch -d: an unmerged branch is refused, and GitHub's copy stays.
+  | { kind: 'delete-branch'; branch: string };
+
 export type ServerMessage =
   | VoiceAudioMessage
   | SeqEvent
@@ -932,6 +989,13 @@ export type ServerMessage =
   // Answer to tree-find: the best matching file paths; more means some were left out. git: the list follows .gitignore.
   | ({ type: 'tree-found'; sessionId: string; query: string } & ({ paths: string[]; more: boolean; git: boolean } | { error: string }))
   | { type: 'changes-detail'; sessionId: string; id: string; path: string; diff: FileDiff | null }
+  // Answers to gh-load, gh-list and gh-action; an action answer carries the fresh state when it ran.
+  | { type: 'gh-state'; sessionId: string; state: GhState }
+  | ({ type: 'gh-list'; sessionId: string } & (GhList | { kind: GhList['kind']; error: string }))
+  // opened: the new tab's id after open-branch or open-pr.
+  | { type: 'gh-done'; sessionId: string; req: string; error: string | null; url?: string; state?: GhState; opened?: string }
+  // key and req echo the request's; diff is null with error set when git could not give one.
+  | { type: 'gh-diff'; sessionId: string; key: string; req: string; diff: FileDiff | null; error?: string }
   // Answer to changes-revert and changes-undo; undo is the token that takes this revert back (null after an undo or an error).
   | { type: 'changes-reverted'; sessionId: string; req: string; error: string | null; undo: string | null }
   | { type: 'changes-indexed'; sessionId: string; req: string; files: ChangeIndexFile[] }
@@ -1076,6 +1140,10 @@ export type ReplayInfo = { title: string; pages: ReplayPage[]; error: string | n
 // A page picture the replay tool rendered for its report; old results without png lines have none.
 export type ReplayPng = { id: string; png: string };
 
+// carbon is a skin over dark: pages get data-theme=dark plus data-skin=carbon.
+export const PAGE_THEMES = ['light', 'dark', 'carbon'] as const;
+export type PageThemeName = (typeof PAGE_THEMES)[number];
+
 export type ClientMessage =
   | { type: 'desktop-install-status' | 'desktop-install-start' | 'desktop-install-dismiss' | 'desktop-shell-rebuild' }
   | { type: 'voice-capabilities'; native: boolean }
@@ -1173,6 +1241,8 @@ export type ClientMessage =
   | { type: 'map-open'; sessionId: string }
   // id is the ask_round tool_use id; one answer per question, in order.
   | { type: 'round-answer'; sessionId: string; id: string; answers: RoundPick[]; extra?: string }
+  // The theme the client paints model pages in, so the server's check PNGs match it.
+  | { type: 'page-theme'; theme: PageThemeName }
   // id is the ask_prototype tool_use id; empty values and note means "reply in chat".
   | { type: 'proto-answer'; sessionId: string; id: string; values: Record<string, unknown>; note: string; variant?: string | null; comments?: ProtoComment[] }
   // id is the ask_checklist tool_use id; no ticks and no note means "reply in chat".
@@ -1188,6 +1258,12 @@ export type ClientMessage =
   // Stops a generate_image job still running; id is its tool_use id.
   | { type: 'image-stop'; sessionId: string; id: string }
   | { type: 'changes-load'; sessionId: string; id: string; path: string }
+  // GitHub pane: load on open (fresh skips the cache), lists on demand, actions answered by gh-done with the same req.
+  | { type: 'gh-load'; sessionId: string; fresh?: boolean }
+  | { type: 'gh-list'; sessionId: string; kind: GhList['kind'] }
+  | { type: 'gh-action'; sessionId: string; req: string; action: GhAction }
+  // req tells a late answer from the newest one for the same key.
+  | { type: 'gh-diff'; sessionId: string; key: string; req: string; spec: GhDiffSpec }
   // Puts a card's file back as it was before the turn, or only one hunk (its index in changes-detail); refused mid-turn.
   | { type: 'changes-revert'; sessionId: string; id: string; path: string; hunk?: number; req: string }
   // Takes a revert back by the undo token changes-reverted gave.
