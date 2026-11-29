@@ -68,7 +68,11 @@ if (!target.includes('linux') || !bundles?.includes('appimage')) {
   await copyFile(binary, placed);
   await chmod(placed, 0o755);
   await rm(image);
-  const plugin = join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'tauri', 'linuxdeploy-plugin-appimage.AppImage');
+  const cache = join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'tauri');
+  const legacy = join(cache, 'linuxdeploy-plugin-appimage.AppImage');
+  // Tauri CLI 2.13 caches the plugin per architecture; older CLIs kept it at the top level.
+  const perArch = join(cache, `linuxdeploy-plugin-appimage-${arch === 'arm64' ? 'aarch64' : 'x86_64'}`, 'linuxdeploy-plugin-appimage.AppImage');
+  const plugin = existsSync(perArch) ? perArch : legacy;
   execFileSync(plugin, ['--appimage-extract-and-run', '--appdir', appDir], {
     cwd: dir, stdio: 'inherit', env: { ...env, ARCH: arch === 'arm64' ? 'aarch64' : 'x86_64', LDAI_OUTPUT: image },
   });
