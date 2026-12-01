@@ -85,21 +85,24 @@ jobs:
           cargo build --release --locked -j 4 --manifest-path desktop/Cargo.toml --target-dir desktop/target --target "$target"
           mkdir -p src-tauri/binaries
           cp "desktop/target/$target/release/tarcsweb-desktop$suffix" "src-tauri/binaries/tarcsweb-desktop-$target$suffix"
-      # Fetches the Node sidecar, stages the app and bundles; the AppImage needs its repack step.
-      - name: Build desktop bundles
+      - name: Add the native sidecar to the bundle config
+        id: bundle_config
         shell: bash
         run: |
           target='${{ matrix.target }}'
           suffix=
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
-          config=()
           if [[ "$NATIVE_BUILD" == success && -f "src-tauri/binaries/tarcsweb-desktop-$target$suffix" ]]; then
             printf '%s\n' '{"bundle":{"externalBin":["binaries/tarcsweb-node","binaries/tarcsweb-desktop"]}}' > src-tauri/tauri.native.conf.json
-            config=(--config "$PWD/src-tauri/tauri.native.conf.json")
+            echo "args=--config $GITHUB_WORKSPACE/src-tauri/tauri.native.conf.json" >> "$GITHUB_OUTPUT"
           fi
-          node scripts/tauri/build.mjs "$target" --bundles ${{ matrix.bundles }} "${config[@]}"
         env:
           NATIVE_BUILD: ${{ steps.native.outcome }}
+      # Fetches the Node sidecar, stages the app and bundles; the AppImage needs its repack step.
+      # Runs in the default shell: under Git Bash on Windows, npx resolves package bins from the wrong folder.
+      - name: Build desktop bundles
+        run: node scripts/tauri/build.mjs ${{ matrix.target }} --bundles ${{ matrix.bundles }} ${{ steps.bundle_config.outputs.args }}
+        env:
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
