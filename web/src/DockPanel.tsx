@@ -276,7 +276,7 @@ export default function DockPanel(p: PanelProps) {
     };
     fade.finished.then(done, done);
   };
-  const { open, indices, num, folders, treeHistory, folderOf } = useMemo(() => {
+  const { open, indices, num, folders, treeHistory, folderOf, pinnedTop } = useMemo(() => {
     const open = new Map(roster.map((r) => [r.id, r]));
     const indices = new Map(roster.map((r, i) => [r.id, i]));
     const order = sessionOrder({ roster, dockOrder }, pins);
@@ -301,7 +301,15 @@ export default function DockPanel(p: PanelProps) {
       const path = s?.cwd ?? members.get(id)!.cwd;
       return s?.worktreeRepo ?? members.get(id)?.worktree?.sourceCwd ?? repos.get(path) ?? path;
     };
+    const pinned = new Set(pins);
+    // A pinned session outside a group leaves its folder for the Pinned section at the top.
+    const pinnedTop = pins.filter((id) => open.has(id) && !groupOf.has(id));
+    const lifted = new Set(pinnedTop);
     for (const id of [...order, ...closed.map((m) => m.id)]) {
+      if (lifted.has(id)) {
+        folderOf.set(id, placeOf(id));
+        continue;
+      }
       const s = open.get(id);
       const member = members.get(id);
       // A sub-session sits under its main session, even when its worktree belongs to another repo.
@@ -324,7 +332,6 @@ export default function DockPanel(p: PanelProps) {
     }
     // Busy sessions lead in dock order, then pinned ones in pin order; the rest go by last use, newest first.
     const isBusy = (id: string) => { const s = open.get(id); return !!s && busy(s); };
-    const pinned = new Set(pins);
     const tier = (id: string, busyNow = isBusy(id)) => (busyNow ? 2 : open.has(id) && pinned.has(id) ? 1 : 0);
     const at = (id: string) => open.get(id)?.lastActive ?? 0;
     const byWork = (a: FolderRow, b: FolderRow) => tier(b.id) - tier(a.id)
@@ -354,7 +361,7 @@ export default function DockPanel(p: PanelProps) {
     }
     // Busy folders lead; the rest go by their newest session.
     const folders = [...buckets.values()].map((b) => b.folder).sort((a, b) => Number(b.busy) - Number(a.busy) || b.at - a.at);
-    return { open, indices, num, folders, treeHistory, folderOf };
+    return { open, indices, num, folders, treeHistory, folderOf, pinnedTop };
   }, [roster, dockOrder, pins, groups]);
   const here = folders.find((f) => f.cwd === p.folder);
   const others = folders.filter((f) => f !== here);
@@ -477,8 +484,15 @@ export default function DockPanel(p: PanelProps) {
             </>
           ) : (
             <>
-              {p.folder && !here && <p className="dp-empty">No open sessions in this folder.</p>}
-              {!p.folder && !folders.length && <p className="dp-empty">No open sessions.</p>}
+              {pinnedTop.length > 0 && <div className="dp-sec" data-flip="sec:pinned">Pinned</div>}
+              {pinnedTop.map((id) => (
+                <div key={id} className="dp-grp" data-flip={`g:${id}`}>
+                  <Live {...liveProps} id={id} index={indices.get(id)!} grouped brief={!!p.folder && folderOf.get(id) !== p.folder}
+                    onSub={setCreating} n={num.get(id)} curPattern={id === p.current ? p.curPattern : undefined} />
+                </div>
+              ))}
+              {p.folder && !here && !pinnedTop.some((id) => open.get(id)?.cwd === p.folder) && <p className="dp-empty">No open sessions in this folder.</p>}
+              {!p.folder && !folders.length && !pinnedTop.length && <p className="dp-empty">No open sessions.</p>}
               {orderedFolders.map((f, i) => (
                 <Fragment key={f.cwd}>
                   {p.folder && f !== here && i === Number(!!here) && <div className="dp-sec" data-flip="sec">Other folders</div>}

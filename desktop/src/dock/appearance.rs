@@ -888,13 +888,19 @@ impl Desktop {
             .iter()
             .filter_map(|id| self.store.roster.iter().find(|s| s.id == *id))
         {
-            if session.kind != Some(SessionKind::Commander) {
+            if session.kind != Some(SessionKind::Commander)
+                && !(session.group.is_none() && self.panel_ui.pinned.contains(&session.id))
+            {
                 groups
                     .entry(self.picker_folder(session))
                     .or_default()
                     .push(session);
             }
         }
+        let pinned_top: Vec<&SessionSummary> = self.panel_ui.pinned.iter()
+            .filter_map(|id| self.store.roster.iter().find(|s| &s.id == id))
+            .filter(|s| s.group.is_none() && s.kind != Some(SessionKind::Commander))
+            .collect();
         for sessions in groups.values_mut() {
             sessions.sort_by_key(|session| {
                 let busy = session.background || matches!(session.state, DockState::Working | DockState::Waiting);
@@ -926,7 +932,9 @@ impl Desktop {
             .past
             .iter()
             .filter(|s| {
-                !s.archived
+                // Like the web dock, Recent lists only the current folder's sessions.
+                active_folder == Some(s.cwd.as_str())
+                    && !s.archived
                     && !open.contains(s.id.as_str())
                     && !nested.contains(s.id.as_str())
             })
@@ -1005,6 +1013,13 @@ impl Desktop {
                             )
                         }))
                         .when(empty, |list| list.child(section(status))))
+                })
+                // Like the web dock, a pinned session outside a group leaves its folder for this top section.
+                .when(query.is_empty() && !pinned_top.is_empty(), |list| {
+                    list.child(section("Pinned")).children(pinned_top.iter().map(|session| {
+                        let brief = active_folder != Some(self.picker_folder(session));
+                        self.live_picker_row(session, Some((numbered, brief)), cx)
+                    }))
                 })
                 .when(query.is_empty(), |list| list.children(
                     active_folder.map(|folder| {
