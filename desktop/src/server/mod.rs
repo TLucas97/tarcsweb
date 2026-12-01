@@ -181,8 +181,7 @@ fn serves_web(port: u16) -> bool {
 }
 
 fn websocket(port: u16, origin_port: u16) -> Result<WebSocket<TcpStream>, ServerError> {
-    // Until native handles open-folder, leave file-manager routing to web windows.
-    open_websocket(port, origin_port, "/ws?embed=bubble")
+    open_websocket(port, origin_port, "/ws")
 }
 
 fn open_websocket(

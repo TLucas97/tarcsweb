@@ -166,6 +166,8 @@ impl Desktop {
         .detach();
         cx.observe_window_activation(window, |app, window, cx| {
             if window.is_window_active() {
+                // The window used last gets the file manager's "open here".
+                app.request(ClientMessage::Seen);
                 app.desktop_notices.clear();
                 if app.reconnect_allowed && !app.store.connected() {
                     app.reconnect(window, cx);
@@ -680,6 +682,18 @@ impl Desktop {
         let Some(message) = self.stage_switch_message(message, window, cx) else {
             return;
         };
+        if let ServerMessage::OpenFolder { cwd, resume } = message {
+            // Raise by the current title before the switch renames the window.
+            self.request(ClientMessage::Raise { title: self.window_title.clone() });
+            cx.activate(true);
+            window.activate_window();
+            match resume {
+                Some(id) => self.open_session(id, window, cx),
+                None => self.open_folder(cwd),
+            }
+            cx.notify();
+            return;
+        }
         if let ServerMessage::Call { state, .. } = &message {
             self.call_active = matches!(state,
                 crate::protocol::CallState::Connecting | crate::protocol::CallState::Live
