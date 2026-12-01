@@ -10,8 +10,8 @@ export const THEME_MODES: [ThemeMode, string, string][] = [
   ['carbon', 'Carbon', 'Near-black metal'],
 ];
 
-// Keep in sync with the boot script in index.html, which treats a missing value as dark.
-const DEFAULT: ThemeMode = 'dark';
+// Keep in sync with the boot script in index.html, which treats a missing value as carbon.
+const DEFAULT: ThemeMode = 'carbon';
 const media = matchMedia('(prefers-color-scheme: dark)');
 const subs = new Set<() => void>();
 

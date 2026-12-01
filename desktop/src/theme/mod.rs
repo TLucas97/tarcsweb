@@ -136,8 +136,8 @@ impl HoverFade {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Appearance {
     Light,
-    #[default]
     Dark,
+    #[default]
     Carbon,
 }
 
@@ -145,8 +145,8 @@ impl Appearance {
     pub fn from_env() -> Self {
         match std::env::var("TARCSWEB_GPUI_THEME").as_deref() {
             Ok("light") => Self::Light,
-            Ok("carbon") => Self::Carbon,
-            _ => Self::Dark,
+            Ok("dark") => Self::Dark,
+            _ => Self::Carbon,
         }
     }
 
