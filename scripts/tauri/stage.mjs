@@ -50,7 +50,9 @@ try {
   await mkdir(scratch, { recursive: true });
   const archivePath = join(scratch, 'sdk.tgz');
   await writeFile(archivePath, archive);
-  execFileSync('tar', ['-xf', archivePath, '-C', scratch], { stdio: 'inherit' });
+  // Git Bash's GNU tar reads "D:" as a remote host; use Windows' own bsdtar there.
+  const tar = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
+  execFileSync(tar, ['-xf', archivePath, '-C', scratch], { stdio: 'inherit' });
   // The SDK finds the binary in its platform package, so it ships once, there.
   const packagePath = join(stage, 'node_modules', '@anthropic-ai', `claude-agent-sdk-${platforms[target]}`);
   await rm(packagePath, { recursive: true, force: true });

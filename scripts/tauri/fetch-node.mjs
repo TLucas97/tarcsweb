@@ -38,7 +38,9 @@ try {
   await writeFile(archivePath, archive);
   const folder = filename.replace(/\.(zip|tar\.xz)$/, '');
   const executable = platform === 'win' ? `${folder}/node.exe` : `${folder}/bin/node`;
-  execFileSync('tar', ['-xf', archivePath, '-C', scratch, executable], { stdio: 'inherit' });
+  // Under Git Bash, `tar` is GNU tar, which reads "D:" as a remote host and cannot open zips; Windows ships bsdtar.
+  const tar = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
+  execFileSync(tar, ['-xf', archivePath, '-C', scratch, executable], { stdio: 'inherit' });
   const destination = join(root, 'src-tauri', 'binaries', `tarcsweb-node-${target}${platform === 'win' ? '.exe' : ''}`);
   await mkdir(dirname(destination), { recursive: true });
   await copyFile(join(scratch, executable), destination);
