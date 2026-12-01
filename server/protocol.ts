@@ -156,13 +156,20 @@ export type SettingsView = {
   recapRenderer?: 'kokoro' | 'codex';
   recapVoice?: CallVoice | null;
   visualBuild?: VisualBuild;
-  // How the app opens; absent from older servers.
+  // The view engine; absent until one is chosen (the first launch asks).
   openMode?: OpenMode;
+  // Ask for the engine at every launch instead of opening the saved one.
+  askEngine?: boolean;
+  // The engines this machine can open; absent from older servers.
+  engines?: EngineInfo[];
   shell?: ShellInfo;
 };
-// desktop is the Tauri window; the other two open the user's Chrome at the server's URL.
-export const OPEN_MODES = ['desktop', 'chrome-app', 'chrome-tab'] as const;
+// The view engine. desktop is the Tauri window; chrome-* open the user's browser at the server's URL; native is the GPUI client.
+export const OPEN_MODES = ['desktop', 'chrome-app', 'chrome-tab', 'native'] as const;
 export type OpenMode = (typeof OPEN_MODES)[number];
+export const OPEN_MODE_LABEL: Record<OpenMode, string> = { desktop: 'Desktop window', 'chrome-app': 'Browser app window', 'chrome-tab': 'Browser tab', native: 'Native (Rust)' };
+// reason says why an engine cannot be picked on this machine.
+export type EngineInfo = { mode: OpenMode; available: boolean; reason?: string };
 // Who hosts this server. tauri: the desktop app started it (CW_SHELL=tauri); service: a terminal, systemd or launchd.
 // chrome is the label of the user's Chrome found on this machine, null when none was found.
 export type ShellInfo = { kind: 'tauri' | 'service'; os: 'linux' | 'mac' | 'windows' | 'other'; chrome: string | null; voiceHelper?: { available: boolean; reason?: 'chrome-missing' } };
@@ -176,7 +183,7 @@ export type SettingsPatch = {
   groupAutoCleanup?: boolean; commander?: boolean; language?: ConfigLanguage; ntfy?: boolean; handoffAt?: number | false; idleHandoff?: boolean; codeMode?: boolean; codeHookRewrites?: boolean; keepAwake?: boolean; youShouldKnow?: boolean; claimCheck?: boolean; perf?: PerfProfile; browserAgents?: boolean; defaults?: Settings;
   browserDefault?: BrowserDefault; callVoice?: CallVoice | null; visualBuild?: VisualBuild;
   recapRenderer?: 'kokoro' | 'codex'; recapVoice?: CallVoice | null;
-  openMode?: OpenMode;
+  openMode?: OpenMode; askEngine?: boolean;
 };
 // The voices every Codex accepts on realtime v3 (its v1 list); the picker uses them when the installed Codex's own list cannot load.
 export const CALL_VOICES = ['juniper', 'maple', 'spruce', 'ember', 'vale', 'breeze', 'arbor', 'sol', 'cove'] as const;
@@ -967,6 +974,10 @@ export type ServerMessage =
   // Sent on connect and to every client whenever a check or an update moves.
   | { type: 'update'; update: UpdateStatus }
   | { type: 'open-surface-result'; id: string; error: string | null }
+  // Answer to engine-switch; later means it was saved and opens at the next launch.
+  | { type: 'engine-switch-result'; id: string; error: string | null; later?: boolean }
+  // Sent to every client once switch gen opened its engine; clients of other engines close or step aside.
+  | { type: 'engine-opened'; mode: OpenMode; gen: number }
   // Answer to set-mode or set-model with a req: the settings in effect after it, and why it failed (null when applied).
   | { type: 'settings-result'; sessionId: string; req: string; settings: Settings; error: string | null }
   // The performance profile in effect; sent on connect and to every client when it changes. chosen is false until the user picks one.
@@ -1344,6 +1355,10 @@ export type ClientMessage =
   | { type: 'update'; tag: string }
   // Opens the app now in this mode (Settings' Open now); the reply is an 'open-surface-result'.
   | { type: 'open-surface'; id: string; mode: OpenMode; path?: string }
+  // Opens the engine, waits for its client, then saves it and tells the other clients; the reply is an 'engine-switch-result'.
+  | { type: 'engine-switch'; id: string; mode: OpenMode; path?: string; askEngine?: boolean }
+  // A client opened by switch gen is on screen (web: the eg URL parameter; native: TARCSWEB_ENGINE_GEN).
+  | { type: 'engine-ready'; gen: number }
   | { type: 'terminal-answer'; id: string; allow: boolean; always?: true }
   | { type: 'terminal-hooks-load' }
   | { type: 'terminal-hooks-preview'; on: boolean }

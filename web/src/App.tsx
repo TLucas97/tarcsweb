@@ -37,6 +37,8 @@ import { TourMount } from './tour/Entry.tsx';
 import { LiteSuggest } from './LiteEntry.tsx';
 import { ChunkGuard, StaleBar } from './Stale.tsx';
 import { Stopped } from './Stopped.tsx';
+import { EngineAway } from './EngineAway.tsx';
+import { useSetup } from './setup.ts';
 import { answerAsk, answerTerminal, isAnswering } from './answering.ts';
 import { terminalAsks, useTerminal } from './terminal.ts';
 import { useCallOpen } from './call.ts';
@@ -264,6 +266,12 @@ function useGlobalKeys() {
 }
 
 export function App() {
+  // Another view engine took over: only the notice stays, the app and its socket are gone.
+  if (useSetup((s) => s.engineAway)) return <EngineAway />;
+  return <LiveApp />;
+}
+
+function LiveApp() {
   useGlobalKeys();
   useDesktopNotices();
   useRobotSounds();

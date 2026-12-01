@@ -1,13 +1,15 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { access, readFile } from 'node:fs/promises';
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
-import { isAbsolute, join } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join } from 'node:path';
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { MEDIA, manifestPages } from './files.ts';
 import { modDir } from './mcp.ts';
-import { PROTO_ROWS_MAX, THEME_LINE } from './tools.ts';
+import type { PageThemeName } from './protocol.ts';
+import { PROTO_ROWS_MAX, THEME_LINE, VISUAL_ROWS_MAX } from './tools.ts';
 
 // The mod tools (progress, render_ui, replay open) for Codex tabs, which have no Claude Code plugin runtime.
 // The web page draws them from the call's input; render_ui and replay also render in the visual mod's helper, so the model gets its PNGs and problems.
@@ -104,6 +106,16 @@ function post(socket: string, path: string, body: unknown, ms: number) {
   });
 }
 
+// The theme the clients last reported; the file lets the visual mod draw Claude tabs' PNGs in it too.
+const PAGE_THEME_FILE = join(homedir(), '.cache', 'visual', 'page-theme');
+let pageTheme: PageThemeName | null = null;
+const shownTheme = () => pageTheme ?? 'dark';
+export function setPageTheme(t: PageThemeName) {
+  if (t === pageTheme) return;
+  pageTheme = t;
+  void mkdir(dirname(PAGE_THEME_FILE), { recursive: true }).then(() => writeFile(PAGE_THEME_FILE, t)).catch((e) => console.error(`page theme not saved: ${errText(e)}`));
+}
+
 const problemsOf = (done: Record<string, unknown>) => (Array.isArray(done.problems) ? done.problems.map(String) : []);
 
 // light: a page that keeps the light base (a prototype on its project's stylesheets); every other one follows the app's theme.
@@ -121,7 +133,7 @@ function report(r: Render, head: string, check: boolean, own: boolean) {
     ...(!check ? [`id: ${r.id}`] : own ? [`check_id: ${r.id}`] : []),
     `cells: ${r.columns}x${r.rows}`, `px: ${r.columns * CELL.width}x${r.rows * CELL.height}`, `duration_ms: ${r.durationMs}`,
     // Right after duration_ms, before the page's own title: tools.ts reads the marker only from this spot.
-    ...(r.themed ? [`${THEME_LINE} (follows the app's light or dark theme; this PNG shows dark)`] : []),
+    ...(r.themed ? [`${THEME_LINE} (follows the app's theme; this PNG shows ${shownTheme()})`] : []),
     ...(r.title ? [`title: ${r.title}`] : []),
     `png: ${r.png}`, `html: ${r.html}`,
     ...(r.problems.length ? [`Problems (${r.problems.length}):`, ...r.problems.slice(0, 20).map((p) => `- ${p.slice(0, 300)}`)] : ['No console errors, page errors or failed requests.']),
@@ -138,7 +150,7 @@ export async function renderUi(asked: RenderArgs, tool = 'render_ui', checks?: V
   const html = a.html ?? '';
   if (!html.trim()) return failed(`${tool} needs a non-empty \`html\` string${own ? ', or from_check' : ''}.`);
   const columns = Math.ceil(clamp(a.width, 320, 1800, 960) / CELL.width);
-  const rows = clamp(a.rows, 4, tool === 'ask_prototype' ? PROTO_ROWS_MAX : 30, 20);
+  const rows = clamp(a.rows, 4, tool === 'ask_prototype' ? PROTO_ROWS_MAX : VISUAL_ROWS_MAX, 20);
   const durationMs = clamp(a.duration_ms, 0, 20000, 0);
   const title = a.title?.trim() ? a.title.trim().slice(0, 80) : undefined;
   const id = `${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
@@ -148,12 +160,11 @@ export async function renderUi(asked: RenderArgs, tool = 'render_ui', checks?: V
     return report({ ...from.render, id, title }, 'Shown to the person under this call, from the checked render.', false, own);
   }
   let done: Record<string, unknown>;
-  // The server cannot see which theme the app shows, so a themed page renders in dark, the app's default.
   const themed = a.light !== true;
   try {
     // An interactive page may scroll, so only its right edge is checked.
     const body = {
-      id, html, title, width: columns * CELL.width, height: rows * CELL.height, durationMs, checkLayout: { bottom: a.interactive !== true }, ...(themed ? { theme: 'dark' } : {}),
+      id, html, title, width: columns * CELL.width, height: rows * CELL.height, durationMs, checkLayout: { bottom: a.interactive !== true }, ...(themed ? { theme: shownTheme() } : {}),
     };
     done = await post(await startHelper(), '/render', body, RENDER_MS);
   } catch (e) {
@@ -203,8 +214,8 @@ async function openReplay(a: { path: string; page?: number; check?: boolean }) {
   if (!isAbsolute(path)) return failed('replay needs `path`, the absolute path of a replay.json manifest.');
   const m = await manifestPages(path);
   if (typeof m === 'string') return failed(`replay failed: ${m}`);
-  // An opted-in replay follows the app's theme; its PNGs show dark, the app's default.
-  const size = `Canvas ${REPLAY_CANVAS.width}x${REPLAY_CANVAS.height} CSS px, PNGs at ${REPLAY_SCALE}x${m.themed ? ', in the dark theme' : ''}.`;
+  // An opted-in replay follows the app's theme, and its PNGs show the theme the app shows now.
+  const size = `Canvas ${REPLAY_CANVAS.width}x${REPLAY_CANVAS.height} CSS px, PNGs at ${REPLAY_SCALE}x${m.themed ? `, in the ${shownTheme()} theme` : ''}.`;
   const report: string[] = [];
   try {
     const socket = await startHelper();
@@ -214,7 +225,7 @@ async function openReplay(a: { path: string; page?: number; check?: boolean }) {
       const html = withZoom(source, REPLAY_SCALE);
       const width = Math.round(p.width * REPLAY_SCALE);
       const height = Math.round(p.height * REPLAY_SCALE);
-      const body = { id: `replay-${stamp}-${i + 1}`, html, title: p.title, width, height, durationMs: p.durationMs, checkLayout: { bottom: !p.fixed }, ...(m.themed ? { theme: 'dark' } : {}) };
+      const body = { id: `replay-${stamp}-${i + 1}`, html, title: p.title, width, height, durationMs: p.durationMs, checkLayout: { bottom: !p.fixed }, ...(m.themed ? { theme: shownTheme() } : {}) };
       const done = await post(socket, '/render', body, PAGE_MS);
       const problems = [...problemsOf(done), ...(await webProblems(source))];
       report.push(`${p.id} ${p.title}: png ${String(done.png)}${problems.length ? `\n  ${problems.slice(0, 10).join('\n  ')}` : ''}`);
@@ -232,21 +243,24 @@ async function openReplay(a: { path: string; page?: number; check?: boolean }) {
 
 const VISUAL_DESCRIPTION = `Render HTML as a picture inline in the conversation; in this web UI it runs live in the page.
 
-Use it only for a custom illustration or drawing, component or screen prototypes, side-by-side variants (show states like normal/hover/pressed next to each other; only \`interactive: true\` takes input), UI rebuilt from a local reference image, and animations. Never use it for what a \`\`\`ui block covers (charts, stats, tables, comparisons, pros and cons, steps, checklists, timelines, facts, progress, heatmaps, diagrams, trees, file lists): write the block in your reply instead. Do not use it for short or yes/no answers, or when plain text, a table or a code block is enough.
+It is the default way to think with the user in pictures, and it never blocks the conversation, so use it whenever an idea is easier to judge seen than described. A picture is one of two kinds:
+- A **mockup**: a component in its states, a screen, a strip of flow screens side by side, 2-3 design directions next to each other, a clickable flow (\`interactive: true\`), UI rebuilt from a reference image. Show one, ask whether it fits, and build the next from the answer; reach for \`mcp__app__ask_prototype\` only when you need values back (sliders, a pick, pinned comments).
+- An **explanation**: a custom illustration, a figure or an animation that makes a mechanism click.
+Never use it for what a \`\`\`ui block covers (charts, stats, tables, comparisons, pros and cons, steps, checklists, timelines, facts, progress, heatmaps, diagrams, trees, file lists): write the block in your reply instead. Do not use it for short or yes/no answers, or when plain text, a table or a code block is enough.
 
-Effort follows intent: a component or screen the user wants to see as they imagine it is a fidelity job, so match it closely and take the time it needs; an explanation is a focus job, so cover it fully without ornaments. Never simplify a request just to finish sooner. Build the asked page count, variants, states and rows; never add unrequested ones. Write the HTML once and fix it with small edits. Draw a figure (SVG diagram, isometric figure, animation) only when the idea is spatial, changes over time, or is a structure that text plus a short code excerpt cannot show; then draw it: a figure that makes the mechanism click is worth the time. Never decoration, and at most one figure per picture. Motion only shows order or change, one animated sequence at most. Load only the skills this tool or the request names. Fix only what a reader would notice; for an explanation, at most 2 check rounds.
+Effort follows intent. A mockup is a fidelity job: real content and density, real type sizes, the real screen size, the piece among its neighbours, as many screens, states and motions as the design needs, and as many check rounds as it takes. When the session has a technique search or design skills, look up the pattern the mockup shows and build with what fits. An explanation is a focus job: cover it fully without ornaments, draw a figure only when the idea is spatial, changes over time, or is a structure text cannot show, at most one figure and one animated sequence per picture, and at most 2 check rounds. Never simplify a request just to finish sooner. Build the asked page count, variants, states and rows; never add unrequested ones. Write the HTML once and fix it with small edits. Load only the skills this tool or the request names. Fix what a reader would notice.
 
-Canvas: \`width\` px (fit it to the content) by rows x 19 px (20 rows = 380 px); nothing scrolls. A base style comes first and your CSS overrides it: 16px body padding, 18px Atkinson Hyperlegible, and the page colors as CSS variables that follow the app's light or dark theme: \`--bg\` (background), \`--ink\` (text, main strokes), \`--muted\`, \`--faint\`, \`--line\`, \`--tint\`, \`--accent\` and \`--bad\`. Paint everything with them and never redefine them or hardcode a color (hex, rgb, white, black): text, borders, SVG fills and strokes (\`fill: var(--ink)\`), chart options and \`<canvas>\` drawing (read them with getComputedStyle, again on the window's \`themechange\` event, and redraw). Text on an \`--ink\` or \`--accent\` fill uses \`--bg\`. A raster image keeps its own colors, so frame it with a 1px \`--line\` border instead of setting it on a white panel. In an explanation keep every text 16px or larger; a component or screen prototype uses the real sizes of its design. Inline <style>/<script>, CDN scripts and styles (GSAP, Motion, Tailwind, Chart.js...), <canvas>, and local images, videos, fonts, CSS, JS and HTML pages by absolute file:// URL all work.
+Canvas: \`width\` px (fit it to the content) by rows x 19 px (20 rows = 380 px, ${VISUAL_ROWS_MAX} rows fit a 390x844 phone at real size); nothing scrolls. A base style comes first and your CSS overrides it: 16px body padding, 18px Atkinson Hyperlegible, and the page colors as CSS variables that follow the app's light or dark theme: \`--bg\` (background), \`--ink\` (text, main strokes), \`--muted\`, \`--faint\`, \`--line\`, \`--tint\`, \`--accent\` and \`--bad\`. An explanation, and a mockup with no look of its own, paints everything with them and never redefines them or hardcodes a color (hex, rgb, white, black): text, borders, SVG fills and strokes (\`fill: var(--ink)\`), chart options and \`<canvas>\` drawing (read them with getComputedStyle, again on the window's \`themechange\` event, and redraw). Text on an \`--ink\` or \`--accent\` fill uses \`--bg\`. A mockup of a product with its own look wears that look instead: link its built CSS by file:// URL or write its colors, fonts and radii, and paint its own surface so it reads the same in both themes. A raster image keeps its own colors, so frame it with a 1px \`--line\` border instead of setting it on a white panel. An explanation keeps every text 16px or larger; a mockup uses the real sizes of its design. Inline <style>/<script>, CDN scripts and styles (GSAP, Motion, Tailwind, Chart.js...), <canvas>, and local images, videos, fonts, CSS, JS and HTML pages by absolute file:// URL all work.
 
 With duration_ms > 0 the picture is an animation: start it on load and finish it by duration_ms.
 
-The result lists console errors, page errors, failed requests and \`layout:\` lines for content past the canvas edge, the picture's id and the PNG path of a headless render, drawn in the dark theme.
+The result lists console errors, page errors, failed requests and \`layout:\` lines for content past the canvas edge, the picture's id and the PNG path of a headless render, drawn in the theme the app shows now.
 
 Check before you show. Every call without \`check\` puts a frame in front of the person at once, so a draft you fix afterwards flashes on their screen and gets swapped. First call with \`check: true\`: it renders in the background, returns the PNG, the problems and a \`check_id\`, and shows nothing. Open the PNG, fix, and check again: at most 2 rounds for an explanation, as many as it takes for a component or screen prototype; stop as soon as one is clean. Then call once without \`check\` and without \`html\`, passing \`from_check\` set to that \`check_id\`: the page is not written twice, and the other params default to the checked call's values. Use \`replace\` only for a change the person asks for after seeing the picture: the new frame takes the old one's place.`;
 
 const REPLAY_DESCRIPTION = `Open a visual replay of a change: a paged viewer in the conversation.
 
-\`path\` is the absolute path of a replay.json manifest: { "title": string, "theme"?: "auto", "pages": [{ "id": "P1", "title": string, "file": "p1.html", "duration_ms"?: number }] }. Page files are relative to the manifest. Every page is laid out on a fixed 880x800 CSS px canvas (manifest \`width\`/\`height\` override it per page), so design for that canvas. With \`"theme": "auto"\` the pages follow the app's light or dark theme and the PNGs show dark, so paint every page, SVG and figure with the stylesheet's CSS variables, never a hardcoded color; without it they stay light. The result lists each page's PNG path and problems: console errors, failed requests, and \`layout:\` lines for content that overflows the page or a clipping box.
+\`path\` is the absolute path of a replay.json manifest: { "title": string, "theme"?: "auto", "pages": [{ "id": "P1", "title": string, "file": "p1.html", "duration_ms"?: number }] }. Page files are relative to the manifest. Every page is laid out on a fixed 880x800 CSS px canvas (manifest \`width\`/\`height\` override it per page), so design for that canvas. With \`"theme": "auto"\` the pages follow the app's theme and the PNGs show the theme the app shows now, so paint every page, SVG and figure with the stylesheet's CSS variables, never a hardcoded color; without it they stay light. The result lists each page's PNG path and problems: console errors, failed requests, and \`layout:\` lines for content that overflows the page or a clipping box.
 
 \`check: true\` renders and reports without showing the replay; use it to validate (open the PNGs you doubt, fix, check again), then call once without \`check\` to show it. Every call without \`check\` shows the replay again, so make that call once per replay.
 
@@ -260,7 +274,7 @@ function visualServer(checks: VisualChecks) {
       html: z.string().optional().describe('A full document or a fragment: free HTML, CSS and JS. Leave it out with from_check.'),
       from_check: z.string().optional().describe('The check_id of an earlier check: true call: shows that page without sending its HTML again. Params given here override the checked ones.'),
       width: z.number().int().min(320).max(1800).optional().describe('Canvas width in px, fit to the content. Default 960.'),
-      rows: z.number().int().min(4).max(30).optional().describe('Height in rows (19 px each). Default 20.'),
+      rows: z.number().int().min(4).max(VISUAL_ROWS_MAX).optional().describe(`Height in rows (19 px each), up to ${VISUAL_ROWS_MAX}. Default 20.`),
       duration_ms: z.number().int().min(0).max(20000).optional().describe('Animation length; 0 (the default) for a static picture.'),
       title: z.string().optional().describe('Short caption shown with the picture.'),
       interactive: z.boolean().optional().describe('The live frame takes mouse and touch (drag, click, sliders), for prototypes the person should try. The chat does not scroll over it. Default false.'),

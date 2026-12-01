@@ -1,11 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
-import { CALL_VOICES, CLAIM_CHECKERS_MAX, CLAIMS_MODEL, OPENCODE_DEFAULT, PROVIDERS, PROVIDER_LABEL, claimAgent, providerOf, type Provider, type BrowserDefault, type CallVoice, type ClaimChecker, type ConfigLanguage, type Effort, type Mode, type OpenMode, type Settings as SessionSettings, type SettingsPatch, type SettingsView, type ShellInfo, type VisualBuild } from '../../server/protocol.ts';
+import { CALL_VOICES, CLAIM_CHECKERS_MAX, CLAIMS_MODEL, OPENCODE_DEFAULT, OPEN_MODE_LABEL, PROVIDERS, PROVIDER_LABEL, claimAgent, providerOf, type Provider, type BrowserDefault, type CallVoice, type ClaimChecker, type ConfigLanguage, type EngineInfo, type Effort, type Mode, type OpenMode, type Settings as SessionSettings, type SettingsPatch, type SettingsView, type ShellInfo, type VisualBuild } from '../../server/protocol.ts';
 import { Check, Chev, CopyBtn, FOSI, MidCut, SPRING, Seg, XIcon, pref, reduceMotion, tilde, trapTab } from './bits.tsx';
 import { onNotice, setDefaults, useStore } from './store.ts';
 import { isBusy } from './actions.ts';
 import { AGENT_SPEEDS, E, FALLBACK_EFFORTS, PM, claudeItems, codexItems, opencodeItems, roveMenu, useCodexAgentSpeed } from './Menus.tsx';
-import { checkAgain, checkCodex, checkOpencode, herePath, loadClaudeModels, loadCodexModels, loadOpencodeModels, loadCallVoices, loadSettings, openSurface, plainOpenError, saveSettings, useSetup } from './setup.ts';
-import { appInfo, errorText, inTauri, invoke, notifyAllowed, notifyPermission } from './tauri.ts';
+import { checkAgain, checkCodex, checkOpencode, hereEngine, herePath, loadClaudeModels, loadCodexModels, loadOpencodeModels, loadCallVoices, loadSettings, plainOpenError, saveSettings, switchEngine, useSetup } from './setup.ts';
+import { appInfo, inTauri, notifyAllowed, notifyPermission } from './tauri.ts';
 import { canCall } from './call.ts';
 import { THEME_MODES, setThemeMode, useThemeMode, type ThemeMode } from './theme.ts';
 import { FOCUS_IDS, setPref, usePref, useSavedPref, type PrefValue } from './prefs.ts';
@@ -71,7 +71,7 @@ const PANES: { id: PaneId; label: string; Icon: () => ReactNode }[] = [
   { id: 'folders', label: 'Folder menu', Icon: FolderIcon },
   { id: 'tour', label: 'Tour', Icon: TourIcon },
 ];
-if (inTauri()) PANES.unshift({ id: 'general', label: 'General', Icon: WindowIcon });
+PANES.unshift({ id: 'general', label: 'General', Icon: WindowIcon });
 PANES.push({ id: 'desktop', label: 'Desktop app', Icon: WindowIcon });
 // Reopening lands on the pane used last, for as long as the page lives.
 let lastPane: PaneId = 'appearance';
@@ -137,14 +137,14 @@ function Tiles<T extends string | boolean>({ labelledBy, value, options, disable
 
 type OpenTile = { v: OpenMode; name: string; desc: string; off?: boolean };
 
-function OpenTiles({ labelledBy, value, options, disabled, onPick }: { labelledBy: string; value: OpenMode; options: OpenTile[]; disabled?: boolean; onPick: (v: OpenMode) => void }) {
+function OpenTiles({ labelledBy, value, options, disabled, onPick }: { labelledBy: string; value: OpenMode | undefined; options: OpenTile[]; disabled?: boolean; onPick: (v: OpenMode) => void }) {
   const id = useId();
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (disabled) return;
     const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
     if (!step) return;
     e.preventDefault();
-    const i = options.findIndex((o) => o.v === value);
+    const i = Math.max(0, options.findIndex((o) => o.v === value));
     let j = i;
     do j = (j + step + options.length) % options.length;
     while (options[j].off && j !== i);
@@ -159,7 +159,7 @@ function OpenTiles({ labelledBy, value, options, disabled, onPick }: { labelledB
         <button
           key={String(o.v)} type="button" role="radio" className="set-tile" data-v={String(o.v)} aria-checked={o.v === value}
           aria-describedby={`${id}-${i}`}
-          tabIndex={o.v === value ? 0 : -1} disabled={disabled || o.off} onClick={() => o.v !== value && onPick(o.v)}
+          tabIndex={o.v === (value ?? options.find((x) => !x.off)?.v) ? 0 : -1} disabled={disabled || o.off} onClick={() => o.v !== value && onPick(o.v)}
         >
           <span className="set-tn">{o.name}<span className="set-ck"><Check /></span></span>
           <span className="tauri-open-desc" id={`${id}-${i}`}>{o.desc}</span>
@@ -377,47 +377,35 @@ function useRestylePending() {
   return !!current && restyle.has(current);
 }
 
-// One line per way of opening, so all three compare at a glance: whether the app or Chrome is here, and the OS.
-function openTiles(sh: ShellInfo, tray: boolean): OpenTile[] {
+// One line per view engine, so they compare at a glance: whether the app or Chrome is here, and the OS.
+function openTiles(sh: ShellInfo, engines: EngineInfo[], tray: boolean): OpenTile[] {
   const app = sh.kind === 'tauri';
   const mac = sh.os === 'mac';
   const keys = `Ctrl+Tab and ${mac ? 'Cmd' : 'Ctrl'}+1–9`;
   const noChrome = 'Chrome or Chromium was not found, so it opens in your default browser.';
   const join = (...l: (string | false)[]) => l.filter(Boolean).join(' ');
-  return [
-    {
-      v: 'desktop', name: 'Desktop window', off: !app,
-      desc: !app ? 'Needs the tarcsweb desktop app.' : join(
-        'A window of its own, outside the browser.',
-        !canCall() && `Voice calls need ${sh.chrome ? 'Chrome' : 'a browser'}.`,
-        mac && 'Its look follows the Safari version of your macOS.',
-      ),
-    },
-    {
-      v: 'chrome-app', name: 'Chrome window',
-      desc: !sh.chrome ? noChrome : join(
-        'A Chrome window with no tabs or address bar.',
-        !app ? 'Closing it keeps tarcsweb running.' : tray && `Closing it keeps tarcsweb running in the ${mac ? 'menu bar' : 'tray'}.`,
-      ),
-    },
-    {
-      v: 'chrome-tab', name: 'Chrome tab',
-      desc: join(sh.chrome ? `A tab in Chrome, which keeps ${keys} for itself.` : noChrome, 'Closing the tab does not stop tarcsweb.'),
-    },
-  ];
+  const desc: Record<OpenMode, string> = {
+    desktop: !app ? 'Opens in the tarcsweb desktop app.' : join(
+      'A window of its own, outside the browser.',
+      !canCall() && `Voice calls need ${sh.chrome ? 'Chrome' : 'a browser'}.`,
+      mac && 'Its look follows the Safari version of your macOS.',
+    ),
+    'chrome-app': !sh.chrome ? noChrome : join(
+      'A Chrome window with no tabs or address bar.',
+      !app ? 'Closing it keeps tarcsweb running.' : tray && `Closing it keeps tarcsweb running in the ${mac ? 'menu bar' : 'tray'}.`,
+    ),
+    'chrome-tab': join(sh.chrome ? `A tab in Chrome, which keeps ${keys} for itself.` : noChrome, 'Closing the tab does not stop tarcsweb.'),
+    native: 'A window drawn by the Rust client, without a browser engine.',
+  };
+  return engines.map((e) => ({ v: e.mode, name: OPEN_MODE_LABEL[e.mode], desc: e.available ? desc[e.mode] : e.reason ?? desc[e.mode], off: !e.available }));
 }
 
-// Open now is off for the surface already in use.
-const hereMode = (): OpenMode => inTauri() ? 'desktop' : matchMedia('(display-mode: standalone)').matches ? 'chrome-app' : 'chrome-tab';
-
-// The desktop app opens the saved mode itself; a browser asks the server. Both open on this window's session.
-const openNow = (mode: OpenMode) => inTauri()
-  ? invoke<{ error: string | null }>('apply_open_mode', { path: herePath() }).then((r) => r.error, (e: unknown) => errorText(e, 'The desktop app did not answer'))
-  : openSurface(mode, herePath());
+// Servers from before the native engine list only these.
+const OLD_ENGINES: EngineInfo[] = [{ mode: 'desktop', available: true }, { mode: 'chrome-app', available: true }, { mode: 'chrome-tab', available: true }];
 
 function GeneralPane({ s }: { s: SettingsView | null }) {
   const [st, save] = useSave();
-  const [opening, setOpening] = useState<{ busy: boolean; done: boolean; error: string | null }>({ busy: false, done: false, error: null });
+  const [opening, setOpening] = useState<{ busy: boolean; note: string; error: string | null }>({ busy: false, note: '', error: null });
   const [tray, setTray] = useState(false);
   const timer = useRef(0);
   useEffect(() => {
@@ -428,26 +416,22 @@ function GeneralPane({ s }: { s: SettingsView | null }) {
       clearTimeout(timer.current);
     };
   }, []);
-  const app = s?.shell?.kind === 'tauri';
-  // An older saved desktop choice never shows as picked where the app is missing.
-  const mode = s?.openMode === 'desktop' && s.shell && !app ? 'chrome-app' : s?.openMode;
-  const pick = (openMode: OpenMode) => {
+  const mode = s?.openMode;
+  const here = hereEngine();
+  // Saves, opens the engine now and lets the others close; desktop without the app waits for its next launch.
+  const open = async (next: OpenMode) => {
     if (!s || st.saving || opening.busy) return;
     const prev = s.openMode;
-    setOpening({ busy: false, done: false, error: null });
-    optimistic({ openMode });
-    void save({ openMode }).then((error) => error && optimistic({ openMode: prev }));
-  };
-  const open = async () => {
-    if (!mode || opening.busy) return;
     clearTimeout(timer.current);
-    setOpening({ busy: true, done: false, error: null });
-    const error = await openNow(mode);
-    setOpening({ busy: false, done: !error, error });
-    if (!error) timer.current = window.setTimeout(() => setOpening((o) => ({ ...o, done: false })), 1600);
+    optimistic({ openMode: next });
+    setOpening({ busy: true, note: '', error: null });
+    const r = await switchEngine(next, herePath());
+    if (r.error) optimistic({ openMode: prev });
+    const note = r.error ? '' : r.later ? 'Saved. It opens the next time you start the desktop app.' : `Opened in ${OPEN_MODE_LABEL[next]}`;
+    setOpening({ busy: false, note, error: r.error });
+    if (note && !r.later) timer.current = window.setTimeout(() => setOpening((o) => ({ ...o, note: '' })), 1600);
   };
-  const here = mode === hereMode();
-  const note = opening.done ? 'Opened' : here ? 'Already open here' : app && inTauri() && mode !== 'desktop' ? 'This window hides once it opens' : '';
+  const note = opening.note || (mode && mode === here ? 'Already open here' : '');
   return (
     <>
       <PaneHead id="general" desc="How tarcsweb opens and behaves on this computer." side={<SaveNote st={st} />} />
@@ -459,21 +443,29 @@ function GeneralPane({ s }: { s: SettingsView | null }) {
           onFlip={() => { const keepAwake = !(s?.keepAwake ?? true); optimistic({ keepAwake }); void save({ keepAwake }); }}
         />
       </div>
-      {(!s || mode) && (
-        <Field label="Open tarcsweb in">
-          {(id) => mode && s?.shell ? (
-            <>
-              <OpenTiles labelledBy={id} value={mode} options={openTiles(s.shell, tray)} onPick={pick} />
-              <div className="set-row set-mid">
-                <button type="button" className="set-btn" disabled={st.saving || opening.busy || here} aria-busy={opening.busy} onClick={() => void open()}>
-                  {opening.busy && <span className="g spin"></span>}
-                  {opening.busy ? 'Opening…' : 'Open now'}
-                </button>
-                <span className="set-note" role="status">{note}</span>
-              </div>
-            </>
-          ) : <Sk w="100%" h={196} />}
-        </Field>
+      <Field label="View engine">
+        {(id) => s?.shell ? (
+          <>
+            <OpenTiles labelledBy={id} value={mode} options={openTiles(s.shell, s.engines ?? OLD_ENGINES, tray)} disabled={st.saving || opening.busy} onPick={(v) => void open(v)} />
+            <div className="set-row set-mid">
+              <button type="button" className="set-btn" disabled={!mode || st.saving || opening.busy || mode === here} aria-busy={opening.busy} onClick={() => mode && void open(mode)}>
+                {opening.busy && <span className="g spin"></span>}
+                {opening.busy ? 'Opening…' : 'Open now'}
+              </button>
+              <span className="set-note" role="status">{note}</span>
+            </div>
+          </>
+        ) : <Sk w="100%" h={196} />}
+      </Field>
+      {s?.engines && (
+        <div className="set-card">
+          <Switch
+            label="Ask which engine to use at startup"
+            hint="The desktop app shows the engine chooser each time it starts, instead of opening the saved engine."
+            on={s.askEngine ?? false} busy={st.saving}
+            onFlip={() => { const askEngine = !s.askEngine; optimistic({ askEngine }); void save({ askEngine }); }}
+          />
+        </div>
       )}
       {opening.error && <p className="set-err" role="alert" title={opening.error}>{plainOpenError(opening.error)}</p>}
       {st.error && <p className="set-err" role="alert">{st.error}</p>}
@@ -1651,7 +1643,7 @@ export default function Settings({ origin, onClose }: { origin: RefObject<HTMLEl
           </nav>
           <div className="set-main">
             <div className={switched ? 'set-pane in' : 'set-pane'} id="set-pane" role="tabpanel" aria-labelledby={`set-tab-${pane}`} key={pane}>
-              {inTauri() && pane === 'general' && <GeneralPane s={settings} />}
+              {pane === 'general' && <GeneralPane s={settings} />}
               {pane === 'desktop' && <><PaneHead id="desktop" desc="Use tarcsweb in its own desktop window." /><DesktopInstallSection /></>}
               {pane === 'appearance' && <AppearancePane />}
               {pane === 'account' && <AccountPane />}

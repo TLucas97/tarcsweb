@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=tarcsweb
+Comment=Native tarcsweb client
+Exec=tarcsweb-desktop
+Icon=tarcsweb
+StartupWMClass=dev.tarcsweb.gpui
+Terminal=false
+Categories=Development;
+StartupNotify=true

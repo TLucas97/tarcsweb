@@ -9,16 +9,17 @@ export const CACHE = join(homedir(), '.cache', 'visual')
 // The page colors model CSS paints with; tarcsweb's web/src/frameDoc.ts keeps the same values.
 // :where() keeps them at zero specificity, so a page's own :root tokens win.
 const PAGE_TOKENS = `:where(:root){color-scheme:light;--bg:#fff;--ink:#1d2520;--muted:#5f6561;--faint:#9aa19c;--line:#e4e4e0;--tint:#f4f2ef;--accent:#3b7a57;--bad:#9a4b3c}
-:where(:root[data-theme=dark]){color-scheme:dark;--bg:#262420;--ink:#dcd7cc;--muted:#a09b8f;--faint:#7d786d;--line:#46433c;--tint:#32302a;--accent:#8fae8c;--bad:#d08a80}`
+:where(:root[data-theme=dark]){color-scheme:dark;--bg:#262420;--ink:#dcd7cc;--muted:#a09b8f;--faint:#7d786d;--line:#46433c;--tint:#32302a;--accent:#8fae8c;--bad:#d08a80}
+:where(:root[data-theme=dark][data-skin=carbon]){--bg:#111316;--ink:#d5d9de;--muted:#8a919a;--faint:#6e757f;--line:#2b2f35;--tint:#1c1f24;--accent:#9cc0d6;--bad:#d4898a}`
 
 // A themed render (tarcsweb) paints with the tokens; without a theme it keeps the old white base, as the terminal does.
 const baseCss = themed => `${PAGE_TOKENS}
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;height:100%;background:${themed ? 'var(--bg)' : '#ffffff'};color:${themed ? 'var(--ink)' : '#1a1a1a'};overflow:hidden}
 body{padding:16px;font:18px/1.45 "Atkinson Hyperlegible",system-ui,sans-serif}`
-const THEMES = new Set(['light', 'dark'])
+const THEMES = new Set(['light', 'dark', 'carbon'])
 // The blank page behind the document, per theme: --bg.
-const CANVAS_BG = { light: { r: 255, g: 255, b: 255, a: 1 }, dark: { r: 38, g: 36, b: 32, a: 1 } }
+const CANVAS_BG = { light: { r: 255, g: 255, b: 255, a: 1 }, dark: { r: 38, g: 36, b: 32, a: 1 }, carbon: { r: 17, g: 19, b: 22, a: 1 } }
 
 // How much faster than real time a render runs an animation to its last frame.
 const RATE = 16
@@ -150,10 +151,12 @@ export function findChromium(explicit) {
   )
 }
 
-// The agent's HTML with the base stylesheet placed first, so its own CSS wins; theme ('light' or 'dark') sets data-theme on <html>.
+// The agent's HTML with the base stylesheet placed first, so its own CSS wins; theme sets data-theme on <html>,
+// and carbon, a skin over dark as in tarcsweb, adds data-skin.
 export function compose(html, title, theme) {
   const themed = THEMES.has(theme)
-  const mark = themed ? `<script>document.documentElement.dataset.theme='${theme}'</script>` : ''
+  const dataset = theme === 'carbon' ? `.theme='dark';document.documentElement.dataset.skin='carbon'` : `.theme='${theme}'`
+  const mark = themed ? `<script>document.documentElement.dataset${dataset}</script>` : ''
   const head = `<meta charset="utf-8"><title>${(title ?? 'visual').replace(/</g, '&lt;')}</title><style id="visual-base">${baseCss(themed)}</style>${mark}`
   if (/<head[\s>]/i.test(html)) return html.replace(/<head(\s[^>]*)?>/i, match => `${match}${head}`)
   if (/<html[\s>]/i.test(html)) return html.replace(/<html(\s[^>]*)?>/i, match => `${match}<head>${head}</head>`)

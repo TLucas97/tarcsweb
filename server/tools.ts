@@ -489,9 +489,10 @@ function checklistSpec(o: Obj): ChecklistSpec {
   return { title: oneLine(str(o.title), 120), items };
 }
 
-// A render_ui-sized canvas: width px and rows of 19 px. A prototype scrolls, so its visible height may be taller.
+// A render_ui-sized canvas: width px and rows of 19 px. 60 rows fits a 390x844 phone screen at real size.
+export const VISUAL_ROWS_MAX = 60;
 export const PROTO_ROWS_MAX = 60;
-const canvasOf = (o: Obj, maxRows = 30) => ({ width: Math.ceil(clamp(o.width, 320, 1800, 960) / 9) * 9, height: clamp(o.rows, 4, maxRows, 20) * 19 });
+const canvasOf = (o: Obj, maxRows = VISUAL_ROWS_MAX) => ({ width: Math.ceil(clamp(o.width, 320, 1800, 960) / 9) * 9, height: clamp(o.rows, 4, maxRows, 20) * 19 });
 
 // ask_prototype's path: an absolute .html file, read each time the page is drawn so an edit shows without resending it.
 export const protoPath = (p: string) => isAbsolute(p) && /\.html?$/i.test(p);

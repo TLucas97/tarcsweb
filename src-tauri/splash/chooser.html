@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Choose a view engine</title>
+<style>body{font:16px system-ui;max-width:520px;margin:10vh auto;padding:24px;color:#ddd;background:#181818}h1{font-size:20px;margin:0 0 4px}p{margin:0 0 16px;color:#999;font-size:14px}fieldset{border:0;padding:0;margin:0 0 16px;display:grid;gap:8px}label.engine{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;padding:12px 14px;border:1px solid #333;border-radius:12px;cursor:pointer}label.engine:has(input:checked){border-color:#e8b64c}label.engine small{grid-column:2;color:#999;font-size:13px}label.remember{display:flex;gap:8px;align-items:center;cursor:pointer;font-size:14px}button{font:inherit;padding:8px 18px;margin-top:16px;cursor:pointer}#error{color:#f88;font-size:14px;min-height:20px}[hidden]{display:none}</style>
+<h1>Choose a view engine</h1>
+<p>How tarcsweb opens on this computer. You can change it later in Settings › General.</p>
+<form id="form"><fieldset id="engines" aria-label="View engine"></fieldset>
+<label class="remember"><input type="checkbox" id="remember" checked> Remember my choice</label>
+<div><button id="open" type="submit">Open</button></div></form>
+<p id="error" role="alert"></p>
+<script src="chooser.js"></script></html>

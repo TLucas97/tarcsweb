@@ -35,6 +35,9 @@ export class PanelFeed {
   private host: PanelHost;
   private listeners = new Set<(json: string) => void>();
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private refresh = false;
+  // Only tracked rows touched since the last flush.
+  private dirtyText = new Set<string>();
   // What the panel's clients hold, as row JSON by id in order, so a tick sends only what changed.
   private sentAgents = new Map<string, string>();
   private sentProcs = new Map<string, string>();
@@ -54,16 +57,23 @@ export class PanelFeed {
 
   // The new client gets the whole panel; everyone gets the same serialized patches after that.
   subscribe(fn: (json: string) => void) {
-    const full = this.flush();
+    this.flush(false);
+    const full = `${this.head(this.sentActive)},"full":true,"agents":[${[...this.sentAgents.values()].join(',')}],"procs":[${[...this.sentProcs.values()].join(',')}]}`;
     this.listeners.add(fn);
     fn(full);
     return () => this.listeners.delete(fn);
   }
 
-  // Sends listeners the rows that changed since the last send and returns the whole panel as a message.
-  private flush(translateNames = false) {
+  private head(active: boolean) {
+    return `{"type":"panel","sessionId":${JSON.stringify(this.host.id)},"active":${active}`;
+  }
+
+  // Reconcile order and process rows after a state change or on subscribe.
+  private flush(translateNames: boolean) {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    this.refresh = false;
+    this.dirtyText.clear();
     const p = this.host.tracker().snapshot();
     const names = new Set(p.agents.filter((a) => !a.main && !a.parent).map((a) => a.name));
     for (const name of this.spoken.keys()) if (!names.has(name)) this.spoken.delete(name);
@@ -71,6 +81,7 @@ export class PanelFeed {
       if (a.main || a.parent) return a;
       const name = a.name;
       let entry = this.spoken.get(name);
+      if (!entry && !translateNames && (a.state === 'running' || a.state === 'waiting')) this.refresh = true;
       if (!entry && translateNames && (a.state === 'running' || a.state === 'waiting')) {
         const pending = { value: null as string | null };
         entry = pending;
@@ -86,18 +97,39 @@ export class PanelFeed {
     this.noteFailed(p);
     const agents = diffRows(p.agents, this.sentAgents);
     const procs = diffRows(p.procs, this.sentProcs);
-    const head = `{"type":"panel","sessionId":${JSON.stringify(this.host.id)},"active":${p.active}`;
     const any = agents.changed.length || procs.changed.length || agents.order || procs.order || p.active !== this.sentActive;
     this.sentActive = p.active;
     if (any && this.listeners.size) {
       const order = `${agents.order ? `,"agentOrder":${agents.order}` : ''}${procs.order ? `,"procOrder":${procs.order}` : ''}`;
-      const patch = `${head},"full":false,"agents":[${agents.changed.join(',')}],"procs":[${procs.changed.join(',')}]${order}}`;
+      const patch = `${this.head(p.active)},"full":false,"agents":[${agents.changed.join(',')}],"procs":[${procs.changed.join(',')}]${order}}`;
       for (const fn of this.listeners) fn(patch);
     }
-    return `${head},"full":true,"agents":[${[...this.sentAgents.values()].join(',')}],"procs":[${[...this.sentProcs.values()].join(',')}]}`;
   }
 
-  // Coalesced: a burst of stream events becomes one patch.
+  textChanged(id: string) {
+    if (!this.listeners.size) return;
+    this.dirtyText.add(id);
+    this.schedule();
+  }
+
+  private flushText() {
+    const tracker = this.host.tracker();
+    const changed: string[] = [];
+    for (const id of this.dirtyText) {
+      const row = tracker.agentRow(id);
+      if (!row || !this.sentAgents.has(id)) continue;
+      const spoken = !row.main && !row.parent && this.spoken.get(row.name)?.value;
+      const json = JSON.stringify(spoken ? { ...row, spoken } : row);
+      if (json === this.sentAgents.get(id)) continue;
+      this.sentAgents.set(id, json);
+      changed.push(json);
+    }
+    this.dirtyText.clear();
+    if (!changed.length) return;
+    const patch = `${this.head(this.sentActive)},"full":false,"agents":[${changed.join(',')}],"procs":[]}`;
+    for (const fn of this.listeners) fn(patch);
+  }
+
   changed() {
     const tracker = this.host.tracker();
     // The map reads only process counts from the tracker; subagent text deltas leave it as it was.
@@ -112,11 +144,20 @@ export class PanelFeed {
       this.background = bg;
       this.host.onChange();
     }
+    this.refresh = true;
+    this.schedule();
+  }
+
+  private schedule() {
     this.timer ??= setTimeout(() => guard('panel flush', () => {
       this.timer = null;
-      // With nobody listening the sent rows go stale; the next subscribe reconciles them.
-      if (this.listeners.size) this.flush(true);
-      else if (this.host.mapListening()) this.noteFailed(this.host.tracker().snapshot());
+      if (this.listeners.size) {
+        if (this.refresh) this.flush(true);
+        else this.flushText();
+      } else {
+        this.dirtyText.clear();
+        if (this.refresh && this.host.mapListening()) this.noteFailed(this.host.tracker().snapshot());
+      }
     }), tuning().panelMs);
   }
 

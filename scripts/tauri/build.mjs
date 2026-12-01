@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { chmod, copyFile, rename, rm } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, rename, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,6 +31,15 @@ const options = { cwd: root, stdio: 'inherit', env };
 const config = ['--target', target, '--config', join(root, 'src-tauri/tauri.bundle.conf.json')];
 const version = ci && process.env.RELEASE_TAG ? process.env.RELEASE_TAG.replace(/^v/, '') : undefined;
 config.push('--config', JSON.stringify({ bundle: { createUpdaterArtifacts: ci }, ...(version ? { version } : {}) }));
+// Opt-in on Linux: TARCSWEB_NATIVE_BIN points at a built GPUI client, shipped as a second sidecar (tarcsweb-desktop).
+const native = target.includes('linux') && process.env.TARCSWEB_NATIVE_BIN ? resolve(process.env.TARCSWEB_NATIVE_BIN) : null;
+if (native) {
+  const sidecar = join(root, 'src-tauri', 'binaries', `tarcsweb-desktop-${target}`);
+  await mkdir(dirname(sidecar), { recursive: true });
+  await copyFile(native, sidecar);
+  await chmod(sidecar, 0o755);
+  config.push('--config', JSON.stringify({ bundle: { externalBin: ['binaries/tarcsweb-node', 'binaries/tarcsweb-desktop'] } }));
+}
 const args = process.argv.slice(3);
 const at = args.findIndex((a) => a === '--bundles' || a === '-b');
 // Without --bundles, Tauri builds the Linux formats listed in tauri.conf.json, AppImage included.

@@ -55,11 +55,15 @@ async function launchEnvironment(program: string): Promise<NodeJS.ProcessEnv> {
   return env;
 }
 
-// Starts a detached program; resolves null once it runs, or the error.
-function launch(cmd: string, args: string[]): Promise<string | null> {
-  if (IN_TAURI) return launchTauri(cmd, args);
+// Starts a detached program; resolves null once it runs, or the error. CW_LAUNCH_DRY_RUN=1 only logs it (test servers).
+export function launch(cmd: string, args: string[], extra: NodeJS.ProcessEnv = {}): Promise<string | null> {
+  if (process.env.CW_LAUNCH_DRY_RUN === '1') {
+    console.log(`launch (dry run): ${JSON.stringify([cmd, ...args])}${Object.keys(extra).length ? ` env ${JSON.stringify(extra)}` : ''}`);
+    return Promise.resolve(null);
+  }
+  if (IN_TAURI) return launchTauri(cmd, args, extra);
   return new Promise((done) => {
-    const child = spawn(cmd, args, { detached: true, stdio: 'ignore' });
+    const child = spawn(cmd, args, { detached: true, stdio: 'ignore', env: { ...process.env, ...extra } });
     child.on('error', (e) => done(`Could not open the app: ${e.message}`));
     child.on('spawn', () => {
       child.unref();
@@ -68,8 +72,8 @@ function launch(cmd: string, args: string[]): Promise<string | null> {
   });
 }
 
-async function launchTauri(cmd: string, args: string[]): Promise<string | null> {
-  const env = await launchEnvironment(cmd);
+async function launchTauri(cmd: string, args: string[], extra: NodeJS.ProcessEnv): Promise<string | null> {
+  const env = { ...await launchEnvironment(cmd), ...extra };
   return new Promise((done) => {
     const child = spawn(cmd, args, { detached: true, stdio: 'ignore', env });
     child.on('error', (e) => done(`Could not open the app: ${e.message}`));
@@ -85,6 +89,7 @@ export async function openSurface(mode: OpenMode, path = '/', wsl?: boolean): Pr
   let target: URL;
   try { target = new URL(path, base); } catch { return 'Invalid app path'; }
   if (target.origin !== base.origin) return 'The app path must stay on this server';
+  if (mode === 'native') return (await import('./engines.ts')).openNative();
   if (IN_TAURI && mode === 'desktop') {
     shellSend({ cmd: 'show', path: target.pathname + target.search + target.hash });
     return null;
@@ -100,7 +105,9 @@ const chromeFlatpak = () =>
 // browser on Windows (WSL) and macOS. wsl is passed in, so this module stays free of async platform checks.
 export async function openWindow(path = '/', wsl = false): Promise<string | null> {
   if (IN_TAURI) return openSurface(config.openMode ?? 'desktop', path, wsl);
-  return open(new URL(path, APP_URL).href, wsl, true);
+  // Without the desktop app, the saved engine still decides; desktop falls back to the app window.
+  if (config.openMode === 'native') return (await import('./engines.ts')).openNative();
+  return open(new URL(path, APP_URL).href, wsl, config.openMode !== 'chrome-tab');
 }
 
 // A normal tab in the user's Chrome, for pages such as a project's dev server.

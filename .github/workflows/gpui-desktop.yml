@@ -1,0 +1,75 @@
+name: GPUI desktop sidecars
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [gpui-desktop]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: '1.98.1'
+
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            binary: tarcsweb-desktop
+          - runner: windows-latest
+            binary: tarcsweb-desktop.exe
+          - runner: macos-latest
+            binary: tarcsweb-desktop
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang libclang-dev \
+            libasound2-dev libfontconfig-dev libfreetype-dev \
+            libwayland-dev wayland-protocols libx11-xcb-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev mesa-vulkan-drivers
+
+      - name: Check the macOS Metal compiler
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun metal --version
+          fi
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git/db
+            desktop/target
+          key: gpui-${{ matrix.runner }}-${{ runner.arch }}-rust-${{ env.RUST_VERSION }}-${{ hashFiles('desktop/Cargo.lock') }}
+          restore-keys: gpui-${{ matrix.runner }}-${{ runner.arch }}-rust-${{ env.RUST_VERSION }}-
+
+      - name: Build the release binary
+        run: cargo +"$RUST_VERSION" build --release --locked -j 4 --manifest-path desktop/Cargo.toml --target-dir desktop/target
+
+      # The Tauri installer ships Node and the server resources used by this sidecar.
+      - name: Archive the sidecar with its executable permissions
+        run: tar -czf tarcsweb-desktop.tar.gz -C desktop/target/release '${{ matrix.binary }}'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tarcsweb-gpui-sidecar-${{ runner.os }}-${{ runner.arch }}
+          path: tarcsweb-desktop.tar.gz
+          if-no-files-found: error
+          compression-level: 0

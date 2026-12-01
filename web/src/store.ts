@@ -1636,6 +1636,8 @@ export function applyMessage(msg: ServerMessage): string | void {
     case 'run-full-log':
     // Settings' Open now waits for it in setup.ts.
     case 'open-surface-result':
+    case 'engine-switch-result':
+    case 'engine-opened':
     case 'call-levels':
       return;
     default:

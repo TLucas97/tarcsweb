@@ -1,0 +1,1326 @@
+use crate::{
+    protocol::{
+        ClientMessage, SkillCatalog, SkillDeep, SkillInfo, SkillOriginKind, SkillPick, SkillUse,
+    },
+    shell::Desktop,
+    theme::CODE_FONT,
+};
+use gpui::{
+    AnyElement, AppContext, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle, Focusable,
+    FontWeight, InteractiveElement, IntoElement, ParentElement, Render, Role,
+    StatefulInteractiveElement, Styled, WeakEntity, Window, div,
+    prelude::FluentBuilder, px,
+};
+use gpui_component::{
+    Disableable as _, Selectable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    input::{Escape, Input, InputEvent, InputState, Textarea, TextareaState},
+};
+use gpui_kit_assets::IconName;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum GroupBy {
+    #[default]
+    Source,
+    Author,
+    Theme,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct SkillLocation {
+    group_by: GroupBy,
+    folder: Option<String>,
+    family: Option<String>,
+    detail: Option<String>,
+    query: String,
+}
+
+pub(super) struct SkillSuggestion {
+    pub(super) session: String,
+    pub(super) step: usize,
+    pub(super) result: Option<Result<Vec<SkillPick>, String>>,
+    deep: Option<SkillDeep>,
+}
+
+struct SkillsView {
+    desktop: WeakEntity<Desktop>,
+    session: Option<String>,
+    search: Entity<InputState>,
+    focus: FocusHandle,
+    requested: bool,
+    deep_note: Entity<TextareaState>,
+    deep_open: bool,
+    recent_messages: bool,
+    session_summary: bool,
+}
+
+impl Desktop {
+    pub(crate) fn open_skills_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.store.current.clone();
+        self.panel_ui.skills_catalog = None;
+        let requested = self.request(ClientMessage::SkillsLoad {
+            session_id: session.clone(),
+        });
+        let desktop = cx.entity();
+        let query = self.panel_ui.skill_location.query.clone();
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search skills")
+                .default_value(query)
+        });
+        let deep_note = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("What are you trying to do?")
+                .auto_grow(3, 3)
+        });
+        let view = cx.new(|cx: &mut Context<SkillsView>| {
+            cx.observe(&desktop, |_, _, cx| cx.notify()).detach();
+            cx.observe(&deep_note, |_, _, cx| cx.notify()).detach();
+            cx.subscribe_in(&search, window, |view, input, event, _, cx| match event {
+                InputEvent::Change => {
+                    let query = input.read(cx).value().trim().to_owned();
+                    let _ = view.desktop.update(cx, |app, cx| {
+                        if app.panel_ui.skill_location.query != query {
+                            app.panel_ui.skill_location.query = query;
+                            app.panel_ui.skill_location.detail = None;
+                            cx.notify();
+                        }
+                    });
+                }
+                InputEvent::PressEnter { .. } => {
+                    let _ = view.desktop.update(cx, |app, cx| {
+                        let location = &mut app.panel_ui.skill_location;
+                        if let Some(catalog) = &app.panel_ui.skills_catalog
+                            && !location.query.is_empty()
+                            && let Some(skill) = matches(catalog, &location.query).first()
+                        {
+                            location.detail = Some(skill.key.clone());
+                            cx.notify();
+                        }
+                    });
+                }
+                _ => {}
+            })
+            .detach();
+            SkillsView {
+                desktop: desktop.downgrade(),
+                session,
+                search,
+                focus: cx.focus_handle(),
+                requested,
+                deep_note,
+                deep_open: false,
+                recent_messages: true,
+                session_summary: true,
+            }
+        });
+        if self.show_composer_skills_library(view.clone().into(), window, cx) {
+            let view = view.read(cx);
+            let focus = if window.viewport_size().width >= px(720.) {
+                view.search.focus_handle(cx)
+            } else {
+                view.focus.clone()
+            };
+            focus.focus(window, cx);
+        }
+    }
+}
+
+impl SkillsView {
+    fn desktop(&self) -> Entity<Desktop> {
+        self.desktop.upgrade().expect("Skills library is owned by the desktop")
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |search, cx| {
+            search.set_value("", window, cx);
+            search.focus(window, cx);
+        });
+        let _ = self.desktop.update(cx, |app, cx| {
+            app.panel_ui.skill_location.query.clear();
+            app.panel_ui.skill_location.detail = None;
+            cx.notify();
+        });
+    }
+}
+
+impl Render for SkillsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let app = self.desktop().read(cx);
+        let p = app.palette;
+        let location = app.panel_ui.skill_location.clone();
+        let mut root = div()
+            .id("skills-library")
+            .role(Role::Region)
+            .aria_label("Skills library")
+            .track_focus(&self.focus)
+            .size_full()
+            .p(px(8.))
+            .flex()
+            .flex_col()
+            .text_size(px(13.))
+            .capture_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
+                if key == "backspace"
+                    && view.search.read(cx).focus_handle(cx).is_focused(window)
+                    && view.search.read(cx).value().is_empty()
+                {
+                    let _ = view.desktop.update(cx, |app, cx| {
+                        let state = &mut app.panel_ui.skill_location;
+                        if state.detail.take().is_none() && state.family.take().is_none() {
+                            state.folder = None;
+                        }
+                        cx.notify();
+                    });
+                }
+            }))
+            .capture_action(cx.listener(|view, _: &Escape, window, cx| {
+                let search = view.search.read(cx);
+                let in_search = search.focus_handle(cx).is_focused(window);
+                let has_query = !search.value().is_empty();
+                if in_search && view.search.update(cx, |search, cx| {
+                    search.marked_text_range(window, cx).is_some()
+                }) {
+                    return;
+                }
+                if in_search && has_query {
+                    view.clear_search(window, cx);
+                } else {
+                    let _ = view.desktop.update(cx, |app, cx| {
+                        app.dismiss_composer_menu(window, cx);
+                    });
+                }
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .pb(px(8.))
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(38.))
+                            .rounded(px(8.))
+                            .bg(p.soft)
+                            .child(
+                                Input::new(&self.search)
+                                    .cleanable(true)
+                                    .aria_label("Search skills")
+                                    .prefix(gpui_component::Icon::new(IconName::Search))
+                                    .h(px(38.))
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
+                    ),
+            );
+        if !self.requested {
+            return root.child(div().p(px(8.)).text_color(p.muted).child("Not connected to the server"));
+        }
+        if self.session != app.store.current {
+            return root;
+        }
+        let suggestion = app
+            .panel_ui
+            .skill_suggestion
+            .as_ref()
+            .filter(|suggestion| Some(&suggestion.session) == self.session.as_ref());
+        let busy = suggestion.is_some_and(|suggestion| suggestion.result.is_none());
+        root = root.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .py(px(6.))
+                .child(
+                    Button::new("suggest-skills").cursor_pointer()
+                        .outline()
+                        .small()
+                        .icon(crate::dock::chrome_icon(IconName::Sparkles))
+                        .label(
+                            if busy
+                                && !suggestion.is_some_and(|suggestion| suggestion.deep.is_some())
+                            {
+                                "Suggesting…"
+                            } else {
+                                "Suggest skills"
+                            },
+                        )
+                        .disabled(busy || self.session.is_none())
+                        .on_click(cx.listener(|view, _, _, cx| view.suggest(None, cx))),
+                )
+                .child(
+                    Button::new("deep-skills").cursor_pointer()
+                        .outline()
+                        .small()
+                        .icon(gpui_component::Icon::empty().data(br#"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h6M2.5 12h4"/><circle cx="11.75" cy="10.75" r="2.25"/><path d="m13.4 12.4 1.35 1.35"/></svg>"#))
+                        .label("Describe and search deeper")
+                        .selected(self.deep_open)
+                        .disabled(self.session.is_none())
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.deep_open = !view.deep_open;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(p.muted)
+                        .child(if self.session.is_some() {
+                            "Reads your draft and this chat"
+                        } else {
+                            "Open a session to get suggestions"
+                        }),
+                ),
+        );
+        if self.deep_open {
+            let can_search = !busy && !self.deep_note.read(cx).value().trim().is_empty();
+            root = root.child(
+                div()
+                    .p(px(6.))
+                    .rounded(px(8.))
+                    .bg(p.soft)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(Textarea::new(&self.deep_note))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                Button::new("skill-recent-switch").cursor_pointer()
+                                    .ghost()
+                                    .small()
+                                    .label("Recent messages")
+                                    .selected(self.recent_messages)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.recent_messages = !view.recent_messages;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("skill-summary-switch").cursor_pointer()
+                                    .ghost()
+                                    .small()
+                                    .label("Session summary")
+                                    .selected(self.session_summary)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.session_summary = !view.session_summary;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("run-deep-skills").cursor_pointer()
+                                    .primary()
+                                    .small()
+                                    .label("Search deeper")
+                                    .disabled(!can_search)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        let note =
+                                            view.deep_note.read(cx).value().trim().to_owned();
+                                        let deep = SkillDeep {
+                                            note,
+                                            recent: view.recent_messages,
+                                            summary: view.session_summary,
+                                        };
+                                        view.suggest(Some(deep), cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
+        let Some(catalog) = app.panel_ui.skills_catalog.clone() else {
+            return root.child(div().p(px(8.)).text_color(p.muted).child("Loading skills…"));
+        };
+        let detail = location
+            .detail
+            .as_ref()
+            .and_then(|key| catalog.skills.iter().find(|skill| &skill.key == key));
+        let mut body = div()
+            .id("skills-rows")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pt(px(6.))
+            .gap(px(2.));
+        if location.query.is_empty() {
+            if let Some(suggestion) = suggestion {
+                body = body.child(self.suggestions(suggestion, &catalog, cx));
+            }
+            if location.folder.is_none() && detail.is_none() {
+                body = body.children(self.recents(&catalog, &app.panel_ui.skill_usage, cx));
+            }
+        }
+        if location.query.is_empty() && location.folder.is_none() && detail.is_none() {
+            body = body.child(
+                div()
+                    .flex()
+                    .gap(px(3.))
+                    .items_center()
+                    .px(px(6.))
+                    .py(px(4.))
+                    .child(div().flex_1().child("All skills"))
+                    .child(
+                        div()
+                            .flex()
+                            .p(px(2.))
+                            .gap(px(2.))
+                            .rounded(px(9.))
+                            .bg(p.soft)
+                            .border_1()
+                            .border_color(p.line)
+                            .children(
+                                [
+                                    (GroupBy::Source, "Source"),
+                                    (GroupBy::Author, "Author"),
+                                    (GroupBy::Theme, "Theme"),
+                                ]
+                                .map(|(group, label)| {
+                                    Button::new(label).cursor_pointer()
+                                        .ghost()
+                                        .small()
+                                        .label(label)
+                                        .text_color(if group == location.group_by {
+                                            p.ink
+                                        } else {
+                                            p.muted
+                                        })
+                                        .rounded(px(7.))
+                                        .when(group == location.group_by, |button| {
+                                            button
+                                                .bg(p.surface)
+                                                .border_1()
+                                                .border_color(p.line)
+                                                .shadow_sm()
+                                        })
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            let _ = view.desktop.update(cx, |app, cx| {
+                                                app.panel_ui.skill_location.group_by = group;
+                                                cx.notify();
+                                            });
+                                        }))
+                                }),
+                            ),
+                    ),
+            );
+        }
+        if detail.is_some() || location.folder.is_some() {
+            let search = self.search.clone();
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .py(px(4.))
+                    .text_color(p.muted)
+                    .child(
+                        Button::new("skills-back").cursor_pointer()
+                            .ghost()
+                            .small()
+                            .icon(IconName::ChevronLeft)
+                            .tooltip("Back")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                let _ = view.desktop.update(cx, |app, cx| {
+                                    let location = &mut app.panel_ui.skill_location;
+                                    if location.detail.take().is_none()
+                                        && location.family.take().is_none()
+                                    {
+                                        app.panel_ui.skill_location.folder = None;
+                                    }
+                                    cx.notify();
+                                });
+                            })),
+                    )
+                    .child(
+                        Button::new("skills-all").cursor_pointer()
+                            .ghost()
+                            .small()
+                            .label("All skills")
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                search.update(cx, |search, cx| search.set_value("", window, cx));
+                                let _ = view.desktop.update(cx, |app, cx| {
+                                    let group_by = app.panel_ui.skill_location.group_by;
+                                    app.panel_ui.skill_location = SkillLocation {
+                                        group_by,
+                                        ..SkillLocation::default()
+                                    };
+                                    cx.notify();
+                                });
+                            })),
+                    )
+                    .children(location.folder.as_ref().map(|key| {
+                        format!("› {}", folder_label(&catalog, location.group_by, key).0)
+                    }))
+                    .children(location.family.as_ref().map(|prefix| format!("› {prefix}")))
+                    .children(detail.map(|skill| format!("› {}", skill.name))),
+            );
+        }
+        if let Some(skill) = detail {
+            return root.child(body.child(self.detail(skill, &catalog, cx)));
+        }
+        if !location.query.is_empty() {
+            let skills = matches(&catalog, &location.query);
+            body = if skills.is_empty() {
+                body.child(
+                    div()
+                        .p(px(8.))
+                        .text_color(p.muted)
+                        .child(format!("No skill matches “{}”", location.query)),
+                )
+            } else {
+                body.child(
+                    div()
+                        .p(px(8.))
+                        .text_color(p.muted)
+                        .text_size(px(12.))
+                        .child(format!("Results for “{}”", location.query)),
+                )
+                .children(
+                    skills
+                        .into_iter()
+                        .map(|skill| self.skill_row(skill, &catalog, cx)),
+                )
+            };
+        } else if catalog.skills.is_empty() {
+            body = body.child(
+                div()
+                    .p(px(8.))
+                    .text_color(p.muted)
+                    .child("No skills found in ~/.claude/skills, plugins or ~/.codex/skills"),
+            );
+        } else if let Some(folder) = &location.folder {
+            let mut skills: Vec<_> = catalog
+                .skills
+                .iter()
+                .filter(|skill| {
+                    skill.parent.is_none() && group_key(skill, location.group_by) == folder
+                })
+                .collect();
+            skills.sort_by_key(|skill| skill.name.to_lowercase());
+            if let Some(prefix) = &location.family {
+                body = body.children(
+                    skills
+                        .into_iter()
+                        .filter(|skill| family_prefix(skill) == *prefix)
+                        .map(|skill| self.skill_row(skill, &catalog, cx)),
+                );
+            } else {
+                let mut families = BTreeMap::<String, usize>::new();
+                for skill in &skills {
+                    *families.entry(family_prefix(skill)).or_default() += 1;
+                }
+                families.retain(|_, count| *count >= 2 && *count < skills.len());
+                body = body
+                    .children(families.iter().map(|(prefix, &count)| {
+                        self.folder_row(prefix.clone(), prefix, None, count, true, cx)
+                    }))
+                    .children(
+                        skills
+                            .into_iter()
+                            .filter(|skill| !families.contains_key(&family_prefix(skill)))
+                            .map(|skill| self.skill_row(skill, &catalog, cx)),
+                    );
+            }
+        } else {
+            let mut groups = BTreeMap::<&str, usize>::new();
+            for skill in catalog.skills.iter().filter(|skill| skill.parent.is_none()) {
+                *groups
+                    .entry(group_key(skill, location.group_by))
+                    .or_default() += 1;
+            }
+            let mut folders = if location.group_by == GroupBy::Source {
+                catalog
+                    .origins
+                    .iter()
+                    .map(|origin| {
+                        (
+                            origin.key.as_str(),
+                            groups.remove(origin.key.as_str()).unwrap_or_default(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let mut rest = groups.into_iter().collect::<Vec<_>>();
+            match location.group_by {
+                GroupBy::Author => rest.sort_by_key(|(name, count)| {
+                    (name.is_empty(), std::cmp::Reverse(*count), *name)
+                }),
+                GroupBy::Theme => rest.sort_by_key(|(name, _)| {
+                    (
+                        name.is_empty(),
+                        SKILL_THEMES.iter().position(|theme| theme == name),
+                        *name,
+                    )
+                }),
+                GroupBy::Source => {}
+            }
+            folders.extend(rest);
+            body = body.children(folders.into_iter().map(|(key, count)| {
+                let (label, sub) = folder_label(&catalog, location.group_by, key);
+                self.folder_row(key.to_owned(), label, sub, count, false, cx)
+            }));
+        }
+        root.child(body)
+    }
+}
+
+impl SkillsView {
+    fn suggest(&mut self, deep: Option<SkillDeep>, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let _ = self.desktop.update(cx, |app, cx| {
+            if !app.is_selected(&session)
+                || app
+                    .panel_ui
+                    .skill_suggestion
+                    .as_ref()
+                    .is_some_and(|state| state.session == session && state.result.is_none())
+            {
+                return;
+            }
+            let draft = app.composer.read(cx).value().to_string();
+            let started = app.request(ClientMessage::SkillsSuggest {
+                session_id: session.clone(),
+                draft,
+                deep: deep.clone(),
+            });
+            app.panel_ui.skill_suggestion = Some(SkillSuggestion {
+                session,
+                step: 0,
+                deep,
+                result: (!started).then(|| Err("Not connected to the server".to_owned())),
+            });
+            cx.notify();
+        });
+    }
+
+    fn suggestions(
+        &self,
+        suggestion: &SkillSuggestion,
+        catalog: &SkillCatalog,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let p = self.desktop().read(cx).palette;
+        let title = if suggestion.deep.is_some() {
+            "Best fits for what you described"
+        } else {
+            "Suggested for this chat"
+        };
+        let running = suggestion.result.is_none();
+        let block = div()
+            .flex()
+            .flex_col()
+            .p(px(6.))
+            .border_b_1()
+            .border_color(p.line)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .child(title),
+                    )
+                    .child(
+                        Button::new("dismiss-skill-suggestions").cursor_pointer()
+                            .ghost()
+                            .small()
+                            .label(if running { "Stop" } else { "Dismiss" })
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                let _ = view.desktop.update(cx, |app, cx| {
+                                    if running {
+                                        app.request(ClientMessage::SkillsSuggestStop);
+                                    }
+                                    app.panel_ui.skill_suggestion = None;
+                                    cx.notify();
+                                });
+                            })),
+                    ),
+            );
+        match &suggestion.result {
+            None if suggestion.deep.is_some() => block.children(
+                [
+                    "Reading this chat".to_owned(),
+                    format!("Shortlisting from {} skills", catalog.skills.len()),
+                    "Opening the best candidates".to_owned(),
+                    "Ranking the best fits".to_owned(),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, stage)| {
+                    div().p(px(4.)).text_color(p.muted).child(format!(
+                        "{} {stage}",
+                        if index < suggestion.step {
+                            "✓"
+                        } else if index == suggestion.step {
+                            "…"
+                        } else {
+                            "·"
+                        }
+                    ))
+                }),
+            ),
+            None => block.child(div().p(px(4.)).text_color(p.muted).child("Suggesting…")),
+            Some(Err(error)) => {
+                let deep = suggestion.deep.clone();
+                block.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().text_color(p.red).child(error.clone()))
+                        .child(
+                            Button::new("retry-skill-suggestions").cursor_pointer()
+                                .ghost()
+                                .small()
+                                .label("Try again")
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.suggest(deep.clone(), cx)
+                                })),
+                        ),
+                )
+            }
+            Some(Ok(picks)) => {
+                let picks: Vec<_> = picks
+                    .iter()
+                    .filter_map(|pick| {
+                        catalog
+                            .skills
+                            .iter()
+                            .find(|skill| skill.key == pick.key)
+                            .map(|skill| (skill, &pick.why))
+                    })
+                    .collect();
+                let used = suggestion.deep.as_ref().map(|deep| {
+                    let mut parts = vec!["your note"];
+                    if deep.recent {
+                        parts.push("recent messages");
+                    }
+                    if deep.summary {
+                        parts.push("session summary");
+                    }
+                    format!("Used: {}", parts.join(" · "))
+                });
+                block
+                    .children(used.map(|used| div().p(px(4.)).text_color(p.muted).child(used)))
+                    .when(picks.is_empty(), |block| {
+                        block.child(div().p(px(4.)).text_color(p.muted).child(
+                            if suggestion.deep.is_some() {
+                                "No skill fits what you described."
+                            } else {
+                                "No skill stands out for this chat."
+                            },
+                        ))
+                    })
+                    .children(picks.into_iter().map(|(skill, why)| {
+                        div().child(self.skill_row(skill, catalog, cx)).child(
+                            div()
+                                .px(px(8.))
+                                .text_size(px(12.))
+                                .text_color(p.muted)
+                                .child(why.clone()),
+                        )
+                    }))
+            }
+        }
+        .into_any_element()
+    }
+
+    fn recents(
+        &self,
+        catalog: &SkillCatalog,
+        usage: &[SkillUse],
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let p = self.desktop().read(cx).palette;
+        let mut seen = BTreeSet::new();
+        let recent = usage
+            .iter()
+            .filter_map(|entry| {
+                let skill = recent_skill(catalog, entry)?;
+                seen.insert(&skill.key).then_some((entry, skill))
+            })
+            .take(5)
+            .collect::<Vec<_>>();
+        if recent.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .py(px(4.))
+                .border_b_1()
+                .border_color(p.line)
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(5.))
+                        .text_size(px(12.))
+                        .text_color(p.muted)
+                        .child("Recent"),
+                )
+                .children(recent.into_iter().map(|(entry, skill)| {
+                    let remove = usage
+                        .iter()
+                        .filter(|entry| {
+                            recent_skill(catalog, entry).is_some_and(|s| s.key == skill.key)
+                        })
+                        .map(|entry| entry.id.clone())
+                        .collect::<Vec<_>>();
+                    let key = skill.key.clone();
+                    div()
+                        .id(format!("skill-recent-group-{}", entry.id))
+                        .group("skill-recent-group")
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .id(gpui::SharedString::from(format!("skill-recent-{key}")))
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(8.))
+                                .px(px(8.))
+                                .py(px(7.))
+                                .rounded(px(7.))
+                                .role(Role::Button)
+                                .aria_label(skill.name.clone())
+                                .focusable()
+                                .tab_stop(true)
+                                .cursor_pointer()
+                                .hover(|row| row.bg(p.soft))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(div().truncate().child(skill.name.clone()))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(12.))
+                                                .text_color(p.muted)
+                                                .child(if skill.desc.is_empty() {
+                                                    "No description".to_owned()
+                                                } else {
+                                                    skill
+                                                        .desc
+                                                        .lines()
+                                                        .next()
+                                                        .unwrap_or_default()
+                                                        .to_owned()
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.muted)
+                                        .child(relative_time(entry.last)),
+                                )
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    let _ = view.desktop.update(cx, |app, cx| {
+                                        app.panel_ui.skill_location.detail = Some(key.clone());
+                                        cx.notify();
+                                    });
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(format!("skill-recent-remove-{}", entry.id))
+                                .role(Role::Button)
+                                .aria_label(format!("Remove {} from Recent", skill.name))
+                                .focusable()
+                                .tab_stop(true)
+                                .cursor_pointer()
+                                .size(px(24.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .text_color(p.muted)
+                                .opacity(0.)
+                                .group_hover("skill-recent-group", |row| row.opacity(1.))
+                                .focus_visible(|row| row.opacity(1.).bg(p.soft))
+                                .hover(|row| row.bg(p.soft))
+                                .child(crate::dock::chrome_icon(IconName::Close).size(px(13.)))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    let _ = view.desktop.update(cx, |app, cx| {
+                                        for id in &remove {
+                                            if app.request(ClientMessage::SkillsForget {
+                                                id: id.clone(),
+                                            }) {
+                                                app.panel_ui
+                                                    .skill_usage
+                                                    .retain(|entry| &entry.id != id);
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                })),
+                        )
+                }))
+                .into_any_element(),
+        )
+    }
+
+    fn folder_row(
+        &self,
+        key: String,
+        label: &str,
+        sub: Option<&str>,
+        count: usize,
+        family: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let p = self.desktop().read(cx).palette;
+        div()
+            .id(gpui::SharedString::from(format!("skill-folder-{key}")))
+            .role(Role::Button)
+            .aria_label(format!("{label}, {count} skills"))
+            .focusable()
+            .tab_stop(true)
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .hover(|row| row.bg(p.hover))
+            .cursor_pointer()
+            .child(
+                gpui_component::Icon::new(IconName::Folder)
+                    .size(px(16.))
+                    .text_color(p.muted),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .child(label.to_owned())
+                    .children(sub.map(|sub| {
+                        div()
+                            .text_color(p.muted)
+                            .text_size(px(12.))
+                            .child(sub.to_owned())
+                    })),
+            )
+            .child(div().text_color(p.muted).child(count.to_string()))
+            .child(gpui_component::Icon::new(IconName::ChevronRight).size(px(14.)))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                let _ = view.desktop.update(cx, |app, cx| {
+                    if family {
+                        app.panel_ui.skill_location.family = Some(key.clone());
+                    } else {
+                        app.panel_ui.skill_location.folder = Some(key.clone());
+                    }
+                    cx.notify();
+                });
+            }))
+            .into_any_element()
+    }
+
+    fn skill_row(
+        &self,
+        skill: &SkillInfo,
+        catalog: &SkillCatalog,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let p = self.desktop().read(cx).palette;
+        let key = skill.key.clone();
+        let subskills = catalog
+            .skills
+            .iter()
+            .filter(|candidate| candidate.parent.as_ref() == Some(&key))
+            .count();
+        div()
+            .id(gpui::SharedString::from(key.clone()))
+            .role(Role::Button)
+            .aria_label(skill.name.clone())
+            .focusable()
+            .tab_stop(true)
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(8.))
+            .py(px(7.))
+            .rounded(px(8.))
+            .hover(|row| row.bg(p.hover))
+            .cursor_pointer()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(skill.name.clone()),
+                    )
+                    .when(!skill.desc.is_empty(), |label| {
+                        label.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.muted)
+                                .truncate()
+                                .child(skill.desc.clone()),
+                        )
+                    }),
+            )
+            .when(subskills > 0, |row| {
+                row.child(div().text_color(p.muted).child(subskills.to_string()))
+            })
+            .child(gpui_component::Icon::new(IconName::ChevronRight).size(px(14.)))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                let _ = view.desktop.update(cx, |app, cx| {
+                    app.panel_ui.skill_location.detail = Some(key.clone());
+                    cx.notify();
+                });
+            }))
+            .into_any_element()
+    }
+
+    fn detail(
+        &self,
+        skill: &SkillInfo,
+        catalog: &Arc<SkillCatalog>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let app = self.desktop().read(cx);
+        let p = app.palette;
+        let skill_name = skill.name.clone();
+        let skill_path = skill.path.clone();
+        let path = skill.path.clone();
+        let origin = catalog
+            .origins
+            .iter()
+            .find(|origin| origin.key == skill.origin);
+        let source = origin.map_or(skill.origin.as_str(), |item| item.label.as_str());
+        let parent = skill
+            .parent
+            .as_ref()
+            .and_then(|key| catalog.skills.iter().find(|parent| &parent.key == key));
+        let source = parent.map_or_else(
+            || source.to_owned(),
+            |parent| format!("{source} · inside {}", parent.name),
+        );
+        let author = format!(
+            "{}{}",
+            skill.author.as_deref().unwrap_or("Unknown author"),
+            if skill.author_inferred.is_some() {
+                " · inferred"
+            } else {
+                ""
+            }
+        );
+        let field = |label, value: String| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .w(px(70.))
+                        .flex_none()
+                        .text_color(p.muted)
+                        .child(label),
+                )
+                .child(div().flex_1().min_w_0().child(value))
+        };
+        let children = catalog
+            .skills
+            .iter()
+            .filter(|candidate| candidate.parent.as_ref() == Some(&skill.key))
+            .collect::<Vec<_>>();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(17.))
+                            .child(skill.name.clone()),
+                    )
+                    .child(
+                        Button::new("skill-attach").cursor_pointer()
+                            .primary()
+                            .small()
+                            .label("Add to message")
+                            .disabled(app.store.selected().is_none())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                let _ = view.desktop.update(cx, |app, cx| {
+                                    app.dismiss_composer_overlay(cx);
+                                    app.add_composer_skill(
+                                        skill_name.clone(),
+                                        skill_path.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                    app.focus_composer(window, cx);
+                                });
+                            })),
+                    ),
+            )
+            .child(div().text_color(p.muted).child(if skill.desc.is_empty() {
+                "This skill has no description.".to_owned()
+            } else {
+                skill.desc.clone()
+            }))
+            .child(field("From", source))
+            .child(field("Author", author))
+            .children(
+                skill
+                    .theme
+                    .as_ref()
+                    .map(|theme| field("Theme", theme.clone())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(70.))
+                            .flex_none()
+                            .text_color(p.muted)
+                            .child("File"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .font_family(CODE_FONT)
+                            .child(path.clone()),
+                    )
+                    .child(
+                        Button::new("copy-skill-path").cursor_pointer()
+                            .ghost()
+                            .small()
+                            .icon(IconName::Copy)
+                            .accessibility_label("Copy skill file path")
+                            .tooltip("Copy path")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
+                            }),
+                    ),
+            )
+            .children(
+                skill
+                    .cmd
+                    .as_ref()
+                    .map(|command| field("Command", format!("/{command}"))),
+            )
+            .children(
+                skill
+                    .link
+                    .as_ref()
+                    .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+                    .map(|url| {
+                        let url = url.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .w(px(70.))
+                                    .flex_none()
+                                    .text_color(p.muted)
+                                    .child("Source"),
+                            )
+                            .child(
+                                Button::new("skill-source").cursor_pointer()
+                                    .link()
+                                    .small()
+                                    .label(url.clone())
+                                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                            )
+                    }),
+            )
+            .when(!children.is_empty(), |detail| {
+                detail
+                    .child(div().font_weight(FontWeight::MEDIUM).child("Sub-skills"))
+                    .children(
+                        children
+                            .into_iter()
+                            .map(|skill| self.skill_row(skill, catalog, cx)),
+                    )
+            })
+            .into_any_element()
+    }
+}
+
+const SKILL_THEMES: &[&str] = &[
+    "Animation & motion",
+    "UI & design",
+    "Frontend & mobile",
+    "Video & media",
+    "Illustration & 3D",
+    "Writing & voice",
+    "Review & verify",
+    "Planning & workflow",
+    "APIs & integrations",
+    "Auth",
+    "Docs & office files",
+    "Browser & automation",
+    "Other",
+];
+
+fn group_key(skill: &SkillInfo, group: GroupBy) -> &str {
+    match group {
+        GroupBy::Author => skill.author.as_deref().unwrap_or_default(),
+        GroupBy::Theme => skill.theme.as_deref().unwrap_or_default(),
+        GroupBy::Source => &skill.origin,
+    }
+}
+
+fn folder_label<'a>(
+    catalog: &'a SkillCatalog,
+    group: GroupBy,
+    key: &'a str,
+) -> (&'a str, Option<&'a str>) {
+    match group {
+        GroupBy::Author if key.is_empty() => (
+            "Unknown author",
+            (catalog.authors_pending > 0.).then_some("Organize can look for more"),
+        ),
+        GroupBy::Theme if key.is_empty() => {
+            ("Not sorted yet", Some("Organize sorts them by theme"))
+        }
+        GroupBy::Source => catalog
+            .origins
+            .iter()
+            .find(|origin| origin.key == key)
+            .map_or((key, None), |origin| {
+                let sub = match origin.kind {
+                    SkillOriginKind::User => Some("~/.claude/skills"),
+                    SkillOriginKind::Project => Some(".claude/skills in this folder"),
+                    SkillOriginKind::Plugin => Some("Claude Code plugin"),
+                    SkillOriginKind::Synced => Some("Synced from claude.ai"),
+                    SkillOriginKind::Codex => Some("~/.codex/skills"),
+                    SkillOriginKind::CodexPlugin => Some("Codex plugin"),
+                    _ => None,
+                };
+                (origin.label.as_str(), sub)
+            }),
+        _ => (key, None),
+    }
+}
+
+fn family_prefix(skill: &SkillInfo) -> String {
+    skill
+        .name
+        .split(['-', '_', ':'])
+        .next()
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
+fn recent_skill<'a>(catalog: &'a SkillCatalog, entry: &SkillUse) -> Option<&'a SkillInfo> {
+    if let Some(path) = &entry.path
+        && let Some(skill) = catalog.skills.iter().find(|skill| &skill.path == path)
+    {
+        return Some(skill);
+    }
+    let mut matches = catalog
+        .skills
+        .iter()
+        .filter(|skill| skill.name == entry.name || skill.cmd.as_ref() == Some(&entry.name));
+    let skill = matches.next()?;
+    matches.next().is_none().then_some(skill)
+}
+
+fn relative_time(at: f64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+        * 1000.;
+    let minutes = ((now - at).max(0.) / 60_000.).round() as u64;
+    let hours = (minutes + 30) / 60;
+    let days = (hours + 12) / 24;
+    match (minutes, hours, days) {
+        (0, _, _) => "just now".to_owned(),
+        (1..=59, _, _) => format!("{minutes}m ago"),
+        (_, 1..=23, _) => format!("{hours}h ago"),
+        (_, _, 1) => "yesterday".to_owned(),
+        (_, _, 2..=6) => format!("{days} days ago"),
+        (_, _, 7..=13) => "last week".to_owned(),
+        _ => format!("{} weeks ago", (days + 3) / 7),
+    }
+}
+
+fn matches<'a>(catalog: &'a SkillCatalog, query: &str) -> Vec<&'a SkillInfo> {
+    let query = query.to_lowercase();
+    let words = query.split_whitespace().collect::<Vec<_>>();
+    let Some(first) = words.first() else {
+        return Vec::new();
+    };
+    let mut ranked = catalog
+        .skills
+        .iter()
+        .filter_map(|skill| {
+            let name = skill.name.to_lowercase();
+            let haystack = format!(
+                "{} {} {} {}",
+                name,
+                skill.key,
+                skill.author.as_deref().unwrap_or(""),
+                skill.desc
+            )
+            .to_lowercase();
+            if !words.iter().all(|word| haystack.contains(word)) {
+                return None;
+            }
+            let rank = if name == query {
+                0
+            } else if name.starts_with(first) {
+                1
+            } else if words.iter().all(|word| name.contains(word)) {
+                2
+            } else {
+                3
+            };
+            Some((rank, name, skill))
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    ranked.into_iter().map(|(_, _, skill)| skill).collect()
+}

@@ -15,13 +15,39 @@ import { applyToolOutput } from './toolOutput.ts';
 import { applyTerminal } from './terminal.ts';
 import { historyClosed } from './convWindow.ts';
 import { inTauri } from './tauri.ts';
+import { parkBrowserWatch } from './browser/activity.ts';
+import { onTheme } from './theme.ts';
+import { pageTheme } from './frameDoc.ts';
 
 let ws: WebSocket | null = null;
 let retry = 0;
 let retryTimer = 0;
+// Set once another view engine took over: the socket closes for good.
+let parked = false;
+// The switch that opened this page (eg=N); reported once so the server knows this engine is on screen.
+let engineGen = Number(new URLSearchParams(location.search).get('eg')) || 0;
+if (engineGen) {
+  const url = new URL(location.href);
+  url.searchParams.delete('eg');
+  history.replaceState(history.state, '', url);
+}
+
+export function park() {
+  parked = true;
+  clearTimeout(retryTimer);
+  drop?.();
+  parkBrowserWatch(true);
+}
+
+export function unpark() {
+  if (!parked) return;
+  parked = false;
+  connect();
+  parkBrowserWatch(false);
+}
 // The socket whose hello reply already flushed the outbox.
 let flushedOn: WebSocket | null = null;
-const SETUP = new Set<ServerMessage['type']>(['connect-status', 'settings', 'login', 'codex-status', 'codex-login', 'codex-models', 'codex-agent-fast', 'claude-models', 'opencode-status', 'opencode-models', 'call-voices', 'voice-preview-status', 'voice-preview', 'open-surface-result'] satisfies SetupMessage['type'][]);
+const SETUP = new Set<ServerMessage['type']>(['connect-status', 'settings', 'login', 'codex-status', 'codex-login', 'codex-models', 'codex-agent-fast', 'claude-models', 'opencode-status', 'opencode-models', 'call-voices', 'voice-preview-status', 'voice-preview', 'open-surface-result', 'engine-switch-result', 'engine-opened'] satisfies SetupMessage['type'][]);
 
 // Voice input registers here, so this module never imports dictation.ts (no cycle). null means the socket closed.
 let sttHandler: ((m: SttMessage | null) => void) | null = null;
@@ -84,6 +110,7 @@ export function hello() {
 
 // A tab coming back or the network returning skips the rest of the backoff, or checks that the open socket still works.
 function reconnectNow() {
+  if (parked) return;
   if (ws) return probe(ws);
   if (!retryTimer) return;
   clearTimeout(retryTimer);
@@ -127,6 +154,8 @@ export function connect() {
     keepView();
     addEventListener('online', reconnectNow);
     document.addEventListener('visibilitychange', () => !document.hidden && reconnectNow());
+    // The server's check PNGs follow the theme this window shows.
+    onTheme(() => send({ type: 'page-theme', theme: pageTheme() }));
   }
   retryTimer = 0;
   const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`;
@@ -138,8 +167,11 @@ export function connect() {
     stopBeat();
     pingTimer = window.setInterval(() => probe(sock), PING_MS);
     hello();
+    if (engineGen) send({ type: 'engine-ready', gen: engineGen });
+    engineGen = 0;
     send({ type: 'settings-load' });
     send({ type: 'voice-capabilities', native: voiceNative });
+    send({ type: 'page-theme', theme: pageTheme() });
     send({ type: 'list-past' });
     // A window already in front gets no focus event after a reconnect, so it claims the voice here.
     if (document.hasFocus()) send({ type: 'seen' });
@@ -227,6 +259,7 @@ export function connect() {
     voiceAudioHandler?.(null);
     resetLogin();
     if (useStore.getState().quit) return useStore.setState({ quit: 'stopped' });
+    if (parked) return;
     retryTimer = window.setTimeout(connect, Math.min(5000, 300 * 2 ** retry++));
   };
   // A dead link's close handshake can hang, so the socket is treated as closed right away.

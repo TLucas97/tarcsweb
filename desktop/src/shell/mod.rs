@@ -1,0 +1,1986 @@
+mod attention;
+mod heads_up;
+#[allow(unused_imports)]
+pub(crate) use heads_up::VisiblePermission;
+pub(crate) mod part;
+mod prompt;
+mod sound;
+mod switch;
+mod terminal;
+
+pub(crate) use sound::{SoundBus, WorkSound};
+
+use crate::{
+    conversation::{ConversationFind, ConversationReading, ConversationScroll},
+    dock::DockLayout,
+    panels::PanelState,
+    protocol::{
+        ClientMessage, DockState, PerfProfile, SeqEvent, ServerEvent, ServerMessage,
+        ServerMessageNoticeTone,
+    },
+    server::{self, Incoming, ServerRuntime},
+    state::{ConnectionState, SessionState, Store},
+    theme::{Appearance, GAP, Palette, TextScale, TypeRole},
+};
+use async_channel::Sender;
+use gpui::{
+    Animation, AnimationExt, Context, Entity, FocusHandle, FollowMode,
+    InteractiveElement, IntoElement, KeyBinding, ListAlignment, ListState, ParentElement, Pixels, Render,
+    Role, SharedString, StatefulInteractiveElement, Styled, Task, Window, actions, div,
+    prelude::FluentBuilder, px,
+};
+use gpui_component::{
+    Theme, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    input::TextareaState,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[path = "../stress.rs"]
+pub mod stress;
+#[path = "../behave.rs"]
+pub mod behave;
+
+actions!(
+    desktop,
+    [
+        Interrupt,
+        JumpToLatest,
+        PreviousPage,
+        NextPage,
+        FindInConversation,
+        CloseConversationFind,
+        ToggleReading,
+        DenyVisiblePermission
+    ]
+);
+
+pub struct Desktop {
+    pub(crate) store: Store,
+    pub(crate) palette: Palette,
+    pub(crate) text_scale: TextScale,
+    pub(crate) list: ListState,
+    pub(crate) conversation_scroll: ConversationScroll,
+    pub(crate) conversation_find: ConversationFind,
+    pub(crate) conversation_reading: ConversationReading,
+    pub(crate) plugin_notice_open: bool,
+    pub(crate) plugin_attachment: Option<crate::conversation::PluginAttachment>,
+    pub(crate) conversation_focus: FocusHandle,
+    pub(crate) panel_tabs_focus: [FocusHandle; 5],
+    pub(crate) panel_toggle_focus: FocusHandle,
+    pub(crate) composer: Entity<TextareaState>,
+    pub(crate) composer_ui: crate::composer::ComposerState,
+    pub(crate) composer_triggers: crate::composer::ComposerTriggers,
+    pub(crate) dock_open: bool,
+    pub(crate) dock_motion: crate::dock::DockMotion,
+    pub(crate) dock_folder_focus: [FocusHandle; 3],
+    pub(crate) rename_title_focus: FocusHandle,
+    pub(crate) all_sessions_focus: FocusHandle,
+    pub(crate) dock_tab_focus: HashMap<String, FocusHandle>,
+    pub(crate) dock_menu_focus: Option<(crate::dock::ChromeMenu, FocusHandle)>,
+    dock_layout_motion: DockLayoutMotion,
+    pub(crate) top_dock_bounds: crate::dock::DockBounds,
+    pub(crate) side_dock_bounds: crate::dock::DockBounds,
+    pub(crate) sidebar_scroll: gpui::ScrollHandle,
+    pub(crate) capture_hover_at: Option<gpui::Point<Pixels>>,
+    /// Window bounds of the title row, which the notice stack centres under.
+    pub(crate) title_row_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<Pixels>>>>,
+    pub(crate) panel: crate::panels::PanelId,
+    pub(crate) call_active: bool,
+    pub(crate) panel_ui: PanelState,
+    pub(crate) github: crate::panels::github::GithubPane,
+    pub(crate) opening: Option<Instant>,
+    pub(crate) stress: Option<stress::FrameProbe>,
+    pub(crate) stress_composer: bool,
+    runtime: Arc<ServerRuntime>,
+    outbound: Sender<ClientMessage>,
+    snapshot_number: u64,
+    open_on_connect: Option<String>,
+    first_paint: Option<stress::OpeningPaint>,
+    reconnect_allowed: bool,
+    reconnect_attempt: u32,
+    reconnect_timer: Option<Task<()>>,
+    pending_open: Option<Instant>,
+    start_visible: bool,
+    audio: sound::Audio,
+    audio_due: Option<Instant>,
+    audio_timer: Option<Task<()>>,
+    prompt_suggestion: Option<String>,
+    stale: bool,
+    pending_switch: Option<switch::Pending>,
+    switch_reveal: Option<Instant>,
+    pub(crate) window_visible: bool,
+    window_title: String,
+    desktop_notices: attention::DesktopNotices,
+    heads_up: heads_up::HeadsUpState,
+    notice_last: Option<SharedString>,
+    notice_info: Option<SharedString>,
+    notice_timer: Option<Task<()>>,
+    toast_deadline: Option<f64>,
+    toast_timer: Option<Task<()>>,
+    toast_paused_since: Option<f64>,
+    toast_pause_ms: f64,
+    toast_leaving: std::collections::HashMap<String, f64>,
+    show_all_toasts: bool,
+    debug_toast_until: Option<f64>,
+    pub(crate) parts: part::Parts,
+    // The open replay viewer, over everything (web: the .rp modal dialog).
+    pub(crate) replay: Option<gpui::AnyView>,
+}
+
+impl Desktop {
+    pub fn new(
+        runtime: Arc<ServerRuntime>,
+        config: Option<stress::Config>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::bind_panel_keys(cx);
+        crate::dock::bind_subsession_keys(cx);
+        cx.bind_keys([
+            KeyBinding::new("ctrl-f", FindInConversation, Some("Tarcsweb")),
+            KeyBinding::new("escape", CloseConversationFind, Some("ConversationFind")),
+            KeyBinding::new("escape", CloseConversationFind, Some("ConversationReader")),
+            KeyBinding::new("space", ToggleReading, Some("ConversationReader")),
+            KeyBinding::new("n", DenyVisiblePermission, Some("Tarcsweb")),
+        ]);
+        let panel_ui = if config.is_some() {
+            PanelState::default()
+        } else {
+            PanelState::load()
+        };
+        let palette = Palette::new(panel_ui.preferences.appearance(window));
+        palette.install(window, cx);
+        Theme::update(cx, |theme| {
+            theme.font_family = panel_ui.preferences.app_font()
+        });
+        cx.observe_window_appearance(window, |app, window, cx| {
+            if app.panel_ui.preferences.follows_system() {
+                app.apply_native_appearance(window, cx);
+            }
+        })
+        .detach();
+        cx.observe_window_activation(window, |app, window, cx| {
+            if window.is_window_active() {
+                app.desktop_notices.clear();
+                if app.reconnect_allowed && !app.store.connected() {
+                    app.reconnect(window, cx);
+                } else {
+                    app.claim_audio_speaker();
+                }
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.observe_window_visibility(window, |app, visibility, window, cx| {
+            app.window_visible = visibility.is_visible();
+            if app.window_visible && app.reconnect_allowed && !app.store.connected() {
+                app.reconnect(window, cx);
+            }
+            app.sync_audio(cx);
+            cx.notify();
+        })
+        .detach();
+        let open_on_connect = std::env::var("TARCSWEB_GPUI_SESSION")
+            .ok()
+            .or_else(|| panel_ui.preferences.last_session.clone());
+        let panel = panel_ui
+            .preferences
+            .side_tab
+            .unwrap_or(crate::panels::PanelId::Tasks);
+        window.set_app_id(crate::APP_ID);
+        window.on_next_frame(|window, cx| {
+            if !window.is_maximized()
+                && !window.is_fullscreen()
+                && window.display(cx).is_some_and(|display| {
+                    window.viewport_size().height >= display.bounds().size.height
+                })
+            {
+                window.zoom_window();
+            }
+        });
+        let composer = Self::init_composer(window, cx);
+        let list = ListState::new(0, ListAlignment::Bottom, px(360.));
+        list.set_follow_mode(FollowMode::Tail);
+        let weak = cx.weak_entity();
+        list.set_scroll_handler(move |scroll, window, cx| {
+            let near_top = scroll.visible_range.start < 3 && !scroll.is_following_tail;
+            let weak = weak.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |app, cx| {
+                    app.conversation_scroll.manual_scroll();
+                    app.conversation_scrolled(window, cx);
+                    app.schedule_history_trim(cx);
+                    if near_top
+                        && app
+                            .conversation_scroll
+                            .edge_resume
+                            .is_none_or(|until| until <= Instant::now())
+                        && app
+                            .conversation_scroll
+                            .history_error
+                            .is_none_or(|failed| failed.elapsed() >= Duration::from_secs(3))
+                    {
+                        app.load_history_page(None, window, cx);
+                    }
+                    cx.notify();
+                });
+            });
+        });
+        let outbound = Self::connect(runtime.clone(), window, cx);
+        let probe = config.map(|config| stress::start(config, window, cx));
+
+        Self {
+            store: Store::default(),
+            palette,
+            text_scale: panel_ui.preferences.text_scale(),
+            list,
+            conversation_scroll: ConversationScroll::default(),
+            conversation_find: ConversationFind::default(),
+            conversation_reading: ConversationReading::default(),
+            plugin_notice_open: false,
+            plugin_attachment: None,
+            conversation_focus: cx.focus_handle(),
+            panel_tabs_focus: std::array::from_fn(|_| cx.focus_handle()),
+            panel_toggle_focus: cx.focus_handle(),
+            composer,
+            composer_ui: Default::default(),
+            composer_triggers: crate::composer::ComposerTriggers::new(cx),
+            dock_open: false,
+            dock_motion: crate::dock::DockMotion::default(),
+            dock_folder_focus: std::array::from_fn(|_| cx.focus_handle()),
+            rename_title_focus: cx.focus_handle(),
+            all_sessions_focus: cx.focus_handle(),
+            dock_tab_focus: HashMap::new(),
+            dock_menu_focus: None,
+            dock_layout_motion: DockLayoutMotion::default(),
+            top_dock_bounds: crate::dock::DockBounds::default(),
+            side_dock_bounds: crate::dock::DockBounds::default(),
+            sidebar_scroll: gpui::ScrollHandle::new(),
+            title_row_bounds: Default::default(),
+            capture_hover_at: std::env::var("TARCSWEB_GPUI_CAPTURE_HOVER_AT")
+                .ok()
+                .and_then(|at| {
+                    let (x, y) = at.split_once(',')?;
+                    Some(gpui::point(px(x.trim().parse().ok()?), px(y.trim().parse().ok()?)))
+                }),
+            panel,
+            call_active: false,
+            panel_ui,
+            github: Default::default(),
+            opening: None,
+            stress: probe,
+            stress_composer: false,
+            outbound,
+            runtime,
+            snapshot_number: 0,
+            open_on_connect,
+            first_paint: None,
+            reconnect_allowed: true,
+            reconnect_attempt: 0,
+            reconnect_timer: None,
+            pending_open: None,
+            start_visible: false,
+            audio: sound::Audio::default(),
+            audio_due: None,
+            audio_timer: None,
+            prompt_suggestion: None,
+            stale: false,
+            pending_switch: None,
+            switch_reveal: None,
+            window_visible: window.is_visible(),
+            window_title: String::new(),
+            desktop_notices: attention::DesktopNotices::default(),
+            heads_up: heads_up::HeadsUpState::default(),
+            notice_last: None,
+            notice_info: None,
+            notice_timer: None,
+            toast_deadline: None,
+            toast_timer: None,
+            toast_paused_since: None,
+            toast_pause_ms: 0.,
+            toast_leaving: Default::default(),
+            show_all_toasts: false,
+            debug_toast_until: None,
+            parts: part::Parts::new(cx),
+            replay: None,
+        }
+    }
+
+    fn connect(
+        runtime: Arc<ServerRuntime>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Sender<ClientMessage> {
+        let (outbound, inbound) = server::start(runtime);
+        cx.spawn_in(window, async move |weak, cx| {
+            while let Ok(message) = inbound.recv().await {
+                let updated = cx.update(|window, cx| {
+                    weak.update(cx, |app, cx| {
+                        if let Some(probe) = &app.stress {
+                            probe.request_frame();
+                        }
+                        app.receive(message, window, cx);
+                        for _ in 0..127 {
+                            let Ok(message) = inbound.try_recv() else {
+                                break;
+                            };
+                            app.receive(message, window, cx);
+                        }
+                        cx.notify();
+                    })
+                });
+                if !matches!(updated, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        outbound
+    }
+
+    fn reconnect(&mut self, window: &Window, cx: &Context<Self>) {
+        if matches!(self.store.connection, ConnectionState::Disconnected) {
+            self.reconnect_timer = None;
+            self.reconnect_allowed = true;
+            self.store.connection = ConnectionState::Connecting;
+            self.outbound = Self::connect(self.runtime.clone(), window, cx);
+        }
+    }
+
+    pub(crate) fn lite_mode(&self) -> bool {
+        self.store.perf.as_ref().or_else(|| {
+            self.store
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.perf.as_ref())
+        }) == Some(&PerfProfile::Lite)
+    }
+
+    pub(crate) fn engine_ready(&mut self, generation: u64) {
+        if generation > 0 {
+            self.request(ClientMessage::EngineReady { r#gen: generation as f64 });
+        }
+    }
+
+    pub(crate) fn request(&mut self, mut message: ClientMessage) -> bool {
+        // Behave mode drops writes before they leave and reports them as sent, like the web filter.
+        if !behave::allows(&message, &self.store) {
+            return true;
+        }
+        let opening = matches!(
+            &message,
+            ClientMessage::Open { .. }
+                | ClientMessage::Resume { .. }
+                | ClientMessage::Branch { .. }
+                | ClientMessage::CommanderOpen { .. }
+        );
+        if opening
+            && self
+                .pending_open
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(8))
+        {
+            return false;
+        }
+        if self.store.connected() {
+            match &mut message {
+                ClientMessage::Send { style, .. }
+                | ClientMessage::Warm { style, .. }
+                | ClientMessage::Reload { style, .. }
+                | ClientMessage::ResumeTurn { style, .. } => {
+                    if style.is_none() {
+                        *style = self.panel_ui.preferences.reply_style();
+                    }
+                }
+                _ => {}
+            }
+            let send = match &message {
+                ClientMessage::Send {
+                    session_id,
+                    id: Some(id),
+                    ..
+                } => Some((session_id.clone(), id.clone())),
+                _ => None,
+            };
+            if self.outbound.try_send(message).is_ok() {
+                if opening {
+                    self.pending_open = Some(Instant::now());
+                }
+                if let Some((session, id)) = send {
+                    if self.is_selected(&session) {
+                        self.stop_conversation_reading();
+                    }
+                    self.conversation_scroll.record_send(&session, &id);
+                    self.audio.sent();
+                }
+                return true;
+            }
+        }
+        self.store.notice = Some("The server connection is unavailable.".into());
+        false
+    }
+
+    pub(crate) fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let was_pending = self.pending_switch.take().is_some();
+        self.switch_reveal = None;
+        let selected = self.is_selected(&id);
+        if (selected && !was_pending) || !self.request(self.store.hello(Some(id.clone()))) {
+            return;
+        }
+        if !selected {
+            self.perform_selection(id, window, cx);
+        }
+    }
+
+    fn perform_selection(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_conversation_position(&id);
+        self.start_visible = false;
+        self.stop_conversation_reading();
+        self.plugin_notice_open = false;
+        self.plugin_attachment = None;
+        self.heads_up.reset_viewport();
+        self.prompt_suggestion = None;
+        self.store.select(id.clone());
+        self.show_all_toasts = false;
+        self.toast_paused_since = None;
+        self.toast_pause_ms = 0.;
+        self.toast_leaving.clear();
+        self.panel_ui.expanded = false;
+        self.panel_ui.panel_hidden_changed = None;
+        self.panel_ui.hidden = self.panel_ui.preferences.minimized_sessions.contains(&id);
+        if self.stress.is_none() && self.panel_ui.preferences.last_session.as_ref() != Some(&id) {
+            self.panel_ui.preferences.last_session = Some(id);
+            self.save_native_preferences();
+        }
+        self.reset_find_session(window, cx);
+        self.conversation_scroll.history_error = None;
+        self.conversation_scroll.edge_resume = None;
+        self.conversation_scroll.notice_session_opened = Some(Instant::now());
+        self.panel_ui.history_target = None;
+        self.store.notice = None;
+        self.opening = Some(Instant::now());
+        self.first_paint = None;
+        self.list.reset(self.store.active.transcript.rows.len());
+        self.jump_to_latest();
+        self.reset_composer(window, cx);
+    }
+
+    pub(crate) fn show_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.current.is_none() || !self.request(self.store.hello(None)) {
+            return;
+        }
+        self.remember_conversation_position("");
+        self.pending_switch = None;
+        self.switch_reveal = None;
+        self.stop_conversation_reading();
+        self.store.leave_session();
+        self.start_visible = true;
+        self.opening = None;
+        self.first_paint = None;
+        self.panel_ui.expanded = false;
+        self.panel_ui.history_target = None;
+        self.plugin_notice_open = false;
+        self.heads_up.reset_viewport();
+        self.prompt_suggestion = None;
+        self.reset_find_session(window, cx);
+        self.list.reset(0);
+        self.reset_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn can_write(&self) -> bool {
+        self.stress.is_none()
+            && self.pending_switch.is_none()
+            && self.store.connected()
+            && self.store.selected().is_some()
+    }
+
+    fn should_notify(&self, window: &Window) -> bool {
+        self.stress.is_none()
+            && self.panel_ui.preferences.desktop_notifications
+            && !window.is_window_active()
+    }
+
+    fn observe_session_attention(
+        &mut self,
+        roster: &[crate::protocol::SessionSummary],
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
+        self.desktop_notices.retain_sessions(roster);
+        if !self.should_notify(window) {
+            return;
+        }
+        let before: std::collections::HashMap<_, _> = self
+            .store
+            .roster
+            .iter()
+            .map(|session| (session.id.as_str(), session))
+            .collect();
+        for session in roster {
+            let Some(previous) = before.get(session.id.as_str()) else {
+                continue;
+            };
+            let waiting = session.needs_you && !previous.needs_you;
+            let finished = previous.state == DockState::Working
+                && matches!(session.state, DockState::Done | DockState::Idle);
+            if waiting || finished {
+                self.desktop_notices.show(
+                    session,
+                    attention::NoticeTag::Turn,
+                    if waiting {
+                        "Waiting for your answer"
+                    } else {
+                        "Finished"
+                    }.into(),
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn observe_agent_attention(&mut self, session_id: &str, window: &Window, cx: &Context<Self>) {
+        let Some(session) = self.store.roster.iter().find(|session| session.id == session_id) else {
+            return;
+        };
+        if let Some(panel) = self.store.panels.get(session_id) {
+            let show = self.should_notify(window);
+            self.desktop_notices.observe_agents(session, &panel.agents, show, window, cx);
+        }
+    }
+
+    fn sync_window_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.store.selected().map_or_else(
+            || "tarcsweb".to_owned(),
+            |session| format!("{} · {}", session.name, crate::dock::basename(&session.cwd)),
+        );
+        let title = if self.store.roster.iter().any(|session| session.needs_you) {
+            format!("● {name}")
+        } else {
+            name
+        };
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
+        if self.store.notice != self.notice_last {
+            self.notice_last.clone_from(&self.store.notice);
+            self.notice_timer = self.store.notice.clone().map(|notice| {
+                let timer = cx.background_executor().timer(Duration::from_secs(6));
+                cx.spawn(async move |weak, cx| {
+                    timer.await;
+                    let _ = weak.update(cx, |app, cx| {
+                        if app.store.notice.as_ref() == Some(&notice) {
+                            app.store.notice = None;
+                            app.notice_info = None;
+                            cx.notify();
+                        }
+                    });
+                })
+            });
+        }
+    }
+
+    pub(crate) fn load_history(&mut self) {
+        if !self.store.active.history_loading
+            && let (Some(session_id), Some(before)) =
+                (self.store.current.clone(), self.store.active.older)
+        {
+            self.store.active.history_loading = self.request(ClientMessage::HistoryLoad {
+                session_id,
+                before,
+                id: None,
+                until: None,
+            });
+        }
+    }
+
+    pub(crate) fn receive(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
+        let message = match incoming {
+            Incoming::Connected(endpoint) => {
+                self.store.connection_generation += 1;
+                self.reconnect_attempt = 0;
+                self.reconnect_timer = None;
+                self.store.notice = None;
+                self.store.connection = ConnectionState::Connected {
+                    port: endpoint.port,
+                    web_port: endpoint.web_port,
+                    owned: endpoint.owned,
+                };
+                if self.stress.is_none() {
+                    let mode = if endpoint.owned { "owned" } else { "attached" };
+                    eprintln!("Connected to {mode} tarcsweb on port {}", endpoint.port);
+                }
+                self.request(self.store.hello(self.store.current.clone()));
+                // A client opened by a view engine switch reports itself once it is connected.
+                if self.store.connection_generation == 1 {
+                    self.engine_ready(crate::single::engine_gen());
+                }
+                self.request(ClientMessage::SettingsLoad);
+                self.request(ClientMessage::VoiceCapabilities { native: false });
+                self.request(ClientMessage::ListPast { fresh: None });
+                if window.is_window_active() {
+                    self.claim_audio_speaker();
+                }
+                return;
+            }
+            Incoming::Closed => {
+                self.call_active = false;
+                self.outbound.close();
+                self.heads_up.clear_answers();
+                self.pending_switch = None;
+                self.pending_open = None;
+                self.panel_ui.runbar.disconnected();
+                self.panel_ui.search_disconnected();
+                self.github_disconnected();
+                self.switch_reveal = None;
+                self.audio.disconnected();
+                self.sync_audio(cx);
+                self.store.connection = ConnectionState::Disconnected;
+                if self.store.active.history_loading {
+                    self.conversation_scroll.history_error = Some(Instant::now());
+                    self.store.active.history_loading = false;
+                }
+                self.composer_disconnected();
+                self.panel_ui.history_target = None;
+                self.panel_ui.settings_request = None;
+                self.opening = None;
+                if self.reconnect_attempt == 0 {
+                    self.store.notice = Some(if self.store.connection_generation == 0 {
+                        "Can't reach the local server. Retrying…"
+                    } else {
+                        "Disconnected from the local server."
+                    }.into());
+                }
+                if self.reconnect_allowed && self.stress.is_none() {
+                    let delay = (300_u64 << self.reconnect_attempt.min(5)).min(5000);
+                    self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
+                    let timer = cx.background_executor().timer(Duration::from_millis(delay));
+                    self.reconnect_timer = Some(cx.spawn_in(window, async move |weak, cx| {
+                        timer.await;
+                        let _ = cx.update(|window, cx| {
+                            let _ = weak.update(cx, |app, cx| {
+                                if app.reconnect_allowed {
+                                    app.reconnect(window, cx);
+                                }
+                                cx.notify();
+                            });
+                        });
+                    }));
+                }
+                return;
+            }
+            Incoming::Message(message) => *message,
+        };
+        let Some(message) = self.stage_switch_message(message, window, cx) else {
+            return;
+        };
+        if let ServerMessage::Call { state, .. } = &message {
+            self.call_active = matches!(state,
+                crate::protocol::CallState::Connecting | crate::protocol::CallState::Live
+                    | crate::protocol::CallState::Reconnecting);
+        }
+        self.observe_audio(&message, window, cx);
+        self.panel_ui
+            .observe(&message, self.store.current.as_deref());
+        self.github_observe(&message, cx);
+        if self.observe_composer_message(&message, window, cx) {
+            return;
+        }
+        let panel_session = match &message {
+            ServerMessage::Panel { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        };
+        let message = self.store.apply_message(message);
+        if let Some(session_id) = panel_session {
+            self.observe_agent_attention(&session_id, window, cx);
+        }
+        let Some(message) = message else {
+            return;
+        };
+        match message {
+            ServerMessage::Event(event) if self.is_selected(&event.session_id) => {
+                let start = self.store.active.transcript.rows.len();
+                let changed = self.apply_event(event);
+                self.resize_rows(start, changed);
+                self.schedule_send_pin(window, cx);
+                self.observe_new_conversation_rows(start);
+                self.recount_conversation_find();
+                self.schedule_history_trim(cx);
+            }
+            ServerMessage::Sessions { open, .. } => {
+                self.observe_session_attention(&open, window, cx);
+                if self.store.roster.is_empty() && self.stress.is_none() {
+                    // Web dock order: saved order, then the restored session, then the roster (store.ts selectSession, mergeDock).
+                    let mut order = self.panel_ui.preferences.tab_order.clone();
+                    for id in self.open_on_connect.iter().chain(&self.store.tab_order) {
+                        if !order.contains(id) {
+                            order.push(id.clone());
+                        }
+                    }
+                    self.store.tab_order = order;
+                }
+                self.store.replace_roster(open);
+                let open: std::collections::HashSet<String> = self.store.roster.iter().map(|s| s.id.clone()).collect();
+                crate::blocks::forget_closed_replays(|id| open.contains(id), cx);
+                self.dock_tab_focus.retain(|id, _| self.store.tab_order.contains(id));
+                for id in &self.store.tab_order {
+                    self.dock_tab_focus.entry(id.clone()).or_insert_with(|| cx.focus_handle());
+                }
+                if let Some(id) = self
+                    .open_on_connect
+                    .take()
+                    .filter(|id| self.store.tab_order.contains(id))
+                {
+                    self.select(id, window, cx);
+                } else if self.stress.is_none()
+                    && !self.start_visible
+                    && self.store.selected().is_none()
+                {
+                    if let Some(id) = self.store.tab_order.first().cloned() {
+                        self.select(id, window, cx);
+                    } else {
+                        self.store.current = None;
+                        self.store.active = SessionState::default();
+                        self.list.reset(0);
+                        self.reset_composer(window, cx);
+                    }
+                }
+            }
+            ServerMessage::Opened { session_id, widget } => {
+                self.pending_open = None;
+                if widget.is_none() {
+                    self.select(session_id, window, cx);
+                    self.focus_composer(window, cx);
+                }
+            }
+            ServerMessage::Hello {
+                session_id,
+                found,
+                server_id,
+                defaults,
+                browser_key,
+                protocol,
+                reset,
+                ..
+            } => {
+                if reset || self.store.server_id.as_ref() != Some(&server_id) {
+                    self.store.invalidate_cache();
+                }
+                self.store.server_id = Some(server_id);
+                self.store.defaults = Some(defaults);
+                self.store.browser_key = Some(browser_key);
+                self.stale = protocol
+                    .is_some_and(|version| version != f64::from(crate::protocol::PROTOCOL_VERSION));
+                if session_id.as_ref().is_some_and(|id| self.is_selected(id)) && !found {
+                    self.opening = None;
+                    self.store.notice = Some("This session could not be opened.".into());
+                }
+            }
+            ServerMessage::Events {
+                session_id,
+                events,
+                older,
+                status,
+                replace,
+            } if self.is_selected(&session_id) => {
+                if replace.is_some() {
+                    self.reset_composer_queue();
+                    self.store.active = SessionState {
+                        older: older.flatten(),
+                        ..Default::default()
+                    };
+                    self.list.reset(0);
+                    self.jump_to_latest();
+                }
+                let start = self.store.active.transcript.rows.len();
+                let changed: HashSet<_> = events
+                    .into_iter()
+                    .filter_map(|event| self.apply_event(event))
+                    .collect();
+                if let Some(status) = status {
+                    self.store.active.transcript.set_snapshot_status(status);
+                }
+                self.resize_rows(start, changed);
+                self.schedule_send_pin(window, cx);
+                self.observe_new_conversation_rows(start);
+                self.schedule_history_trim(cx);
+                self.snapshot_number += 1;
+                if let Some(started) = self.opening.take()
+                    && self.stress.is_none()
+                {
+                    self.capture_conversation_row(window, cx);
+                    self.capture_conversation_find(window, cx);
+                    self.capture_composer_menu(window, cx);
+                    self.first_paint = Some(stress::OpeningPaint::new(
+                        started,
+                        self.store.active.loaded_events,
+                        self.store.active.transcript.rows.len(),
+                    ));
+                }
+            }
+            ServerMessage::History {
+                session_id,
+                before,
+                events,
+                older,
+                error,
+            } if self.is_selected(&session_id) && self.store.active.older == Some(before) => {
+                self.store.active.history_loading = false;
+                let reveal = self.conversation_scroll.reveal_after_history.take();
+                let find = self.panel_ui.history_target.take();
+                if let Some(error) = error {
+                    self.conversation_scroll.capture_history = false;
+                    self.conversation_scroll.history_error = Some(Instant::now());
+                    self.store.notice = Some(error.into());
+                    self.complete_find_history(false, window, cx);
+                    return;
+                }
+                self.conversation_scroll.history_error = None;
+                let (added, changed) = self.store.active.prepend(events, older);
+                self.list.splice(0..0, added);
+                for index in changed {
+                    self.list.remeasure_items(index + added..index + added + 1);
+                }
+                self.complete_find_history(true, window, cx);
+                if self.conversation_scroll.capture_history {
+                    self.capture_conversation_row(window, cx);
+                }
+                self.schedule_history_trim(cx);
+                if let Some(id) = reveal
+                    && !self.jump_to_conversation_item(&id, window, cx)
+                {
+                    self.store.notice = Some("The message could not be opened.".into());
+                }
+                if let Some(id) = find
+                    && !self.reveal_history_match(&id, window, cx)
+                {
+                    self.store.notice = Some("The search result could not be opened.".into());
+                }
+            }
+            ServerMessage::HistoryFound {
+                session_id,
+                query,
+                hits,
+                more,
+                error,
+            } if self.is_selected(&session_id) => {
+                self.found_in_conversation(&query, hits, more, error.is_some(), window, cx);
+            }
+            ServerMessage::Notice { message, tone, .. } => {
+                if tone != Some(ServerMessageNoticeTone::Info) {
+                    self.pending_open = None;
+                }
+                let notice = SharedString::from(message);
+                self.notice_info =
+                    (tone == Some(ServerMessageNoticeTone::Info)).then(|| notice.clone());
+                self.store.notice = Some(notice);
+            }
+            ServerMessage::UiPrompt {
+                session_id,
+                id,
+                op,
+                text,
+                mode,
+            } => {
+                self.answer_ui_prompt(session_id, id, op, text, mode, window, cx);
+            }
+            ServerMessage::RunFullLog { folder, id, text } => {
+                self.open_project_log(folder, id, text, window, cx);
+            }
+            ServerMessage::Bye | ServerMessage::Quitting => {
+                self.reconnect_allowed = false;
+                self.reconnect_timer = None;
+            }
+            // Another view engine opened after this client started; the server stays up for it.
+            ServerMessage::EngineOpened { mode, r#gen } if mode != crate::protocol::OpenMode::Native
+                && r#gen > crate::single::engine_gen() as f64
+                && self.stress.is_none() =>
+            {
+                self.reconnect_allowed = false;
+                self.runtime.release();
+                cx.quit();
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn show_restored_prompt_notice(&mut self, notice: SharedString) {
+        self.notice_info = Some(notice.clone());
+        self.store.notice = Some(notice);
+    }
+
+    pub(crate) fn is_selected(&self, id: &str) -> bool {
+        self.store.current.as_deref() == Some(id)
+    }
+
+    fn apply_event(&mut self, event: SeqEvent) -> Option<usize> {
+        if event.seq > self.store.active.last_seq {
+            if let ServerEvent::PermissionResolved { id, .. } = &event.body {
+                self.heads_up.finish_answer(&event.session_id, id);
+            }
+            self.observe_composer_event(&event);
+            self.conversation_scroll.acknowledge(&event);
+        }
+        self.store.active.apply(event)
+    }
+
+    pub(crate) fn resize_rows(&self, old_count: usize, changed: impl IntoIterator<Item = usize>) {
+        let added = self.store.active.transcript.rows.len() - old_count;
+        if added > 0 {
+            self.list.splice(old_count..old_count, added);
+        }
+        for index in changed {
+            if index < old_count {
+                self.list.remeasure_items(index..index + 1);
+            }
+        }
+    }
+
+    pub(crate) fn page(&mut self, down: bool) {
+        let height = self.list.viewport_bounds().size.height;
+        self.scroll_by(height * if down { 0.85 } else { -0.85 });
+    }
+
+    fn scroll_by(&mut self, distance: gpui::Pixels) {
+        self.conversation_scroll.manual_scroll();
+        let end = self.list.max_offset_for_scrollbar().y;
+        let top = (-self.list.scroll_px_offset_for_scrollbar().y).min(end);
+        self.list
+            .set_offset_from_scrollbar(gpui::point(px(0.), -(top + distance).clamp(px(0.), end)));
+        if distance < px(0.) && self.list.logical_scroll_top().item_ix < 3 {
+            self.load_history();
+        }
+    }
+
+    pub(crate) fn jump_to_latest(&mut self) {
+        self.conversation_scroll.clear_pin();
+        self.list.set_follow_mode(FollowMode::Tail);
+        self.list.scroll_to_end();
+    }
+
+    pub(crate) fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = Palette::new(self.palette.appearance.next());
+        self.palette.install(window, cx);
+        self.list.remeasure();
+    }
+
+    pub(crate) fn web_url(&self) -> Option<String> {
+        match self.store.connection {
+            ConnectionState::Connected { web_port, .. } => {
+                Some(format!("http://127.0.0.1:{web_port}"))
+            }
+            _ => None,
+        }
+    }
+
+    fn render_toasts(&mut self, viewport: gpui::Pixels, cx: &Context<Self>) -> impl IntoElement {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64()
+            * 1000.;
+        let held = self
+                .store
+                .selected()
+                .is_some_and(|session| session.needs_you);
+        if held {
+            self.toast_paused_since.get_or_insert(now);
+        } else if let Some(paused) = self.toast_paused_since.take() {
+            self.toast_pause_ms += (now - paused).max(0.);
+        }
+        let fade = if cx.reduce_motion() { 0. } else { 160. };
+        let mut visible: Vec<_> = self
+            .store
+            .current
+            .as_ref()
+            .filter(|_| self.window_visible && !held)
+            .and_then(|id| self.store.notifications.get(id))
+            .into_iter()
+            .flat_map(|notices| {
+                notices.toasts.iter().filter_map(|toast| {
+                    let until = (toast.until + self.toast_pause_ms).min(
+                        self.toast_leaving
+                            .get(&toast.id)
+                            .copied()
+                            .unwrap_or(f64::INFINITY),
+                    );
+                    (until > now && !notices.dismissed_toasts.contains(&toast.id))
+                        .then(|| (toast.clone(), until))
+                })
+            })
+            .collect();
+        if let Some(until) = self.debug_toast_until.filter(|until| *until > now && self.window_visible) {
+            visible.push((crate::protocol::Toast {
+                id: "debug-toast".into(),
+                text: "This is a debug toast.".into(),
+                until,
+            }, until));
+        }
+        let deadline = visible
+            .iter()
+            .map(|(_, until)| {
+                if until - now > fade {
+                    until - fade
+                } else {
+                    *until
+                }
+            })
+            .min_by(f64::total_cmp);
+        let hidden = if self.show_all_toasts {
+            0
+        } else {
+            visible.len().saturating_sub(2)
+        };
+        if deadline != self.toast_deadline {
+            self.toast_deadline = deadline;
+            self.toast_timer = deadline.map(|deadline| {
+                let timer = cx
+                    .background_executor()
+                    .timer(Duration::from_millis((deadline - now).ceil() as u64));
+                cx.spawn(async move |weak, cx| {
+                    timer.await;
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                })
+            });
+        }
+        let toasts = self.store.current.clone();
+        let palette = self.palette;
+        let top = match (viewport < px(1600.), self.store.notice.is_some()) {
+            (true, true) => 116.,
+            (true, false) => 86.,
+            (false, true) => 78.,
+            (false, false) => 52.,
+        };
+        div()
+            .id("toast-slot")
+            .absolute()
+            .top(px(top))
+            .left(px(16.))
+            .right(px(16.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
+            .text_size(self.text_scale.size(TypeRole::Ui) / 0.9)
+            .when(hidden > 0, |slot| {
+                slot.child(
+                    Button::new("more-toasts").cursor_pointer()
+                        .ghost()
+                        .label(format!("+{hidden} more"))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.show_all_toasts = true;
+                            cx.notify();
+                        })),
+                )
+            })
+            .children(visible.into_iter().skip(hidden).map(|(toast, until)| {
+                let session = toasts.clone();
+                let id = toast.id.clone();
+                let toast_row = div()
+                    .id(format!("toast-{}", toast.id))
+                    .role(Role::Status)
+                    .aria_label(toast.text.clone())
+                    .rounded(px(10.))
+                    .bg(palette.fill)
+                    .text_color(palette.on_fill)
+                    .shadow(vec![gpui::BoxShadow {
+                        color: if palette.appearance == Appearance::Light {
+                            gpui::Hsla::from(gpui::rgb(0x3c321e)).opacity(0.55)
+                        } else {
+                            gpui::black().opacity(0.88)
+                        },
+                        offset: gpui::point(px(0.), px(10.)),
+                        // GPUI blur is the Gaussian sigma; CSS 28px blur is sigma 14.
+                        blur_radius: px(14.),
+                        spread_radius: px(-10.),
+                        inset: false,
+                    }])
+                    .pl(px(14.))
+                    .pr(px(7.))
+                    .py(px(7.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .max_w(px(560.))
+                    .child(div().min_w_0().font_weight(gpui::FontWeight::NORMAL).whitespace_normal().child(toast.text))
+                    .child(
+                        Button::new(SharedString::from(format!("dismiss-toast-{}", toast.id))).cursor_pointer()
+                            .ghost()
+                            .size(px(24.))
+                            // Kit's 10px button padding clipped the glyph to 4px.
+                            .p(px(0.))
+                            .rounded(px(6.))
+                            .child(
+                                gpui_component::Icon::empty()
+                                    .data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><path d="M4 4l6 6M10 4l-6 6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>"#)
+                                    .size(px(14.))
+                                    .text_color(palette.on_fill.opacity(0.60)),
+                            )
+                            .accessibility_label("Dismiss")
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if id == "debug-toast" {
+                                    app.debug_toast_until = None;
+                                    cx.notify();
+                                    return;
+                                }
+                                if fade > 0. && app.toast_leaving.contains_key(&id) {
+                                    return;
+                                }
+                                if fade > 0. {
+                                    let now = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_secs_f64()
+                                        * 1000.;
+                                    app.toast_leaving.insert(id.clone(), now + fade);
+                                    cx.notify();
+                                } else if let Some(notices) = session
+                                    .as_ref()
+                                    .and_then(|id| app.store.notifications.get_mut(id))
+                                {
+                                    notices.dismissed_toasts.insert(id.clone());
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                if fade > 0. && until - now <= fade {
+                    toast_row
+                        .with_animation(
+                            SharedString::from(format!("toast-exit-{}", toast.id)),
+                            Animation::new(Duration::from_millis((until - now).ceil() as u64)),
+                            |row, progress| row.opacity(1. - progress),
+                        )
+                        .into_any_element()
+                } else if !cx.reduce_motion() {
+                    toast_row
+                        .with_animation(
+                            SharedString::from(format!("toast-enter-{}", toast.id)),
+                            Animation::new(Duration::from_millis(260))
+                                .with_easing(crate::dock::chrome_ease),
+                            |row, progress| {
+                                row.relative()
+                                    .top(px(6. * (1. - progress)))
+                                    .opacity(progress)
+                            },
+                        )
+                        .into_any_element()
+                } else {
+                    toast_row.into_any_element()
+                }
+            }))
+            .children(self.store.notice.iter().cloned().map(|notice| {
+                let info = self.notice_info.as_ref() == Some(&notice);
+                div()
+                    .id("connection-notice")
+                    .role(if info { Role::Status } else { Role::Alert })
+                    .aria_label(notice.clone())
+                    .bg(self.palette.surface)
+                    .rounded(px(10.))
+                    .px(px(12.))
+                    .py(px(7.))
+                    .border_1()
+                    .border_color(self.palette.line)
+                    .text_color(if info {
+                        self.palette.muted
+                    } else {
+                        self.palette.red
+                    })
+                    .child(notice)
+            }))
+    }
+
+    pub(crate) fn capture_debug_toast(&mut self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64()
+            * 1000.;
+        self.debug_toast_until = Some(now + 8_000.);
+    }
+
+    pub(crate) fn capture_hover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(position) = self.capture_hover_at.take() {
+            cx.spawn_in(window, async move |_, cx| {
+                cx.background_executor().timer(Duration::from_millis(450)).await;
+                let _ = cx.update(|window, cx| {
+                    window.dispatch_event(
+                        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                            position,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.refresh();
+                });
+            })
+            .detach();
+        }
+    }
+}
+
+const MIN_COLUMN: f32 = 360.;
+
+#[derive(Clone, Copy)]
+struct ColumnInsets {
+    left: Pixels,
+    right: Pixels,
+    composer_left: Pixels,
+    composer_right: Pixels,
+}
+
+impl ColumnInsets {
+    // Match the served conversation padding and composer edges at each dock breakpoint.
+    /// `card` is None when the Work card is folded to its pill, so the column takes that room back.
+    fn for_dock(layout: DockLayout, layout_width: Pixels, viewport: Pixels, card: Option<Pixels>, browser: Pixels) -> Self {
+        let narrow = viewport < px(720.);
+        let wide = viewport >= px(1024.) && card.is_some();
+        let card = card.unwrap_or_default();
+        let left = match layout {
+            DockLayout::Top => px(if narrow { 14. } else { 16. }),
+            DockLayout::Rail => px(GAP + 44. + 14.),
+            DockLayout::Sidebar => layout_width + px(if viewport >= px(1024.) { 54. } else { GAP + 14. }),
+        };
+        let right = if viewport >= px(1024.) && !wide {
+            // The folded card leaves the corner to the project commands pill.
+            px(240.)
+        } else if !wide {
+            px(if narrow { 38. } else { 68. })
+        } else if layout == DockLayout::Sidebar {
+            card + px(GAP + 80.)
+        } else {
+            card.max(browser) + px(3. * GAP + 64.)
+        };
+        let (left, right) = if layout == DockLayout::Sidebar && viewport >= px(1024.) && !wide {
+            let pill = px(crate::dock::runbar::PILL_WIDTH + GAP + 8.);
+            let right = right.min(viewport - left - px(MIN_COLUMN)).max(pill);
+            (left.min(viewport - right - px(MIN_COLUMN)), right)
+        } else {
+            (left, right)
+        };
+        let cap = |left, right| {
+            let excess = (viewport - left - right - px(1080.)).max(px(0.));
+            let center = if layout == DockLayout::Sidebar { excess / 2. } else { px(0.) };
+            (left + center, right + excess - center)
+        };
+        let (left, right) = cap(left, right);
+        let (composer_left, composer_right) = if narrow { (px(12.), px(12.)) } else { (left, right) };
+        Self {
+            left,
+            right,
+            composer_left,
+            composer_right,
+        }
+    }
+
+    fn interpolate(self, target: Self, progress: f32) -> Self {
+        let lerp = |from, to| from + (to - from) * progress;
+        Self {
+            left: lerp(self.left, target.left),
+            right: lerp(self.right, target.right),
+            composer_left: lerp(self.composer_left, target.composer_left),
+            composer_right: lerp(self.composer_right, target.composer_right),
+        }
+    }
+}
+
+#[derive(Default)]
+struct DockLayoutMotion {
+    layout: Option<DockLayout>,
+    current: Option<ColumnInsets>,
+    transition: Option<(Instant, DockLayout, ColumnInsets, f32)>,
+    sidebar: f32,
+    flight: Option<crate::dock::DockFlight>,
+    frame_log: Option<std::rc::Rc<std::cell::RefCell<std::fs::File>>>,
+}
+
+impl DockLayoutMotion {
+    fn update(
+        &mut self,
+        layout: DockLayout,
+        target: ColumnInsets,
+        [top_dock_bounds, side_dock_bounds]: [&crate::dock::DockBounds; 2],
+        window: &mut Window,
+        reduced_motion: bool,
+    ) -> (ColumnInsets, f32, f32) {
+        let entering = layout == DockLayout::Sidebar;
+        if let Some(previous) = self.layout.replace(layout)
+            && previous != layout
+        {
+            self.transition = self.current.map(|from| (Instant::now(), previous, from, self.sidebar));
+            self.flight = match (previous, layout) {
+                _ if reduced_motion => None,
+                (DockLayout::Top, DockLayout::Sidebar) => Some(top_dock_bounds.flight(false)),
+                (DockLayout::Sidebar, DockLayout::Top) => Some(side_dock_bounds.flight(true)),
+                _ => None,
+            };
+            self.frame_log = std::env::var_os("TARCSWEB_GPUI_CAPTURE_MOTION_LOG")
+                .and_then(|path| std::fs::File::create(path).ok())
+                .map(|file| std::rc::Rc::new(std::cell::RefCell::new(file)));
+        }
+        let mut insets = target;
+        self.sidebar = f32::from(entering);
+        let mut rail_opacity = f32::from(layout == DockLayout::Rail);
+        if let Some((start, previous, from, from_sidebar)) = self.transition {
+            let elapsed = start.elapsed().as_secs_f32() * 1000.;
+            let changing_size = previous != DockLayout::Top && layout != DockLayout::Top;
+            let duration = if changing_size { 300. } else { 420. + 4. * 14. };
+            if !reduced_motion && elapsed < duration {
+                let progress = if changing_size {
+                    let t = elapsed * 0.030;
+                    1. - (1. + t) * (-t).exp()
+                } else {
+                    crate::theme::bezier([0.16, 1., 0.30, 1.], (elapsed / duration).min(1.))
+                };
+                insets = from.interpolate(target, progress);
+                self.sidebar = from_sidebar + (f32::from(entering) - from_sidebar) * progress;
+                if changing_size {
+                    rail_opacity = (1. - self.sidebar * 256. / 32.).clamp(0., 1.);
+                }
+                if let Some(flight) = &mut self.flight {
+                    flight.tick(elapsed);
+                }
+                window.request_animation_frame();
+            } else {
+                self.transition = None;
+                self.flight = None;
+            }
+        }
+        self.current = Some(insets);
+        (insets, self.sidebar, rail_opacity)
+    }
+}
+
+impl Desktop {
+    pub(crate) fn dock_flight(&self) -> Option<&crate::dock::DockFlight> {
+        self.dock_layout_motion.flight.as_ref()
+    }
+}
+
+impl Desktop {
+    fn title_part(&self, max_width: gpui::Pixels, cx: &Context<Self>) -> gpui::AnyElement {
+        self.parts.place("title", part::Fit::Measured, move |app, _, cx| app.render_title_row(max_width, cx).into_any_element())
+            .unwrap_or_else(|| self.render_title_row(max_width, cx).into_any_element())
+    }
+}
+
+impl Render for Desktop {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let render_started = Instant::now();
+        self.parts.begin_frame(window, cx);
+        self.watch_project_commands();
+        self.watch_changed_files(cx);
+        self.select_capture_view(window, cx);
+        self.capture_replay(window, cx);
+        self.sync_expanded_agent(window, cx);
+        self.sync_window_feedback(window, cx);
+        self.sync_audio(cx);
+        let palette = self.palette;
+        let heads_ups = self.render_action_heads_ups(window, cx);
+        // The transcript's padded tail runs 30 px behind the working-line slot; a heads-up adds its height plus 8 px (`--hh`).
+        let transcript_overlap = if window.viewport_size().width >= px(720.) && self.store.selected().is_some() {
+            px(if heads_ups.is_some() { 52. } else { 30. })
+        } else {
+            px(0.)
+        };
+        let show_grid = !self.panel_ui.preferences.plain_background
+            && palette.appearance != crate::theme::Appearance::Carbon;
+        let light_grid = show_grid
+            && window.is_window_active()
+            && self.window_visible
+            && self.stress.is_none()
+            && !self.lite_mode()
+            && !cx.reduce_motion();
+        let (dock_layout, sidebar_width, sidebar_preview, sidebar_handle) =
+            self.sidebar_geometry(window, cx);
+        let dock_layout = sidebar_preview.as_ref().map_or(dock_layout, |preview| preview.layout);
+        let layout_width = if dock_layout == DockLayout::Sidebar {
+            sidebar_preview.as_ref().map_or(sidebar_width, |preview| preview.width)
+        } else {
+            dock_layout.width()
+        };
+        if dock_layout == DockLayout::Sidebar {
+            self.init_sidebar_search(window, cx);
+            self.init_arrange_trigger(cx);
+        }
+        let viewport = window.viewport_size().width;
+        let viewport_height = window.viewport_size().height;
+        let content_width = viewport - layout_width;
+        let center_title = viewport >= px(1600.);
+        let title_inset = match dock_layout {
+            DockLayout::Top => self.top_dock_bounds.frame().map_or(px(0.), |frame| frame.right() + px(16.)),
+            DockLayout::Rail => px(0.),
+            DockLayout::Sidebar => layout_width + px(22.),
+        };
+        let title_max_width = (viewport * 0.36).min(px(560.));
+        let commander = self.store.selected().is_some_and(|session| {
+            session.kind == Some(crate::protocol::SessionKind::Commander)
+        });
+        let card_width = if commander {
+            (viewport * 0.22).clamp(px(380.), px(420.))
+        } else {
+            (viewport * 0.34).clamp(px(440.), px(600.))
+        };
+        let side_width = card_width + crate::panels::RAIL_WIDTH;
+        let browser_width = (viewport * 0.24).clamp(px(320.), px(460.));
+        let mut target = ColumnInsets::for_dock(dock_layout, layout_width, viewport, Some(side_width), browser_width);
+        // Below a 360 px column the open Work card folds to its pill instead of crushing the composer.
+        let cramped = viewport - target.left - target.right < px(MIN_COLUMN);
+        if cramped {
+            target = ColumnInsets::for_dock(dock_layout, layout_width, viewport, None, browser_width);
+        }
+        let (insets, sidebar_progress, rail_opacity) =
+            self.dock_layout_motion.update(
+                dock_layout, target, [&self.top_dock_bounds, &self.side_dock_bounds], window,
+                sidebar_preview.is_some() || cx.reduce_motion(),
+            );
+        let flight = self.dock_flight();
+        let old_dock_frame = flight.and_then(|flight| Some((flight.old_frame()?, flight.old_radius())));
+        // Into the sidebar it holds still while its parts fade in; back to the top it leaves only the old box.
+        let to_top = flight.is_some_and(crate::dock::DockFlight::to_top);
+        let sidebar_travel = sidebar_width + px(6.) - DockLayout::Rail.width();
+        let sidebar_x = if let Some(preview) = &sidebar_preview {
+            preview.x
+        } else if flight.is_some() {
+            px(6.)
+        } else {
+            px(6.) - sidebar_travel * (1. - sidebar_progress)
+        };
+        let sidebar_opacity = if let Some(preview) = &sidebar_preview {
+            preview.opacity
+        } else if to_top {
+            0.
+        } else if flight.is_some() {
+            1.
+        } else {
+            ((sidebar_progress * f32::from(sidebar_travel) - 10.) / 37.).clamp(0., 1.)
+        };
+        let rail_opacity = sidebar_preview.as_ref().map_or(rail_opacity, |preview| preview.rail_opacity);
+        let show_sidebar = dock_layout == DockLayout::Sidebar || sidebar_opacity > 0.;
+        let side_title_x = if flight.is_some() || sidebar_preview.is_some() {
+            px(0.)
+        } else {
+            let title_travel = sidebar_width - DockLayout::Rail.width() + px(GAP - 5.);
+            title_travel * (sidebar_progress - f32::from(dock_layout == DockLayout::Sidebar))
+        };
+        let motion_marker = self.dock_layout_motion.transition.and_then(|(started, _, _, _)| {
+            let file = self.dock_layout_motion.frame_log.clone()?;
+            Some(gpui::canvas(|_, _, _| (), move |_, _, _, _| {
+                use std::io::Write as _;
+                let since_start = render_started.saturating_duration_since(started).as_secs_f64() * 1000.;
+                let render_ms = render_started.elapsed().as_secs_f64() * 1000.;
+                let _ = writeln!(file.borrow_mut(), "{since_start:.2}\t{render_ms:.2}\t{sidebar_x:?}\t{:?}", insets.composer_left);
+            }).absolute().size(px(1.)))
+        });
+        let dock_width = (content_width
+            - if content_width >= px(1024.) {
+                browser_width + px(2. * GAP)
+            } else if content_width >= px(900.) {
+                px(200. + 2. * GAP)
+            } else {
+                px(112. + GAP)
+            })
+        .max(px(100.));
+        let marker = stress::paint_marker(self);
+        let expanded = self.panel_ui.expanded && self.store.selected().is_some();
+        let browser_open = self.browser_open();
+        let browser_full = self.panel_ui.browser_full && browser_open;
+        let browser_docked =
+            browser_open && !browser_full && content_width >= px(1024.) && !expanded;
+        let (conversation_opacity, reveal) = self.switch_progress(window, cx);
+        let has_panel = self.store.selected().is_some()
+            && (!self.store.active.transcript.rows.is_empty()
+                || commander
+                || expanded);
+        let wide = viewport >= px(1024.);
+        let panel_fits = wide && !cramped && !expanded && (!browser_open || browser_docked);
+        let show_panel = has_panel && !self.panel_ui.hidden && panel_fits;
+        let panel_transition = self
+            .panel_ui
+            .panel_hidden_changed
+            .filter(|_| !cx.reduce_motion())
+            .map(|started| started.elapsed().as_secs_f32() * 1000.);
+        let elapsed = panel_transition.unwrap_or(f32::INFINITY);
+        let panel_enter = if show_panel {
+            crate::dock::css_ease((elapsed / 200.).min(1.))
+        } else {
+            0.
+        };
+        let panel_travel = if show_panel {
+            12. * (1. - crate::dock::css_out((elapsed / 240.).min(1.)))
+        } else {
+            0.
+        };
+        let pill_enter = crate::dock::css_ease(((elapsed - 60.) / 200.).clamp(0., 1.));
+        let pill_travel = 8. * (1. - crate::dock::css_out(((elapsed - 60.) / 240.).clamp(0., 1.)));
+        let panel_leaving =
+            has_panel && self.panel_ui.hidden && elapsed < 160. && panel_fits;
+        if elapsed < 300. {
+            window.request_animation_frame();
+        }
+        let conversation_width = (viewport - insets.left - insets.right).max(px(1.));
+        let column_left = insets.left;
+        let composer_width = (viewport - insets.composer_left - insets.composer_right)
+            .max(px(1.));
+        let composer_left = insets.composer_left;
+        let mini_panel = has_panel && !show_panel && !expanded;
+        // The web gates the pill on the window width, so a side dock does not hide it.
+        let project_commands = (!expanded && viewport >= px(1024.))
+            .then(|| self.render_project_commands(viewport_height, cx))
+            .flatten();
+        let composer_height = self.composer_triggers.composer_height();
+        let mut work_bottom = composer_height + px(2. * GAP);
+        if project_commands.is_some() {
+            work_bottom = work_bottom.max(px(GAP + crate::dock::runbar::PILL_CLEARANCE));
+        }
+        let work_room = (viewport_height - px(GAP) - work_bottom).max(px(0.));
+        let (work_top, work_height) = if browser_docked {
+            (px(GAP), ((work_room - px(GAP)) / 2.).clamp(px(0.), px(520.)))
+        } else {
+            let height = work_room.min(px(760.));
+            (px(GAP) + (work_room - height) / 2., height)
+        };
+        let (browser_top, browser_bottom) = if browser_full {
+            (px(GAP), px(GAP))
+        } else if browser_docked {
+            let top = if show_panel || panel_leaving {
+                work_top + work_height + px(GAP)
+            } else {
+                px(2. * GAP + 40.)
+            };
+            (top, work_bottom)
+        } else {
+            (px(52.), px(78.))
+        };
+        let mut timing = frame_timing(render_started, self.parts.mode());
+        let first_mark = timing.as_mut().map(|(first, _)| std::mem::replace(first, gpui::Empty.into_any_element()));
+        let root = Self::window_key_context(cx)
+            .capture_action(cx.listener(|app, _: &Interrupt, _, cx| {
+                if app.dismiss_folder_color(cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_key_down(cx.listener(|app, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    && (app.close_arrange(window, cx) || app.dismiss_usage_on_escape(window, cx))
+                {
+                    cx.stop_propagation();
+                    return;
+                }
+                if app.native_dock_shortcut(event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "escape"
+                    && app.dock_menu_focus.as_ref().is_some_and(|(kind, _)| app.dock_motion.menu_open(kind))
+                {
+                    app.close_chrome_menu(window, cx);
+                    app.restore_dock_menu_trigger(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|app, _, window, cx| {
+                app.restore_dock_menu_trigger(window, cx);
+                app.restore_composer_trigger_after_press(window, cx);
+            }))
+            .on_action(cx.listener(|app, _: &DenyVisiblePermission, window, cx| {
+                if modal_open(window, cx) || !app.deny_visible_permission(window, cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|app, _: &FindInConversation, window, cx| {
+                if !modal_open(window, cx) {
+                    app.open_conversation_find(window, cx);
+                }
+            }))
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .on_scroll(cx.listener(|app, event: &gpui::ScrollEvent, window, cx| {
+                if event.position.x <= px(GAP)
+                    || event.position.x >= window.viewport_size().width - px(GAP)
+                {
+                    app.scroll_conversation_gutter(event, window, cx);
+                }
+            }))
+            .on_drop(cx.listener(|app, paths: &gpui::ExternalPaths, window, cx| {
+                if modal_open(window, cx) {
+                    return;
+                }
+                if app.can_write() {
+                    app.attach_paths(paths.paths().to_vec(), window, cx);
+                    app.focus_composer(window, cx);
+                } else if app.stress.is_none() {
+                    app.store.notice = Some(
+                        if app.store.connected() {
+                            "Open a session to attach files."
+                        } else {
+                            "Reconnect to attach files."
+                        }
+                        .into(),
+                    );
+                    cx.notify();
+                }
+            }))
+            .bg(palette.bg)
+            .font_family(self.panel_ui.preferences.app_font())
+            .text_color(palette.ink)
+            .children(first_mark)
+            .when(show_grid, |root| root.child(self.parts.grid(palette, light_grid, cx)))
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .min_h_0()
+                    .when(dock_layout != DockLayout::Top, |row| {
+                        row.child(div().flex_none().w(layout_width))
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(GAP))
+                                    .px(px(GAP))
+                                    .pt(px(GAP))
+                                    .when(dock_layout == DockLayout::Top, |header| {
+                                        header.pt(px(GAP - 1.)).child(self.render_dock(dock_width, window, cx))
+                                    })
+                                    .when(dock_layout != DockLayout::Top, |header| {
+                                        header
+                                            .h(px(44.))
+                                            .pt(px(6.))
+                                            .when(dock_layout == DockLayout::Rail, |header| header.pl(px(5.)))
+                                            .when(!center_title, |header| header.child(self.place_dock_control(
+                                                false,
+                                                crate::dock::DockItem::Title,
+                                                div().relative().left(side_title_x).top(px(1.)).min_w_0()
+                                                    .child(self.title_part(title_max_width, cx)),
+                                            )))
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .gap(px(4.))
+                                            .when(dock_layout == DockLayout::Top, |actions| {
+                                                actions.relative().top(px(-4.))
+                                            })
+                                            .ml_auto()
+                                            .when(!self.store.connected(), |actions| {
+                                                // Before the first connection there is nothing to reconnect to, so name the cause instead.
+                                                let never = self.store.connection_generation == 0;
+                                                let unreachable = never && self.reconnect_attempt > 0;
+                                                actions.when(unreachable, |actions| actions.child(
+                                                    div()
+                                                        .id("server-unreachable")
+                                                        .role(Role::Status)
+                                                        .aria_label("Can't reach the local server")
+                                                        .flex()
+                                                        .items_center()
+                                                        .px(px(4.))
+                                                        .text_size(self.text_scale.size(TypeRole::Meta))
+                                                        .text_color(palette.muted)
+                                                        .child("Can't reach the local server"),
+                                                ))
+                                                .child(
+                                                    Button::new("reconnect").cursor_pointer()
+                                                        .ghost()
+                                                        .label(if unreachable || !self.reconnect_allowed {
+                                                            if never { "Retry" } else { "Reconnect" }
+                                                        } else if self.reconnect_attempt > 0 {
+                                                            "Reconnecting…"
+                                                        } else {
+                                                            "Connecting…"
+                                                        })
+                                                        .tooltip("Retry connection")
+                                                        .on_click(cx.listener(
+                                                            |app, _, window, cx| {
+                                                                app.reconnect(window, cx);
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .child(self.parts.place("header-actions", part::Fit::Measured, |app, _, cx| {
+                                                app.render_header_actions(cx).into_any_element()
+                                            }).unwrap_or_else(|| self.render_header_actions(cx).into_any_element())),
+                                    ),
+                            )
+                            .children(self.render_tab_picker(cx))
+                            .when(
+                                !self.conversation_find_open() && dock_layout == DockLayout::Top,
+                                |root| {
+                                    let row = div().h(px(32.)).flex_none();
+                                    if center_title {
+                                        root.child(row)
+                                    } else {
+                                        root.child(self.place_dock_control(
+                                            true,
+                                            crate::dock::DockItem::Title,
+                                            row.relative().top(px(2.)).child(self.title_part(title_max_width, cx)),
+                                        ))
+                                    }
+                                },
+                            )
+                            .when(
+                                center_title && !self.conversation_find_open(),
+                                |root| root.child(
+                                    div()
+                                        .absolute()
+                                        .left(title_inset - layout_width)
+                                        .right(title_inset)
+                                        .top(px(6.))
+                                        .flex()
+                                        .justify_center()
+                                        .child(self.place_dock_control(
+                                            dock_layout == DockLayout::Top,
+                                            crate::dock::DockItem::Title,
+                                            div().flex_none().max_w_full().child(self.title_part(title_max_width, cx)),
+                                        )),
+                                ),
+                            )
+                            .when(self.stale, |root| {
+                                root.child(
+                    div()
+                        .id("stale-client")
+                        .role(Role::Alert)
+                        .aria_label("A newer version is available. Update and reopen tarcsweb.")
+                        .mx(px(GAP))
+                        .mb(px(6.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(palette.line)
+                        .bg(palette.surface)
+                        .text_color(palette.red)
+                        .text_size(self.text_scale.size(TypeRole::Meta))
+                        .child("A newer version is available. Update and reopen tarcsweb."),
+                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .mb(-transcript_overlap)
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_none()
+                                            .w(conversation_width + px(80.))
+                                            .min_w_0()
+                                            .min_h_0()
+                                            .flex()
+                                            .left(column_left - layout_width - px(16.))
+                                            .font_family(self.panel_ui.preferences.message_font())
+                                            .opacity(conversation_opacity)
+                                            .child({
+                                                let offset = (viewport - conversation_width - px(80.)) / 2. - column_left + px(16.);
+                                                let narrow = window.viewport_size().width < px(720.);
+                                                let fill = gpui::StyleRefinement::default().flex_1().min_w_0().min_h_0();
+                                                self.parts.place("conversation", part::Fit::Fill(fill), move |app, _, cx| {
+                                                    app.render_conversation(conversation_width, offset, narrow, cx).into_any_element()
+                                                })
+                                                .unwrap_or_else(|| self.render_conversation(conversation_width, offset, narrow, cx).into_any_element())
+                                            })
+                                            .children(reveal.map(|elapsed| {
+                                                div()
+                                                    .absolute()
+                                                    .size_full()
+                                                    .top_0()
+                                                    .left_0()
+                                                    .flex()
+                                                    .children((0..3).map(move |column| {
+                                                        let delay = column as f32 * 0.016;
+                                                        let opacity = 1.
+                                                            - ((elapsed - delay) / 0.08)
+                                                                .clamp(0., 1.);
+                                                        div()
+                                                            .h_full()
+                                                            .flex_1()
+                                                            .bg(palette.bg.opacity(opacity))
+                                                    }))
+                                            })),
+                                    ),
+                            )
+                            .child({
+                                let wide = window.viewport_size().width >= px(720.);
+                                let working = (wide && self.store.selected().is_some())
+                                    .then(|| self.render_working_slot(cx));
+                                div()
+                                    .flex_none()
+                                    .w(composer_width)
+                                    .relative()
+                                    .left(composer_left - layout_width)
+                                    .pb(px(GAP))
+                                    .pt(px(3.))
+                                    .font_family(self.panel_ui.preferences.message_font())
+                                    .text_size(self.text_scale.size(TypeRole::Body))
+                                    .children(heads_ups)
+                                    .children(self.render_prompt_suggestion(cx))
+                                    .children(working)
+                                    .child({
+                                        // Keep picker text on the same pixel grid as its trigger on pulse and input frames.
+                                        let fit = if self.has_open_composer_picker() {
+                                            part::Fit::Live
+                                        } else {
+                                            part::Fit::Measured
+                                        };
+                                        let part = self.parts.place("composer", fit, move |app, window, cx| {
+                                            app.render_composer(composer_width, window, cx).into_any_element()
+                                        });
+                                        part.unwrap_or_else(|| self.render_composer(composer_width, window, cx).into_any_element())
+                                    })
+                            })
+                            .when(show_panel || panel_leaving, |root| {
+                                let travel = if show_panel { panel_travel } else {
+                                    12. * crate::dock::css_out((elapsed / 160.).min(1.))
+                                };
+                                let opacity = if show_panel { panel_enter } else {
+                                    1. - crate::dock::css_ease((elapsed / 140.).min(1.))
+                                };
+                                root.child(
+                                    div()
+                                        .absolute()
+                                        .top(work_top)
+                                        .h(work_height)
+                                        .right(px(GAP - travel))
+                                        .opacity(opacity)
+                                        .w(side_width)
+                                        .child(self.render_panel(cx)),
+                                )
+                            })
+                            .children(project_commands)
+                            .when(mini_panel && !browser_full, |root| {
+                                root.child(
+                                    div()
+                                        .absolute()
+                                        .right(px(GAP - pill_travel))
+                                        .opacity(pill_enter)
+                                        .when(wide && !browser_docked, |mini| {
+                                            mini.top(gpui::relative(0.5)).mt(px(-52.))
+                                        })
+                                        .when(!wide, |mini| mini.top(px(58.)))
+                                        .when(browser_docked, |mini| mini.top(px(GAP)))
+                                        .child(self.render_work_pill(panel_fits, cx)),
+                                )
+                            })
+                            .when(browser_open, |root| {
+                                root.child(
+                                    div()
+                                        .absolute()
+                                        .right(px(GAP))
+                                        .min_h_0()
+                                        .top(browser_top)
+                                        .bottom(browser_bottom)
+                                        .when(browser_full, |body| body.left(px(GAP)))
+                                        .when(!browser_full, |body| {
+                                            body.w(if browser_docked {
+                                                browser_width
+                                            } else {
+                                                px(640.).min(content_width - px(2. * GAP))
+                                            })
+                                        })
+                                        .children(self.render_browser()),
+                                )
+                            }),
+                    ),
+            )
+            .children(old_dock_frame.map(|((bounds, opacity), radius)| {
+                div().absolute().left(bounds.left()).top(bounds.top())
+                    .w(bounds.size.width).h(bounds.size.height).rounded(px(radius))
+                    .bg(palette.surface).opacity(opacity)
+                    .shadow(vec![gpui::BoxShadow::new(px(0.), px(0.), palette.line).spread_radius(px(1.))])
+            }))
+            .when(rail_opacity > 0. || show_sidebar, |root| {
+                root.when(rail_opacity > 0., |root| {
+                    root.child(
+                        div().absolute().top_0().bottom_0().left_0().opacity(rail_opacity)
+                            .child(self.render_side_dock(DockLayout::Rail, DockLayout::Rail.width(), viewport_height, cx)),
+                    )
+                })
+                .when(show_sidebar, |root| {
+                    root.child(
+                        div().absolute().top(px(6.)).bottom(px(GAP))
+                            .left(sidebar_x)
+                            .opacity(sidebar_opacity)
+                            .child(self.render_side_dock(DockLayout::Sidebar, sidebar_width, viewport_height, cx)),
+                    )
+                })
+            })
+            .children(sidebar_handle)
+            .children(motion_marker)
+            .children(self.render_click_ripple())
+            .when(expanded, |root| {
+                root.child(
+                    div()
+                        .id("panel-scrim")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(self.chrome_scrim(0.22))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.panel_ui.expanded = false;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset(px(GAP))
+                        .occlude()
+                        .child(self.render_panel(cx)),
+                )
+            })
+            .children(self.render_chrome_menu(window, cx))
+            .children(self.render_arrange(window, cx))
+            .child(self.render_toasts(window.viewport_size().width, cx))
+            .children(self.render_find(window.viewport_size().width < px(720.), cx))
+            .children(self.render_settings_scrim(window, cx))
+            .children(self.replay.clone())
+            .children(marker)
+            .child(self.parts.watch_input());
+        root.children(timing.map(|(_, last)| last))
+    }
+}
+
+// A gpui-component dialog or the replay viewer is open: shortcuts for the conversation and sessions stay off.
+pub(crate) fn modal_open(window: &mut Window, cx: &mut gpui::App) -> bool {
+    window.has_active_dialog(cx) || crate::blocks::replay_open(cx)
+}
+
+/// `TARCSWEB_GPUI_FRAME_TIMING=file` logs, per frame, ms from render start to the end of layout, prepaint and paint.
+fn frame_timing(started: Instant, mode: &'static str) -> Option<(gpui::AnyElement, gpui::AnyElement)> {
+    static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    static MARKS: std::sync::Mutex<[f64; 2]> = std::sync::Mutex::new([0.; 2]);
+    LOG.get_or_init(|| std::env::var_os("TARCSWEB_GPUI_FRAME_TIMING").and_then(|path| std::fs::File::create(path).ok()).map(std::sync::Mutex::new)).as_ref()?;
+    let ms = move || started.elapsed().as_secs_f64() * 1000.;
+    let first = gpui::canvas(move |_, _, _| MARKS.lock().unwrap()[0] = ms(), |_, _, _, _| {})
+        .absolute().size(px(0.)).into_any_element();
+    let last = gpui::canvas(move |_, _, _| MARKS.lock().unwrap()[1] = ms(), move |_, _, _, _| {
+        use std::io::Write as _;
+        let [layout, prepaint] = *MARKS.lock().unwrap();
+        if let Some(Some(file)) = LOG.get() {
+            let _ = writeln!(file.lock().unwrap(), "{mode} layout {layout:.3} prepaint {prepaint:.3} paint {:.3}", ms());
+        }
+    }).absolute().size(px(0.)).into_any_element();
+    Some((first, last))
+}

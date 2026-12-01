@@ -38,6 +38,7 @@ export class EventLog {
   private listeners = new Set<(e: SeqEvent) => void>();
   private textBuf = new Map<string, string>();
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastFlushAt = -Infinity;
 
   constructor(host: EventLogHost) {
     this.host = host;
@@ -253,13 +254,16 @@ export class EventLog {
 
   appendText(id: string, delta: string) {
     this.textBuf.set(id, (this.textBuf.get(id) ?? '') + delta);
-    this.flushTimer ??= setTimeout(() => guard('text flush', () => this.flushText()), tuning().flushMs);
+    const wait = tuning().flushMs - (performance.now() - this.lastFlushAt);
+    if (wait <= 0) this.flushText();
+    else this.flushTimer ??= setTimeout(() => guard('text flush', () => this.flushText()), Math.ceil(wait));
   }
 
   private flushText() {
     if (this.flushTimer) clearTimeout(this.flushTimer);
     this.flushTimer = null;
     if (!this.textBuf.size) return;
+    this.lastFlushAt = performance.now();
     const batch = [...this.textBuf];
     this.textBuf.clear();
     for (const [id, delta] of batch) this.emit({ type: 'text', id, delta });

@@ -33,7 +33,7 @@ const standard = Object.freeze({
   // generate_image jobs running at once per tab; each starts up to 4 Codex threads.
   imageJobs: 2,
   flushMs: 50, partialMs: 80, mapMs: 150, panelMs: 150, emitMs: 250, renderMs: 60, journalMs: 1500,
-  searchBootScan: true, promptWatch: true, agentSummaries: true,
+  searchBootScan: true, promptWatch: process.env.CW_SHELL !== 'tauri', agentSummaries: true,
   browserIdleMs: 5 * 60_000, browserQuality: 80, browserTitleMs: 2000,
   // Screencast acks are at least browserFrameMs apart, browserIdleFrameMs once the owner gave no input for browserInputIdleMs.
   browserFrameMs: 33, browserIdleFrameMs: 66, browserInputIdleMs: 2000,

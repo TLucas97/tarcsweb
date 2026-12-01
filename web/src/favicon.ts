@@ -7,8 +7,6 @@ const S = 64;
 // About 4 fps: each frame is a PNG encode, and a 16px icon does not need more.
 const FRAME = 250;
 const CHECK_MS = 1200;
-const ACTIVE = new Set<LedPattern>(['think', 'search', 'read', 'edit', 'run']);
-const EYE_FLOOR = 0.12;
 
 type Fav = { link: HTMLLinkElement; idle: string; cv: HTMLCanvasElement; ctx: CanvasRenderingContext2D; m: Matrix };
 
@@ -53,15 +51,13 @@ export function useFavicon() {
     const m = f.m;
     m.b.fill(0);
     m.set(want ?? 'eyes');
-    // While it works the eyes stay faintly lit, like the robot in the app.
-    const floor = want && ACTIVE.has(want) ? EYE_FLOOR : 0;
     // Skip the encode when the dots look the same as the last frame.
     let sig = '';
     const draw = () => {
       const next = Array.from(m.b, (v) => Math.round(Math.min(1, v) * 15).toString(16)).join('');
       if (next === sig) return;
       sig = next;
-      drawFavicon(f.ctx, S, m, floor);
+      drawFavicon(f.ctx, S, m);
       f.link.href = f.cv.toDataURL('image/png');
     };
     const still = () => (m.still(), draw());
