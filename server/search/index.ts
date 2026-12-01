@@ -11,7 +11,7 @@ import type { Answer, Ask } from './query.ts';
 // Full-text index of past conversations. Workers build and query it, so neither gigabytes of transcripts nor
 // snippet work ever stalls the event loop.
 const DB_PATH = process.env.CW_SEARCH_DB || join(CACHE_DIR, 'search.db');
-const FIRST_SCAN_MS = 5000;
+const FIRST_SCAN_MS = 60_000;
 const STALE_MS = 60_000;
 // The query worker costs memory while alive, so it stops once searches have been quiet this long.
 const READER_IDLE_MS = 30_000;
@@ -47,7 +47,9 @@ class SearchIndex {
 
   start() {
     if (!tuning().searchBootScan) return;
-    setTimeout(() => { if (tuning().searchBootScan) this.refresh(); }, FIRST_SCAN_MS).unref();
+    setTimeout(() => {
+      if (!this.scannedAt && tuning().searchBootScan) this.refresh();
+    }, FIRST_SCAN_MS).unref();
   }
 
   // Rescans in the background; again: run once more after a scan in progress, since it may have listed files before a change.
@@ -120,7 +122,7 @@ class SearchIndex {
   // The app deleted a session: hide it now and let a scan drop its row.
   forget(id: string) {
     this.removed.add(id);
-    this.refresh(true);
+    if (this.scannedAt) this.refresh(true);
   }
 }
 

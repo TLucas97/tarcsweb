@@ -353,6 +353,7 @@ export const CallIcon = icon('M4.6 1.8H3.1a1.3 1.3 0 0 0-1.3 1.4c.5 4.8 4.2 8.5 
 export const ChevRight = icon('M5.5 3l4 4-4 4');
 export const ChevLeft = icon('M8.5 3l-4 4 4 4');
 export const PowerIcon = icon('M7 1.8v4.7M4.3 3.4a4.4 4.4 0 1 0 5.4 0');
+export const EngineIcon = icon('M1.8 3.4a1 1 0 0 1 1-1h8.4a1 1 0 0 1 1 1v7.2a1 1 0 0 1-1 1H2.8a1 1 0 0 1-1-1zM1.8 5h10.4');
 // The composer's + menu rows and the pill's permission-mode chip.
 export const ShieldIcon = icon('M7 1.6 2.6 3.2v3.3c0 2.7 1.9 4.9 4.4 5.9 2.5-1 4.4-3.2 4.4-5.9V3.2z');
 export const ClipIcon = icon('M11.2 6.4 6.6 11a2.6 2.6 0 0 1-3.7-3.7l4.9-4.9a1.7 1.7 0 0 1 2.4 2.4L5.4 9.6a.8.8 0 0 1-1.1-1.1L8.6 4.2');

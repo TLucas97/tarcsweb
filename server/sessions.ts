@@ -1322,7 +1322,10 @@ export class SessionManager {
     else if (this.opencodePast.get(id)) await opencode.updateSession(id, { title });
     else await renameSession(id, title);
     const row = this.codexPast.get(s?.codexThreadId ?? p?.codexThreadId ?? id);
-    if (row) row.name = title;
+    if (row) {
+      row.name = title;
+      this.codexPast.changed();
+    }
     const ocRow = this.opencodePast.get(s?.opencodeSessionId ?? p?.opencodeSessionId ?? id);
     if (ocRow) {
       ocRow.name = title;
@@ -1354,7 +1357,10 @@ export class SessionManager {
     if (codexTab) {
       await (archived ? archiveThread(tid) : unarchiveThread(tid));
       const row = this.codexPast.get(tid);
-      if (row) row.archived = archived;
+      if (row) {
+        row.archived = archived;
+        this.codexPast.changed();
+      }
       return;
     }
     await tagSession(tid, archived ? ARCHIVED_TAG : null);
@@ -1413,7 +1419,7 @@ export class SessionManager {
       if (wt) await removeWorktree(wt);
       await deleteThread(tid);
       this.forgetMember(tabId, tid);
-      this.codexPast.rows = this.codexPast.rows.filter((r) => r.id !== tid);
+      this.codexPast.drop(tid);
       return forgetMcp([id, tabId, tid]);
     }
     if (ocTab) {

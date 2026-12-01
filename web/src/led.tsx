@@ -334,44 +334,34 @@ export function LedBar({ done, total }: { done: number; total: number }) {
   );
 }
 
-// The favicon: the robot's small mark (svg/mark-small.svg, a 32-unit grid) with the matrix in its dots.
-export function drawFavicon(ctx: CanvasRenderingContext2D, S: number, m: Matrix, eyeFloor = 0) {
+// The favicon: the app icon's 3x3 LED (the idle mark in index.html, a 32-unit grid) with the matrix in its dots.
+export function drawFavicon(ctx: CanvasRenderingContext2D, S: number, m: Matrix) {
   const u = S / 32;
   ctx.clearRect(0, 0, S, S);
-  ctx.fillStyle = '#1e1d1a';
+  ctx.fillStyle = '#1f1c19';
   ctx.beginPath();
-  ctx.roundRect(0, 0, S, S, 7 * u);
+  ctx.roundRect(u, u, 30 * u, 30 * u, 7.2 * u);
   ctx.fill();
-  for (let s = 0; s < 3; s++) {
-    const x = 6 + s * 10;
-    const dy = s === 2 ? 2 : 0;
-    ctx.fillStyle = '#3d3a34';
+  for (let i = 0; i < 9; i++) {
+    const cx = [9.2, 16, 22.8][i % 3] * u;
+    const cy = [9.2, 16, 22.8][(i / 3) | 0] * u;
+    // Unlit dots stay dim so the state's pattern reads at 16 px.
+    ctx.fillStyle = '#4a453d';
     ctx.beginPath();
-    ctx.roundRect((x - 4) * u, (5 + dy) * u, 8 * u, 21 * u, u);
+    ctx.arc(cx, cy, 2.9 * u, 0, 7);
     ctx.fill();
-    for (let k = 0; k < 3; k++) {
-      const i = k * 3 + s;
-      const c = i === 4;
-      const cx = x * u;
-      const cy = ([9, 15.5, 22][k] + dy) * u;
-      ctx.fillStyle = '#6a6358';
-      ctx.beginPath();
-      ctx.arc(cx, cy, (c ? 1 : 1.7) * u, 0, 7);
-      ctx.fill();
-      const b = i === 3 || i === 5 ? Math.max(m.b[i], eyeFloor) : m.b[i];
-      if (b < 0.01) continue;
-      const r = (c ? 3 : 4.6) * u;
-      const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
-      g.addColorStop(0.3, `rgb(232 182 76 / ${0.6 * Math.min(0.9, 0.9 * b)})`);
-      g.addColorStop(1, 'rgb(232 182 76 / 0)');
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, 0, 7);
-      ctx.fill();
-      ctx.fillStyle = `rgb(242 194 85 / ${Math.min(1, b * 1.05)})`;
-      ctx.beginPath();
-      ctx.arc(cx, cy, (c ? 1.5 : 2.6) * u, 0, 7);
-      ctx.fill();
-    }
+    const b = m.b[i];
+    if (b < 0.01) continue;
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, 4.8 * u);
+    g.addColorStop(0.4, `rgb(255 157 28 / ${0.5 * Math.min(0.9, 0.9 * b)})`);
+    g.addColorStop(1, 'rgb(255 157 28 / 0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 4.8 * u, 0, 7);
+    ctx.fill();
+    ctx.fillStyle = `rgb(255 172 42 / ${Math.min(1, b * 1.05)})`;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.9 * u, 0, 7);
+    ctx.fill();
   }
 }

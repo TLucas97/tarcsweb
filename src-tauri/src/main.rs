@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod clipboard;
+mod engine;
 mod external;
 mod media;
 mod motor;
@@ -12,8 +13,14 @@ use std::{fs, sync::atomic::Ordering};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
-    Manager, WebviewUrl, WebviewWindowBuilder,
+    Manager,
 };
+
+// `--engine-gen N`: a server's view engine switch started this app to open the desktop window.
+fn engine_gen(argv: &[String]) -> Option<u64> {
+    let at = argv.iter().position(|arg| arg == "--engine-gen")?;
+    argv.get(at + 1)?.parse().ok()
+}
 
 fn main() {
     #[cfg(target_os = "linux")]
@@ -27,11 +34,12 @@ fn main() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
     let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _| {
             let app = app.clone();
             std::thread::spawn(move || {
                 if let Some(shell) = app.try_state::<Shell>() {
-                    let _ = shell.open(&app, None, None, true);
+                    shell.set_engine_gen(engine_gen(&argv));
+                    let _ = shell.launch(&app);
                 }
             });
         }))
@@ -57,6 +65,8 @@ fn main() {
             update::prepare_restart,
             shell::notify_session,
             shell::apply_open_mode,
+            shell::engine_choices,
+            shell::choose_engine,
             shell::startup_status,
             shell::retry_startup,
             shell::quit
@@ -68,7 +78,6 @@ fn main() {
                 app.handle().plugin(tauri_plugin_process::init())?;
             }
             let motor = motor::Motor::select(&app.path().app_data_dir()?)?;
-            let auto_media = !(cfg!(windows) && motor.attached);
             let mut bytes = [0u8; 32];
             getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
             let log_dir = app.path().app_log_dir()?;
@@ -88,48 +97,25 @@ fn main() {
                 log_dir.join("server.log"),
                 notification_icon,
             );
-            let origin = shell.origin();
+            shell.set_engine_gen(engine_gen(&std::env::args().collect::<Vec<_>>()));
             app.manage(shell);
-            let navigation_app = app.handle().clone();
-            let window = WebviewWindowBuilder::new(
-                app,
-                "main",
-                WebviewUrl::App("index.html".into()),
-            )
-            .title("tarcsweb")
-            .inner_size(1200.0, 820.0)
-            .disable_drag_drop_handler()
-            .devtools(cfg!(debug_assertions))
-            .on_navigation(move |url| {
-                url.origin().ascii_serialization() == navigation_app.state::<Shell>().origin()
-                            || url.scheme() == "tauri"
-                            || url.host_str() == Some("tauri.localhost")
-                            // WebKitGTK also filters sandboxed srcdoc frame navigations here.
-                            || (cfg!(target_os = "linux") && url.as_str() == "about:srcdoc")
-            })
-            .build()?;
-            if auto_media {
-                media::install(&window, origin)?;
+            // The splash only for the desktop engine; other engines never create a webview.
+            if engine::saved().as_deref() == Some("desktop") || engine_gen(&std::env::args().collect::<Vec<_>>()).is_some() {
+                engine::window(app.handle(), "index.html")?;
             }
-            #[cfg(target_os = "linux")]
-            window.with_webview(|platform| {
-                use gtk::prelude::*;
-                // WebKitGTK zooms the whole page on a touchpad pinch; a desktop window keeps its scale.
-                platform.inner().connect_event(|_, event| {
-                    if event.event_type() == gtk::gdk::EventType::TouchpadPinch {
-                        gtk::glib::Propagation::Stop
-                    } else {
-                        gtk::glib::Propagation::Proceed
-                    }
-                });
-            })?;
             let open = MenuItem::with_id(app, "open", "Open tarcsweb", true, None::<&str>)?;
-            let desktop =
-                MenuItem::with_id(app, "desktop", "Open in desktop window", true, None::<&str>)?;
-            let chrome = MenuItem::with_id(app, "chrome", "Open in Chrome", true, None::<&str>)?;
+            let desktop = MenuItem::with_id(app, "desktop", "Open in Desktop window", true, None::<&str>)?;
+            let chrome =
+                MenuItem::with_id(app, "chrome", "Open in Browser app window", true, None::<&str>)?;
+            let native = MenuItem::with_id(app, "native", "Open in Native (Rust)", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, Some("CmdOrCtrl+Q"))?;
             let separator = PredefinedMenuItem::separator(app)?;
-            let menu = Menu::with_items(app, &[&open, &desktop, &chrome, &separator, &quit])?;
+            let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = vec![&open, &desktop, &chrome];
+            if engine::native_bin().is_some() {
+                items.push(&native);
+            }
+            items.extend([&separator as &dyn tauri::menu::IsMenuItem<tauri::Wry>, &quit]);
+            let menu = Menu::with_items(app, &items)?;
             let mut tray = TrayIconBuilder::new()
                 .tooltip("tarcsweb")
                 .menu(&menu)
@@ -141,6 +127,7 @@ fn main() {
                             let mode = match id {
                                 "desktop" => Some("desktop"),
                                 "chrome" => Some("chrome-app"),
+                                "native" => Some("native"),
                                 _ => None,
                             };
                             std::thread::spawn(move || {
@@ -178,6 +165,12 @@ fn main() {
         });
     match builder.build(tauri::generate_context!()) {
         Ok(app) => app.run(|app, event| match event {
+            // code None: the last window closed, which happens on purpose when another engine took over.
+            tauri::RunEvent::ExitRequested { api, code: None, .. }
+                if !app.state::<Shell>().exited.load(Ordering::Acquire) =>
+            {
+                api.prevent_exit();
+            }
             tauri::RunEvent::ExitRequested { api, .. }
                 if !app.state::<Shell>().exited.load(Ordering::Acquire) =>
             {

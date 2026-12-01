@@ -1,0 +1,862 @@
+use crate::protocol::{
+    Attachment, ChangeFile, RelayFrom, RelayedEvent, ServerEvent, SessionOrigin, Status, TextLink,
+    ToolDetail, WakeVia,
+};
+use gpui::SharedString;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    User,
+    Assistant,
+    Tool,
+    Permission,
+    Error,
+    Change,
+    Notice,
+}
+
+pub struct Permission {
+    pub tool: SharedString,
+    pub prompt: SharedString,
+    pub simple: bool,
+    pub outcome: Option<&'static str>,
+    pub(super) request: Option<Box<ServerEvent>>,
+    pub(super) resolved: Option<Box<ServerEvent>>,
+}
+
+#[derive(Default)]
+pub(super) struct UserDetails {
+    pub(super) files: Vec<Attachment>,
+    pub(super) pastes: Vec<String>,
+    pub(super) links: Vec<TextLink>,
+    pub(super) origin: Option<SessionOrigin>,
+    pub(super) phone: bool,
+    pub(super) state: Option<&'static str>,
+    pub(super) retryable: bool,
+}
+
+pub(super) struct Change {
+    pub(super) id: SharedString,
+    pub(super) name: SharedString,
+    pub(super) owner: String,
+    pub(super) kind: Option<crate::protocol::ServerEventChangesKind>,
+    pub(super) add: f64,
+    pub(super) rm: f64,
+    pub(super) more: f64,
+    pub(super) files: Vec<ChangeFile>,
+}
+
+pub(super) struct Relay {
+    pub(super) from: RelayFrom,
+    pub(super) original: String,
+    pub(super) gone: bool,
+}
+
+pub(super) enum Activity {
+    Thought {
+        id: SharedString,
+        text: String,
+        since: Option<f64>,
+        end: Option<f64>,
+    },
+    Tool(Box<Tool>),
+}
+
+pub(super) struct Tool {
+    pub(super) id: SharedString,
+    pub(super) name: SharedString,
+    pub(super) verb: SharedString,
+    pub(super) summary: SharedString,
+    pub(super) desc: Option<SharedString>,
+    pub(super) detail: Option<ToolDetail>,
+    pub(super) partial: bool,
+    pub(super) result: Option<Box<ServerEvent>>,
+    pub(super) note: Option<SharedString>,
+    pub(super) parent: Option<SharedString>,
+    pub(super) replaced: bool,
+}
+
+impl Activity {
+    fn id(&self) -> &SharedString {
+        match self {
+            Self::Thought { id, .. } => id,
+            Self::Tool(tool) => &tool.id,
+        }
+    }
+}
+
+pub struct Row {
+    pub id: SharedString,
+    pub kind: Kind,
+    pub text: String,
+    pub summary: SharedString,
+    pub tool_status: Option<&'static str>,
+    pub permission: Option<Permission>,
+    pub(crate) first_seq: Option<i64>,
+    pub(super) user: Option<Box<UserDetails>>,
+    pub(super) activities: Vec<Activity>,
+    pub(super) changes: Vec<Change>,
+    pub(super) advisor: Option<Box<ServerEvent>>,
+    pub(super) relay: Option<Relay>,
+    pub(super) tldr: Option<(SharedString, f64)>,
+    pub(super) at: Option<f64>,
+    pub(super) wake: bool,
+    pub(super) wake_subject: Option<std::ops::Range<usize>>,
+    pub(super) open: HashSet<SharedString>,
+    pub(super) activity_changed_at: Option<std::time::Instant>,
+    pub(super) stretch_opened: Option<(usize, std::time::Instant)>,
+}
+
+#[derive(Default)]
+pub struct Transcript {
+    pub rows: Vec<Row>,
+    index: HashMap<(Kind, SharedString), usize>,
+    group: Option<usize>,
+    // Results can arrive on a newer page than their tool or permission.
+    deferred: VecDeque<ServerEvent>,
+    pub status: Status,
+    pub live: Option<usize>,
+    pub announcement: Option<SharedString>,
+}
+
+impl Row {
+    fn plain_tool_group(&self) -> bool {
+        self.kind == Kind::Tool && self.activities.iter().all(|item| match item {
+            Activity::Thought { .. } => true,
+            Activity::Tool(tool) => tool.detail.as_ref().is_none_or(|detail| {
+                matches!(detail, ToolDetail::Diff { .. })
+            }),
+        })
+    }
+
+    pub(super) fn removed_from_queue(&self) -> bool {
+        self.user.as_ref().is_some_and(|user| user.state == Some("Removed from queue"))
+    }
+}
+
+impl Transcript {
+    pub fn apply(&mut self, event: &ServerEvent) -> Option<usize> {
+        self.apply_at(event, None)
+    }
+
+    pub fn apply_at(&mut self, event: &ServerEvent, at: Option<f64>) -> Option<usize> {
+        match event {
+            ServerEvent::User {
+                id,
+                text,
+                files,
+                pastes,
+                links,
+                phone,
+                origin,
+                queued,
+                stopped,
+                ..
+            } => {
+                let queued = queued.unwrap_or_default();
+                if !queued {
+                    self.break_group();
+                } else {
+                    self.group = None;
+                }
+                let (index, row) = self.put(Kind::User, id.clone().into());
+                row.text.clone_from(text);
+                row.at = at;
+                row.user = Some(Box::new(UserDetails {
+                    files: files.clone().unwrap_or_default(),
+                    pastes: pastes.clone().unwrap_or_default(),
+                    links: links.clone().unwrap_or_default(),
+                    phone: phone.unwrap_or_default(),
+                    origin: origin.clone(),
+                    state: if queued {
+                        Some("Queued")
+                    } else if stopped.unwrap_or_default() {
+                        Some("Stopped before a reply")
+                    } else {
+                        None
+                    },
+                    ..Default::default()
+                }));
+                Some(index)
+            }
+            ServerEvent::Text { id, delta } => {
+                self.group = None;
+                let (index, row) = self.put(Kind::Assistant, id.clone().into());
+                row.text.push_str(delta);
+                row.at = row.at.or(at);
+                self.live = Some(index);
+                Some(index)
+            }
+            ServerEvent::Thinking { id, .. } | ServerEvent::ThinkingDelta { id, .. } => {
+                let id = SharedString::from(id.clone());
+                self.live = None;
+                if matches!(event, ServerEvent::Thinking { text, .. } if text.trim().is_empty()) {
+                    let index = self.lookup(Kind::Tool, &id)?;
+                    if self.rows[index].id != id {
+                        self.index.remove(&(Kind::Tool, id.clone()));
+                    }
+                    self.rows[index].activities.retain(|item| item.id() != &id);
+                    return Some(index);
+                }
+                let index = self.activity_group(&id, None);
+                let activities = &mut self.rows[index].activities;
+                let thought = match event {
+                    ServerEvent::Thinking {
+                        text, since, end, ..
+                    } => Activity::Thought {
+                        id: id.clone(),
+                        text: text.clone(),
+                        since: *since,
+                        end: *end,
+                    },
+                    ServerEvent::ThinkingDelta { delta, since, .. } => {
+                        if let Some(Activity::Thought { text, .. }) =
+                            activities.iter_mut().find(|item| item.id() == &id)
+                        {
+                            text.push_str(delta);
+                            return Some(index);
+                        }
+                        Activity::Thought {
+                            id: id.clone(),
+                            text: delta.clone(),
+                            since: Some(*since),
+                            end: None,
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                if let Some(old) = activities.iter_mut().find(|item| item.id() == &id) {
+                    *old = thought;
+                } else {
+                    activities.push(thought);
+                }
+                Some(index)
+            }
+            ServerEvent::Tool {
+                id,
+                name,
+                verb,
+                summary,
+                desc,
+                detail,
+                replaces,
+                parent,
+                fold,
+                partial,
+                ..
+            } => {
+                if let Some(fold) = fold {
+                    return self.lookup(Kind::Tool, fold);
+                }
+                let id = SharedString::from(id.clone());
+                let rich = detail
+                    .as_ref()
+                    .is_some_and(|detail| !matches!(detail, ToolDetail::Diff { .. }));
+                if !rich && parent.is_none() && self.lookup(Kind::Permission, &id).is_some() {
+                    return None;
+                }
+                let old_index = replaces
+                    .as_deref()
+                    .and_then(|old| self.lookup(Kind::Tool, old));
+                let index = if rich {
+                    self.break_group();
+                    self.put(Kind::Tool, id.clone()).0
+                } else {
+                    self.activity_group(&id, parent.as_deref())
+                };
+                if let (Some(replaces), Some(old_index)) = (replaces, old_index)
+                    && let Some(old) = self.tool_mut(old_index, replaces)
+                {
+                    old.replaced = true;
+                } else if replaces.is_some() {
+                    self.defer_update(event);
+                }
+                let tool = Tool {
+                    id: id.clone(),
+                    name: name.clone().into(),
+                    verb: verb.clone().into(),
+                    summary: summary.clone().into(),
+                    desc: desc.clone().map(Into::into),
+                    detail: detail.clone(),
+                    partial: partial.unwrap_or_default(),
+                    result: None,
+                    note: None,
+                    parent: parent.clone().map(Into::into),
+                    replaced: false,
+                };
+                self.rows[index].summary = tool.summary.clone();
+                if let Some(old) = self.tool_mut(index, &id) {
+                    let result = old.result.take();
+                    let note = old.note.take();
+                    *old = Tool {
+                        result,
+                        note,
+                        ..tool
+                    };
+                } else {
+                    self.rows[index]
+                        .activities
+                        .push(Activity::Tool(Box::new(tool)));
+                }
+                Some(old_index.unwrap_or(index))
+            }
+            ServerEvent::ToolResult { .. }
+            | ServerEvent::ToolNote { .. }
+            | ServerEvent::Tldr { .. }
+            | ServerEvent::Delivered { .. }
+            | ServerEvent::Unqueued { .. }
+            | ServerEvent::PermissionResolved { .. } => {
+                let changed = self.update_row(event);
+                if changed.is_none() {
+                    self.defer_update(event);
+                }
+                changed
+            }
+            ServerEvent::Permission {
+                id,
+                tool,
+                summary,
+                command,
+                title,
+                plan,
+                questions,
+                ..
+            } => {
+                let group = self.lookup(Kind::Tool, id).filter(|&index| {
+                    self.rows[index].activities.iter().any(|item| {
+                        matches!(item, Activity::Tool(tool) if tool.id == id.as_str()
+                            && tool.parent.is_none()
+                            && tool.detail.as_ref().is_none_or(|detail| matches!(detail, ToolDetail::Diff { .. })))
+                    })
+                });
+                self.break_group();
+                let (index, row) = self.put(Kind::Permission, id.clone().into());
+                row.text = title.clone().unwrap_or_else(|| format!("Allow {tool}?"));
+                let simple = plan.is_none() && questions.is_none();
+                row.permission = Some(Permission {
+                    tool: tool.clone().into(),
+                    prompt: command
+                        .as_ref()
+                        .or(plan.as_ref())
+                        .unwrap_or(summary)
+                        .clone()
+                        .into(),
+                    simple,
+                    outcome: None,
+                    request: Some(Box::new(event.clone())),
+                    resolved: None,
+                });
+                Some(group.unwrap_or(index))
+            }
+            ServerEvent::Changes {
+                id,
+                turn,
+                owner,
+                kind,
+                name,
+                main,
+                files,
+                add,
+                rm,
+                more,
+                ..
+            } => {
+                if self.lookup(Kind::Change, turn).is_none() {
+                    if files.is_empty() {
+                        return None;
+                    }
+                }
+                let (index, row) = self.put(Kind::Change, turn.clone().into());
+                let change = Change {
+                    id: id.clone().into(),
+                    owner: owner.clone(),
+                    kind: kind.clone(),
+                    name: if *main {
+                        "Main".into()
+                    } else {
+                        name.clone().into()
+                    },
+                    add: *add,
+                    rm: *rm,
+                    more: *more,
+                    files: files.clone(),
+                };
+                if let Some(old) = row.changes.iter_mut().find(|old| old.id == change.id) {
+                    *old = change;
+                } else {
+                    row.changes.push(change);
+                }
+                Some(index)
+            }
+            ServerEvent::Wake { id, from } => {
+                let (label, subject) = match from.first() {
+                    Some(wake) => match wake.via {
+                        Some(WakeVia::Agent) => ("Background agent ", " finished"),
+                        Some(WakeVia::Command) => ("Background command ", " finished"),
+                        Some(WakeVia::Monitor) => ("Monitor event ", ""),
+                        _ => ("Update · ", ""),
+                    },
+                    None => ("Update · ", ""),
+                };
+                let name = from
+                    .first()
+                    .map_or("continued on its own", |wake| wake.name.as_str());
+                let range = label.len()..label.len() + name.len();
+                let mut label = format!("{label}{name}{subject}");
+                if from.len() > 1 {
+                    label.push_str(&format!(" +{} more", from.len() - 1));
+                }
+                self.break_group();
+                let (index, row) = self.put_row(Kind::Notice, id.clone().into(), true);
+                row.text = label;
+                row.at = at;
+                row.wake = true;
+                row.wake_subject = from.first().map(|_| range);
+                Some(index)
+            }
+            ServerEvent::Quiet { id, .. } => {
+                let index = self.notice(
+                    id,
+                    "Agent reports arrived, but Main did not reply".into(),
+                    at,
+                )?;
+                self.rows[index].summary = "quiet".into();
+                Some(index)
+            }
+            ServerEvent::ProviderSwitch { id, from, to } => {
+                let index = self.notice(id, format!("{} → {}", from.model, to.model), at)?;
+                self.rows[index].summary = "provider-switch".into();
+                Some(index)
+            }
+            ServerEvent::Advisor {
+                id, state, error, ..
+            } => {
+                let label = match state {
+                    crate::protocol::AdvisorState::Consulting => "Consulting Fable",
+                    crate::protocol::AdvisorState::Reviewed => "Fable reviewed the work",
+                    crate::protocol::AdvisorState::Declined => "Fable declined to advise",
+                    _ if error.as_deref() == Some("stopped") => "Fable consult stopped",
+                    _ => "Fable unavailable",
+                };
+                let index = self.notice(id, label.into(), at)?;
+                self.rows[index].advisor = Some(Box::new(event.clone()));
+                Some(index)
+            }
+            ServerEvent::CmdrNote { id, note } => {
+                use crate::protocol::CmdrNote;
+                let text = match note {
+                    CmdrNote::Ask { refs } => format!("{} waiting for input", refs.len()),
+                    CmdrNote::Failed { refs } => format!("{} failed", refs.len()),
+                    CmdrNote::Done { refs } => format!("{} finished", refs.len()),
+                    CmdrNote::Handoff { from, to } => format!("{} → {}", from.model, to.model),
+                    CmdrNote::Answered { tool, command, .. } => {
+                        format!("Answered {tool} · {command}")
+                    }
+                    CmdrNote::Unknown(_) => return None,
+                };
+                self.notice(id, text, at)
+            }
+            ServerEvent::CmdrRelay { id, from, event } => {
+                let original = match event {
+                    RelayedEvent::Text {
+                        id: original,
+                        delta,
+                    } => {
+                        let (index, row) = self.put(Kind::Notice, id.clone().into());
+                        row.text.clone_from(delta);
+                        row.relay = Some(Relay {
+                            from: from.clone(),
+                            original: original.clone(),
+                            gone: false,
+                        });
+                        row.at = row.at.or(at);
+                        return Some(index);
+                    }
+                    RelayedEvent::Tool { id, .. }
+                    | RelayedEvent::Permission { id, .. }
+                    | RelayedEvent::ToolResult { id, .. }
+                    | RelayedEvent::PermissionResolved { id, .. } => id.clone(),
+                    _ => return None,
+                };
+                let mut payload = serde_json::to_value(event).ok()?;
+                let object = payload.as_object_mut()?;
+                object.insert("id".to_owned(), id.clone().into());
+                for key in ["replaces", "parent", "fold"] {
+                    if let Some(value) = object.get_mut(key)
+                        && let Some(inner) = value.as_str()
+                    {
+                        *value = format!("{}:{inner}", from.session_id).into();
+                    }
+                }
+                let body: ServerEvent = serde_json::from_value(payload).ok()?;
+                let state = (self.live, self.group.take());
+                let index = self.apply_at(&body, at);
+                (self.live, self.group) = state;
+                let index = index?;
+                self.rows[index].relay = Some(Relay {
+                    from: from.clone(),
+                    original,
+                    gone: false,
+                });
+                Some(index)
+            }
+            ServerEvent::CmdrRelayEnd { id } => {
+                let index = [Kind::Permission, Kind::Tool, Kind::Notice]
+                    .iter()
+                    .find_map(|kind| self.lookup(*kind, id))?;
+                self.rows[index].relay.as_mut()?.gone = true;
+                Some(index)
+            }
+            ServerEvent::Status { state } => {
+                self.status = state.clone();
+                if *state == Status::Idle {
+                    self.finish()
+                } else {
+                    None
+                }
+            }
+            ServerEvent::TurnEnd { ok, .. } => {
+                let ended = self.finish();
+                if !ok
+                    && let Some((index, row)) =
+                        self.rows.iter_mut().enumerate().rev().find(|(_, row)| {
+                            !row.removed_from_queue() && (row.kind != Kind::Tool
+                                || row
+                                    .activities
+                                    .iter()
+                                    .any(|item| matches!(item, Activity::Tool(_))))
+                        })
+                    && row.kind == Kind::User
+                    && let Some(user) = &mut row.user
+                    && user.state.is_none()
+                {
+                    user.state = Some("Stopped before a reply");
+                    return Some(index);
+                }
+                ended
+            }
+            ServerEvent::Error { message } => {
+                self.break_group();
+                let id = format!("error-{}", self.rows.len());
+                let (index, row) = self.put(Kind::Error, id.into());
+                row.text.clone_from(message);
+                Some(index)
+            }
+            _ => None,
+        }
+    }
+
+    fn activity_group(&mut self, id: &SharedString, parent: Option<&str>) -> usize {
+        self.live = None;
+        if let Some(index) = self.lookup(Kind::Tool, id) {
+            return index;
+        }
+        let trailing_changes = self.rows.last().is_some_and(|row| row.kind == Kind::Change);
+        let previous = self.rows.len().checked_sub(1 + usize::from(trailing_changes))
+            .filter(|&index| self.rows[index].plain_tool_group());
+        let index = if let Some(index) = parent.and_then(|parent| self.lookup(Kind::Tool, parent)) {
+            index
+        } else if let Some(index) = self.group.or(previous) {
+            self.group = Some(index);
+            index
+        } else {
+            let index = self.put(Kind::Tool, id.clone()).0;
+            self.group = Some(index);
+            index
+        };
+        self.index.insert((Kind::Tool, id.clone()), index);
+        index
+    }
+
+    fn tool_mut(&mut self, index: usize, id: &str) -> Option<&mut Tool> {
+        self.rows[index]
+            .activities
+            .iter_mut()
+            .find_map(|item| match item {
+                Activity::Tool(tool) if tool.id.as_ref() == id => Some(tool.as_mut()),
+                _ => None,
+            })
+    }
+
+    fn update_row(&mut self, event: &ServerEvent) -> Option<usize> {
+        match event {
+            ServerEvent::Tool { replaces: Some(replaces), .. } => {
+                let index = self.lookup(Kind::Tool, replaces)?;
+                self.tool_mut(index, replaces)?.replaced = true;
+                Some(index)
+            }
+            ServerEvent::ToolResult { id, error, .. } => {
+                let index = self.lookup(Kind::Tool, id)?;
+                self.tool_mut(index, id)?.result = Some(Box::new(event.clone()));
+                self.rows[index].tool_status =
+                    Some(if error.is_some() { "Failed" } else { "Done" });
+                Some(index)
+            }
+            ServerEvent::ToolNote { id, text } => {
+                let index = self.lookup(Kind::Tool, id)?;
+                self.tool_mut(index, id)?.note = Some(text.clone().into());
+                Some(index)
+            }
+            ServerEvent::Tldr { id, text, words } => {
+                let index = self.lookup(Kind::Assistant, id)?;
+                self.rows[index].tldr = Some((text.clone().into(), *words));
+                Some(index)
+            }
+            ServerEvent::Delivered { id } => {
+                let index = self.lookup(Kind::User, id)?;
+                self.rows[index].user.as_mut()?.state = None;
+                Some(index)
+            }
+            ServerEvent::Unqueued {
+                id,
+                unsent,
+                retryable,
+            } => {
+                let index = self.lookup(Kind::User, id)?;
+                let user = self.rows[index].user.as_mut()?;
+                user.state = Some(if unsent.is_some() {
+                    "Not sent"
+                } else {
+                    "Removed from queue"
+                });
+                user.retryable = retryable.unwrap_or_default();
+                Some(index)
+            }
+            ServerEvent::PermissionResolved {
+                id,
+                allow,
+                cancelled,
+                elsewhere,
+                ..
+            } => {
+                let index = self.lookup(Kind::Permission, id)?;
+                let permission = self.rows[index].permission.as_mut()?;
+                permission.outcome = Some(
+                    match (cancelled.is_some(), elsewhere.unwrap_or(false), *allow) {
+                        (true, _, _) => "Cancelled",
+                        (_, true, _) => "Answered elsewhere",
+                        (_, _, true) => "Allowed",
+                        _ => "Denied",
+                    },
+                );
+                if permission.request.is_some() {
+                    permission.resolved = Some(Box::new(event.clone()));
+                }
+                Some(index)
+            }
+            _ => None,
+        }
+    }
+
+    fn defer_update(&mut self, event: &ServerEvent) {
+        const DEFERRED_MAX: usize = 512;
+        if self.deferred.len() == DEFERRED_MAX {
+            self.deferred.pop_front();
+        }
+        self.deferred.push_back(event.clone());
+    }
+
+    fn notice(&mut self, id: &str, text: String, at: Option<f64>) -> Option<usize> {
+        self.break_group();
+        let (index, row) = self.put(Kind::Notice, id.to_owned().into());
+        row.text = text;
+        row.at = at;
+        Some(index)
+    }
+
+    pub(super) fn lookup(&self, kind: Kind, id: &str) -> Option<usize> {
+        self.index.get(&(kind, SharedString::from(id))).copied()
+    }
+
+    pub(super) fn reveal_index(&self, id: &str) -> Option<usize> {
+        let tool = self.lookup(Kind::Tool, id.strip_prefix("g:").unwrap_or(id));
+        let permission = self.lookup(Kind::Permission, id.strip_prefix("perm:").unwrap_or(id));
+        tool.filter(|&index| {
+            permission.is_none()
+                || self.rows[index].activities.iter().any(|item| {
+                    matches!(item, Activity::Tool(tool) if tool.id == id && self.shows_tool(tool))
+                })
+        })
+            .or(permission)
+            .or_else(|| self.lookup(Kind::Change, id.strip_prefix("chg:")?))
+            .or_else(|| {
+                self.rows.iter().position(|row| {
+                    !row.removed_from_queue()
+                        && (row.id == id || row.changes.iter().any(|change| change.id == id))
+                })
+            })
+    }
+
+    pub(super) fn shows_tool(&self, tool: &Tool) -> bool {
+        !tool.replaced
+            && (tool.parent.is_some()
+                || tool.detail.as_ref().is_some_and(|detail| !matches!(detail, ToolDetail::Diff { .. }))
+                || self.lookup(Kind::Permission, &tool.id).is_none())
+    }
+
+    fn put(&mut self, kind: Kind, id: SharedString) -> (usize, &mut Row) {
+        self.put_row(kind, id, matches!(kind, Kind::User | Kind::Change))
+    }
+
+    // New rows go above a trailing change strip so it stays at the end of its turn;
+    // a prompt or update header (`end`) opens a new turn below it, as the web's `slot()`.
+    fn put_row(&mut self, kind: Kind, id: SharedString, end: bool) -> (usize, &mut Row) {
+        if let Some(&index) = self.index.get(&(kind, id.clone())) {
+            return (index, &mut self.rows[index]);
+        }
+        let index = match self.rows.len().checked_sub(1) {
+            Some(last) if !end && self.rows[last].kind == Kind::Change => {
+                for value in self.index.values_mut().chain(self.group.as_mut()).chain(self.live.as_mut()) {
+                    if *value >= last {
+                        *value += 1;
+                    }
+                }
+                last
+            }
+            _ => self.rows.len(),
+        };
+        self.index.insert((kind, id.clone()), index);
+        self.rows.insert(
+            index,
+            Row {
+                id,
+                kind,
+                text: String::new(),
+                summary: "".into(),
+                tool_status: None,
+                permission: None,
+                first_seq: None,
+                user: None,
+                activities: Vec::new(),
+                changes: Vec::new(),
+                advisor: None,
+                relay: None,
+                tldr: None,
+                at: None,
+                wake: false,
+                wake_subject: None,
+                open: HashSet::new(),
+                activity_changed_at: None,
+                stretch_opened: None,
+            },
+        );
+        (index, &mut self.rows[index])
+    }
+
+    fn break_group(&mut self) {
+        self.live = None;
+        self.group = None;
+    }
+
+    pub(super) fn group_is_live(&self, index: usize) -> bool {
+        self.group == Some(index) && self.status == Status::Working
+    }
+
+    fn finish(&mut self) -> Option<usize> {
+        self.group = None;
+        let index = self.live.take()?;
+        self.announcement = Some(self.rows[index].text.clone().into());
+        Some(index)
+    }
+
+    pub fn set_snapshot_status(&mut self, status: Status) {
+        if status == Status::Idle {
+            self.break_group();
+        }
+        self.status = status;
+        self.announcement = None;
+    }
+
+    pub(crate) fn discard_prefix(&mut self, count: usize) {
+        self.rows.drain(..count);
+        self.live = self.live.and_then(|index| index.checked_sub(count));
+        self.group = self.group.and_then(|index| index.checked_sub(count));
+        self.reindex();
+    }
+
+    fn reindex(&mut self) {
+        self.index.clear();
+        for (index, row) in self.rows.iter().enumerate() {
+            self.index.insert((row.kind, row.id.clone()), index);
+            for item in &row.activities {
+                self.index.insert((Kind::Tool, item.id().clone()), index);
+            }
+        }
+    }
+
+    pub fn prepend(&mut self, mut older: Self) -> (usize, HashSet<usize>) {
+        let mut changed = HashSet::new();
+        if older.rows.last().is_some_and(Row::plain_tool_group)
+            && let Some(first) = self.rows.first_mut().filter(|row| row.plain_tool_group())
+            && let Some(mut previous) = older.rows.pop()
+        {
+            previous
+                .activities
+                .retain(|item| !first.activities.iter().any(|new| new.id() == item.id()));
+            previous.activities.append(&mut first.activities);
+            first.activities = previous.activities;
+            first.first_seq = previous.first_seq.or(first.first_seq);
+            changed.insert(0);
+        }
+        older.rows.retain_mut(|row| {
+            let Some(&index) = self.index.get(&(row.kind, row.id.clone())) else {
+                return true;
+            };
+            let current = &mut self.rows[index];
+            match row.kind {
+                Kind::Assistant => {
+                    let added = row.text.len();
+                    current.open = current
+                        .open
+                        .drain()
+                        .map(|key| {
+                            key.parse::<usize>()
+                                .map_or(key, |offset| (offset + added).to_string().into())
+                        })
+                        .collect();
+                    current.text.insert_str(0, &row.text);
+                    if current.tldr.is_none() {
+                        current.tldr = row.tldr.take();
+                    }
+                    changed.insert(index);
+                }
+                Kind::Change => {
+                    // Keep the loaded strip's position and the cards' first-seen order.
+                    for new in current.changes.drain(..) {
+                        if let Some(old) = row.changes.iter_mut().find(|old| old.id == new.id) {
+                            *old = new;
+                        } else {
+                            row.changes.push(new);
+                        }
+                    }
+                    current.changes = std::mem::take(&mut row.changes);
+                    changed.insert(index);
+                }
+                _ => {}
+            }
+            false
+        });
+        let count = older.rows.len();
+        if count > 0 {
+            older.rows.append(&mut self.rows);
+            self.rows = older.rows;
+            self.live = self.live.map(|index| index + count);
+            self.group = self.group.map(|index| index + count);
+        }
+        if count > 0 || changed.contains(&0) {
+            self.reindex();
+        }
+        older.deferred.append(&mut self.deferred);
+        for event in older.deferred {
+            if let Some(index) = self.update_row(&event) {
+                if index >= count {
+                    changed.insert(index - count);
+                }
+            } else if self.deferred.len() < 512 {
+                self.deferred.push_back(event);
+            }
+        }
+        (count, changed)
+    }
+}

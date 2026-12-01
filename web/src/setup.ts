@@ -1,9 +1,9 @@
 import { create } from 'zustand';
-import { send } from './socket.ts';
+import { park, send } from './socket.ts';
 import { setDefaults, useStore } from './store.ts';
 import { OPENCODE_DEFAULT, codexDefault, providerOf, registerClaudeModels } from '../../server/protocol.ts';
 import type { ClaudeModel, CodexLoginFlow, CodexLoginState, CodexModel, CodexStatus, ConnectStatus, LoginState, OpenMode, OpencodeModel, OpencodeStatus, ServerMessage, SettingsPatch, SettingsView } from '../../server/protocol.ts';
-import { inTauri, openExternal } from './tauri.ts';
+import { closeWindow, inTauri, openExternal } from './tauri.ts';
 
 type CodexAgentFast = Extract<ServerMessage, { type: 'codex-agent-fast' }>;
 type Setup = {
@@ -15,6 +15,8 @@ type Setup = {
   voicePreviewUsable: boolean;
   voicePreview: Extract<ServerMessage, { type: 'voice-preview' }> | null;
   claudeModels: ClaudeModel[] | null; claudeModelsError: string | null;
+  // Another view engine took over; this page shows the close-this-tab screen.
+  engineAway: OpenMode | null;
 };
 const IDLE: LoginState = { state: 'idle', url: null, error: null };
 const CODEX_IDLE: CodexLoginState = { state: 'idle', flow: null, url: null, code: null, error: null };
@@ -23,6 +25,7 @@ export const useSetup = create<Setup>(() => ({
   codexAgentFastDefault: null, codexAgentFastSession: null,
   status: null, checking: false, login: IDLE, settings: null, codex: null, codexChecking: false, codexLogin: CODEX_IDLE, codexModels: null, codexModelsError: null, callVoices: null, claudeModels: null, claudeModelsError: null,
   opencode: null, opencodeChecking: false, opencodeModels: null, opencodeModelsError: null,
+  engineAway: null,
 }));
 
 // Ready when Claude or Codex is signed in or OpenCode has models; an unknown status counts as ready, so the connect screen never flashes.
@@ -51,9 +54,10 @@ export function fitDefaults() {
 }
 
 const waiting = new Map<string, (error: string | null) => void>();
+const switching = new Map<string, (r: { error: string | null; later: boolean }) => void>();
 let seq = 0;
 
-export type SetupMessage = Extract<ServerMessage, { type: 'connect-status' | 'settings' | 'login' | 'codex-status' | 'codex-login' | 'codex-models' | 'codex-agent-fast' | 'claude-models' | 'opencode-status' | 'opencode-models' | 'call-voices' | 'voice-preview-status' | 'voice-preview' | 'open-surface-result' }>;
+export type SetupMessage = Extract<ServerMessage, { type: 'connect-status' | 'settings' | 'login' | 'codex-status' | 'codex-login' | 'codex-models' | 'codex-agent-fast' | 'claude-models' | 'opencode-status' | 'opencode-models' | 'call-voices' | 'voice-preview-status' | 'voice-preview' | 'open-surface-result' | 'engine-switch-result' | 'engine-opened' }>;
 
 export function applySetup(msg: SetupMessage) {
   if (msg.type === 'voice-preview-status') return useSetup.setState({ voicePreviewUsable: msg.usable });
@@ -93,6 +97,20 @@ export function applySetup(msg: SetupMessage) {
   }
   if (msg.type === 'opencode-models') return useSetup.setState({ opencodeModels: msg.error && !msg.models.length ? null : msg.models, opencodeModelsError: msg.error });
   if (msg.type === 'call-voices') return useSetup.setState({ callVoices: msg.voices });
+  if (msg.type === 'engine-switch-result') {
+    switching.get(msg.id)?.({ error: msg.error, later: !!msg.later });
+    return void switching.delete(msg.id);
+  }
+  if (msg.type === 'engine-opened') {
+    const here = hereEngine();
+    if (!here || here === msg.mode) return;
+    // The launcher closes its own window; a desktop window attached to another server closes itself.
+    if (here === 'desktop') return void (useSetup.getState().settings?.shell?.kind !== 'tauri' && closeWindow());
+    park();
+    // An --app window may close itself; a normal tab ignores close() and shows the screen.
+    if (here === 'chrome-app') window.close();
+    return useSetup.setState({ engineAway: msg.mode });
+  }
   if (msg.type === 'open-surface-result') {
     waiting.get(msg.id)?.(msg.error);
     return void waiting.delete(msg.id);
@@ -189,6 +207,26 @@ export function openSurface(mode: OpenMode, path?: string): Promise<string | nul
     });
   });
 }
+
+// Saves the view engine and opens it now; later means it opens at the desktop app's next launch.
+// The server waits up to 30 s for the new client, so this waits a little longer.
+export function switchEngine(mode: OpenMode, path?: string): Promise<{ error: string | null; later: boolean }> {
+  const id = `e${++seq}`;
+  if (!send({ type: 'engine-switch', id, mode, ...(path ? { path } : {}) })) return Promise.resolve({ error: 'Not connected to the server', later: false });
+  return new Promise((done) => {
+    const timer = setTimeout(() => {
+      switching.delete(id);
+      done({ error: 'The server did not answer', later: false });
+    }, 40_000);
+    switching.set(id, (r) => {
+      clearTimeout(timer);
+      done(r);
+    });
+  });
+}
+
+// The engine this page runs in.
+export const hereEngine = (): OpenMode | null => inTauri() ? 'desktop' : matchMedia('(display-mode: standalone)').matches ? 'chrome-app' : 'chrome-tab';
 
 // A launch error such as "spawn xdg-open ENOENT" reads as one plain sentence; the raw text stays for a tooltip.
 export const plainOpenError = (raw: string) => (/\b(spawn|E[A-Z]{3,})\b/.test(raw) ? 'The browser could not be started on this computer.' : raw);

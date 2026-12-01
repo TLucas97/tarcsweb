@@ -27,3 +27,8 @@ commands.allow = ["startup_status", "retry_startup", "quit"]
 identifier = "allow-desktop-update"
 description = "Read build information, rebuild a source AppImage, or update a release."
 commands.allow = ["desktop_info", "update_status", "rebuild", "check_update", "install_update", "prepare_restart"]
+
+[[permission]]
+identifier = "allow-engine-chooser"
+description = "List the view engines and save one from the local fallback chooser."
+commands.allow = ["engine_choices", "choose_engine"]

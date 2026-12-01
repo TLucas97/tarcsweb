@@ -2,5 +2,5 @@
   "identifier": "splash",
   "windows": ["main"],
   "local": true,
-  "permissions": ["core:default", "allow-startup"]
+  "permissions": ["core:default", "allow-startup", "allow-engine-chooser"]
 }

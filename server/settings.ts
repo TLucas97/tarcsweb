@@ -3,20 +3,18 @@ import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { CONFIG_PATH, LANGUAGES, VOICE_NAME, config, handoffAt, normalize, obj, rawConfig, validClaimCheckers, type Raw } from './config.ts';
 import { configuredClaimCheckers } from './claimVerify.ts';
-import { BROWSER_DEFAULTS, MODES, OPEN_MODES, PERF_PROFILES, PROVIDERS, PROVIDER_EFFORTS, VISUAL_BUILDS, providerOf, type Provider, type SettingsPatch, type SettingsView } from './protocol.ts';
+import { BROWSER_DEFAULTS, MODES, PERF_PROFILES, PROVIDERS, PROVIDER_EFFORTS, VISUAL_BUILDS, providerOf, type Provider, type SettingsPatch, type SettingsView } from './protocol.ts';
 import { perfForced, perfProfile, perfSaved } from './profile.ts';
-import { IN_TAURI, shellInfo } from './shell.ts';
+import { shellInfo } from './shell.ts';
+import { engines } from './engines.ts';
 
 const isObj = (v: unknown): v is Raw => !!v && typeof v === 'object' && !Array.isArray(v);
 
 // Only what the dialog edits; voice and the ntfy server stay hand-edited in the file.
 export function checkPatch(p: unknown): string | null {
-  if (IN_TAURI && isObj(p) && 'openMode' in p) {
-    if (p.openMode !== undefined && !OPEN_MODES.includes(p.openMode as never)) return 'Unknown open mode';
-    const { openMode, ...rest } = p;
-    p = rest;
-  }
-  if (!isObj(p) || !Object.keys(p).every((k) => ['groupAutoCleanup', 'commander', 'language', 'ntfy', 'handoffAt', 'idleHandoff', 'codeMode', 'codeHookRewrites', 'showReasoning', 'keepAwake', 'youShouldKnow', 'claimCheck', 'claimAutoCheck', 'claimCheckers', 'perf', 'browserAgents', 'defaults', 'providerDefaults', 'browserDefault', 'callVoice', 'visualBuild', 'recapRenderer', 'recapVoice'].includes(k))) return 'Unknown setting';
+  if (!isObj(p) || !Object.keys(p).every((k) => ['openMode', 'askEngine', 'groupAutoCleanup', 'commander', 'language', 'ntfy', 'handoffAt', 'idleHandoff', 'codeMode', 'codeHookRewrites', 'showReasoning', 'keepAwake', 'youShouldKnow', 'claimCheck', 'claimAutoCheck', 'claimCheckers', 'perf', 'browserAgents', 'defaults', 'providerDefaults', 'browserDefault', 'callVoice', 'visualBuild', 'recapRenderer', 'recapVoice'].includes(k))) return 'Unknown setting';
+  if (p.openMode !== undefined && !engines().some((e) => e.mode === p.openMode && e.available)) return 'This view engine is not available here';
+  if (p.askEngine !== undefined && typeof p.askEngine !== 'boolean') return 'Unknown view engine setting';
   if (p.recapRenderer !== undefined && p.recapRenderer !== 'kokoro' && p.recapRenderer !== 'codex') return 'Unknown recap voice provider';
   if (p.recapVoice !== undefined && p.recapVoice !== null && (typeof p.recapVoice !== 'string' || !VOICE_NAME.test(p.recapVoice))) return 'Unknown recap voice';
   if (p.visualBuild !== undefined && !VISUAL_BUILDS.includes(p.visualBuild as never)) return 'Unknown visual build setting';
@@ -63,20 +61,13 @@ export function checkPatch(p: unknown): string | null {
 
 export function settingsView(): SettingsView {
   const context = { claimAutoCheck: config.claimAutoCheck, claimCheck: config.claimAutoCheck, claimCheckers: configuredClaimCheckers(), keepAwake: config.keepAwake, codeMode: config.codeMode, codeHookRewrites: config.codeHookRewrites, showReasoning: config.showReasoning };
-  if (IN_TAURI) return {
-    groupAutoCleanup: config.groupAutoCleanup, commander: config.commander,
-    language: config.language, ntfy: config.ntfy, handoffAt: handoffAt(), idleHandoff: config.idleHandoff, youShouldKnow: config.youShouldKnow, ...context,
-    perf: config.perf ?? null, perfForced: perfForced(), path: CONFIG_PATH, defaults: config.defaults, providerDefaults: config.providerDefaults, browserDefault: config.browserDefault,
-    callVoice: config.callVoice, visualBuild: config.visualBuild,
-    recapRenderer: config.recapRenderer, recapVoice: config.recapVoice,
-    openMode: config.openMode, shell: shellInfo(),
-  };
   return {
     groupAutoCleanup: config.groupAutoCleanup, commander: config.commander,
     language: config.language, ntfy: config.ntfy, handoffAt: handoffAt(), idleHandoff: config.idleHandoff, youShouldKnow: config.youShouldKnow, ...context,
     perf: config.perf ?? null, perfForced: perfForced(), path: CONFIG_PATH, defaults: config.defaults, providerDefaults: config.providerDefaults, browserDefault: config.browserDefault,
     callVoice: config.callVoice, visualBuild: config.visualBuild,
     recapRenderer: config.recapRenderer, recapVoice: config.recapVoice,
+    openMode: config.openMode, askEngine: config.askEngine, engines: engines(), shell: shellInfo(),
   };
 }
 
@@ -123,7 +114,8 @@ function merge(raw: Raw, p: SavedPatch): Raw {
   if (p.callVoice) next.callVoice = p.callVoice;
   else if (p.callVoice === null) delete next.callVoice;
   if (p.recapRenderer) next.recapRenderer = p.recapRenderer;
-  if (IN_TAURI && p.openMode) next.openMode = p.openMode;
+  if (p.openMode) next.openMode = p.openMode;
+  if (p.askEngine !== undefined) next.askEngine = p.askEngine;
   if (p.recapVoice !== undefined) next.recapVoice = p.recapVoice;
   if (p.ntfy !== undefined) {
     const n: Raw = { ...obj(raw.ntfy) };

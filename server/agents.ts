@@ -130,6 +130,7 @@ export type ExternalAgents = {
 // recover reads a subagent's own files, for a task this server never saw spawn.
 export type Ctx = {
   model: () => string; effort: () => string; changed: () => void;
+  textChanged: (id: string) => void;
   edited?: (path: string, add: number, rm: number) => void; read?: (path: string) => void;
   recover?: (taskId: string) => Promise<SubRecord | null>;
 };
@@ -389,7 +390,7 @@ export class AgentTracker {
           }
           this.appendText(a, ev.delta.text);
           this.liveText(a, msgId, ev.delta.text);
-          this.ctx.changed();
+          this.ctx.textChanged(a.id);
         }
         return;
       }
@@ -941,6 +942,11 @@ export class AgentTracker {
     const a = id === 'main' ? this.main : this.agentById(id);
     if (!a) return this.kidDetail(id) ?? this.external.map(e => e.detail(id)).find(Boolean) ?? null;
     return { rev: a.rev, task: a.task, text: a.text, result: a.result, followUps: a.followUps, live: a.live };
+  }
+
+  agentRow(id: string): AgentRow | null {
+    const a = this.agents.get(id);
+    return a ? this.row(a) : null;
   }
 
   snapshot(): Panel {

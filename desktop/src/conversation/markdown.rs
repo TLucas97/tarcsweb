@@ -1,0 +1,2588 @@
+use super::{
+    Row, copy_button,
+    images::{ConversationImage, Images},
+    stretch, toggle_button,
+};
+use crate::{
+    blocks::{BlockContext, InPlaceFind, render_block, render_table_card},
+    protocol::{Align, TableSpec},
+    shell::Desktop,
+    theme::{CODE_FONT, Palette},
+};
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    App, Bounds, ClipboardItem, ElementId, Entity, Font, HighlightStyle, HitboxBehavior,
+    ImageSource, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Overflow, ParentElement, Pixels, Point, RenderOnce, Role, ShapedLine,
+    SharedString, StatefulInteractiveElement, StyleRefinement, Styled, StyledImage, TextRun,
+    WeakEntity, Window, canvas, div, fill, img, point, px, rems,
+};
+use gpui_component::{
+    ActiveTheme as _,
+    button::{Button, ButtonVariants},
+    text::{
+        InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext,
+        MarkdownPlugin, RenderedText, TextView, TextViewStyle, markdown_ast,
+    },
+};
+use serde_json::Value;
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashSet, VecDeque},
+    fmt::Write as _,
+    ops::Range,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
+
+const MARKDOWN_PARAGRAPH_GAP: f32 = 0.75;
+const CODE_GUTTER: Pixels = px(46.);
+
+struct MarkdownSource {
+    session: String,
+    id: SharedString,
+    raw: SharedString,
+    open: HashSet<SharedString>,
+    live: bool,
+    prepared: PreparedSource,
+}
+
+#[derive(Clone)]
+pub(super) struct PreparedSource {
+    text: SharedString,
+    tints: Vec<(usize, std::ops::Range<usize>)>,
+    pub(super) shown: SharedString,
+    features: MarkdownFeatures,
+}
+
+#[derive(Clone, Copy)]
+struct MarkdownFeatures {
+    stretch: bool,
+    images: bool,
+    embedded_images: bool,
+    cards: bool,
+    long_code: bool,
+    code: bool,
+}
+
+impl MarkdownFeatures {
+    fn scan(source: &str) -> Self {
+        let fence = source.contains("```") || source.contains("~~~");
+        Self {
+            stretch: source.contains(stretch::LINK),
+            images: source.contains("![")
+                || source.match_indices('.').any(|(at, _)| {
+                    [".png", ".jpeg", ".jpg", ".webp", ".gif"]
+                        .iter()
+                        .any(|ext| {
+                            source
+                                .get(at..at + ext.len())
+                                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(ext))
+                        })
+                }),
+            embedded_images: source.contains("data:image/"),
+            cards: fence
+                && source.lines().any(|line| {
+                    let line = line.trim_start();
+                    (line.starts_with("```") || line.starts_with("~~~"))
+                        && matches!(
+                            line.trim_start_matches(['`', '~']).trim(),
+                            "ui" | "show_table" | "mcp__app__show_table"
+                        )
+                }),
+            long_code: fence && source.lines().nth(42).is_some(),
+            code: fence,
+        }
+    }
+}
+
+enum UiFence {
+    Pending(Option<String>),
+    Topic(String),
+    Ready(Value),
+    Invalid(String),
+}
+
+thread_local! {
+    // The list only requests visible rows and its overscan. GPUI drops their layout states on unmount.
+    static RECENT_MARKDOWN: RefCell<VecDeque<MarkdownSource>> = const { RefCell::new(VecDeque::new()) };
+}
+
+pub(super) fn visible_source(session: &str, row: &Row, live: bool) -> PreparedSource {
+    let prepare = || {
+        let raw: SharedString = row.text.clone().into();
+        let mut open = row.open.clone();
+        if row.text.contains("{{") {
+            stretch::restore_open(session, &row.id, &mut open);
+        }
+        let mut tints = Vec::new();
+        let text: SharedString = if row.kind == super::Kind::User {
+            typed_source(split_sent_skills(&row.text).0).into()
+        } else if row.text.contains("{{") {
+            stretch::compose_with_tints(&row.text, &open, true, live, &mut tints).into()
+        } else {
+            raw.clone()
+        };
+        let shown = if !live && row.kind == super::Kind::Assistant && row.text.contains("{{") {
+            stretch::compose(&row.text, &open, false, false).into()
+        } else {
+            raw
+        };
+        let features = MarkdownFeatures::scan(&text);
+        PreparedSource {
+            text,
+            tints,
+            shown,
+            features,
+        }
+    };
+    // A streaming row stays cached so frames between deltas skip the rebuild.
+    if !live && row.text.len() > 16_384 {
+        // Drops the streaming copy this row left when it finished.
+        RECENT_MARKDOWN.with_borrow_mut(|recent| recent.retain(|entry| entry.id != row.id || entry.session != session));
+        return prepare();
+    }
+    RECENT_MARKDOWN.with_borrow_mut(|recent| {
+        let hit = recent.iter().position(|entry| {
+            entry.id == row.id
+                && entry.session == session
+                && entry.live == live
+                && entry.raw.as_ref() == row.text
+                && entry.open == row.open
+        });
+        let entry = match hit {
+            Some(index) => recent.remove(index).expect("index from position"),
+            None => {
+                // Older versions of this row would only push other rows out.
+                recent.retain(|entry| entry.id != row.id || entry.session != session);
+                MarkdownSource {
+                    id: row.id.clone(),
+                    session: session.to_owned(),
+                    raw: row.text.clone().into(),
+                    open: row.open.clone(),
+                    live,
+                    prepared: prepare(),
+                }
+            }
+        };
+        let source = entry.prepared.clone();
+        recent.push_back(entry);
+        if recent.len() > 24 {
+            recent.pop_front();
+        }
+        source
+    })
+}
+
+pub(super) fn typed_source(source: &str) -> String {
+    let mut output = String::with_capacity(source.len());
+    let mut fence = None;
+    for line in source.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\n', '\r']);
+        let trimmed = content.trim_start();
+        let marker = trimmed.chars().next().filter(|ch| matches!(ch, '`' | '~'));
+        if let Some(marker) = marker {
+            let run = trimmed.chars().take_while(|&ch| ch == marker).count();
+            if run >= 3 {
+                match fence {
+                    None => fence = Some((marker, run)),
+                    Some((open, n))
+                        if open == marker && n <= run && trimmed[run..].trim().is_empty() =>
+                    {
+                        fence = None
+                    }
+                    _ => {}
+                }
+                output.push_str(line);
+                continue;
+            }
+        }
+        if fence.is_some() {
+            output.push_str(line);
+            continue;
+        }
+        if let Some(bullet) = trimmed.strip_prefix("• ") {
+            let indent = &content[..content.len() - trimmed.len()];
+            let _ = write!(output, "{indent}- ");
+            write_mentions(&mut output, bullet);
+        } else {
+            write_mentions(&mut output, content);
+        }
+        if line.ends_with('\n') {
+            output.push_str(if trimmed.is_empty() { "\n" } else { "  \n" });
+        }
+    }
+    output
+}
+
+pub(super) fn mention_spans(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut until = 0;
+    text.match_indices('@').filter_map(move |(start, _)| {
+        if start < until || start > 0 && !text[..start].ends_with(char::is_whitespace) {
+            return None;
+        }
+        let next = &text[start + 1..];
+        let len = if let Some(path) = next.strip_prefix('"') {
+            let (path, _) = path.split_once('"')?;
+            (!path.is_empty() && !path.contains('\n')).then_some(path.len() + 2)?
+        } else {
+            let path = next
+                .split(|ch: char| ch.is_whitespace() || ch == '"')
+                .next()?
+                .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
+            path.contains(['.', '/', '~']).then_some(path.len())?
+        };
+        until = start + 1 + len;
+        Some(start..until)
+    })
+}
+
+fn write_mentions(output: &mut String, text: &str) {
+    let mut last = 0;
+    for span in mention_spans(text) {
+        let before = &text[..span.start];
+        if before.matches('`').count() % 2 == 1
+            || before
+                .rfind('[')
+                .is_some_and(|start| !before[start..].contains(']'))
+        {
+            continue;
+        }
+        let mention = &text[span.clone()];
+        let fence = "`".repeat(
+            1 + mention
+                .split(|ch| ch != '`')
+                .map(str::len)
+                .max()
+                .unwrap_or(0),
+        );
+        output.push_str(&text[last..span.start]);
+        let _ = write!(output, "{fence}{mention}{fence}");
+        last = span.end;
+    }
+    output.push_str(&text[last..]);
+}
+
+pub(super) fn split_sent_skills(source: &str) -> (&str, Vec<(&str, &str)>) {
+    if !source.contains("Use the skill \"") {
+        return (source, Vec::new());
+    }
+    let mut rest = source.trim_end();
+    let mut skills = Vec::new();
+    while let Some((name, path)) = rest
+        .rsplit('\n')
+        .next()
+        .and_then(|line| line.strip_prefix("Use the skill \""))
+        .and_then(|line| line.split_once("\": read and follow "))
+        .filter(|(name, path)| {
+            !name.is_empty()
+                && name.chars().take(121).count() <= 120
+                && !name.contains('"')
+                && path.starts_with('/')
+                && path.ends_with("SKILL.md")
+        })
+    {
+        skills.push((name, path));
+        rest = rest.rsplit_once('\n').map_or("", |(earlier, _)| earlier);
+    }
+    if skills.is_empty() {
+        (source, skills)
+    } else {
+        skills.reverse();
+        (rest.trim_end(), skills)
+    }
+}
+
+pub(super) fn plain_relay_source(source: &str) -> String {
+    let mut text = String::with_capacity(source.len());
+    let mut fence = None;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some(marker) = trimmed.chars().next().filter(|ch| matches!(ch, '`' | '~')) {
+            let run = trimmed.chars().take_while(|ch| *ch == marker).count();
+            if run >= 3 {
+                let rest = trimmed[run..].trim();
+                if let Some((open, length, omit)) = fence {
+                    if open == marker && run >= length && rest.is_empty() {
+                        fence = None;
+                    }
+                    if omit {
+                        continue;
+                    }
+                } else {
+                    let omit = matches!(rest, "ui" | "show_table" | "mcp__app__show_table");
+                    fence = Some((marker, run, omit));
+                    if omit {
+                        continue;
+                    }
+                }
+            }
+        }
+        if !fence.is_some_and(|(_, _, omit)| omit) {
+            text.push_str(line);
+        }
+    }
+    text
+}
+
+impl Desktop {
+    pub(super) fn markdown(
+        &self,
+        row: &Row,
+        index: usize,
+        entity: &Entity<Self>,
+        source: PreparedSource,
+        live: bool,
+    ) -> gpui::AnyElement {
+        let mark = self
+            .conversation_find
+            .text_mark(&row.id)
+            .or_else(|| self.reader_mark(&row.id));
+        let raw_find_share = match &mark {
+            Some(super::find::TextMark::Find { query, selected: Some(selected), .. }) => {
+                super::find::matching_ranges(&row.text, query)
+                    .get(*selected)
+                    .map(|hit| hit.start as f32 / row.text.len().max(1) as f32)
+            }
+            _ => None,
+        };
+        let desktop = entity.downgrade();
+        let id = row.id.clone();
+        let entity = entity.clone();
+        let features = source.features;
+        let view = move |view: TextView, cx: &App, document: &RenderedText| {
+            let app = entity.read(cx);
+            let row = &app.store.active.transcript.rows[index];
+            app.markdown_document(row, index, &entity, features, live, view, document)
+        };
+        super::find::MessageText {
+            source: source.text,
+            tint_source: source.tints,
+            stretch_opened: row.stretch_opened,
+            mark,
+            raw_find_share,
+            desktop,
+            row: id,
+            hang: if row.kind == super::Kind::Assistant {
+                px(18. * 0.25 * self.text_scale.multiplier())
+            } else {
+                px(0.)
+            },
+            view,
+        }
+        .into_any_element()
+    }
+
+    fn markdown_document(
+        &self,
+        row: &Row,
+        index: usize,
+        entity: &Entity<Self>,
+        features: MarkdownFeatures,
+        live: bool,
+        view: TextView,
+        document: &RenderedText,
+    ) -> TextView {
+        let session = self.store.current.clone().unwrap_or_default();
+        let weak = entity.downgrade();
+        let palette = self.palette;
+        let text_scale = self.text_scale;
+        let multiplier = text_scale.multiplier();
+        let row_id = row.id.clone();
+        let report_failed = row.kind == super::Kind::Assistant && !live;
+        let web_url = self.web_url();
+        let render_weak = weak.clone();
+        let render_session = session.clone();
+        let needs_stretch = features.stretch;
+        let code_search = match self.conversation_find.text_mark(&row.id) {
+            Some(super::find::TextMark::Find {
+                query, selected, ..
+            }) => {
+                let first_hits = super::find::matching_ranges(document.as_str(), &query);
+                Some((query, selected, document.clone(), first_hits))
+            }
+            _ => None,
+        };
+        let block_search = match self.conversation_find.text_mark(&row.id) {
+            Some(super::find::TextMark::Find {
+                query, selected: Some(selected), reveal: Some(reveal),
+            }) => {
+                let raw_hit = super::find::matching_ranges(&row.text, &query).into_iter().nth(selected);
+                let visible_hit = super::find::matching_ranges(document.as_str(), &query)
+                    .into_iter().nth(selected);
+                Some(CardSearch {
+                    find: super::find::BlockFind {
+                    desktop: weak.clone(),
+                    row: row_id.clone(),
+                    query,
+                    reveal,
+                    palette,
+                    },
+                    document: document.clone(),
+                    raw: row.text.clone().into(),
+                    raw_hit,
+                    visible_hit,
+                })
+            }
+            _ => None,
+        };
+        let stretch_search = code_search.as_ref().map(|(_, _, document, hits)| {
+            (document.clone(), hits.clone())
+        });
+        let may_fold_code =
+            !live && features.long_code && self.conversation_find.text_mark(&row.id).is_none();
+        let link_desktop = weak.clone();
+        let code_desktop = weak.clone();
+        let code_session = session.clone();
+        let gfm_desktop = weak.clone();
+        let gfm_session = session.clone();
+        let reader = weak.clone();
+        let reading_row = row.id.clone();
+        let view = style_markdown(view, features.embedded_images, palette, multiplier)
+            .on_reveal(move |bounds, window, cx| {
+                let reader = reader.clone();
+                let row = reading_row.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = reader.update(cx, |app, cx| {
+                        if app.reader_mark(&row).is_some() {
+                            app.reveal_reading_line(&row, bounds);
+                            cx.notify();
+                        } else if app.reveal_find_line(&row, bounds) {
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .code_block_actions(move |block, _, _| {
+                code_actions(
+                    block.lang(),
+                    block.code(),
+                    &code_session,
+                    &code_desktop,
+                    palette,
+                    multiplier,
+                    live,
+                )
+            })
+            .table_actions(move |table, _, _| {
+                let source: SharedString = table.markdown.clone().into();
+                div()
+                    .id("markdown-table-actions")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .opacity(0.)
+                    .group_hover("assistant-reply", |style| style.opacity(1.))
+                    .in_focus(|style| style.opacity(1.))
+                    .child(super::DraftText {
+                        session: gfm_session.clone(),
+                        desktop: gfm_desktop.clone(),
+                        text: source.clone(),
+                        prefix: "",
+                        tooltip: "Attach this table to your message",
+                        icon_only: false,
+                    })
+                    .child(
+                        super::reader_button(
+                            "read-table",
+                            "Full screen",
+                            "Table",
+                            source,
+                            palette,
+                            multiplier,
+                        )
+                        // The web toolbar shows the ⤢ glyph, with the label as its tooltip.
+                        .label("")
+                        .child(div().text_size(px(16.)).child("⤢"))
+                        .size(px(22.))
+                        .px_0(),
+                    )
+            })
+            .on_link_click(move |url, event, window, cx| {
+                if event.is_right_click() {
+                    return;
+                }
+                if let Some(path) = local_image_path(url) {
+                    super::images::open_viewer(
+                        path,
+                        "Image".into(),
+                        link_desktop.clone(),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                if !url.starts_with(['#', '?'])
+                    && !url.starts_with("//")
+                    && (!url.starts_with("/files/") || url.starts_with("/files/local/"))
+                {
+                    let raw = url
+                        .strip_prefix("/files/local/")
+                        .and_then(|local| {
+                            let (_, path) = local.split_once('/')?;
+                            Some(
+                                if path
+                                    .get(..3)
+                                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("%2f"))
+                                {
+                                    path.to_owned()
+                                } else {
+                                    format!("/{path}")
+                                },
+                            )
+                        })
+                        .unwrap_or_else(|| url.to_string());
+                    let (path, line) = super::file_location(&raw);
+                    if !path.contains("://")
+                        && !path.contains(':')
+                        && let Some(path) = decode_path(&path)
+                        && link_desktop
+                            .update(cx, |app, cx| app.open_file_view(&path, line, window, cx))
+                            .unwrap_or(false)
+                    {
+                        return;
+                    }
+                }
+                if let Some(url) = browser_url(url, web_url.as_deref()) {
+                    cx.open_url(&url);
+                }
+            })
+            .motion(if live && !self.lite_mode() {
+                gpui_component::text::TextViewMotion::default()
+                    .with_stream_fade(std::time::Duration::from_millis(180))
+            } else {
+                Default::default()
+            });
+        let extensions =
+            MarkdownExtensions::default().parser_revision(u64::from(live && features.cards));
+        let extensions = if row.kind == super::Kind::Assistant {
+            extensions.plugin(ReplyHeading {
+                palette,
+                multiplier,
+                find: code_search
+                    .as_ref()
+                    .map(|(query, selected, document, _)| (query.clone(), *selected, document.clone())),
+            })
+        } else {
+            extensions
+        };
+        if !needs_stretch && !features.cards && !features.images && !features.code {
+            return view.markdown_extensions(extensions);
+        }
+        let extensions = if needs_stretch {
+            extensions.plugin(StretchLink {
+                desktop: weak,
+                session,
+                row_id: row_id.clone(),
+                index,
+                palette,
+                shorts: Arc::new(stretch::shorts(&row.text)),
+                find: stretch_search,
+            })
+        } else {
+            extensions
+        };
+
+        let extensions = if features.images {
+            extensions.plugin(InlineMedia {
+                desktop: render_weak.clone(),
+                palette,
+                find: block_search.clone(),
+            })
+        } else {
+            extensions
+        };
+        let fold_entity = render_weak.clone();
+        let fold_session = render_session.clone();
+        let fold_row_id = row.id.clone();
+        let plain_desktop = render_weak.clone();
+        let plain_session = render_session.clone();
+        let view = view
+            .markdown_extensions(extensions)
+            .markdown_block_parser(move |node, context| {
+                let markdown_ast::Node::Code(code) = node else {
+                    return None;
+                };
+                let raw = context.node_source(node)?;
+                let closed = fence_closed(raw);
+                if matches!(
+                    code.lang.as_deref(),
+                    Some("show_table" | "mcp__app__show_table")
+                ) {
+                    let table = closed.then(|| fenced_table(&code.value)).flatten()?;
+                    return Some(
+                        MarkdownNode::new("tarcsweb-table", table)
+                            .text(code.value.clone())
+                            .markdown(raw.to_owned())
+                            .accessibility_label("Table"),
+                    );
+                }
+                if code.lang.as_deref() != Some("ui") {
+                    let prose = matches!(
+                        code.lang.as_deref(),
+                        None | Some(
+                            "" | "text" | "txt" | "plain" | "plaintext" | "markdown" | "md"
+                        )
+                    );
+                    if !may_fold_code || code.value.lines().count() <= 40 || (live && !closed) {
+                        return Some(
+                            MarkdownNode::new(
+                                "tarcsweb-plain-code",
+                                (
+                                    code.lang.clone().map(SharedString::from),
+                                    SharedString::from(code.value.clone()),
+                                    prose,
+                                    live && !closed,
+                                ),
+                            )
+                            .text(code.value.clone())
+                            .markdown(raw.to_owned())
+                            .accessibility_label("Code"),
+                        );
+                    }
+                    return None;
+                }
+                let fence = if live && !closed {
+                    let kind = streaming_ui_field(&code.value, "\"type\"")
+                        .and_then(|value| value.split_once('"'))
+                        .map(|(kind, _)| kind);
+                    match kind {
+                        Some("topic") => UiFence::Topic(streaming_topic_title(&code.value)),
+                        kind => UiFence::Pending(kind.map(str::to_owned)),
+                    }
+                } else if !closed {
+                    UiFence::Invalid("The closing fence is missing.".into())
+                } else {
+                    match serde_json::from_str::<Value>(&code.value) {
+                        Ok(data) => UiFence::Ready(data),
+                        Err(error) => UiFence::Invalid(error.to_string()),
+                    }
+                };
+                Some(
+                    MarkdownNode::new("tarcsweb-ui", fence)
+                        .text(code.value.clone())
+                        .markdown(raw.to_owned())
+                        .accessibility_label("Inline card"),
+                )
+            })
+            .markdown_block_renderer("tarcsweb-plain-code", move |node, _, _| {
+                let Some((lang, code, wrap, live)) =
+                    node.data::<(Option<SharedString>, SharedString, bool, bool)>()
+                else {
+                    return div().into_any_element();
+                };
+                let mut body = gpui::StyledText::new(code.clone());
+                let mut has_code_hits = false;
+                if let Some((query, selected, document, hits)) = &code_search {
+                    let offset = node
+                        .source_range()
+                        .and_then(|range| document.range_for_source(range))
+                        .map_or(0, |range| {
+                            hits.partition_point(|hit| hit.start < range.start)
+                        });
+                    let coral = palette
+                        .appearance
+                        .color("--coral")
+                        .unwrap_or(palette.accent);
+                    let ranges = super::find::matching_ranges(code, query);
+                    has_code_hits = !ranges.is_empty();
+                    body = body.with_highlights(ranges.into_iter().enumerate().map(
+                        |(index, range)| {
+                            let current = *selected == Some(index + offset);
+                            (
+                                range,
+                                HighlightStyle {
+                                    background_color: Some(if current {
+                                        coral
+                                    } else {
+                                        coral.opacity(0.26)
+                                    }),
+                                    color: current.then_some(palette.on_fill),
+                                    ..Default::default()
+                                },
+                            )
+                        },
+                    ));
+                }
+                let font_size = (13. * multiplier).max(12.);
+                let line_height = px(font_size * 1.75);
+                let width = (code
+                    .lines()
+                    .map(|line| line.chars().count())
+                    .max()
+                    .unwrap_or(1) as f32
+                    * 0.6
+                    * font_size
+                    + 66.)
+                    .max(520.);
+                let content = if *wrap || *live || has_code_hits {
+                    body.into_any_element()
+                } else {
+                    let fence = "`".repeat(
+                        code.split(|ch| ch != '`')
+                            .map(str::len)
+                            .max()
+                            .unwrap_or_default()
+                            .max(2)
+                            + 1,
+                    );
+                    let source =
+                        format!("{fence}{}\n{code}\n{fence}", lang.as_deref().unwrap_or(""));
+                    let mut style = TextViewStyle::default().code_block(
+                        StyleRefinement::default()
+                            .font_family(CODE_FONT)
+                            .text_size(px(font_size))
+                            .line_height(line_height)
+                            .p(px(0.))
+                            .border_0()
+                            // The frame paints the surface, so the selection shows under the code.
+                            .bg(gpui::transparent_black()),
+                    );
+                    style.highlight_theme = palette.appearance.syntax_theme();
+                    // CodeSelect owns selection inside the block; the reply's view owns it across.
+                    TextView::markdown("highlighted-code", source)
+                        .style(style)
+                        .code_block_actions(|_, _, _| div())
+                        .selectable(false)
+                        .into_any_element()
+                };
+                let offset = node.source_range().map_or(0, |range| range.start);
+                let frame_bounds = Rc::new(Cell::new(Bounds::default()));
+                let frame = div()
+                    .id(("code-frame", offset))
+                    .group("code-frame")
+                    .w(px(width))
+                    .max_w_full()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(palette.line)
+                    .bg(palette.surface)
+                    .overflow_hidden()
+                    .child(
+                        canvas(
+                            {
+                                let frame_bounds = frame_bounds.clone();
+                                move |bounds, _, _| frame_bounds.set(bounds.dilate(px(1.)))
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    );
+                let (header, actions) = code_header(
+                    lang.clone(),
+                    code.clone(),
+                    &plain_session,
+                    &plain_desktop,
+                    palette,
+                    multiplier,
+                    *live,
+                );
+                let header = header
+                    .min_h(px(37.5))
+                    .px(px(12.))
+                    .border_b_1()
+                    .border_color(palette.line)
+                    .bg(palette
+                        .appearance
+                        .color("--surface2")
+                        .unwrap_or(palette.surface));
+                let lines = div()
+                    .flex()
+                    .items_start()
+                    .when(!*wrap, |el| el.min_w(px(width - 2.)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(CODE_GUTTER)
+                            .pr(px(12.))
+                            .text_right()
+                            .text_color(palette.appearance.color("--dot").unwrap_or(palette.muted))
+                            .children(
+                                (1..=code.lines().count())
+                                    .map(|n| div().h(line_height).child(n.to_string())),
+                            ),
+                    )
+                    .child(div().flex_1().min_w_0().pr(px(18.)).child(content));
+                let lines = if *wrap {
+                    lines.into_any_element()
+                } else {
+                    CodeSelect {
+                        key: ("code-select", offset).into(),
+                        code: code.clone(),
+                        lang: lang.clone().unwrap_or_default(),
+                        desktop: plain_desktop.clone(),
+                        frame: frame_bounds,
+                        min_width: px(width - 2.),
+                        content: lines.into_any_element(),
+                    }
+                    .into_any_element()
+                };
+                let body = div()
+                    .id("plain-code-body")
+                    .when(!*wrap, |body| body.overflow_x_scroll().whitespace_nowrap())
+                    .font_family(CODE_FONT)
+                    .text_size(px(font_size))
+                    .line_height(line_height)
+                    .py(px(8.))
+                    .child(lines);
+                crate::blocks::HoverFrame {
+                    key: ("code-frame-hover", offset).into(),
+                    frame,
+                    replay: false,
+                    trailing_action: None,
+                    header: Some(header),
+                    actions,
+                    body: body.into_any_element(),
+                }
+                .into_any_element()
+            });
+        let view = if may_fold_code {
+            view.markdown_block_parser(|node, context| {
+                let markdown_ast::Node::Code(code) = node else {
+                    return None;
+                };
+                let lines = code.value.lines().count();
+                if lines <= 40 || matches!(code.lang.as_deref(), Some("ui" | "math" | "mermaid")) {
+                    return None;
+                }
+                let raw = context.node_source(node)?;
+                let preview = code.value.lines().take(24).collect::<Vec<_>>().join("\n");
+                let fence = "`".repeat(
+                    preview
+                        .split(|ch| ch != '`')
+                        .map(str::len)
+                        .max()
+                        .unwrap_or_default()
+                        .max(2)
+                        + 1,
+                );
+                let lang = code.lang.as_deref().unwrap_or_default();
+                let prose = matches!(
+                    lang,
+                    "" | "text" | "txt" | "plain" | "plaintext" | "markdown" | "md"
+                );
+                let preview = if prose {
+                    preview
+                } else {
+                    format!("{fence}{lang}\n{preview}\n{fence}")
+                };
+                Some(
+                    MarkdownNode::new(
+                        "tarcsweb-folded-code",
+                        (
+                            lines,
+                            preview,
+                            SharedString::from(code.value.clone()),
+                            prose,
+                            lang.to_owned(),
+                        ),
+                    )
+                    .text(code.value.clone())
+                    .markdown(raw.to_owned())
+                    .accessibility_label("Code"),
+                )
+            })
+            .markdown_block_renderer("tarcsweb-folded-code", move |node, _, cx| {
+                let Some((lines, preview, full_code, prose, language)) =
+                    node.data::<(usize, String, SharedString, bool, String)>()
+                else {
+                    return div().into_any_element();
+                };
+                let Some(entity) = fold_entity.upgrade() else {
+                    return div().into_any_element();
+                };
+                let app = entity.read(cx);
+                let Some(row) = app
+                    .store
+                    .active
+                    .transcript
+                    .rows
+                    .get(index)
+                    .filter(|row| row.id == fold_row_id && app.is_selected(&fold_session))
+                else {
+                    return div().into_any_element();
+                };
+                let key: SharedString = format!(
+                    "code-{}",
+                    node.source_range().map_or(0, |range| range.start)
+                )
+                .into();
+                let open = row.open.contains(&key);
+                let source = if open && !prose {
+                    node.as_markdown().to_owned()
+                } else if open {
+                    full_code.to_string()
+                } else {
+                    preview.clone()
+                };
+                let full = full_code.clone();
+                let contents = if *prose {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(palette.line)
+                        .bg(palette.surface)
+                        .child(div().px(px(10.)).child(code_actions(
+                            (!language.is_empty()).then(|| language.clone().into()),
+                            full,
+                            &fold_session,
+                            &fold_entity,
+                            palette,
+                            multiplier,
+                            false,
+                        )))
+                        .child(
+                            div()
+                                .font_family(CODE_FONT)
+                                .text_size(px(14. * multiplier))
+                                .p(px(10.))
+                                .child(source),
+                        )
+                        .into_any_element()
+                } else {
+                    markdown_view("folded-code-body", source, palette, multiplier)
+                        .code_block_actions({
+                            let desktop = entity.downgrade();
+                            let session = fold_session.clone();
+                            move |block, _, _| {
+                                code_actions(
+                                    block.lang(),
+                                    full.clone(),
+                                    &session,
+                                    &desktop,
+                                    palette,
+                                    multiplier,
+                                    false,
+                                )
+                            }
+                        })
+                        .into_any_element()
+                };
+                div()
+                    .id((ElementId::from("folded-code"), key.clone()))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .w_full()
+                    .child(contents)
+                    .child(toggle_button(
+                        key,
+                        if open {
+                            "Show less".to_owned()
+                        } else {
+                            format!("Show all {lines} lines")
+                        },
+                        open,
+                        row,
+                        index,
+                        &entity,
+                    ))
+                    .into_any_element()
+            })
+        } else {
+            view
+        };
+        let table_session = render_session.clone();
+        let table_desktop = render_weak.clone();
+        let image_desktop = render_weak.clone();
+        let table_find = block_search.clone();
+        let image_find = block_search.clone();
+        let ui_find = block_search;
+        view.markdown_block_renderer("tarcsweb-table", move |node, _, _| {
+            let context = BlockContext {
+                session_id: &table_session,
+                palette,
+                text_scale,
+                desktop: table_desktop.clone(),
+                find: None,
+            };
+            node.data::<TableSpec>().map_or_else(
+                || div().into_any_element(),
+                |table| {
+                    let card = render_table_card(table, &context);
+                    if let Some(find) = card_find(&table_find, node) {
+                        find.decorate(card, true)
+                    } else {
+                        card
+                    }
+                },
+            )
+        })
+        .markdown_block_renderer("tarcsweb-ui", move |node, window, cx| {
+            let find = card_find(&ui_find, node);
+            let context = BlockContext {
+                session_id: &render_session,
+                palette,
+                text_scale,
+                desktop: render_weak.clone(),
+                find: find.as_ref().map(|find| InPlaceFind {
+                    query: find.query.clone(),
+                    found: Default::default(),
+                }),
+            };
+            let reason = match node.data::<UiFence>() {
+                Some(UiFence::Pending(None)) => return div().into_any_element(),
+                Some(UiFence::Topic(title)) => {
+                    return div()
+                        .id("streaming-topic")
+                        .role(Role::Heading)
+                        .text_size(px(21. * multiplier))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(title.clone())
+                        .into_any_element();
+                }
+                Some(UiFence::Pending(Some(kind))) => {
+                    let label = match kind.as_str() {
+                        "chart" => "Building chart…",
+                        "compare" => "Building comparison…",
+                        "stats" => "Building stats…",
+                        "callout" => "Building note…",
+                        "kv" => "Building facts…",
+                        "donut" => "Building donut…",
+                        "progress" => "Building progress…",
+                        "checklist" => "Building checklist…",
+                        "steps" => "Building steps…",
+                        "timeline" => "Building timeline…",
+                        "tree" => "Building tree…",
+                        "proscons" => "Weighing pros and cons…",
+                        "files" => "Listing files…",
+                        _ => "Building visual…",
+                    };
+                    return div()
+                        .id("pending-visual")
+                        .role(Role::Status)
+                        .border_1()
+                        .border_color(palette.line)
+                        .rounded(px(10.))
+                        .bg(palette.surface)
+                        .text_color(palette.muted)
+                        .px(px(12.))
+                        .py(px(6.))
+                        .child(label)
+                        .into_any_element();
+                }
+                Some(UiFence::Ready(data)) => {
+                    if let Some(kind) = data.get("type").and_then(Value::as_str)
+                        && let Some(element) = render_block(kind, data, &context)
+                    {
+                        // A label marked in place needs no separate query tag.
+                        return if let Some(find) = find {
+                            let in_place = context.find.as_ref().is_some_and(|find| find.found.get());
+                            find.decorate(element, !in_place)
+                        } else {
+                            element
+                        };
+                    }
+                    "The visual has an unsupported type or fields.".to_owned()
+                }
+                Some(UiFence::Invalid(reason)) => reason.clone(),
+                None => return div().into_any_element(),
+            };
+            if report_failed {
+                let source = node.as_markdown().to_owned();
+                let why = reason.chars().take(200).collect::<String>();
+                let desktop = render_weak.clone();
+                let session = render_session.clone();
+                let row = row_id.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = desktop.update(cx, |app, _| {
+                        app.report_visual_failure(session, row, &source, why)
+                    });
+                });
+            }
+            let code_session = render_session.clone();
+            let code_desktop = render_weak.clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    markdown_view("raw-ui", node.as_markdown().to_owned(), palette, multiplier)
+                        .code_block_actions(move |block, _, _| {
+                            code_actions(
+                                Some("ui".into()),
+                                block.code(),
+                                &code_session,
+                                &code_desktop,
+                                palette,
+                                multiplier,
+                                false,
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_color(palette.muted)
+                        .text_size(px(13. * multiplier))
+                        .child(format!("This visual could not be drawn. {reason}")),
+                )
+                .into_any_element()
+        })
+        .markdown_block_parser(|node, context| {
+            let raw = context.node_source(node)?.trim();
+            let (media, label) = image_block(raw)?;
+            Some(
+                MarkdownNode::new("tarcsweb-image", media)
+                    .text(label.clone())
+                    .markdown(raw.to_owned())
+                    .accessibility_label(label),
+            )
+        })
+        .markdown_block_renderer("tarcsweb-image", move |node, _, _| {
+            let Some(media) = node.data::<ConversationImage>() else {
+                return div().into_any_element();
+            };
+            let alt: SharedString = node.accessibility_name().to_owned().into();
+            let image = div()
+                .flex()
+                .justify_start()
+                .child(media_thumbnail(
+                    node.source_range().map_or(0, |range| range.start),
+                    media,
+                    alt,
+                    image_desktop.clone(),
+                    palette,
+                    false,
+                ))
+                .into_any_element();
+            if let Some(find) = card_find(&image_find, node) {
+                find.decorate(image, true)
+            } else {
+                image
+            }
+        })
+    }
+
+    fn report_visual_failure(
+        &mut self,
+        session: String,
+        row: SharedString,
+        source: &str,
+        why: String,
+    ) {
+        if self.stress.is_some() || !self.is_selected(&session) {
+            return;
+        }
+        let Some(index) = self
+            .store
+            .active
+            .transcript
+            .lookup(super::Kind::Assistant, &row)
+        else {
+            return;
+        };
+        if self.store.active.transcript.rows[index + 1..]
+            .iter()
+            .any(|row| {
+                row.kind == super::Kind::User
+                    && row
+                        .user
+                        .as_ref()
+                        .is_none_or(|user| user.state != Some("Queued"))
+            })
+        {
+            return;
+        }
+        let text = &self.store.active.transcript.rows[index].text;
+        let offset = text.find(source.trim_end());
+        let ordinal = offset.map_or_else(
+            || {
+                let hash = source.encode_utf16().fold(0_i32, |hash, unit| {
+                    hash.wrapping_mul(31).wrapping_add(i32::from(unit))
+                });
+                100 + hash.unsigned_abs() as usize % 900
+            },
+            |offset| {
+                text[..offset]
+                    .lines()
+                    .filter(|line| {
+                        let line = line.trim_start();
+                        (line.starts_with("```") || line.starts_with("~~~"))
+                            && line.trim_start_matches(['`', '~']).trim() == "ui"
+                    })
+                    .count()
+            },
+        );
+        let reports = &self.conversation_scroll.visual_reports;
+        if reports
+            .iter()
+            .any(|(seen, id, item)| *seen == session && *id == row && *item == ordinal)
+        {
+            return;
+        }
+        let kind = streaming_ui_field(source, "\"type\"")
+            .and_then(|value| value.split_once('"'))
+            .map_or("ui", |(kind, _)| kind)
+            .chars()
+            .take(40)
+            .collect::<String>();
+        if !self.can_write() {
+            let queue = &mut self.conversation_scroll.queued_visual_reports;
+            queue.retain(|(seen, id, item, _, _)| {
+                !(*seen == session && *id == row && *item == ordinal)
+            });
+            if queue.len() == 20 {
+                queue.pop_front();
+            }
+            queue.push_back((session, row, ordinal, kind, why));
+            return;
+        }
+        self.send_visual_report(session, row, ordinal, kind, why);
+    }
+
+    pub(super) fn flush_visual_reports(&mut self) {
+        if !self.can_write() {
+            return;
+        }
+        let reports = std::mem::take(&mut self.conversation_scroll.queued_visual_reports);
+        for (session, row, ordinal, kind, why) in reports {
+            let Some(index) = self
+                .store
+                .active
+                .transcript
+                .lookup(super::Kind::Assistant, &row)
+            else {
+                continue;
+            };
+            if self.is_selected(&session)
+                && !self.store.active.transcript.rows[index + 1..]
+                    .iter()
+                    .any(|row| {
+                        row.kind == super::Kind::User
+                            && row
+                                .user
+                                .as_ref()
+                                .is_none_or(|user| user.state != Some("Queued"))
+                    })
+            {
+                self.send_visual_report(session, row, ordinal, kind, why);
+            }
+        }
+    }
+
+    fn send_visual_report(
+        &mut self,
+        session: String,
+        row: SharedString,
+        ordinal: usize,
+        kind: String,
+        why: String,
+    ) {
+        if self
+            .conversation_scroll
+            .visual_reports
+            .iter()
+            .any(|(seen, id, item)| *seen == session && *id == row && *item == ordinal)
+        {
+            return;
+        }
+        if self.request(crate::protocol::ClientMessage::UiBlockFailed {
+            session_id: session.clone(),
+            item_id: row.to_string(),
+            index: ordinal as f64,
+            block_type: kind,
+            why,
+        }) {
+            let reports = &mut self.conversation_scroll.visual_reports;
+            if reports.len() == 200 {
+                reports.pop_front();
+            }
+            reports.push_back((session, row, ordinal));
+        }
+    }
+}
+
+fn media_thumbnail(
+    index: usize,
+    media: &ConversationImage,
+    alt: SharedString,
+    desktop: WeakEntity<Desktop>,
+    palette: Palette,
+    inline: bool,
+) -> impl IntoElement + use<> {
+    let media = media.clone();
+    let source = media.thumbnail();
+    div()
+        .id(("conversation-image", index))
+        .relative()
+        .group("attachable-image")
+        .role(Role::Button)
+        .focusable()
+        .tab_stop(true)
+        .aria_label(format!("Open {alt}"))
+        .cursor_pointer()
+        .self_start()
+        .max_w_full()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(palette.line)
+        .overflow_hidden()
+        .child(
+            img(source)
+                .max_h(px(if inline { 180. } else { 320. }))
+                .max_w_full()
+                .rounded(px(9.))
+                .when(inline, |image| image.max_w(px(320.)))
+                .object_fit(ObjectFit::Contain)
+                .with_fallback({
+                    let alt = alt.clone();
+                    move || div().child(alt.clone()).into_any_element()
+                }),
+        )
+        .child(super::images::thumbnail_action(
+            media.clone(),
+            alt.clone(),
+            desktop.clone(),
+        ))
+        .on_click(move |_, window, cx| media.open(alt.clone(), desktop.clone(), window, cx))
+}
+
+pub(crate) fn tool_image_thumbnail(
+    path: &str,
+    alt: SharedString,
+    desktop: WeakEntity<Desktop>,
+    palette: Palette,
+) -> impl IntoElement + use<> {
+    if let Some(path) = local_image_path(path) {
+        media_thumbnail(0, &ConversationImage::Local(path), alt, desktop, palette, false)
+            .into_any_element()
+    } else {
+        div().text_color(palette.muted).child(alt).into_any_element()
+    }
+}
+
+struct InlineMedia {
+    desktop: WeakEntity<Desktop>,
+    palette: Palette,
+    find: Option<CardSearch>,
+}
+
+#[derive(Clone)]
+struct CardSearch {
+    find: super::find::BlockFind,
+    document: RenderedText,
+    raw: SharedString,
+    raw_hit: Option<std::ops::Range<usize>>,
+    visible_hit: Option<std::ops::Range<usize>>,
+}
+
+fn card_find(search: &Option<CardSearch>, node: &MarkdownNode) -> Option<super::find::BlockFind> {
+    let search = search.as_ref()?;
+    let range = node.source_range();
+    let markdown = node.as_markdown();
+    // Find counts the URL and collapsed text in the original reply.
+    if let Some(hit) = &search.raw_hit
+        && !markdown.is_empty()
+    {
+        let occurrence = range.as_ref()
+            .and_then(|span| search.document.source().get(..span.start))
+            .map_or(0, |prefix| prefix.matches(markdown).count());
+        if let Some((start, source)) = search.raw.match_indices(markdown).nth(occurrence) {
+            return (start <= hit.start && hit.end <= start + source.len()).then(|| search.find.clone());
+        }
+    }
+    let range = search.document.range_for_source(range?)?;
+    let hit = search.visible_hit.as_ref()?;
+    (range.start <= hit.start && hit.end <= range.end).then(|| search.find.clone())
+}
+
+struct ReplyHeading {
+    palette: Palette,
+    multiplier: f32,
+    // The open Find query, the row's current match and the parent document it indexes.
+    find: Option<(SharedString, Option<usize>, RenderedText)>,
+}
+
+impl ReplyHeading {
+    fn supports_inline(node: &markdown_ast::Node) -> bool {
+        use markdown_ast::Node;
+        match node {
+            Node::Text(_) | Node::InlineCode(_) => true,
+            Node::Strong(_) | Node::Emphasis(_) | Node::Delete(_) => node
+                .children()
+                .is_some_and(|children| children.iter().all(Self::supports_inline)),
+            _ => false,
+        }
+    }
+}
+
+impl MarkdownPlugin for ReplyHeading {
+    fn is_block(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &str {
+        "tarcsweb-reply-heading"
+    }
+
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        context: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Heading(heading) = node else {
+            return None;
+        };
+        let position = heading.position.as_ref()?;
+        if position.start.column != 1 || !heading.children.iter().all(Self::supports_inline) {
+            return None;
+        }
+        let first = heading.children.first()?.position()?.start.offset;
+        let last = heading.children.last()?.position()?.end.offset;
+        let inline = context.source().get(first..last)?;
+        if inline.contains('\n') {
+            return None;
+        }
+        // Leading heading text can itself look like a Markdown block marker.
+        let inline: SharedString = format!("&#8203;{inline}").into();
+        let has_previous =
+            context.offset() > 0 || !context.source()[..position.start.offset].trim().is_empty();
+        Some(
+            MarkdownNode::new(self.name(), (heading.depth, has_previous, inline))
+                .text(node.to_string())
+                .markdown(context.node_source(node)?.to_owned()),
+        )
+    }
+
+    fn render(&self, node: &MarkdownNode, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let (level, has_previous, inline) = node
+            .data::<(u8, bool, SharedString)>()
+            .expect("reply heading payload");
+        let size = px(match level {
+            1 => 24.,
+            2 => 21.,
+            3 => 18.,
+            _ => 16.,
+        } * self.multiplier);
+        let margin = (px(22.) - window.rem_size() * MARKDOWN_PARAGRAPH_GAP).max(px(0.));
+        // The parent's range highlights skip this nested view, so Find marks the heading text here.
+        let marked = self.find.as_ref().and_then(|(query, selected, document)| {
+            let range = document.range_for_source(node.source_range()?)?;
+            let hits = super::find::matching_ranges(document.as_str(), query);
+            let p = self.palette;
+            let coral = p.appearance.color("--coral").unwrap_or(p.accent);
+            let accent = p.appearance.color("--accent-solid").unwrap_or(p.accent);
+            let on_accent = p.appearance.color("--on-accent").unwrap_or(p.on_fill);
+            let highlights = hits
+                .iter()
+                .enumerate()
+                .filter(|(_, hit)| hit.start >= range.start && hit.end <= range.end)
+                .map(|(index, hit)| {
+                    let current = *selected == Some(index);
+                    (
+                        hit.start - range.start..hit.end - range.start,
+                        gpui::HighlightStyle {
+                            background_color: Some(if current { accent } else { coral.opacity(0.26) }),
+                            color: current.then_some(on_accent),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            (!highlights.is_empty()).then(|| {
+                gpui::StyledText::new(SharedString::from(document.as_str()[range].to_owned()))
+                    .with_highlights(highlights)
+            })
+        });
+        div()
+            .id(("reply-heading", node.source_range().map_or(0, |range| range.start)))
+            .when(*has_previous, |heading| heading.pt(margin))
+            .role(Role::Heading)
+            .text_size(size)
+            .line_height(gpui::relative(1.3))
+            .font_weight(gpui::FontWeight::BOLD)
+            .map(|heading| match marked {
+                Some(text) => heading.child(text),
+                None => heading.child(
+                    style_markdown(
+                        TextView::markdown("reply-heading-inline", inline.clone()),
+                        false,
+                        self.palette,
+                        self.multiplier,
+                    )
+                    .selectable(false),
+                ),
+            })
+    }
+}
+
+impl MarkdownPlugin for InlineMedia {
+    fn name(&self) -> &str {
+        "tarcsweb-inline-media"
+    }
+
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        context: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let raw = context.node_source(node)?;
+        let (path, label, image, code) = match node {
+            markdown_ast::Node::Image(image) => {
+                (image.url.as_str(), image.alt.clone(), true, false)
+            }
+            markdown_ast::Node::Link(link) => (
+                link.url.as_str(),
+                link.children.iter().map(ToString::to_string).collect(),
+                false,
+                false,
+            ),
+            markdown_ast::Node::InlineCode(code) => {
+                (code.value.as_str(), code.value.clone(), false, true)
+            }
+            _ => return None,
+        };
+        let media = local_image_path(path)
+            .map(ConversationImage::Local)
+            .or_else(|| image.then(|| ConversationImage::remote(path)).flatten())?;
+        let label = if label.is_empty() {
+            "Image".to_owned()
+        } else {
+            label
+        };
+        Some(
+            MarkdownNode::new(self.name(), (media, code))
+                .text(label.clone())
+                .accessibility_label(label)
+                .markdown(raw.to_owned()),
+        )
+    }
+
+    fn render(&self, node: &MarkdownNode, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let Some((media, code)) = node.data::<(ConversationImage, bool)>() else {
+            return div().into_any_element();
+        };
+        let label: SharedString = node.accessibility_name().into();
+        let find = card_find(&self.find, node);
+        let content = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .when(*code && find.is_none(), |view| {
+                view.child(div().font_family(CODE_FONT).child(label.clone()))
+            })
+            .child(media_thumbnail(
+                node.source_range().map_or(0, |range| range.start),
+                media,
+                label,
+                self.desktop.clone(),
+                self.palette,
+                true,
+            ))
+            .into_any_element();
+        if let Some(find) = find {
+            find.decorate(content, true)
+        } else {
+            content
+        }
+    }
+}
+
+struct StretchLink {
+    desktop: WeakEntity<Desktop>,
+    session: String,
+    row_id: SharedString,
+    index: usize,
+    palette: Palette,
+    shorts: Arc<std::collections::HashMap<usize, String>>,
+    find: Option<(RenderedText, Vec<std::ops::Range<usize>>)>,
+}
+
+thread_local! {
+    // The hovered stretch, shared by its word parts, and the last part painted (key, part, right, y).
+    static STRETCH_HOVER: RefCell<Option<(SharedString, usize)>> = const { RefCell::new(None) };
+    static STRETCH_LAST_PART: std::cell::Cell<Option<(usize, usize, gpui::Pixels, gpui::Pixels)>> =
+        const { std::cell::Cell::new(None) };
+    // The stretch toggled by keyboard keeps its focus handle, since « and the short form are different elements.
+    static STRETCH_FOCUS: RefCell<Option<(SharedString, usize, gpui::FocusHandle)>> = const { RefCell::new(None) };
+}
+
+impl MarkdownPlugin for StretchLink {
+    fn name(&self) -> &str {
+        "tarcsweb-stretch"
+    }
+
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Link(link) = node else {
+            return None;
+        };
+        let rest = link.url.strip_prefix(stretch::LINK)?;
+        let (key, part) = rest.split_once('.').unwrap_or((rest, "0"));
+        let key = (key.parse::<usize>().ok()?, part.parse::<usize>().ok()?);
+        let label = link
+            .children
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+        let code = link.children.iter().any(|child| matches!(child, markdown_ast::Node::InlineCode(_)));
+        Some(
+            MarkdownNode::new(self.name(), (key, code))
+                .text(label)
+                .markdown(cx.node_source(node)?.to_owned()),
+        )
+    }
+
+    fn render_inline(
+        &self,
+        node: &MarkdownNode,
+        context: &InlineRenderContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<InlineElement> {
+        let ((key, part), code) = *node.data::<((usize, usize), bool)>()?;
+        let label = node.as_text().to_owned();
+        let open = label == "«";
+        let desktop = self.desktop.clone();
+        let session = self.session.clone();
+        let row_id = self.row_id.clone();
+        let index = self.index;
+        let font = context.font_size();
+        let line_height = context.line_height();
+        let palette = self.palette;
+        let hovered = STRETCH_HOVER.with_borrow(|hover| {
+            hover.as_ref().is_some_and(|(row, hovered)| row == &row_id && *hovered == key)
+        });
+        // The web `.st-link:hover` turns the text and the dots coral for the whole short form.
+        let underline = palette
+            .appearance
+            .color(if hovered { "--coral" } else { "--coral-soft" })
+            .unwrap_or(palette.accent);
+        let hover_row = row_id.clone();
+        let on_hover = move |hover: &bool, window: &mut Window, _: &mut App| {
+            STRETCH_HOVER.with_borrow_mut(|current| {
+                if *hover {
+                    *current = Some((hover_row.clone(), key));
+                } else if current.as_ref().is_some_and(|(row, at)| row == &hover_row && *at == key) {
+                    *current = None;
+                }
+            });
+            window.refresh();
+        };
+        // Web: the « mark fades in over 200 ms, 120 ms after the stretch opens.
+        let close_opacity = open
+            .then(|| self.desktop.upgrade())
+            .flatten()
+            .and_then(|app| app.read(cx).store.active.transcript.rows.get(index)?.stretch_opened)
+            .filter(|(opened, _)| *opened == key && !cx.reduce_motion())
+            .map_or(1., |(_, at)| {
+                let progress = (at.elapsed().as_secs_f32() - 0.12) / 0.2;
+                if progress < 1. {
+                    window.request_animation_frame();
+                }
+                crate::theme::bezier(crate::theme::OUT, progress.clamp(0., 1.))
+            });
+        let label_box = div()
+            .id("stretch-label")
+            .opacity(close_opacity)
+            .flex()
+            .items_center()
+            .text_size(font)
+            .line_height(line_height)
+            .when(open, |label| {
+                label
+                    .px(px(5.))
+                    .text_color(palette.accent_text)
+                    .rounded(px(5.))
+                    .hover(move |el| el.bg(palette.soft))
+            })
+            .when(!open, |el| {
+                // The shaped width, unrounded: GPUI ceils text boxes, which drifts a run of word parts.
+                let mut run = context.text_style().to_run(label.len());
+                if code {
+                    run.font = gpui::font(CODE_FONT);
+                }
+                let width = window.text_system().shape_line(label.clone().into(), font, &[run], None).width;
+                el.w(width + px(if code { 6. } else { 0. }))
+                    .whitespace_nowrap()
+                    .text_color(if hovered { palette.accent_text } else { palette.ink })
+                    .when(code, |el| el.font_family(CODE_FONT).px(px(3.)).rounded(px(4.)).bg(palette.soft))
+            })
+            .child(
+                self.find.as_ref().and_then(|(document, hits)| {
+                    let range = document.range_for_source(node.source_range()?)?;
+                    let mut occurrence = hits.partition_point(|hit| hit.start < range.start);
+                    let desktop = self.desktop.upgrade()?;
+                    Some(desktop.read(cx).conversation_find.marked_text_with(
+                        &row_id, label.clone().into(), palette, Vec::new(), &mut occurrence,
+                    ))
+                }).unwrap_or_else(|| gpui::StyledText::new(label.clone())),
+            );
+        let focus_row = row_id.clone();
+        let toggle = move |position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut App| {
+            toggle_stretch(&desktop, &session, &row_id, index, &key.to_string(), position.y, window, cx);
+        };
+        // Only the first word is the focusable button; later words are plain click targets.
+        let link = if part == 0 {
+            let kept = STRETCH_FOCUS.with_borrow(|kept| {
+                kept.as_ref()
+                    .filter(|(row, at, _)| row == &focus_row && *at == key)
+                    .map(|(_, _, focus)| focus.clone())
+            });
+            let focus = kept.unwrap_or_else(|| {
+                window
+                    .use_keyed_state(("stretch-focus", key), cx, |_, cx| cx.focus_handle())
+                    .read(cx)
+                    .clone()
+            });
+            let kept_row = focus_row.clone();
+            let short = self.shorts.get(&key).cloned().unwrap_or_else(|| label.clone());
+            Button::new(("stretch", key)).cursor_pointer()
+                .text()
+                .accessibility_label(if open {
+                    "Show less".to_owned()
+                } else {
+                    format!("Show more: {short}")
+                })
+                .h(line_height)
+                .line_height(line_height)
+                .track_focus(&focus)
+                .child(label_box)
+                .when(!open, |button| button.on_hover(on_hover))
+                .on_click(move |event, window, cx| {
+                    toggle(event.position(), window, cx);
+                    if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                        let focus = focus.clone();
+                        STRETCH_FOCUS.set(Some((kept_row.clone(), key, focus.clone())));
+                        window.on_next_frame(move |window, cx| focus.focus(window, cx));
+                    }
+                })
+                .into_any_element()
+        } else {
+            div()
+                .id(("stretch-part", part))
+                .h(line_height)
+                .cursor_pointer()
+                .child(label_box)
+                .on_hover(on_hover)
+                .on_click(move |event, window, cx| toggle(event.position(), window, cx))
+                .into_any_element()
+        };
+        Some(InlineElement::new(
+            div().relative().child(link).when(!open, |link| {
+                link.child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            let style = window.text_style();
+                            let run = style.to_run(label.len());
+                            let line = window.text_system().shape_line(label.clone().into(), font, &[run], None);
+                            let baseline = (line_height + line.ascent - line.descent) / 2.;
+                            let underline_y = baseline + px(4.);
+                            let gaps = label.char_indices().filter_map(|(i, glyph)| {
+                                matches!(glyph, 'g' | 'j' | 'p' | 'q' | 'y' | 'ç' | 'ş')
+                                    .then(|| (line.x_for_index(i) + px(1.), line.x_for_index(i + glyph.len_utf8()) - px(1.)))
+                            }).collect::<Vec<_>>();
+                            let dot = |x: gpui::Pixels, window: &mut Window| {
+                                window.paint_quad(gpui::fill(
+                                    gpui::Bounds {
+                                        origin: gpui::point(x, bounds.top() + underline_y),
+                                        size: gpui::size(px(1.5), px(1.5)),
+                                    },
+                                    underline,
+                                ));
+                            };
+                            // Dot the space before this word when the previous word ends on the same line.
+                            if let Some((last_key, last_part, right, top)) = STRETCH_LAST_PART.get()
+                                && part > 0
+                                && (last_key, last_part + 1) == (key, part)
+                                && (top - bounds.top()).abs() < px(0.5)
+                            {
+                                let mut x = right;
+                                while x + px(1.5) < bounds.left() {
+                                    dot(x, window);
+                                    x += px(3.5);
+                                }
+                            }
+                            STRETCH_LAST_PART.set(Some((key, part, bounds.left() + px((f32::from(bounds.size.width) / 3.5).ceil() * 3.5), bounds.top())));
+                            let width = f32::from(bounds.size.width);
+                            for index in 0..(width / 3.5).ceil() as usize {
+                                let x = px(index as f32 * 3.5);
+                                if gaps.iter().any(|(start, end)| x + px(1.5) > *start && x < *end) {
+                                    continue;
+                                }
+                                dot(bounds.left() + x, window);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top_0()
+                    .h(line_height),
+                )
+            }),
+        ))
+    }
+}
+
+fn toggle_stretch(
+    desktop: &WeakEntity<Desktop>,
+    session: &str,
+    row_id: &SharedString,
+    index: usize,
+    key: &str,
+    anchor: gpui::Pixels,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    let _ = desktop.update(cx, |app, cx| {
+        if !app.is_selected(session) {
+            return;
+        }
+        let Some(row) = app
+            .store
+            .active
+            .transcript
+            .rows
+            .get_mut(index)
+            .filter(|row| &row.id == row_id)
+        else {
+            return;
+        };
+        stretch::restore_open(session, row_id, &mut row.open);
+        let opening = !row.open.remove(key);
+        if !opening {
+            // Collapsing a stretch also forgets expansions within its long form.
+            if let Some(end) = stretch::end_of(&row.text, key) {
+                let start = key.parse::<usize>().unwrap_or_default();
+                row.open.retain(|key| {
+                    !key.parse::<usize>()
+                        .is_ok_and(|offset| (start..end).contains(&offset))
+                });
+            }
+        } else {
+            row.open.insert(key.into());
+            row.stretch_opened = key.parse().ok().map(|key| (key, std::time::Instant::now()));
+        }
+        stretch::save_open(session, row_id, key, &row.open);
+        app.list.pause_following_tail();
+        app.list.remeasure_items(index..index + 1);
+        // Web bringIntoView: only scrolls down, smoothly, to clear the 80 px top fade.
+        let dy = anchor - app.list.viewport_bounds().top() - px(80.);
+        if opening && dy > px(0.) {
+            app.glide_list_by(dy, window, cx);
+        }
+        cx.notify();
+    });
+}
+
+fn fence_closed(raw: &str) -> bool {
+    let Some((line, rest)) = raw.trim_start().split_once('\n') else {
+        return false;
+    };
+    let Some(&marker) = line.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(marker, b'`' | b'~') {
+        return false;
+    }
+    let run = line.bytes().take_while(|&byte| byte == marker).count();
+    let close = rest
+        .trim_end()
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    run >= 3 && close.len() >= run && close.bytes().all(|byte| byte == marker)
+}
+
+fn streaming_ui_field<'a>(source: &'a str, key: &str) -> Option<&'a str> {
+    let (_, value) = source.split_once(key)?;
+    value
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')
+}
+
+fn streaming_topic_title(source: &str) -> String {
+    let Some(title) = streaming_ui_field(source, "\"title\"") else {
+        return String::new();
+    };
+    let mut chars = title.char_indices();
+    let mut end = 0;
+    while let Some((offset, ch)) = chars.next() {
+        match ch {
+            '"' => break,
+            '\\' => {
+                let Some((offset, escape)) = chars.next() else {
+                    break;
+                };
+                if escape == 'u' {
+                    if (&mut chars)
+                        .take(4)
+                        .filter(|(_, ch)| ch.is_ascii_hexdigit())
+                        .count()
+                        != 4
+                    {
+                        break;
+                    }
+                    end = offset + 5;
+                } else {
+                    end = offset + escape.len_utf8();
+                }
+            }
+            _ => end = offset + ch.len_utf8(),
+        }
+    }
+    let raw = &title[..end];
+    serde_json::from_str(&format!("\"{raw}\"")).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn fenced_table(body: &str) -> Option<TableSpec> {
+    let parsed = serde_json::from_str::<Value>(body).ok()?;
+    let cap = |text: &str, max| text.chars().take(max).collect::<String>();
+    let text = |key, max| {
+        cap(
+            parsed.get(key).and_then(Value::as_str).unwrap_or_default(),
+            max,
+        )
+    };
+    let cells = |values: &[Value]| {
+        values
+            .iter()
+            .take(12)
+            .map(|value| match value {
+                Value::Null => String::new(),
+                Value::String(text) => cap(text, 300),
+                value => cap(&value.to_string(), 300),
+            })
+            .collect::<Vec<_>>()
+    };
+    let title = text("title", 121);
+    Some(TableSpec {
+        title: if title.chars().count() > 120 {
+            format!("{}…", cap(&title, 119))
+        } else {
+            title
+        },
+        note: text("note", 80),
+        columns: cells(parsed.get("columns")?.as_array()?),
+        rows: parsed
+            .get("rows")?
+            .as_array()?
+            .iter()
+            .take(200)
+            .map(|row| row.as_array().map_or_else(Vec::new, |row| cells(row)))
+            .collect(),
+        align: parsed
+            .get("align")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(12)
+            .map(|value| match value.as_str() {
+                Some("right") => Align::Right,
+                Some("center") => Align::Center,
+                _ => Align::Left,
+            })
+            .collect(),
+    })
+}
+
+pub(crate) fn markdown_view(
+    id: impl Into<gpui::ElementId>,
+    source: impl Into<SharedString>,
+    palette: Palette,
+    scale: f32,
+) -> TextView {
+    let source = source.into();
+    let has_embedded_images = source.contains("data:image/");
+    style_markdown(
+        TextView::markdown(id, source),
+        has_embedded_images,
+        palette,
+        scale,
+    )
+}
+
+fn code_actions(
+    lang: Option<SharedString>,
+    code: SharedString,
+    session: &str,
+    desktop: &WeakEntity<Desktop>,
+    palette: Palette,
+    scale: f32,
+    live: bool,
+) -> gpui::Div {
+    let (header, actions) = code_header(lang, code, session, desktop, palette, scale, live);
+    header.group("code-frame").child(actions)
+}
+
+fn code_header(
+    lang: Option<SharedString>,
+    code: SharedString,
+    session: &str,
+    desktop: &WeakEntity<Desktop>,
+    palette: Palette,
+    scale: f32,
+    live: bool,
+) -> (gpui::Div, gpui::Stateful<gpui::Div>) {
+    let language = lang.unwrap_or_else(|| "text".into());
+    let frame = (!live).then(|| -> SharedString {
+        let longest = code
+            .split(|c| c != '`')
+            .map(str::len)
+            .max()
+            .unwrap_or_default();
+        let fence = "`".repeat((longest + 1).max(3));
+        format!("{fence}{language}\n{code}\n{fence}").into()
+    });
+    let header = div()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .text_color(palette.muted)
+        .text_size(px(12.))
+        .child(div().flex_1().font_family(CODE_FONT).child(language))
+        .children(frame.clone().map(|text| {
+            div()
+                .id("send-code")
+                .flex_none()
+                .opacity(0.)
+                .group_hover("code-frame", |style| style.opacity(1.))
+                .in_focus(|style| style.opacity(1.))
+                .child(super::DraftText {
+                    session: session.to_owned(),
+                    desktop: desktop.clone(),
+                    text,
+                    prefix: "",
+                    tooltip: "Attach this code to your message",
+                    icon_only: false,
+                })
+        }))
+        .child(super::CopyButton {
+            palette: Some(palette),
+            ..copy_button("copy-code", "Copy the code", code)
+        });
+    let actions = div()
+        .id("code-frame-actions")
+        .flex()
+        .items_center()
+        .children(frame.map(|source| {
+            super::reader_button("read-code", "Full screen", "Code", source, palette, scale)
+                .icon(gpui_component::IconName::Maximize)
+                .label("")
+                .size(px(22.))
+                .px_0()
+        }));
+    (header, actions)
+}
+
+/// Selection inside one unwrapped code block, gutter included. A drag that leaves the frame
+/// belongs to the reply's own view, which copies the block whole and in order.
+#[derive(IntoElement)]
+struct CodeSelect {
+    key: ElementId,
+    code: SharedString,
+    lang: SharedString,
+    desktop: WeakEntity<Desktop>,
+    frame: Rc<Cell<Bounds<Pixels>>>,
+    min_width: Pixels,
+    content: gpui::AnyElement,
+}
+
+#[derive(Default)]
+struct CodePick {
+    code: SharedString,
+    frame: Rc<Cell<Bounds<Pixels>>>,
+    origin: Point<Pixels>,
+    font: Option<Font>,
+    font_size: Pixels,
+    line_height: Pixels,
+    anchor: usize,
+    cursor: usize,
+    dragging: bool,
+    shown: bool,
+}
+
+impl CodePick {
+    fn range(&self) -> Option<Range<usize>> {
+        let range = self.anchor.min(self.cursor)..self.anchor.max(self.cursor).min(self.code.len());
+        (self.shown && !range.is_empty()).then_some(range)
+    }
+
+    fn lines(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.code.split('\n').scan(0, |start, line| {
+            let at = *start;
+            *start += line.len() + 1;
+            Some((at, line))
+        })
+    }
+
+    fn shape(&self, line: &str, window: &Window) -> Option<ShapedLine> {
+        let font = self.font.clone()?;
+        let run = TextRun {
+            len: line.len(),
+            font,
+            color: Default::default(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        Some(
+            window
+                .text_system()
+                .shape_line(line.to_owned().into(), self.font_size, &[run], None),
+        )
+    }
+
+    fn index_at(&self, position: Point<Pixels>, window: &Window) -> usize {
+        let row = ((position.y - self.origin.y) / self.line_height).floor();
+        if row < 0. {
+            return 0;
+        }
+        let Some((start, line)) = self.lines().nth(row as usize) else {
+            return self.code.len();
+        };
+        let column = self.shape(line, window).map_or(0, |shaped| {
+            shaped.closest_index_for_x(position.x - self.origin.x)
+        });
+        start + column.min(line.len())
+    }
+
+    /// The word (double click) or line (triple click) around `index`.
+    fn unit_at(&self, index: usize, clicks: usize) -> Range<usize> {
+        let Some((start, line)) = self.lines().take_while(|(start, _)| *start <= index).last()
+        else {
+            return index..index;
+        };
+        if clicks > 2 {
+            return start..start + line.len();
+        }
+        let at = index - start;
+        let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let Some(ch) = line[at..].chars().next() else {
+            return index..index;
+        };
+        if !word(ch) {
+            return index..index + ch.len_utf8();
+        }
+        let from = line[..at]
+            .char_indices()
+            .rev()
+            .take_while(|(_, ch)| word(*ch))
+            .last()
+            .map_or(at, |(ix, _)| ix);
+        let to = line[at..]
+            .char_indices()
+            .find(|(_, ch)| !word(*ch))
+            .map_or(line.len(), |(ix, _)| at + ix);
+        start + from..start + to
+    }
+
+    fn paint(&self, color: gpui::Hsla, window: &mut Window) {
+        let Some(range) = self.range() else {
+            return;
+        };
+        let newline = self.font_size * 0.5;
+        for (row, (start, line)) in self.lines().enumerate() {
+            let end = start + line.len();
+            if end < range.start || start > range.end {
+                continue;
+            }
+            let Some(shaped) = self.shape(line, window) else {
+                return;
+            };
+            let left = shaped.x_for_index(range.start.saturating_sub(start).min(line.len()));
+            let right = if range.end <= end {
+                shaped.x_for_index(range.end - start)
+            } else {
+                shaped.width() + newline
+            };
+            let top = self.origin.y + self.line_height * row as f32;
+            window.paint_quad(fill(
+                Bounds::from_corners(
+                    point(self.origin.x + left, top),
+                    point(self.origin.x + right, top + self.line_height),
+                ),
+                color,
+            ));
+        }
+    }
+}
+
+impl RenderOnce for CodeSelect {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(self.key, cx, |_, cx| {
+            (
+                cx.focus_handle(),
+                Rc::new(RefCell::new(CodePick::default())),
+            )
+        });
+        let (focus, pick) = state.read(cx).clone();
+        {
+            let mut pick = pick.borrow_mut();
+            if pick.code != self.code {
+                pick.shown &= self.code.starts_with(pick.code.as_ref());
+                pick.code = self.code;
+            }
+            pick.frame = self.frame;
+        }
+        let color = cx.theme().selection;
+        let desktop = self.desktop;
+        let lang = self.lang;
+        div()
+            .relative()
+            .min_w(self.min_width)
+            .track_focus(&focus)
+            .cursor_text()
+            .on_action({
+                let pick = pick.clone();
+                move |_: &gpui_component::input::Copy, _, cx| {
+                    let pick = pick.borrow();
+                    match pick.range() {
+                        Some(range) => cx.write_to_clipboard(ClipboardItem::new_string(
+                            pick.code[range].to_owned(),
+                        )),
+                        None => cx.propagate(),
+                    }
+                }
+            })
+            .on_action({
+                let pick = pick.clone();
+                move |_: &gpui_component::input::SelectAll, window, cx| {
+                    pick.borrow_mut().shown = false;
+                    window.refresh();
+                    cx.propagate();
+                }
+            })
+            .child(
+                canvas(
+                    {
+                        let pick = pick.clone();
+                        move |bounds, window, _| {
+                            let style = window.text_style();
+                            let mut pick = pick.borrow_mut();
+                            pick.origin = bounds.origin + point(CODE_GUTTER, px(0.));
+                            pick.font_size = style.font_size.to_pixels(window.rem_size());
+                            pick.line_height = style.line_height_in_pixels(window.rem_size());
+                            pick.font = Some(style.font());
+                            window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                        }
+                    },
+                    move |_, hitbox, window, _| {
+                        pick.borrow().paint(color, window);
+                        window.on_mouse_event({
+                            let pick = pick.clone();
+                            move |event: &MouseDownEvent, phase, window, _| {
+                                if !phase.bubble() || event.button != MouseButton::Left {
+                                    return;
+                                }
+                                let mut pick = pick.borrow_mut();
+                                if !hitbox.is_hovered(window) {
+                                    if pick.shown || pick.dragging {
+                                        pick.shown = false;
+                                        pick.dragging = false;
+                                        window.refresh();
+                                    }
+                                    return;
+                                }
+                                let index = pick.index_at(event.position, window);
+                                if event.click_count > 1 {
+                                    let unit = pick.unit_at(index, event.click_count);
+                                    (pick.anchor, pick.cursor) = (unit.start, unit.end);
+                                } else if event.modifiers.shift && pick.shown {
+                                    pick.cursor = index;
+                                } else {
+                                    (pick.anchor, pick.cursor) = (index, index);
+                                }
+                                pick.dragging = event.click_count == 1;
+                                pick.shown = pick.anchor != pick.cursor;
+                                window.refresh();
+                            }
+                        });
+                        window.on_mouse_event({
+                            let pick = pick.clone();
+                            move |event: &MouseMoveEvent, phase, window, _| {
+                                let mut pick = pick.borrow_mut();
+                                if !phase.bubble() || !pick.dragging {
+                                    return;
+                                }
+                                if event.pressed_button != Some(MouseButton::Left) {
+                                    pick.dragging = false;
+                                    return;
+                                }
+                                pick.cursor = pick.index_at(event.position, window);
+                                // Past the frame the reply's view selects the block whole.
+                                pick.shown = pick.frame.get().contains(&event.position)
+                                    && pick.anchor != pick.cursor;
+                                window.refresh();
+                            }
+                        });
+                        let selection_pick = pick.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                            if !phase.bubble() || event.button != MouseButton::Left {
+                                return;
+                            }
+                            let mut pick = pick.borrow_mut();
+                            pick.dragging = false;
+                            // Copy then reaches this block before the reply's view.
+                            if pick.shown {
+                                focus.focus(window, cx);
+                                drop(pick);
+                                let pick = Rc::downgrade(&selection_pick);
+                                let lang = lang.clone();
+                                let _ = desktop.update(cx, |app, cx| {
+                                    app.set_code_selection(Box::new(move |window| {
+                                        let pick = pick.upgrade()?;
+                                        let pick = pick.borrow();
+                                        let range = pick.range()?;
+                                        let mut rects = pick.lines().enumerate().filter_map(|(row, (start, line))| {
+                                            let end = start + line.len();
+                                            if end <= range.start || start >= range.end {
+                                                return None;
+                                            }
+                                            let shaped = pick.shape(line, window)?;
+                                            let x = |index: usize| pick.origin.x + shaped.x_for_index(index);
+                                            let top = pick.origin.y + pick.line_height * row as f32;
+                                            Some(Bounds::from_corners(
+                                                point(x(range.start.saturating_sub(start)), top),
+                                                point(x(range.end.min(end) - start), top + pick.line_height),
+                                            ))
+                                        });
+                                        let first = rects.next()?;
+                                        let last = rects.last().unwrap_or(first);
+                                        Some(super::find::SelectionSpot::code(&pick.code[range.clone()], &lang, first, last))
+                                    }));
+                                    app.refresh_transcript_selection(Some(event.position), window, cx);
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .child(self.content)
+    }
+}
+
+pub(super) fn style_markdown(
+    view: TextView,
+    has_embedded_images: bool,
+    palette: Palette,
+    scale: f32,
+) -> TextView {
+    let code_size = (13. * scale).max(12.);
+    let mut code = StyleRefinement::default()
+        .font_family(CODE_FONT)
+        .text_size(px(code_size))
+        .line_height(px(code_size * 1.75))
+        .bg(palette.surface)
+        .border_1()
+        .border_color(palette.line)
+        .rounded(px(10.))
+        .max_h(px(360.));
+    code.overflow.y = Some(Overflow::Scroll);
+    code.overflow.x = Some(Overflow::Scroll);
+    let mut table = StyleRefinement::default()
+        .bg(palette.surface)
+        .border_color(palette.line)
+        .w(px(520.))
+        .max_w_full()
+        // Kit scales inline code by .875; the web uses .86 of the table text.
+        .text_size(px(14. * scale * (0.86 / 0.875)))
+        .line_height(gpui::relative(1.6))
+        .rounded(px(10.));
+    table.overflow.x = Some(Overflow::Scroll);
+    let mut style = TextViewStyle::default()
+        .paragraph_gap(rems(MARKDOWN_PARAGRAPH_GAP))
+        .heading_font_size(move |level, _| {
+            px(match level {
+                1 => 24.,
+                2 => 21.,
+                3 => 18.,
+                _ => 16.,
+            } * scale)
+        })
+        .inline_code(HighlightStyle {
+            background_color: Some(palette.soft),
+            ..Default::default()
+        })
+        .code_block(code)
+        .table(table)
+        .table_head(
+            StyleRefinement::default()
+                .bg(palette.surface)
+                .text_color(palette.appearance.color("--faint").unwrap_or(palette.muted))
+                .font_weight(gpui::FontWeight::NORMAL)
+                .text_size(px(12.)),
+        )
+        .table_cell(
+            StyleRefinement::default()
+                .border_color(gpui::transparent_black())
+                .px(px(14.))
+                .py(px(7.)),
+        );
+    style.highlight_theme = palette.appearance.syntax_theme();
+    let view = view
+        .style(style)
+        .selectable(true)
+        .inline_code_style(
+            StyleRefinement::default()
+                .font_family(CODE_FONT)
+                .rounded(px(5.))
+                .px(px(4.)),
+        )
+        .blockquote_style(
+            StyleRefinement::default()
+                .border_l_2()
+                .border_color(palette.line)
+                .text_color(palette.muted)
+                .pl(px(14.)),
+        )
+        .code_block_actions(move |block, _, _| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_color(palette.muted)
+                .text_size(px(12.))
+                .child(div().child(block.lang().unwrap_or_else(|| "text".into())))
+                .child(copy_button("copy-code", "Copy the code", block.code()))
+        });
+    // The toolkit's built-in data URL decoder requires its default image source.
+    if has_embedded_images {
+        view
+    } else {
+        view.image_source(|uri| {
+            image_source(uri).unwrap_or_else(|| ImageSource::Custom(Arc::new(|_, _| None)))
+        })
+    }
+}
+
+pub(super) fn image_source(src: &str) -> Option<ImageSource> {
+    local_image_path(src).map(Images::thumbnail)
+}
+
+pub(super) fn thumbnail_size(src: &str, max_height: f32) -> Option<(f32, f32)> {
+    let (_, dimensions) = src.rsplit_once("#wh=")?;
+    let (width, height) = dimensions.split_once('x')?;
+    let width = width.parse::<u32>().ok()? as f32;
+    let height = height.parse::<u32>().ok()? as f32;
+    if width == 0. || height == 0. {
+        return None;
+    }
+    let scale = (max_height / height).min(1.);
+    Some((width * scale, height * scale))
+}
+
+fn image_block(raw: &str) -> Option<(ConversationImage, String)> {
+    if raw.contains('\n') || raw.starts_with('`') {
+        return None;
+    }
+    let raw = raw.trim_start_matches(['-', '*']).trim();
+    let (path, label) =
+        if let Some((label, path)) = raw.strip_suffix(')').and_then(|raw| raw.split_once("](")) {
+            let label = label.trim_start_matches('!').strip_prefix('[')?;
+            (path.trim_start_matches('<').trim_end_matches('>'), label)
+        } else {
+            (raw.trim_matches('`'), "")
+        };
+    let media = local_image_path(path)
+        .map(ConversationImage::Local)
+        .or_else(|| {
+            raw.starts_with("![")
+                .then(|| ConversationImage::remote(path))
+                .flatten()
+        })?;
+    let label = if label.is_empty() {
+        match &media {
+            ConversationImage::Local(path) => path.file_name()?.to_string_lossy().into_owned(),
+            ConversationImage::Remote(_) => "Image".to_owned(),
+        }
+    } else {
+        label.to_owned()
+    };
+    Some((media, label))
+}
+
+pub(crate) fn local_image_path(src: &str) -> Option<PathBuf> {
+    let path = if let Some(src) = src.strip_prefix("/files/local/") {
+        let (_, path) = src.split_once('/')?;
+        let path = path.split(['#', '?']).next()?;
+        if cfg!(windows) || path.starts_with("%2F") || path.starts_with("%2f") {
+            decode_path(path)?
+        } else {
+            decode_path(&format!("/{path}"))?
+        }
+    } else if let Some(path) = src.strip_prefix("file://") {
+        #[cfg(windows)]
+        let path = path.strip_prefix('/').unwrap_or(path);
+        decode_path(path)?
+    } else if cfg!(windows) && Path::new(src).is_absolute() {
+        src.to_owned()
+    } else if src.starts_with('/') && !src.starts_with("//") && !src.starts_with("/files/") {
+        decode_path(src)?
+    } else {
+        return None;
+    };
+    let path = PathBuf::from(path);
+    #[cfg(windows)]
+    if !matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
+    ) {
+        return None;
+    }
+    if path.is_absolute() && is_raster(&path) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn is_raster(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp"
+            )
+        })
+}
+
+fn decode_path(path: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut raw = path.bytes();
+    while let Some(byte) = raw.next() {
+        let num = |b| {
+            char::from(b)
+                .to_digit(16)
+                .map(|digit| u8::try_from(digit).unwrap_or_default())
+        };
+        if byte == b'%' {
+            bytes.push(num(raw.next()?)? * 16 + num(raw.next()?)?);
+        } else {
+            bytes.push(byte);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+pub(super) fn browser_url(url: &str, web_url: Option<&str>) -> Option<String> {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        return Some(url.to_owned());
+    }
+    if !url.starts_with("/files/") {
+        return None;
+    }
+    let base = web_url?.split_once("://")?;
+    let host = base.1.split('/').next()?;
+    Some(format!("{}://{host}{url}", base.0))
+}

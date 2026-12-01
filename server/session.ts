@@ -594,6 +594,7 @@ export class Session {
     this.beforePlan = init.mode === 'plan' ? 'default' : init.mode;
     this.tracker = new AgentTracker(this.cwd, {
       model: () => this.model, effort: () => this.effort, changed: () => this.panelChanged(),
+      textChanged: (id) => this.panelFeed.textChanged(id),
       // Chapters are in the map, which a panel change no longer always rebuilds.
       edited: (path, add, rm) => {
         this.chapters.edited(path, add, rm);

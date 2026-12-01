@@ -1,0 +1,1222 @@
+use super::pickers::{Picker, SkillRef};
+use crate::{
+    protocol::{
+        ClientMessage, ContextBreakdown, ContextCategory, ContextCategoryKind, ContextDetail,
+        LimitKey, McpGroup, McpPhase, McpRow, McpRowState, McpRowStateCase1, ServerMessage,
+    },
+    shell::Desktop,
+    theme::{Palette, TypeRole},
+};
+use gpui::{
+    AnyElement, Context, ElementId, Hsla, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, point,
+    prelude::FluentBuilder as _, px, relative, rgb,
+};
+use gpui_component::{
+    Disableable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    switch::Switch,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Default)]
+pub(super) struct Widgets {
+    mcp: Vec<McpRow>,
+    staged: BTreeMap<String, bool>,
+    mcp_loading: bool,
+    mcp_live: bool,
+    mcp_phase: Option<McpPhase>,
+    mcp_error: Option<String>,
+    mcp_auth: BTreeMap<String, AuthState>,
+    usage_open: BTreeSet<String>,
+    usage_nested: BTreeSet<String>,
+    usage_details: VecDeque<(String, f64, UsageDetail)>,
+    usage_hover: Option<gpui::Task<()>>,
+    usage_peek: bool,
+}
+
+enum AuthState {
+    Opening,
+    Ready { url: String, manual: bool },
+    Checking,
+    Error(String),
+}
+
+enum UsageDetail {
+    Loading,
+    Ready(Option<Vec<ContextDetail>>),
+}
+
+fn mcp_source(group: &McpGroup) -> &str {
+    match group {
+        McpGroup::Pack => "Optional",
+        McpGroup::User => "Your servers",
+        McpGroup::Project => "Project",
+        McpGroup::Claudeai => "claude.ai",
+        McpGroup::Plugin => "Plugins",
+        McpGroup::Builtin => "Built-in",
+        _ => "Other",
+    }
+}
+
+fn reset_note(at: Option<f64>) -> String {
+    let Some(at) = at else {
+        return "No data yet".into();
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as f64;
+    let mins = ((at - now) / 60_000.).round().max(0.) as u64;
+    if mins < 60 {
+        format!("Resets in {mins}m")
+    } else if mins < 1440 {
+        format!("Resets in {}h {}m", mins / 60, mins % 60)
+    } else {
+        crate::conversation::local_time::weekday_time(at)
+            .map_or_else(|| "No data yet".into(), |time| format!("Resets {time}"))
+    }
+}
+
+fn token_count(n: f64) -> String {
+    if n >= 1_000_000. {
+        let millions = format!("{:.1}", (n / 100_000.).round() / 10.);
+        format!("{}M", millions.trim_end_matches(".0"))
+    } else if n >= 1000. {
+        format!("{:.0}k", (n / 1000.).round())
+    } else {
+        format!("{n:.0}")
+    }
+}
+
+fn cost(n: Option<f64>) -> String {
+    match n {
+        Some(n) if n > 0. && n < 0.005 => "<$0.01".into(),
+        Some(n) => format!("${n:.2}"),
+        None => "—".into(),
+    }
+}
+
+impl Desktop {
+    pub(super) fn observe_composer_widgets(&mut self, message: &ServerMessage) {
+        match message {
+            ServerMessage::ContextDetail {
+                session_id,
+                category,
+                at,
+                items,
+            } if self.is_selected(session_id) => {
+                self.composer_ui.widgets.cache_usage_detail(
+                    category.clone(),
+                    *at,
+                    UsageDetail::Ready(items.clone()),
+                );
+            }
+            ServerMessage::Map { session_id, usage, .. } if self.is_selected(session_id) => {
+                if let Some(ContextBreakdown::Case1 { at, categories, .. }) =
+                    usage.ctx.as_ref().and_then(|context| context.breakdown.as_ref())
+                {
+                    for id in categories.iter().filter_map(|category| category.id.as_deref()) {
+                        if self.composer_ui.widgets.usage_open.contains(id) {
+                            self.load_usage_detail(id, *at);
+                        }
+                    }
+                }
+            }
+            ServerMessage::McpAuth {
+                session_id,
+                server,
+                url,
+                manual,
+                checked,
+                error,
+            } if self.is_selected(session_id) => {
+                let auth = &mut self.composer_ui.widgets.mcp_auth;
+                if let Some(error) = error {
+                    auth.insert(server.clone(), AuthState::Error(error.clone()));
+                } else if let Some(url) = url
+                    .as_ref()
+                    .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+                {
+                    auth.insert(
+                        server.clone(),
+                        AuthState::Ready {
+                            url: url.clone(),
+                            manual: manual.is_some(),
+                        },
+                    );
+                } else if checked.is_some() {
+                    auth.remove(server);
+                } else {
+                    auth.insert(
+                        server.clone(),
+                        AuthState::Error("No sign-in link returned".into()),
+                    );
+                }
+            }
+            _ => {}
+        }
+        if let ServerMessage::Mcp {
+            session_id,
+            servers,
+            live,
+            phase,
+            error,
+        } = message
+            && self.is_selected(session_id)
+        {
+            let widgets = &mut self.composer_ui.widgets;
+            widgets.mcp.clone_from(servers);
+            widgets.mcp_loading = false;
+            widgets.mcp_live = *live;
+            widgets.mcp_phase.clone_from(phase);
+            widgets.mcp_error.clone_from(error);
+            widgets.mcp_auth.retain(|name, _| {
+                servers.iter().any(|row| {
+                    row.key == *name
+                        && matches!(
+                            row.state,
+                            Some(McpRowState::Case1(McpRowStateCase1::NeedsAuth))
+                        )
+                })
+            });
+            widgets
+                .staged
+                .retain(|key, on| servers.iter().any(|row| row.key == *key && row.on != *on));
+        }
+    }
+
+    pub(super) fn open_composer_mcp(&mut self) {
+        if let Some(session_id) = self.store.current.clone() {
+            self.composer_ui.widgets.staged.clear();
+            self.composer_ui.widgets.mcp_loading =
+                self.request(ClientMessage::McpStatus { session_id });
+        }
+    }
+
+    fn apply_composer_mcp(&mut self, keep_default: bool, cx: &mut Context<Self>) {
+        let Some(session_id) = self.store.current.clone().filter(|_| self.can_write()) else {
+            return;
+        };
+        let widgets = &mut self.composer_ui.widgets;
+        let mut keys = Vec::new();
+        let mut servers = BTreeMap::new();
+        for row in &widgets.mcp {
+            let on = widgets.staged.get(&row.key).copied().unwrap_or(row.on);
+            if row.group == McpGroup::Pack {
+                if on {
+                    keys.push(row.key.clone());
+                }
+            } else if row.group != McpGroup::Builtin && row.locked != Some(true) {
+                servers.insert(row.key.clone(), on);
+            }
+        }
+        if self.request(ClientMessage::SetMcp {
+            session_id,
+            keys,
+            servers: Some(servers),
+            keep_default: Some(keep_default),
+        }) {
+            self.composer_ui.widgets.staged.clear();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_composer_mcp(&self, query: &str, cx: &Context<Self>) -> AnyElement {
+        let widgets = &self.composer_ui.widgets;
+        let query = query.trim().to_lowercase();
+        let disabled = widgets.mcp_phase.is_some() || !self.can_write();
+        let list = div()
+            .id("composer-mcp-rows")
+            .max_h(px(260.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(4.));
+        let mut count = 0_usize;
+        let mut list = list;
+        for row in &widgets.mcp {
+            let source = mcp_source(&row.group);
+            if row.group == McpGroup::Builtin
+                || !row.key.to_lowercase().contains(&query)
+                    && !source.to_lowercase().contains(&query)
+            {
+                continue;
+            }
+            count += 1;
+            let name = row.key.strip_prefix("claude.ai ").unwrap_or(&row.key);
+            let name = name
+                .strip_prefix("plugin:")
+                .map_or_else(|| name.to_owned(), |name| name.replace(':', " · "));
+            let checked = widgets.staged.get(&row.key).copied().unwrap_or(row.on);
+            let staged = checked != row.on;
+            let state = if staged || row.pending.is_some() {
+                "Pending".into()
+            } else {
+                match &row.state {
+                    Some(McpRowState::Case1(McpRowStateCase1::Connected)) => row
+                        .tools
+                        .map_or_else(|| "Connected".into(), |n| format!("{n:.0} tools")),
+                    Some(McpRowState::Case1(McpRowStateCase1::Failed)) => "Failed".into(),
+                    Some(McpRowState::Case1(McpRowStateCase1::NeedsAuth)) => "Needs sign-in".into(),
+                    Some(McpRowState::Case1(McpRowStateCase1::Pending)) => "Connecting".into(),
+                    _ if checked => "Not loaded".into(),
+                    _ => "Off".into(),
+                }
+            };
+            let key = row.key.clone();
+            let original = row.on;
+            let needs_auth = matches!(
+                row.state,
+                Some(McpRowState::Case1(McpRowStateCase1::NeedsAuth))
+            );
+            let auth = needs_auth.then(|| self.render_mcp_auth(&key, disabled, cx));
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .p(px(6.))
+                    .rounded(px(8.))
+                    .bg(self.palette.soft)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().child(name.clone()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(self.palette.muted)
+                                    .child(format!("{source} · {state}")),
+                            )
+                            .children(row.error.as_ref().map(|err| {
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(self.palette.red)
+                                    .child(err.clone())
+                            })),
+                    )
+                    .children(auth)
+                    .child(
+                        Switch::new(("mcp-toggle", count))
+                            .color(self.palette.accent)
+                            .accessibility_label(format!("Enable {name}"))
+                            .checked(checked)
+                            .disabled(disabled || row.locked == Some(true))
+                            // styles.css:2603 `.mcp-row.locked` keeps the arrow.
+                            .when(!(disabled || row.locked == Some(true)), |el| el.cursor_pointer())
+                            .small()
+                            .on_change(cx.listener(move |app, on: &bool, _, cx| {
+                                let staged = &mut app.composer_ui.widgets.staged;
+                                if *on == original {
+                                    staged.remove(&key);
+                                } else {
+                                    staged.insert(key.clone(), *on);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        let status = if widgets.mcp_loading {
+            Some("Loading MCP servers…")
+        } else {
+            match widgets.mcp_phase {
+                Some(McpPhase::Waiting) => {
+                    Some("Waiting for this reply to end before restarting Claude Code.")
+                }
+                Some(McpPhase::Restarting) => Some("Restarting Claude Code to apply your changes."),
+                Some(McpPhase::Starting) => Some("Starting Claude Code…"),
+                _ if count == 0 && query.is_empty() => Some("No servers"),
+                _ if count == 0 => Some("No server matches"),
+                _ if !widgets.mcp_live => Some("Claude Code isn’t running here yet."),
+                _ => None,
+            }
+        };
+        let pending = widgets.staged.len();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(self.palette.muted)
+                    .child("Stage changes, then apply."),
+            )
+            .child(list)
+            .children(status.map(|s| {
+                div()
+                    .text_size(px(12.))
+                    .text_color(self.palette.muted)
+                    .child(s)
+            }))
+            .children(widgets.mcp_error.as_ref().map(|e| {
+                div()
+                    .text_size(px(12.))
+                    .text_color(self.palette.red)
+                    .child(e.clone())
+            }))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(self.palette.muted)
+                    .child(if pending == 0 {
+                        "No unapplied changes".into()
+                    } else {
+                        format!("{pending} changes ready to apply")
+                    }),
+            )
+            .child(
+                div().flex().flex_wrap().gap(px(4.)).children(
+                    [
+                        (false, "Apply to this session"),
+                        (true, "Apply and keep as default"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (keep, label))| {
+                        Button::new(("mcp-apply", index)).cursor_pointer()
+                            .small()
+                            .label(label)
+                            .disabled(disabled || pending == 0)
+                            .on_click(
+                                cx.listener(move |app, _, _, cx| app.apply_composer_mcp(keep, cx)),
+                            )
+                    }),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn render_mcp_auth(&self, server: &str, disabled: bool, cx: &Context<Self>) -> AnyElement {
+        let key = server.to_owned();
+        let sign_in = |label: &str| {
+            Button::new(ElementId::Name(format!("mcp-auth-{key}").into())).cursor_pointer()
+                .small()
+                .ghost()
+                .label(label.to_owned())
+                .accessibility_label(format!("{label} to {key}"))
+                .disabled(disabled)
+                .on_click(cx.listener({
+                    let key = key.clone();
+                    move |app, _, _, cx| {
+                        if let Some(session_id) = app.store.current.clone()
+                            && app.can_write()
+                            && app.request(ClientMessage::McpAuth {
+                                session_id,
+                                server: key.clone(),
+                            })
+                        {
+                            app.composer_ui
+                                .widgets
+                                .mcp_auth
+                                .insert(key.clone(), AuthState::Opening);
+                            cx.notify();
+                        }
+                    }
+                }))
+        };
+        match self.composer_ui.widgets.mcp_auth.get(server) {
+            Some(AuthState::Opening) => div()
+                .text_size(px(12.))
+                .child("Opening…")
+                .into_any_element(),
+            Some(AuthState::Checking) => div()
+                .text_size(px(12.))
+                .child("Checking…")
+                .into_any_element(),
+            Some(AuthState::Error(error)) => div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(self.palette.red)
+                        .child(error.clone()),
+                )
+                .child(sign_in("Try again"))
+                .into_any_element(),
+            Some(AuthState::Ready { url, manual }) => {
+                let url = url.clone();
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .child(
+                        Button::new(ElementId::Name(format!("mcp-open-{key}").into())).cursor_pointer()
+                            .small()
+                            .ghost()
+                            .label(if *manual { "Connect" } else { "Open sign-in" })
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("mcp-check-{key}").into())).cursor_pointer()
+                            .small()
+                            .ghost()
+                            .label("Check")
+                            .accessibility_label(format!("Check sign-in for {key}"))
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if let Some(session_id) = app.store.current.clone()
+                                    && app.can_write()
+                                    && app.request(ClientMessage::McpReconnect {
+                                        session_id,
+                                        server: key.clone(),
+                                    })
+                                {
+                                    app.composer_ui
+                                        .widgets
+                                        .mcp_auth
+                                        .insert(key.clone(), AuthState::Checking);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .into_any_element()
+            }
+            None => sign_in("Sign in").into_any_element(),
+        }
+    }
+
+    pub(super) fn composer_active_skills(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let skills = &self.composer_ui.active_skills;
+        let skill = skills
+            .iter()
+            .rev()
+            .find(|s| s.lost.is_none())
+            .or_else(|| skills.last())?;
+        let label = if skills.len() > 1 {
+            format!("{} +{}", skill.name, skills.len() - 1)
+        } else {
+            skill.name.clone()
+        };
+        let tooltip = skill
+            .desc
+            .as_ref()
+            .or(skill.path.as_ref())
+            .cloned()
+            .unwrap_or_else(|| "No description".into());
+        let to_attach = skill
+            .lost
+            .and_then(|_| skill.path.as_ref())
+            .map(|path| SkillRef {
+                name: skill.name.clone(),
+                path: path.clone(),
+            });
+        Some(
+            Button::new("composer-active-skill").cursor_pointer()
+                .track_focus(&self.composer_triggers.skills)
+                .small()
+                .ghost()
+                .label(label)
+                .accessibility_label(format!("Active skills, {}", skill.name))
+                .tooltip(tooltip)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    if let Some(skill) = to_attach.clone() {
+                        app.add_composer_skill(skill.name, skill.path, window, cx);
+                    } else {
+                        app.toggle_composer_trigger(Picker::Skills, window, cx);
+                    }
+                }))
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn composer_usage_label(&self) -> String {
+        let ctx = self
+            .panel_ui
+            .usage
+            .as_ref()
+            .filter(|(id, _)| self.is_selected(id))
+            .and_then(|(_, usage)| usage.ctx.as_ref())
+            .map(|ctx| ctx.pct);
+        let limits = self.panel_ui.limits.as_ref().map(|limits| &limits.windows);
+        let rate = limits.and_then(|windows| {
+            windows
+                .get(&LimitKey::FiveHour)
+                .and_then(|w| w.pct)
+                .map(|pct| ("5-hour", pct))
+                .or_else(|| {
+                    windows
+                        .get(&LimitKey::SevenDay)
+                        .and_then(|w| w.pct)
+                        .map(|pct| ("week", pct))
+                })
+        });
+        let context = ctx.map_or_else(
+            || "context unknown".to_owned(),
+            |pct| format!("context {pct:.0}%"),
+        );
+        rate.map_or_else(
+            || context.clone(),
+            |(name, pct)| format!("{context}, {name} {pct:.0}%"),
+        )
+    }
+
+    pub(super) fn composer_usage_button(&self, cx: &Context<Self>) -> Button {
+        let ctx = self
+            .panel_ui
+            .usage
+            .as_ref()
+            .filter(|(id, _)| self.is_selected(id))
+            .and_then(|(_, usage)| usage.ctx.as_ref())
+            .map_or(0., |ctx| ctx.pct);
+        let lit = ((ctx * 9. / 100.).round() as usize).clamp(usize::from(ctx > 0.), 9);
+        let dots = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .children((0..3).map(|row| {
+                div().flex().gap(px(2.)).children((0..3).map(|col| {
+                    let color = if row * 3 + col < lit {
+                        self.palette.accent
+                    } else {
+                        self.palette.ink.opacity(0.15)
+                    };
+                    div().size(px(2.)).rounded_full().bg(color)
+                }))
+            }));
+        Button::new("composer-usage").cursor_pointer()
+            .track_focus(&self.composer_triggers.usage)
+            .small()
+            .ghost()
+            .compact()
+            .w(px(29.))
+            .accessibility_label(format!("Usage: {}", self.composer_usage_label()))
+            .child(dots)
+            .on_hover(cx.listener(|app, inside, window, cx| {
+                app.hover_composer_usage(*inside, window, cx);
+            }))
+            .on_click(cx.listener(|app, _, window, cx| {
+                app.click_composer_usage(window, cx);
+            }))
+    }
+
+    pub(super) fn click_composer_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let widgets = &mut self.composer_ui.widgets;
+        widgets.usage_hover = None;
+        if self.composer_ui.picker.usage_is_open() && widgets.usage_peek {
+            widgets.usage_peek = false;
+            self.composer_triggers.usage.focus(window, cx);
+            self.composer_ui.restore_trigger = Some(self.composer_triggers.usage.clone());
+            cx.notify();
+        } else {
+            self.toggle_composer_trigger(Picker::Usage, window, cx);
+        }
+    }
+
+    pub(super) fn clear_usage_expansions(&mut self) {
+        let widgets = &mut self.composer_ui.widgets;
+        widgets.usage_open.clear();
+        widgets.usage_nested.clear();
+        widgets.usage_peek = false;
+        widgets.usage_hover = None;
+    }
+
+    pub(crate) fn dismiss_usage_on_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.composer_ui.picker.usage_is_open() {
+            return false;
+        }
+        if self.composer_ui.widgets.usage_peek {
+            self.close_composer_picker(cx);
+        } else {
+            self.dismiss_composer_menu(window, cx);
+        }
+        true
+    }
+
+    pub(super) fn hover_composer_usage(
+        &mut self,
+        inside: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_ui.widgets.usage_hover = None;
+        let picker = &self.composer_ui.picker;
+        if inside && (!picker.is_closed() || self.dock_motion.has_open_menu())
+            || !inside && (!picker.usage_is_open() || !self.composer_ui.widgets.usage_peek)
+        {
+            return;
+        }
+        let delay = Duration::from_millis(if inside { 250 } else { 120 });
+        self.composer_ui.widgets.usage_hover = Some(cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = weak.update(cx, |app, cx| {
+                if inside && app.composer_ui.picker.is_closed() && !app.dock_motion.has_open_menu()
+                {
+                    app.clear_usage_expansions();
+                    app.composer_ui.widgets.usage_peek = true;
+                    app.composer_ui.picker.peek_usage();
+                    cx.notify();
+                } else if !inside
+                    && app.composer_ui.widgets.usage_peek
+                    && app.composer_ui.picker.usage_is_open()
+                {
+                    app.close_composer_picker(cx);
+                }
+            });
+        }));
+    }
+
+    pub(super) fn render_composer_usage(&self, cx: &Context<Self>) -> AnyElement {
+        let usage = self
+            .panel_ui
+            .usage
+            .as_ref()
+            .filter(|(id, _)| self.is_selected(id))
+            .map(|(_, usage)| usage);
+        let context = usage.and_then(|usage| usage.ctx.as_ref());
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .child(self.usage_context(context, cx));
+        let windows = self.panel_ui.limits.as_ref().map(|limits| &limits.windows);
+        for (key, label) in [
+            (LimitKey::FiveHour, "5-hour session"),
+            (LimitKey::SevenDay, "Week"),
+            (LimitKey::SevenDayOpus, "Week · Opus"),
+            (LimitKey::SevenDaySonnet, "Week · Sonnet"),
+            (LimitKey::SevenDayOverageIncluded, "Week · Fable"),
+        ] {
+            let limit = windows.and_then(|windows| windows.get(&key));
+            let visible = match key {
+                LimitKey::FiveHour => {
+                    limit.is_some() || windows.is_none_or(|windows| windows.is_empty())
+                }
+                LimitKey::SevenDay => true,
+                _ => limit.is_some(),
+            };
+            if visible {
+                let pct = limit.and_then(|window| window.pct);
+                card = card.child(
+                    self.usage_section(label, usage_percent(pct), self.usage_level(pct), true)
+                        .child(self.usage_meter(pct, None, []))
+                        .child(
+                            self.usage_note(label, reset_note(limit.and_then(|window| window.resets_at))),
+                        ),
+                );
+            }
+        }
+        let estimate = "An estimate for this session; not billed on your subscription";
+        let note = usage
+            .and_then(|usage| usage.tokens)
+            .filter(|&tokens| tokens > 0.)
+            .map_or_else(
+                || estimate.to_owned(),
+                |tokens| format!("{} tokens · {estimate}", token_count(tokens)),
+            );
+        card = card.child(
+            self.usage_section(
+                "API-equivalent cost",
+                cost(usage.and_then(|u| u.cost)),
+                self.palette.ink,
+                true,
+            )
+            .child(self.usage_note("usage-cost-caption", note)),
+        );
+        if let Some(advisor) = usage.and_then(|u| u.advisor.as_ref()) {
+            let reviews = if advisor.calls == 1. {
+                "review"
+            } else {
+                "reviews"
+            };
+            card = card.child(
+                self.usage_section(
+                    "Fable advisor",
+                    cost(Some(advisor.cost)),
+                    self.palette.ink,
+                    true,
+                )
+                .child(self.usage_note("usage-advisor-caption", format!(
+                    "{:.0} {reviews} · {} tokens · included in the cost above",
+                    advisor.calls,
+                    token_count(advisor.tokens)
+                ))),
+            );
+        }
+        card.into_any_element()
+    }
+
+    fn usage_context(
+        &self,
+        context: Option<&crate::protocol::ContextUsage>,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let pct = context.map(|context| context.pct);
+        let empty =
+            || self.usage_section("Context", usage_percent(pct), self.usage_level(pct), false);
+        let Some(context) = context else {
+            return empty()
+                .child(self.usage_meter(None, None, []))
+                .child(self.usage_note("usage-context-note", "Shows after the first reply".into()));
+        };
+        let note = format!(
+            "{} of {} tokens",
+            token_count(context.used),
+            token_count(context.max)
+        );
+        let note = context.handoff_at.filter(|&at| at > 0.).map_or_else(
+            || note.clone(),
+            |at| {
+                format!(
+                    "{note} · handoff at {}, {} to go",
+                    token_count(at),
+                    token_count((at - context.used).max(0.))
+                )
+            },
+        );
+        let handoff = context.handoff_at.filter(|&at| at > 0.).map(|at| {
+            (
+                at / context.max * 100.,
+                usage_color(self.palette, "--coral-deep", 0x94590c),
+            )
+        });
+        let compact = context
+            .compact_at
+            .filter(|&at| at > 0.)
+            .map(|at| (at, usage_color(self.palette, "--decor", 0xa9a59a)));
+        let marks = [handoff, compact].into_iter().flatten();
+        let categories;
+        let (rows, revision, caption) = match &context.breakdown {
+            Some(ContextBreakdown::Case1 { categories, at, .. }) if !categories.is_empty() => (
+                categories.as_slice(),
+                *at,
+                "Estimated usage by category".to_owned(),
+            ),
+            Some(ContextBreakdown::Case2 {
+                input,
+                cached_input,
+                output,
+                reasoning,
+                cache_write_input,
+                ..
+            }) => {
+                categories = [
+                    ("input", "Input (uncached)", input - cached_input),
+                    ("cached_input", "Cached input", *cached_input),
+                    ("output", "Output (non-reasoning)", output - reasoning),
+                    ("reasoning", "Reasoning", *reasoning),
+                ]
+                .map(|(id, name, tokens)| ContextCategory {
+                    id: Some(id.into()),
+                    name: name.into(),
+                    tokens,
+                    kind: ContextCategoryKind::Used,
+                    more: None,
+                });
+                let mut caption = "By token type, from the latest response".to_owned();
+                if let Some(count) = cache_write_input.filter(|&count| count > 0.) {
+                    caption.push_str(&format!(" · {} cache writes", token_count(count)));
+                }
+                (&categories[..], 0., caption)
+            }
+            _ => {
+                return empty()
+                    .child(self.usage_meter(pct, None, marks))
+                    .child(self.usage_note("usage-context-note", note));
+            }
+        };
+        empty()
+            .child(self.usage_meter(pct, Some((rows, context.max)), marks))
+            .child(self.usage_note("usage-context-note", note))
+            .child(
+                div().my(px(7.)).children(
+                    rows.iter()
+                        .filter(|category| category.tokens > 0.)
+                        .map(|category| self.usage_category(category, revision, cx)),
+                ),
+            )
+            .child(self.usage_note("usage-context-caption", caption))
+    }
+
+    fn usage_section(&self, name: &str, value: String, color: Hsla, separator: bool) -> gpui::Div {
+        let font = self.text_scale.size(TypeRole::Ui);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .py(px(8.))
+            .when(separator, |row| {
+                row.border_t_1().border_color(self.palette.soft)
+            })
+            .child(
+                div()
+                    .id(ElementId::Name(format!("usage-heading-{name}").into()))
+                    .role(gpui::Role::Label)
+                    .aria_value(format!("{name} {value}"))
+                    .flex()
+                    .justify_between()
+                    .gap(px(12.))
+                    .text_size(font)
+                    .line_height(font * 1.5)
+                    .child(name.to_owned())
+                    .child(div().flex_none().text_color(color).child(value)),
+            )
+    }
+
+    fn usage_note(&self, id: impl Into<ElementId>, note: String) -> gpui::Stateful<gpui::Div> {
+        let font = self.text_scale.size(TypeRole::Meta);
+        div()
+            .id(id)
+            .role(gpui::Role::Label)
+            .aria_value(note.clone())
+            .text_color(self.palette.muted)
+            .text_size(font)
+            .line_height(font * 1.5)
+            .child(note)
+    }
+
+    fn usage_level(&self, pct: Option<f64>) -> Hsla {
+        match pct.unwrap_or_default() {
+            n if n >= 95. => self.palette.red,
+            n if n >= 80. => self.palette.accent_text,
+            _ => self.palette.ink,
+        }
+    }
+
+    fn usage_meter(
+        &self,
+        pct: Option<f64>,
+        breakdown: Option<(&[ContextCategory], f64)>,
+        marks: impl IntoIterator<Item = (f64, Hsla)>,
+    ) -> gpui::Div {
+        let p = self.palette;
+        let gold = usage_color(p, "--coral", 0xb7841f);
+        let fill = match pct.unwrap_or_default() {
+            n if n >= 95. => p.red,
+            n if n >= 80. => usage_color(p, "--coral-deep", 0x94590c),
+            _ => gold,
+        };
+        let track = div()
+            .flex()
+            .w_full()
+            .h_full()
+            .rounded_full()
+            .bg(usage_color(p, "--coral-wash", 0xf4ecda))
+            .overflow_hidden();
+        let track = if let Some((categories, max)) = breakdown {
+            track.children(
+                categories
+                    .iter()
+                    .filter(|category| {
+                        category.tokens > 0. && category.kind != ContextCategoryKind::Deferred
+                    })
+                    .map(|category| {
+                        usage_swatch(category, p)
+                            .rounded_none()
+                            .w(relative((category.tokens / max).clamp(0., 1.) as f32))
+                            .h_full()
+                    }),
+            )
+        } else {
+            track.child(div().h_full().rounded_full().bg(fill).w(relative(
+                (pct.unwrap_or_default() / 100.).clamp(0., 1.) as f32,
+            )))
+        };
+        div()
+            .relative()
+            .h(px(5.))
+            .mt(px(4.))
+            .mb(px(2.))
+            .child(track)
+            .children(marks.into_iter().map(|(at, color)| {
+                div()
+                    .absolute()
+                    .top(px(-3.))
+                    .h(px(11.))
+                    .left(relative((at / 100.).clamp(0., 1.) as f32))
+                    .ml(px(-1.))
+                    .w(px(2.))
+                    .rounded(px(1.))
+                    .bg(color)
+                    .shadow(vec![
+                        gpui::BoxShadow::new(px(0.), px(0.), p.surface).spread_radius(px(1.5)),
+                    ])
+            }))
+    }
+
+    fn usage_category(
+        &self,
+        category: &ContextCategory,
+        revision: f64,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette;
+        let font = self.text_scale.size(TypeRole::Meta);
+        let tokens = token_count(category.tokens);
+        let expandable = category.id.as_ref().filter(|_| category.more.is_some());
+        let open = expandable.is_some_and(|id| self.composer_ui.widgets.usage_open.contains(id));
+        let row = div()
+            .flex()
+            .w_full()
+            .items_center()
+            .gap(px(7.))
+            .py(px(4.))
+            .text_size(font)
+            .line_height(font * 1.5)
+            .when(category.kind == ContextCategoryKind::Deferred, |row| {
+                row.text_color(p.muted)
+            })
+            .child(usage_swatch(category, p).size(px(7.)))
+            .child(div().flex_1().min_w_0().child(category.name.clone()).when(
+                expandable.is_some(),
+                |label| {
+                    label
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(usage_chevron(open, p))
+                },
+            ))
+            .child(div().flex_none().child(tokens.clone()));
+        let Some(id) = expandable else {
+            return row
+                .id(ElementId::Name(format!("context-label-{}", category.name).into()))
+                .role(gpui::Role::Label)
+                .aria_value(category.name.clone())
+                .aria_description(format!("{tokens} tokens"))
+                .into_any_element();
+        };
+        let detail = self
+            .composer_ui
+            .widgets
+            .usage_details
+            .iter()
+            .find(|(key, _, _)| key == id);
+        let category_id = id.clone();
+        div()
+            .child(
+                row.id(ElementId::Name(format!("context-{id}").into()))
+                    .role(gpui::Role::Button)
+                    .aria_label(category.name.clone())
+                    .aria_description(format!("{tokens} tokens"))
+                    .aria_expanded(open)
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .hover(|row| row.text_color(p.accent_text))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if !app.composer_ui.widgets.usage_open.remove(&category_id) {
+                            app.composer_ui
+                                .widgets
+                                .usage_open
+                                .insert(category_id.clone());
+                            app.load_usage_detail(&category_id, revision);
+                        }
+                        app.composer_ui
+                            .widgets
+                            .usage_nested
+                            .retain(|key| !key.starts_with(&format!("{category_id}/")));
+                        cx.notify();
+                    })),
+            )
+            .when(open, |wrap| {
+                wrap.child(match detail {
+                    Some((_, _, UsageDetail::Ready(Some(items)))) => {
+                        self.render_context_items(items, id, cx).into_any_element()
+                    }
+                    Some((_, _, UsageDetail::Ready(None))) => self
+                        .usage_note(ElementId::Name(format!("context-detail-{id}").into()), "No details available".into())
+                        .ml(px(14.))
+                        .mt(px(2.))
+                        .mb(px(5.))
+                        .into_any_element(),
+                    _ => self
+                        .usage_note(ElementId::Name(format!("context-detail-{id}").into()), "Loading…".into())
+                        .ml(px(14.))
+                        .mt(px(2.))
+                        .mb(px(5.))
+                        .into_any_element(),
+                })
+            })
+            .into_any_element()
+    }
+
+    fn render_context_items(
+        &self,
+        items: &[ContextDetail],
+        parent: &str,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let p = self.palette;
+        let font = self.text_scale.size(TypeRole::Meta);
+        div()
+            .ml(px(14.))
+            .mt(px(2.))
+            .mb(px(5.))
+            .text_size(font)
+            .line_height(font * 1.5)
+            .text_color(p.muted)
+            .children(items.iter().enumerate().map(|(index, item)| {
+                let key = format!("{parent}/{index}");
+                let tokens = token_count(item.tokens);
+                let children = item
+                    .children
+                    .as_deref()
+                    .filter(|children| !children.is_empty());
+                let open = self.composer_ui.widgets.usage_nested.contains(&key);
+                let row = div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(10.))
+                    .py(px(3.))
+                    .child(div().min_w_0().flex_1().child(item.name.clone()).when(
+                        children.is_some(),
+                        |label| {
+                            label
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(usage_chevron(open, p))
+                        },
+                    ))
+                    .child(div().flex_none().child(tokens.clone()));
+                let Some(children) = children else {
+                    return row
+                        .id(ElementId::Name(format!("context-item-{key}").into()))
+                        .role(gpui::Role::Label)
+                        .aria_value(item.name.clone())
+                        .aria_description(format!("{tokens} tokens"))
+                        .into_any_element();
+                };
+                let nested = open.then(|| self.render_context_items(children, &key, cx));
+                div()
+                    .child(
+                        row.id(ElementId::Name(format!("context-item-{key}").into()))
+                            .role(gpui::Role::Button)
+                            .aria_label(item.name.clone())
+                            .aria_description(format!("{tokens} tokens"))
+                            .aria_expanded(open)
+                            .focusable()
+                            .tab_stop(true)
+                            .cursor_pointer()
+                            .hover(|row| row.text_color(p.accent_text))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                let expanded = &mut app.composer_ui.widgets.usage_nested;
+                                if !expanded.remove(&key) {
+                                    expanded.insert(key.clone());
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .children(nested)
+                    .into_any_element()
+            }))
+    }
+
+    fn load_usage_detail(&mut self, id: &str, revision: f64) {
+        if !self
+            .composer_ui
+            .widgets
+            .usage_details
+            .iter()
+            .any(|(key, at, _)| key == id && *at == revision)
+            && let Some(session_id) = self.store.current.clone()
+            && self.request(ClientMessage::ContextLoad {
+                session_id,
+                category: id.to_owned(),
+            })
+        {
+            self.composer_ui.widgets.cache_usage_detail(
+                id.to_owned(),
+                revision,
+                UsageDetail::Loading,
+            );
+        }
+    }
+}
+
+fn usage_percent(pct: Option<f64>) -> String {
+    pct.map_or_else(|| "—".into(), |pct| format!("{:.0}%", pct.round()))
+}
+
+fn usage_chevron(open: bool, palette: Palette) -> gpui_component::Icon {
+    crate::dock::path_icon(
+        12,
+        if open {
+            "M3 4.5 6 7.5l3-3"
+        } else {
+            "M4.5 3 7.5 6l-3 3"
+        },
+    )
+    .size(px(10.))
+    .text_color(palette.faint)
+}
+
+fn usage_color(palette: Palette, token: &str, fallback: u32) -> Hsla {
+    palette
+        .appearance
+        .color(token)
+        .unwrap_or_else(|| rgb(fallback).into())
+}
+
+fn usage_swatch(category: &ContextCategory, palette: Palette) -> gpui::Div {
+    let p = palette;
+    let decor = usage_color(p, "--decor", 0xa9a59a);
+    let track = usage_color(p, "--track", 0xe9e5da);
+    let swatch = div().relative().flex_none().rounded(px(2.));
+    let color = match category.kind {
+        ContextCategoryKind::Deferred => return swatch.border_1().border_color(decor),
+        ContextCategoryKind::Free => track,
+        ContextCategoryKind::Buffer => {
+            return swatch.bg(track).overflow_hidden().child(
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                            let mut offset = -bounds.size.height;
+                            let mut path = gpui::PathBuilder::stroke(px(1.5));
+                            while offset < bounds.size.width {
+                                let start = bounds.origin + point(offset, bounds.size.height);
+                                path.move_to(start);
+                                path.line_to(
+                                    start + point(bounds.size.height, -bounds.size.height),
+                                );
+                                offset += px(3.5 * std::f32::consts::SQRT_2);
+                            }
+                            if let Ok(path) = path.build() {
+                                window.paint_path(path, decor);
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+        _ => match category.id.as_deref() {
+            Some("system_prompt") => p.muted,
+            Some("system_tools") => decor,
+            Some("mcp_tools" | "input") => usage_color(p, "--c1", 0x2f74c0),
+            Some("mcp_instructions") => p
+                .surface
+                .blend(usage_color(p, "--c1", 0x2f74c0).opacity(0.6)),
+            Some("custom_agents" | "reasoning") => usage_color(p, "--c3", 0xb0469a),
+            Some("memory_files") => usage_color(p, "--c2", 0xd4693f),
+            Some("skills" | "cached_input") => usage_color(p, "--c4", 0x1f9a6c),
+            Some("messages" | "output") => usage_color(p, "--coral", 0xb7841f),
+            _ => usage_color(p, "--dot", 0xcfcabd),
+        },
+    };
+    swatch.bg(color)
+}
+
+impl Widgets {
+    fn cache_usage_detail(&mut self, id: String, at: f64, detail: UsageDetail) {
+        self.usage_details.retain(|(key, _, _)| key != &id);
+        self.usage_details.push_front((id, at, detail));
+        self.usage_details.truncate(24);
+    }
+}

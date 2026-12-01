@@ -41,8 +41,9 @@ jobs:
       - uses: pnpm/action-setup@v4
         with:
           version: '11'
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: '1.98.1'
           targets: ${{ matrix.target }}
       - name: Install Linux bundling libraries
         if: runner.os == 'Linux'
@@ -50,10 +51,55 @@ jobs:
         run: sudo apt-get update && sudo apt-get remove -y libunwind-14-dev && sudo apt-get install -y libunwind-dev libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev libayatana-appindicator3-dev patchelf libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
       - name: Install JavaScript dependencies in the CI checkout
         run: pnpm install --frozen-lockfile
+      - name: Install Linux GPUI build dependencies
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y clang libclang-dev libasound2-dev libfontconfig-dev libfreetype-dev \
+            libwayland-dev wayland-protocols libx11-xcb-dev libxcb1-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libvulkan-dev
+      - name: Check the macOS Metal compiler
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          if ! xcrun metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun metal --version
+          fi
+      - uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git/db
+            desktop/target
+          key: gpui-tauri-${{ matrix.target }}-rust-1.98.1-${{ hashFiles('desktop/Cargo.lock') }}
+      - name: Build and stage the native sidecar
+        id: native
+        continue-on-error: true
+        shell: bash
+        run: |
+          target='${{ matrix.target }}'
+          suffix=
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          cargo build --release --locked -j 4 --manifest-path desktop/Cargo.toml --target-dir desktop/target --target "$target"
+          mkdir -p src-tauri/binaries
+          cp "desktop/target/$target/release/tarcsweb-desktop$suffix" "src-tauri/binaries/tarcsweb-desktop-$target$suffix"
       # Fetches the Node sidecar, stages the app and bundles; the AppImage needs its repack step.
       - name: Build desktop bundles
-        run: node scripts/tauri/build.mjs ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+        shell: bash
+        run: |
+          target='${{ matrix.target }}'
+          suffix=
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          config=()
+          if [[ "$NATIVE_BUILD" == success && -f "src-tauri/binaries/tarcsweb-desktop-$target$suffix" ]]; then
+            printf '%s\n' '{"bundle":{"externalBin":["binaries/tarcsweb-node","binaries/tarcsweb-desktop"]}}' > src-tauri/tauri.native.conf.json
+            config=(--config "$PWD/src-tauri/tauri.native.conf.json")
+          fi
+          node scripts/tauri/build.mjs "$target" --bundles ${{ matrix.bundles }} "${config[@]}"
         env:
+          NATIVE_BUILD: ${{ steps.native.outcome }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}

@@ -21,14 +21,27 @@ function onActivity(m: Extract<BrowserServerMessage, { type: 'activity' }>) {
 }
 
 let started = false;
+// Set while another view engine shows tarcsweb; the watch socket stays closed.
+let parked = false;
+let ws: WebSocket | null = null;
+let timer = 0;
+let reconnect = () => {};
+
+export function parkBrowserWatch(park: boolean) {
+  parked = park;
+  clearTimeout(timer);
+  if (!park) return reconnect();
+  const old = ws;
+  ws = null;
+  old?.close();
+}
 
 export function watchBrowser() {
   if (started) return;
   started = true;
   let retry = 0;
-  let ws: WebSocket | null = null;
-  let timer = 0;
   const connect = () => {
+    if (parked) return;
     clearTimeout(timer);
     // Without a key yet, the main socket's hello calls back through onBrowserKey.
     const url = browserSocketUrl(true);
@@ -52,6 +65,7 @@ export function watchBrowser() {
       if (!useStore.getState().quit) timer = window.setTimeout(connect, Math.min(10_000, 500 * 2 ** retry++));
     };
   };
+  reconnect = connect;
   // A new key means a restarted server, so a pending retry goes now.
   onBrowserKey(() => {
     if (ws?.readyState === WebSocket.OPEN) return;

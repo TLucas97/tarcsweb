@@ -108,14 +108,16 @@ export class MapFeed {
 
   // The new client gets the whole map; everyone gets the same serialized patches after that.
   subscribe(fn: (json: string) => void) {
-    const full = this.flush();
+    const full = this.flush(true);
     this.listeners.add(fn);
     fn(full);
     return () => this.listeners.delete(fn);
   }
 
-  // Sends listeners the scalars plus the chapters that changed since the last send, and returns the whole map.
-  private flush() {
+  // Existing listeners get a patch before the subscriber receives the full map.
+  private flush(full: true): string;
+  private flush(full?: false): void;
+  private flush(full = false) {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     const { chapters, cmdr, groupAsks, ...rest } = this.map();
@@ -134,6 +136,7 @@ export class MapFeed {
       for (const fn of this.listeners) fn(patch);
     }
     this.last = json;
+    if (!full) return;
     const cmdrFull = cmdr ? `,"cmdr":{"asks":[${[...this.sentAsks.values()].join(',')}],"agents":[${[...this.sentAgents.values()].join(',')}]}` : '';
     const groupFull = group ? `,"groupAsks":[${[...this.sentGroupAsks.values()].join(',')}]` : '';
     return `${head},"full":true,"chapters":[${[...this.sentChapters.values()].join(',')}]${cmdrFull}${groupFull}}`;

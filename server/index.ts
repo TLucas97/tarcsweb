@@ -35,7 +35,7 @@ import { AiSearch } from './search/ai.ts';
 import { SkillOrganize, SkillSuggest, invalidateSkills, skillCatalog } from './skills.ts';
 import { forgetSkillUse, skillUsage } from './skillUsage.ts';
 import { serveTools, setToolBase } from './mcpHost.ts';
-import { stopHelper } from './modTools.ts';
+import { setPageTheme, stopHelper } from './modTools.ts';
 import { PEEK_MAX, liteEvent, peekTail } from './peek.ts';
 import { codexInstalled, probeCodex } from './appTools.ts';
 import { OWNED_ENV, terminal } from './terminal.ts';
@@ -43,19 +43,20 @@ import { hooksView, previewHooks, setHooks } from './terminalInstall.ts';
 import { folderOpen } from './folderOpen.ts';
 import { folderMenuView, setFolderMenu } from './folderMenu.ts';
 import { openSurface, openTab } from './appWindow.ts';
+import { engineReady, onEngineOpened, switchEngine } from './engines.ts';
 import { IN_TAURI, serveShell, shellAuthorized, watchShellParent } from './shell.ts';
 import { findUserChrome } from './userChrome.ts';
 import { github } from './github/service.ts';
 import { repoDiff } from './github/diff.ts';
 import { isWslHost } from './machine.ts';
 import { runbar, validRun } from './runbar/index.ts';
-import { ASK_UPLOAD_MAX, BROWSER_CHOICES, CHECKLIST_MAX, CLAIM_CHECKERS_MAX, VISUAL_WHERE, PROTO_COMMENTS_MAX, PROTO_COMMENT_LEN, CODEX_EFFORTS, CODEX_MODEL, EFFORTS, MODEL_IDS, OPENCODE_MODEL, MODES, PROTOCOL_VERSION, REPLY_STYLES, TAB_HTML_MAX, codexFast, providerOf, uploadProblem, type ClientMessage, type SeqEvent, type ServerMessage, type WatchTimelineMessage } from './protocol.ts';
+import { ASK_UPLOAD_MAX, BROWSER_CHOICES, CHECKLIST_MAX, CLAIM_CHECKERS_MAX, VISUAL_WHERE, PROTO_COMMENTS_MAX, PROTO_COMMENT_LEN, CODEX_EFFORTS, CODEX_MODEL, EFFORTS, MODEL_IDS, OPENCODE_MODEL, MODES, OPEN_MODES, PAGE_THEMES, PROTOCOL_VERSION, REPLY_STYLES, TAB_HTML_MAX, codexFast, providerOf, uploadProblem, type ClientMessage, type SeqEvent, type ServerMessage, type WatchTimelineMessage } from './protocol.ts';
 import { claudeModels } from './claudeModels.ts';
 import { DesktopInstall } from './desktopInstall.ts';
 
 const HOST = '127.0.0.1';
 const desktopInstall = new DesktopInstall();
-if (IN_TAURI) await findUserChrome();
+const chromeReady = IN_TAURI ? findUserChrome() : undefined;
 const PORT = Number(process.env.CW_PORT) || 24817;
 setToolBase(PORT);
 // Every CLI started from here inherits it, so the terminal hook skips the app's own sessions.
@@ -441,6 +442,8 @@ function parse(raw: string): ClientMessage | null {
       case 'round-answer':
         return str(m.sessionId) && short(m.id, 200) && Array.isArray(m.answers) && m.answers.length >= 1 && m.answers.length <= 5 && m.answers.every(validPick)
           && (m.extra === undefined || (typeof m.extra === 'string' && m.extra.length <= 4000)) ? m : null;
+      case 'page-theme':
+        return PAGE_THEMES.includes(m.theme) ? m : null;
       // Values are capped where the tool builds its reply, so an oversized one still reaches the model as named cuts.
       case 'proto-answer':
         return str(m.sessionId) && short(m.id, 200) && !!m.values && typeof m.values === 'object' && !Array.isArray(m.values) && typeof m.note === 'string' && m.note.length <= 4000
@@ -592,6 +595,10 @@ function parse(raw: string): ClientMessage | null {
         return short(m.callId, 100) && short(m.id, 100) ? m : null;
       case 'login-code':
         return short(m.code, 2048) ? m : null;
+      case 'engine-switch':
+        return short(m.id, 100) && OPEN_MODES.includes(m.mode) && (m.path === undefined || short(m.path, 4096)) && (m.askEngine === undefined || typeof m.askEngine === 'boolean') ? m : null;
+      case 'engine-ready':
+        return Number.isSafeInteger(m.gen) && m.gen > 0 ? m : null;
       case 'update-check':
         return m;
       case 'update':
@@ -759,7 +766,9 @@ wss.on('connection', (ws, req) => {
   };
   const offVoice = manager.voice.subscribe((m) => m.type === 'voice-on' ? voiceState() : sendTo(ws, m));
   voiceState();
-  sendTo(ws, { type: 'settings', settings: settingsView() });
+  const sendSettings = () => sendTo(ws, { type: 'settings', settings: settingsView() });
+  if (chromeReady) void chromeReady.then(sendSettings);
+  else sendSettings();
   sendTo(ws, perfMessage());
   if (!perfChosen() && !perfForced()) void machineFacts().then((facts) => sendTo(ws, { type: 'machine', facts }));
   const offStt = stt.subscribe((m, to) => (!to || to === ws) && sendTo(ws, m));
@@ -1020,6 +1029,9 @@ wss.on('connection', (ws, req) => {
         return;
       case 'round-answer':
         manager.get(msg.sessionId)?.answerChoice(msg.id, { picks: msg.answers.map((a) => ({ option: a.option, note: a.note.trim() })), extra: (msg.extra ?? '').trim() });
+        return;
+      case 'page-theme':
+        setPageTheme(msg.theme);
         return;
       case 'proto-answer':
         manager.get(msg.sessionId)?.answerChoice(msg.id, { values: msg.values, note: msg.note.trim(), variant: msg.variant ?? null, comments: msg.comments ?? [] });
@@ -1333,6 +1345,15 @@ wss.on('connection', (ws, req) => {
         sendTo(ws, { type: 'open-surface-result', id: msg.id, error: await openSurface(msg.mode, msg.path, await isWslHost()) });
         return;
       }
+      case 'engine-switch': {
+        const r = await switchEngine(msg.mode, msg.path, msg.askEngine === undefined ? {} : { askEngine: msg.askEngine });
+        sendTo(ws, { type: 'engine-switch-result', id: msg.id, error: r.error, ...(r.later && { later: true }) });
+        if (!r.error) for (const c of wss.clients) sendTo(c, { type: 'settings', settings: settingsView() });
+        return;
+      }
+      case 'engine-ready':
+        engineReady(msg.gen);
+        return;
       case 'settings-set': {
         const error = checkPatch(msg.patch) ?? (await unknownCallVoice(msg.patch.callVoice)) ?? (await unknownCallVoice(msg.patch.recapVoice)) ?? (await saveSettings(msg.patch));
         if (!error) voiceState();
@@ -1584,6 +1605,10 @@ probeCodex();
 void sweepCold();
 search.start();
 // One message object per change, so sendTo serializes it once for every client.
+onEngineOpened((mode, gen) => {
+  const msg: ServerMessage = { type: 'engine-opened', mode, gen };
+  for (const c of wss.clients) sendTo(c, msg);
+});
 login.subscribe((state) => {
   const msg: ServerMessage = { type: 'login', login: state };
   for (const c of wss.clients) sendTo(c, msg);

@@ -52,8 +52,10 @@ export type Config = {
   recapVoice: CallVoice | null;
   // Where visuals are built (visual_mode tool), read at each call; ask shows the card.
   visualBuild: VisualBuild;
-  // How the desktop app opens.
+  // The view engine; undefined until the user picks one, so the launcher shows the chooser.
   openMode?: OpenMode;
+  // The user unticked "Remember my choice": the launcher asks again at every start.
+  askEngine: boolean;
 };
 
 export const BROWSER_AGENT_MODELS = ['sonnet', 'haiku', 'inherit'] as const;
@@ -93,7 +95,7 @@ const DEFAULTS: Omit<Config, 'voice'> & { voice: { speed: number } } = {
   recapRenderer: 'kokoro',
   recapVoice: null,
   visualBuild: 'ask',
-  ...(process.env.CW_SHELL === 'tauri' ? { openMode: 'desktop' as const } : {}),
+  askEngine: false,
 };
 
 export const CONFIG_PATH = process.env.CW_CONFIG || join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'tarcsweb/config.json');
@@ -182,7 +184,8 @@ export function normalize(raw: Raw): Config {
     recapRenderer: raw.recapRenderer === 'codex' ? 'codex' : 'kokoro',
     recapVoice: typeof raw.recapVoice === 'string' && VOICE_NAME.test(raw.recapVoice) ? raw.recapVoice : null,
     visualBuild: oneOf<VisualBuild>(raw.visualBuild, VISUAL_BUILDS, DEFAULTS.visualBuild),
-    ...(process.env.CW_SHELL === 'tauri' ? { openMode: oneOf<OpenMode>(raw.openMode, OPEN_MODES, 'desktop') } : {}),
+    openMode: OPEN_MODES.includes(raw.openMode as OpenMode) ? (raw.openMode as OpenMode) : undefined,
+    askEngine: raw.askEngine === true,
   };
 }
 

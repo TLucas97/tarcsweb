@@ -102,6 +102,7 @@ export class GitHubService {
   private lists = new TtlCache<ListAnswer>(LIST_TTL_MS, CACHE_MAX * KINDS.length);
   // The working tree moves while the agent edits, so its list lives much shorter than the GitHub ones.
   private changes = new TtlCache<ListAnswer>(CHANGES_TTL_MS, CACHE_MAX);
+  private localReads = new Map<string, Promise<LocalFacts>>();
   // Bumped after every action, so a fresh state never joins a build that started before the action ran.
   private epoch = 0;
 
@@ -109,6 +110,14 @@ export class GitHubService {
   private ghAuth(cwd: string, fresh = false) {
     if (!this.auth || fresh || Date.now() - this.auth.at >= AUTH_TTL_MS) this.auth = { at: Date.now(), v: ghAuth(cwd) };
     return this.auth.v;
+  }
+
+  private readLocal(root: string) {
+    const pending = this.localReads.get(root);
+    if (pending) return pending;
+    const read = localFacts(root).finally(() => this.localReads.delete(root));
+    this.localReads.set(root, read);
+    return read;
   }
 
   // fresh rebuilds the root's state and drops its lists; freshAuth also re-checks the gh login (a retry after gh auth login).
@@ -123,7 +132,7 @@ export class GitHubService {
       }
       // build() picks up this new lookup, so it runs alongside the git calls.
       if (freshAuth) void this.ghAuth(root, true);
-      const [state, shown] = await Promise.all([this.states.get(root, () => this.build(root), fresh, this.epoch), rootFor(cwd, root)]);
+      const [state, shown] = await Promise.all([this.states.get(root, () => this.build(root, fresh), fresh, this.epoch), rootFor(cwd, root)]);
       return { ...state, root: shown, busy };
     } catch (err) {
       console.error('gh state failed:', err);
@@ -131,9 +140,11 @@ export class GitHubService {
     }
   }
 
-  private async build(root: string): Promise<RepoState> {
+  private async build(root: string, fresh = false): Promise<RepoState> {
     const at = Date.now();
-    const [auth, local, files, branches] = await Promise.all([this.ghAuth(root), localFacts(root), changedCount(root), localBranches(root)]);
+    const [auth, local, files, branches] = await Promise.all([
+      this.ghAuth(root), fresh ? localFacts(root) : this.readLocal(root), changedCount(root), localBranches(root),
+    ]);
     const gr = local.github;
     const base: RepoState = {
       gh: auth, repo: gr && { owner: gr.owner, name: gr.name, url: gr.url }, remote: gr?.remote ?? null, root,
@@ -161,7 +172,7 @@ export class GitHubService {
 
   // Local git only, so it works without gh or a GitHub remote.
   private async buildChanges(root: string): Promise<ListAnswer> {
-    const items = await repoChanges(root, await localFacts(root));
+    const items = await repoChanges(root, await this.readLocal(root));
     return items ? { kind: 'changes', items } : { kind: 'changes', error: 'Could not read the changed files.' };
   }
 
@@ -353,7 +364,7 @@ export class GitHubService {
 
   // GitHub's answer when the state has one, else the remote's HEAD; a stale state is rebuilt so the guard never skips it.
   private async defaultBranch(root: string, local: LocalFacts) {
-    return (await this.states.get(root, () => this.build(root))).defaultBranch ?? local.defaultBranch;
+    return (await this.states.get(root, () => this.build(root, true))).defaultBranch ?? local.defaultBranch;
   }
 
   // The --head gh pr create needs: where the branch lives, as owner:branch when that is not the base repo.

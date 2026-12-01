@@ -1,12 +1,17 @@
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { lstat, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import type { ChangeCard, ChangeFile, ChangeIndexFile, DiffLine, FileDiff } from './protocol.ts';
 import { displayPath } from './text.ts';
 import { tuning } from './profile.ts';
 import { Manifest, blobs, hashOf } from './changes/blobs.ts';
+import { countEdits, diffLines, fastPair, split } from './changes/diff.ts';
 import { readText, removeFile, writeAtomic } from './changes/disk.ts';
 import { fileDiff, numstat, repoRoot, status } from './changes/git.ts';
+
+export { diffLines } from './changes/diff.ts';
 
 // One agent's file changes per user turn, kept as content hashes of the file before its first edit and after its last.
 // The texts live in changes/blobs.ts (memory first, then disk), so only a pruned snapshot shows "No longer kept".
@@ -14,8 +19,6 @@ const FILE_MAX = 1_000_000;
 const FILES_MAX = 80;
 // Groups kept per session, oldest dropped (their cards keep the counts they had).
 const GROUPS_MAX = 2000;
-// Past this edit distance the changed middle shows as one removed block and one added block.
-const DISTANCE_MAX = 2000;
 const CONTEXT = 3;
 const ROWS_MAX = 20_000;
 const LINE_MAX = 2000;
@@ -28,8 +31,7 @@ const SEEN_MAX = 5000;
 const UNDO_MAX = 30;
 const INDEX_MAX = 500;
 const CONTEXT_MAX = 1000;
-// Past this many characters (both sides) a pair skips Myers, so the changed middle counts as removed plus added.
-const MYERS_CHARS_MAX = 300_000;
+const INLINE_COUNT_CHARS = 1024;
 // Counts and rows by "before|after" content hashes, shared by every session.
 const COUNTS_MAX = 5000;
 const ROWS_CACHED = 4;
@@ -65,13 +67,17 @@ type Tracked = {
   // The resolved path at the last edit, so a revert never writes through a link made since.
   real?: string;
 };
-type Group = { id: string; turn: string; owner: string; main: boolean; kind?: Kind; files: Map<string, Tracked>; more: number; saved: Set<string> };
+type Group = { id: string; turn: string; owner: string; main: boolean; kind?: Kind; order: number; files: Map<string, Tracked>; more: number; saved: Set<string> };
+type IndexedPath = {
+  refs: Map<Tracked, number>;
+  order: number;
+  result?: Promise<ChangeIndexFile | null>;
+};
 type Line = { g: string; t: string; o: string; m: boolean; k?: Kind; more: number; f: Tracked };
 type Undo = { abs: string; real?: string; expect: string | null; restore: string | null };
 export type Owner = { id: string; main: boolean };
 export type RevertResult = { error: string | null; undo: string | null };
 
-const split = (s: string) => (s ? s.replace(/\n$/, '').split('\n') : []);
 const fail = (error: string): RevertResult => ({ error, undo: null });
 
 // Reverts and undos of one real file run one at a time across every session.
@@ -170,71 +176,6 @@ function versions(tool: string, input: Obj, res: Obj): { path: string; before: s
   return { path, before: original, after, unknown: false };
 }
 
-// Myers' O(ND) line diff; ' ' kept, '-' only in a, '+' only in b. fast keeps only the common ends.
-export function diffLines(a: string[], b: string[], fast = false): DiffLine[] {
-  let start = 0;
-  while (start < a.length && start < b.length && a[start] === b[start]) start++;
-  let end = 0;
-  while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
-  const A = a.slice(start, a.length - end);
-  const B = b.slice(start, b.length - end);
-  const head: DiffLine[] = a.slice(0, start).map((t) => [' ', t]);
-  const tail: DiffLine[] = a.slice(a.length - end).map((t) => [' ', t]);
-  return [...head, ...(fast ? plain(A, B) : middle(A, B)), ...tail];
-}
-
-const plain = (A: string[], B: string[]): DiffLine[] => [...A.map((t) => ['-', t] as DiffLine), ...B.map((t) => ['+', t] as DiffLine)];
-
-function middle(A: string[], B: string[]): DiffLine[] {
-  const N = A.length;
-  const M = B.length;
-  if (!N || !M) return plain(A, B);
-  const max = Math.min(N + M, DISTANCE_MAX);
-  const off = max + 1;
-  const V = new Int32Array(2 * max + 3);
-  const trace: Int32Array[] = [];
-  let found = -1;
-  for (let d = 0; d <= max && found < 0; d++) {
-    for (let k = -d; k <= d; k += 2) {
-      let x = k === -d || (k !== d && V[off + k - 1] < V[off + k + 1]) ? V[off + k + 1] : V[off + k - 1] + 1;
-      let y = x - k;
-      while (x < N && y < M && A[x] === B[y]) {
-        x++;
-        y++;
-      }
-      V[off + k] = x;
-      if (x >= N && y >= M) found = d;
-    }
-    trace.push(V.slice(off - d, off + d + 1));
-  }
-  if (found < 0) return plain(A, B);
-  const out: DiffLine[] = [];
-  let x = N;
-  let y = M;
-  for (let d = found; d > 0; d--) {
-    const prev = trace[d - 1];
-    const at = (k: number) => prev[k + d - 1];
-    const k = x - y;
-    const down = k === -d || (k !== d && at(k - 1) < at(k + 1));
-    const pk = down ? k + 1 : k - 1;
-    const px = at(pk);
-    const py = px - pk;
-    while (x > px && y > py) {
-      x--;
-      y--;
-      out.push([' ', A[x]]);
-    }
-    if (down) out.push(['+', B[--y]]);
-    else out.push(['-', A[--x]]);
-  }
-  while (x > 0 && y > 0) {
-    x--;
-    y--;
-    out.push([' ', A[x]]);
-  }
-  return out.reverse();
-}
-
 const count = (rows: DiffLine[]): [number, number] => {
   let add = 0;
   let rm = 0;
@@ -246,7 +187,12 @@ const count = (rows: DiffLine[]): [number, number] => {
 const pairCounts = new Map<string, [number, number]>();
 const pairRows = new Map<string, DiffLine[]>();
 const pairKey = (before: string | null, after: string) => `${before}|${after}`;
-const fastPair = (a: string, b: string) => a.length + b.length > MYERS_CHARS_MAX;
+// One worker for outstanding pairs; queued jobs hold hashes, so only one pair of texts is sent at a time.
+const pendingCounts = new Map<string, Promise<[number, number] | null>>();
+let countTail: Promise<unknown> = Promise.resolve();
+let countWorker: Worker | null = null;
+let countIdle: ReturnType<typeof setTimeout> | null = null;
+const COUNT_IDLE_MS = 30_000;
 
 function keepCounts(key: string, c: [number, number]) {
   if (pairCounts.size >= COUNTS_MAX) pairCounts.delete(pairCounts.keys().next().value!);
@@ -254,8 +200,69 @@ function keepCounts(key: string, c: [number, number]) {
   return c;
 }
 
-function countsOf(key: string, a: string, b: string): [number, number] {
-  return pairCounts.get(key) ?? keepCounts(key, count(diffLines(split(a), split(b), fastPair(a, b))));
+function readyCounts(before: string | null, after: string): [number, number] | undefined {
+  const key = pairKey(before, after);
+  const hit = pairCounts.get(key);
+  if (hit) return hit;
+  const a = before === null ? '' : blobs.peek(before);
+  const b = blobs.peek(after);
+  if (a === undefined || b === undefined) return;
+  if (before === after) return keepCounts(key, [0, 0]);
+  if (a.length + b.length <= INLINE_COUNT_CHARS) return keepCounts(key, countEdits(a, b));
+  // A trailing newline alone never produced a row in the diff.
+  if (a && b && Math.abs(a.length - b.length) === 1 && a.replace(/\n$/, '') === b.replace(/\n$/, '')) return keepCounts(key, [0, 0]);
+}
+
+function loadCounts(before: string | null, after: string, cachedOnly = false): Promise<[number, number] | null> {
+  const key = pairKey(before, after);
+  const hit = readyCounts(before, after);
+  if (hit) return Promise.resolve(hit);
+  const pending = pendingCounts.get(key);
+  if (pending) return pending;
+  if (cachedOnly && ((before !== null && blobs.peek(before) === undefined) || blobs.peek(after) === undefined)) return Promise.resolve(null);
+  const job = countTail.then(async () => {
+    const cached = pairCounts.get(key);
+    if (cached) return cached;
+    const a = before === null ? '' : await blobs.get(before);
+    const b = await blobs.get(after);
+    if (a === null || b === null) return null;
+    if (before === after) return keepCounts(key, [0, 0]);
+    if (a.length + b.length <= INLINE_COUNT_CHARS) return keepCounts(key, countEdits(a, b));
+    try {
+      if (countIdle) clearTimeout(countIdle);
+      countIdle = null;
+      if (!countWorker) {
+        countWorker = new Worker(new URL('./changes/countWorker.ts', import.meta.url));
+        countWorker.on('error', (err) => console.warn('[changes] count worker error', err));
+        countWorker.unref();
+      }
+      const worker = countWorker;
+      const message = once(worker, 'message');
+      worker.postMessage([a, b]);
+      const [counts] = await message;
+      return keepCounts(key, counts);
+    } catch (err) {
+      console.warn('[changes] count worker failed', err);
+      void countWorker?.terminate();
+      countWorker = null;
+      return keepCounts(key, countEdits(a, b));
+    }
+  }).finally(() => {
+    pendingCounts.delete(key);
+    // Kept warm between edits; stopped once counting has been quiet for a while.
+    if (!pendingCounts.size && countWorker && !countIdle) {
+      countIdle = setTimeout(() => {
+        countIdle = null;
+        if (pendingCounts.size || !countWorker) return;
+        void countWorker.terminate();
+        countWorker = null;
+      }, COUNT_IDLE_MS);
+      countIdle.unref();
+    }
+  });
+  pendingCounts.set(key, job);
+  countTail = job;
+  return job;
 }
 
 // The viewer and a revert read the same rows, so a hunk index means the same hunk in both.
@@ -349,6 +356,10 @@ export class ChangeLog {
   private baselining = false;
   // Capped at GROUPS_MAX; older groups stay only in the manifest.
   private groups = new Map<string, Group>();
+  private groupOrder = 0;
+  // One reference per retained group/file, with the original group and file order.
+  private paths = new Map<string, IndexedPath>();
+  private indexPaths: string[] | null = null;
   private dirty = new Set<string>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private emit: (card: ChangeCard) => void;
@@ -378,11 +389,15 @@ export class ChangeLog {
     for (const l of lines) {
       if (!l?.f || typeof l.g !== 'string' || this.groups.has(l.g)) continue;
       let g = old.get(l.g);
-      if (!g) old.set(l.g, (g = { id: l.g, turn: l.t, owner: l.o, main: l.m, kind: l.k, files: new Map(), more: l.more ?? 0, saved: new Set() }));
+      if (!g) old.set(l.g, (g = { id: l.g, turn: l.t, owner: l.o, main: l.m, kind: l.k, order: old.size - lines.length, files: new Map(), more: l.more ?? 0, saved: new Set() }));
       g.files.set(l.f.path, l.f);
       g.more = Math.max(g.more, l.more ?? 0);
     }
     this.groups = new Map([...old, ...this.groups]);
+    for (const g of old.values()) {
+      let i = 0;
+      for (const f of g.files.values()) this.indexPut(g, f, i++);
+    }
     this.capGroups();
   }
 
@@ -427,7 +442,7 @@ export class ChangeLog {
     const id = `${turn}:${owner.id}`;
     let g = this.groups.get(id);
     if (!g) {
-      g = { id, turn, owner: owner.id, main: owner.main, ...(kind ? { kind } : {}), files: new Map(), more: 0, saved: new Set() };
+      g = { id, turn, owner: owner.id, main: owner.main, ...(kind ? { kind } : {}), order: this.groupOrder++, files: new Map(), more: 0, saved: new Set() };
       this.groups.set(id, g);
       this.capGroups();
     }
@@ -435,9 +450,38 @@ export class ChangeLog {
   }
 
   private capGroups() {
-    for (const id of this.groups.keys()) {
+    for (const [id, g] of this.groups) {
       if (this.groups.size <= GROUPS_MAX) break;
+      this.indexRemove(g);
       this.groups.delete(id);
+    }
+  }
+
+  private indexPut(g: Group, f: Tracked, i: number) {
+    const order = g.order * FILES_MAX + i;
+    let entry = this.paths.get(f.path);
+    if (!entry) {
+      entry = { refs: new Map(), order };
+      this.paths.set(f.path, entry);
+      this.indexPaths = null;
+    } else if (order < entry.order) {
+      entry.order = order;
+      this.indexPaths = null;
+    }
+    entry.refs.set(f, order);
+    entry.result = undefined;
+  }
+
+  private indexRemove(g: Group) {
+    for (const f of g.files.values()) {
+      const entry = this.paths.get(f.path)!;
+      const order = entry.refs.get(f);
+      entry.refs.delete(f);
+      entry.result = undefined;
+      if (order !== entry.order) continue;
+      this.indexPaths = null;
+      if (!entry.refs.size) this.paths.delete(f.path);
+      else entry.order = Math.min(...entry.refs.values());
     }
   }
 
@@ -454,8 +498,9 @@ export class ChangeLog {
         return this.touch(g);
       }
       f = { path: key, abs, created: before === null, before: null, after: null, gone: false, note: null, counts: null, first: this.next(), last: 0 };
+      this.indexPut(g, f, g.files.size);
       g.files.set(key, f);
-    }
+    } else this.paths.get(key)!.result = undefined;
     f.last = this.next();
     f.counts = null;
     f.gone = gone;
@@ -500,22 +545,25 @@ export class ChangeLog {
     this.manifest?.append(lines);
   }
 
-  private counts(f: Tracked, g?: Group): [number, number] {
+  private counts(f: Tracked, g: Group): [number, number] {
     if (f.counts) return f.counts;
     if (f.note || f.after === null) return (f.counts = [0, 0]);
-    const key = pairKey(f.before, f.after);
-    const hit = pairCounts.get(key);
+    const hit = readyCounts(f.before, f.after);
     if (hit) return (f.counts = hit);
-    const a = f.before === null ? '' : blobs.peek(f.before);
-    const b = blobs.peek(f.after);
-    if (a !== undefined && b !== undefined) return (f.counts = countsOf(key, a, b));
-    // Texts that left memory load in the background; the card goes out again once they are in.
-    if (g && !this.loading.has(f)) {
+    if (!this.loading.has(f)) {
       this.loading.add(f);
-      void this.texts(f.before, f.after).then((t) => {
+      const last = f.last;
+      void loadCounts(f.before, f.after).then((counts) => {
         this.loading.delete(f);
-        if (t && !f.counts && pairKey(f.before, f.after!) === key) f.counts = countsOf(key, t[0], t[1]);
-        if (t) this.touch(g);
+        if (this.groups.get(g.id) !== g) return;
+        if (f.last !== last) {
+          if (!f.counts) this.touch(g);
+          return;
+        }
+        if (!counts) return;
+        f.counts = counts;
+        g.saved.add(f.path);
+        this.touch(g);
       });
     }
     return [0, 0];
@@ -701,9 +749,7 @@ export class ChangeLog {
     const had = this.groups.has(`${turn}:${SHELL.id}`);
     if (!picks.length && !had) return;
     const stats = await numstat(root, picks.filter(([, c]) => c !== '??').map(([abs]) => relative(root, abs)));
-    const g = this.group(turn, SHELL, 'shell');
-    g.files.clear();
-    g.more = more;
+    const files = new Map<string, Tracked>();
     for (const [abs, code] of picks) {
       let counts = stats.get(abs) ?? [0, 0];
       if (code === '??') {
@@ -712,8 +758,16 @@ export class ChangeLog {
       }
       const key = displayPath(this.cwd, abs);
       const at = this.next();
-      g.files.set(key, { path: key, abs, created: code === '??' || code[0] === 'A', before: null, after: null, gone: code.includes('D'), note: null, counts, first: at, last: at, shell: true });
-      g.saved.add(key);
+      files.set(key, { path: key, abs, created: code === '??' || code[0] === 'A', before: null, after: null, gone: code.includes('D'), note: null, counts, first: at, last: at, shell: true });
+    }
+    const g = this.group(turn, SHELL, 'shell');
+    this.indexRemove(g);
+    g.files = files;
+    g.more = more;
+    let i = 0;
+    for (const f of files.values()) {
+      this.indexPut(g, f, i++);
+      g.saved.add(f.path);
     }
     this.touch(g);
   }
@@ -721,47 +775,55 @@ export class ChangeLog {
   // Net lines added and removed per file over the whole session: first snapshot against last, not a sum of turns.
   async index(): Promise<ChangeIndexFile[]> {
     await this.loaded;
-    type Entry = { first?: Tracked; last?: Tracked; sum: [number, number]; shell?: Tracked };
-    const by = new Map<string, Entry>();
-    for (const g of this.groups.values()) {
-      for (const f of g.files.values()) {
-        let e = by.get(f.path);
-        if (!e) {
-          if (by.size >= INDEX_MAX) continue;
-          by.set(f.path, (e = { sum: [0, 0] }));
-        }
-        if (f.shell) {
-          if (!e.shell || f.last > e.shell.last) e.shell = f;
-          continue;
-        }
-        if (!e.first || f.first < e.first.first) e.first = f;
-        if (!e.last || f.last > e.last.last) e.last = f;
-        const [a, r] = this.counts(f);
-        e.sum[0] += a;
-        e.sum[1] += r;
-      }
-    }
-    const out: ChangeIndexFile[] = [];
-    for (const [path, e] of by) {
-      if (!e.first || !e.last) {
-        const s = e.shell!;
-        out.push({ path, add: s.counts?.[0] ?? 0, rm: s.counts?.[1] ?? 0, ...(s.created ? { created: true } : {}), shell: true });
-        continue;
-      }
-      const net = await this.net(e.first, e.last);
-      if (net && !net[0] && !net[1]) continue;
-      const [add, rm] = net ?? e.sum;
-      out.push({ path, add, rm, ...(e.first.created ? { created: true } : {}) });
-    }
-    return out;
+    this.indexPaths ??= [...this.paths].sort(([, a], [, b]) => a.order - b.order).slice(0, INDEX_MAX).map(([path]) => path);
+    const rows = await Promise.all(this.indexPaths.map((path) => {
+      const entry = this.paths.get(path)!;
+      return entry.result ?? this.indexPath(entry);
+    }));
+    return rows.filter((row) => row !== null);
   }
 
-  private async net(first: Tracked, last: Tracked): Promise<[number, number] | null> {
-    if (first.note || last.note || last.after === null) return null;
-    const key = pairKey(first.before, last.after);
-    const hit = pairCounts.get(key);
-    if (hit) return hit;
-    const t = await this.texts(first.before, last.after);
-    return t && countsOf(key, t[0], t[1]);
+  private indexPath(entry: IndexedPath) {
+    const edits: Tracked[] = [];
+    let first: Tracked | undefined;
+    let last: Tracked | undefined;
+    let shell: Tracked | undefined;
+    for (const f of entry.refs.keys()) {
+      if (f.shell) {
+        if (!shell || f.last > shell.last) shell = f;
+      } else {
+        // Capture the versions for this request before any worker or disk wait.
+        const edit = { ...f };
+        edits.push(edit);
+        if (!first || edit.first < first.first) first = edit;
+        if (!last || edit.last > last.last) last = edit;
+      }
+    }
+    if (!first || !last) {
+      const s = shell!;
+      return entry.result = Promise.resolve({ path: s.path, add: s.counts?.[0] ?? 0, rm: s.counts?.[1] ?? 0, ...(s.created ? { created: true } : {}), shell: true });
+    }
+    const base = { path: first.path, ...(first.created ? { created: true } : {}) };
+    const net = !first.note && !last.note && last.after !== null ? loadCounts(first.before, last.after) : null;
+    const result: Promise<ChangeIndexFile | null> = Promise.resolve(net).then(async (counts) => {
+      if (counts) {
+        const [add, rm] = counts;
+        return add || rm ? { ...base, add, rm } : null;
+      }
+      let retry = !!net;
+      let add = 0;
+      let rm = 0;
+      for (const f of edits) {
+        const c = f.counts ?? (f.note || f.after === null ? [0, 0] : await loadCounts(f.before, f.after, true));
+        if (c) {
+          add += c[0];
+          rm += c[1];
+        } else retry = true;
+      }
+      // Missing blobs may become available again; keep only definitive results.
+      if (retry && entry.result === result) entry.result = undefined;
+      return { ...base, add, rm };
+    });
+    return entry.result = result;
   }
 }

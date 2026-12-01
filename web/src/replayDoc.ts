@@ -54,7 +54,7 @@ export function pageDoc(url: string, theme: PageTheme | null = null) {
 }
 
 // The page's own URL for a browser tab; the server marks a themed replay's page dark when the app is dark now.
-export const pageTabUrl = (url: string, themed: boolean) => new URL(themed && pageTheme() === 'dark' ? `${url}?theme=dark` : url, location.href).href;
+export const pageTabUrl = (url: string, themed: boolean) => new URL(themed && pageTheme() !== 'light' ? `${url}?theme=dark` : url, location.href).href;
 
 export const pagePng = (pngs: ReplayPng[] | undefined, id: string) => pngs?.find((p) => p.id === id)?.png;
 

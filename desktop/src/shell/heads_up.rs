@@ -1,0 +1,1110 @@
+use super::Desktop;
+use crate::{
+    dock::chrome_icon,
+    protocol::{
+        ClientMessage, HeadsUp, HeadsUpActionKind, PeerAsk, PinnedAsk, ServerEvent, TerminalAsk,
+        TerminalSession,
+    },
+    theme::TypeRole,
+};
+use gpui::{
+    Animation, AnimationExt, AnyElement, App, Context, Focusable, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Role, StatefulInteractiveElement, Styled, Task,
+    Window, div, prelude::FluentBuilder as _, px,
+};
+use gpui_component::{
+    Disableable as _, Sizable as _,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
+};
+use gpui_kit_assets::IconName;
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct VisiblePermission {
+    pub id: String,
+    pub keyboard_blocked: bool,
+}
+
+#[derive(Default)]
+pub(super) struct HeadsUpState {
+    visible: Vec<VisiblePermission>,
+    composer_ready: bool,
+    answering: HashMap<(String, String), Instant>,
+    session: Option<String>,
+    seen: HashSet<String>,
+    fresh: Option<String>,
+    timer: Option<Task<()>>,
+    open: bool,
+    capture_fixture: bool,
+    stack_trigger: Option<gpui::FocusHandle>,
+    expanded: HashSet<String>,
+    // The open panel paints outside the stack's hitbox, so outside clicks test it separately.
+    panel_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+}
+
+impl HeadsUpState {
+    pub(super) fn reset_viewport(&mut self) {
+        self.visible.clear();
+        self.composer_ready = false;
+    }
+
+    pub(super) fn clear_answers(&mut self) {
+        self.answering.clear();
+    }
+
+    pub(super) fn finish_answer(&mut self, session: &str, id: &str) {
+        self.answering
+            .retain(|(sid, ask), _| sid != session || ask != id);
+    }
+}
+
+enum Entry {
+    Terminal(TerminalSession, TerminalAsk),
+    Notice(HeadsUp),
+    Plugin,
+    Capture(&'static str),
+}
+
+impl Entry {
+    fn key(&self) -> String {
+        match self {
+            Self::Terminal(_, ask) => format!("terminal:{}", ask.id),
+            Self::Notice(notice) => notice.id.clone(),
+            Self::Plugin => "plugin".to_owned(),
+            Self::Capture(label) => (*label).to_owned(),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Terminal(session, ask) => format!(
+                "Terminal · {} · {}",
+                session.name.as_deref().unwrap_or("Terminal"),
+                ask.title
+                    .as_deref()
+                    .or(ask.command.as_deref())
+                    .unwrap_or(&ask.summary),
+            ),
+            Self::Notice(notice) => notice.text.clone(),
+            Self::Plugin => "Plugin heads-up".to_owned(),
+            Self::Capture(label) => (*label).to_owned(),
+        }
+    }
+
+    fn diff(&self) -> Option<&crate::protocol::DiffDetail> {
+        match self {
+            Self::Notice(notice) => notice.ask.as_ref()?.detail.as_ref(),
+            Self::Terminal(_, ask) => ask.detail.as_ref(),
+            Self::Plugin | Self::Capture(_) => None,
+        }
+    }
+
+    fn claims(&self) -> Option<&HeadsUp> {
+        match self {
+            Self::Notice(notice) if notice.claims.is_some() || notice.closing.is_some() => {
+                Some(notice)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Desktop {
+    pub(crate) fn capture_heads_up_stack(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_chrome_menu(window, cx);
+        self.close_project_commands();
+        self.dismiss_composer_overlay(cx);
+        self.heads_up.capture_fixture = true;
+        self.heads_up.stack_trigger.get_or_insert_with(|| cx.focus_handle()).focus(window, cx);
+        self.heads_up.session.clone_from(&self.store.current);
+        self.heads_up.open = true;
+        cx.notify();
+    }
+
+    /// Capture-only: an open plugin heads-up shaped like the CLI's tip notice (no server event).
+    pub(crate) fn capture_plugin_heads_up(&mut self, long: bool, cx: &mut Context<Self>) {
+        let Some(session) = self.store.current.clone() else { return };
+        let body = if long {
+            "Claude reads files in parallel when a task touches many of them, so a broad refactor across forty modules can finish its survey in one turn instead of forty. Ask it to plan first when the change is risky, then review the plan before any edit lands, and keep each step small enough to undo."
+        } else {
+            "Claude can read several files at once, so asking about a whole folder is faster than one file at a time."
+        };
+        let labels = if long {
+            ["Learn more about parallel reads", "Knew this already, thanks", "Dismiss"]
+        } else {
+            ["Learn more", "Knew this already", "Dismiss"]
+        };
+        let button = |label: &str, dismiss: bool| serde_json::json!({
+            "type": "Box", "props": { "marginRight": 3 },
+            "children": [{
+                "type": "Button",
+                "props": if dismiss { serde_json::json!({ "role": "dismiss" }) } else { serde_json::json!({}) },
+                "press": { "plugin": "capture", "handle": 0 },
+                "children": [label],
+            }],
+        });
+        let tree = serde_json::json!({
+            "type": "Box", "props": { "flexDirection": "column", "marginTop": 1 },
+            "children": [
+                { "type": "Text", "props": { "wrap": "wrap" }, "children": [
+                    { "type": "Text", "children": [
+                        { "type": "Text", "props": { "color": "claude" }, "children": ["✦"] },
+                        { "type": "Text", "children": [" Heads up · "] },
+                    ] },
+                    body,
+                ] },
+                { "type": "Box", "props": { "marginLeft": 2, "flexWrap": "wrap" }, "children": [
+                    button(labels[0], false), button(labels[1], false), button(labels[2], true),
+                ] },
+            ],
+        });
+        let Ok(tree) = serde_json::from_value::<crate::protocol::UiNode>(tree) else { return };
+        // Late, so the session's first notifications message cannot clear it.
+        let timer = cx.background_executor().timer(Duration::from_millis(1500));
+        cx.spawn(async move |weak, cx| {
+            timer.await;
+            let _ = weak.update(cx, |app, cx| {
+                app.store.plugin_bands.insert(session, tree);
+                app.plugin_notice_open = true;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn heads_up_capture_open(&self) -> bool {
+        self.heads_up.open
+    }
+
+    pub(crate) fn heads_up_trigger(&self) -> Option<&gpui::FocusHandle> {
+        self.heads_up.stack_trigger.as_ref()
+    }
+
+    pub(crate) fn close_heads_up_stack(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.heads_up.open) {
+            self.heads_up.panel_bounds.set(None);
+            cx.notify();
+        }
+    }
+    pub(crate) fn heads_up_button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        label: &'static str,
+        primary: bool,
+        cx: &App,
+    ) -> Button {
+        let p = self.palette;
+        let (background, foreground, hover) = if primary {
+            (
+                p.appearance.color("--accent-solid").unwrap_or(p.accent),
+                p.appearance.color("--on-accent").unwrap_or(p.on_fill),
+                p.appearance.color("--coral-deep").unwrap_or(p.accent),
+            )
+        } else {
+            // --track with a --line2 ring: the web's --soft is ~1.1:1 on the card's --surface.
+            (p.appearance.color("--track").unwrap_or(p.hover), p.ink, p.line2)
+        };
+        let ring = if primary { background } else { p.line2 };
+        Button::new(id).cursor_pointer()
+            .label(label)
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .color(background)
+                    .foreground(foreground)
+                    .hover(hover)
+                    .active(hover),
+            )
+            .bg(background)
+            .text_color(foreground)
+            .small()
+            .flex_none()
+            .h_auto()
+            .px(px(7.))
+            .py(px(1.))
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(ring)
+    }
+
+    fn local_heads_up_ask<'a>(&self, notice: &'a HeadsUp) -> Option<(&'a str, bool)> {
+        let action = notice.action.as_ref()?;
+        if action.kind != HeadsUpActionKind::Review || !notice.id.starts_with("perm:") {
+            return None;
+        }
+        match self
+            .store
+            .active
+            .pending_asks
+            .get(&action.target)
+            .map(|event| &event.body)
+        {
+            Some(ServerEvent::Permission {
+                questions: None,
+                plan: None,
+                default_to_no,
+                ..
+            }) => Some((&action.target, default_to_no.unwrap_or(false))),
+            None if notice.text.starts_with("A command ")
+                || notice.text.starts_with("A file edit ") =>
+            {
+                Some((&action.target, false))
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn report_visible_permission_asks(
+        &mut self,
+        session: &str,
+        visible: Vec<VisiblePermission>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_selected(session) && self.heads_up.visible != visible {
+            self.heads_up.visible = visible;
+            cx.notify();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn report_permission_composer_ready(&mut self, ready: bool) {
+        self.heads_up.composer_ready = ready;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn answer_visible_permission_from_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.answer_visible_permission(true, window, cx)
+    }
+
+    pub(crate) fn permission_reply_pending(&self, session: &str, id: &str) -> bool {
+        self.heads_up
+            .answering
+            .contains_key(&(session.to_owned(), id.to_owned()))
+    }
+
+    pub(crate) fn send_permission_answer(
+        &mut self,
+        message: ClientMessage,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ClientMessage::PermissionAnswer { session_id, id, .. } = &message else {
+            return false;
+        };
+        if !self.can_write() || self.permission_reply_pending(session_id, id) {
+            return false;
+        }
+        let key = (session_id.clone(), id.clone());
+        if !self.request(message) {
+            return false;
+        }
+        let sent_at = Instant::now();
+        self.heads_up.answering.insert(key.clone(), sent_at);
+        let timer = cx.background_executor().timer(Duration::from_secs(5));
+        cx.spawn(async move |app, cx| {
+            timer.await;
+            let _ = app.update(cx, |app, cx| {
+                if app.heads_up.answering.get(&key) == Some(&sent_at) {
+                    app.heads_up.answering.remove(&key);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+        true
+    }
+
+    fn is_action_heads_up(notice: &HeadsUp) -> bool {
+        notice.need || notice.claims.is_some() || notice.closing.is_some()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn conversation_owns_heads_up(&self, notice: &HeadsUp) -> bool {
+        !Self::is_action_heads_up(notice)
+    }
+
+    pub(crate) fn permission_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = &event.keystroke;
+        let allow = key.key == "enter";
+        if (!allow && key.key != "n")
+            || key.modifiers.modified()
+            || event.is_held
+            || event.prefer_character_input
+        {
+            return false;
+        }
+        self.answer_visible_permission(allow, window, cx)
+    }
+
+    pub(super) fn deny_visible_permission(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.answer_visible_permission(false, window, cx)
+    }
+
+    fn answer_visible_permission(
+        &mut self,
+        allow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_write()
+            || !self.heads_up.composer_ready
+            || crate::shell::modal_open(window, cx)
+            || self.dock_open
+            || self.panel_ui.expanded
+            || self.panel_ui.runbar.open
+        {
+            return false;
+        }
+        let editor = self.composer.read(cx);
+        let focus = editor.focus_handle(cx);
+        if editor.text().len() != 0
+            || window.focused(cx).is_some_and(|current| {
+                current != self.conversation_focus && (!allow || current != focus)
+            })
+        {
+            return false;
+        }
+        let Some((id, blocked, default_to_no)) = self
+            .heads_up
+            .visible
+            .iter()
+            .filter_map(|visible| {
+                let event = self.store.active.pending_asks.get(&visible.id)?;
+                match &event.body {
+                    ServerEvent::Permission {
+                        default_to_no,
+                        questions: None,
+                        plan: None,
+                        ..
+                    } => Some((
+                        event.seq,
+                        &visible.id,
+                        visible.keyboard_blocked,
+                        default_to_no.unwrap_or(false),
+                    )),
+                    _ => None,
+                }
+            })
+            .min_by_key(|(seq, ..)| *seq)
+            .map(|(_, id, blocked, default_to_no)| (id.clone(), blocked, default_to_no))
+        else {
+            return false;
+        };
+        if blocked || (allow && default_to_no) {
+            return false;
+        }
+        let Some(session_id) = self.store.current.clone() else {
+            return false;
+        };
+        if !self.send_permission_answer(
+            ClientMessage::PermissionAnswer {
+                session_id,
+                id: id.clone(),
+                allow,
+                reply: None,
+            },
+            cx,
+        ) {
+            return false;
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    pub(super) fn render_action_heads_ups(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let session = self.store.current.clone();
+        let notices = session
+            .as_ref()
+            .and_then(|id| self.store.notifications.get(id));
+        let pins = notices.map_or(&[][..], |notices| notices.group_asks.as_slice());
+        let mut terminal: Vec<_> = self
+            .store
+            .terminal
+            .iter()
+            .flat_map(|session| session.asks.iter().map(move |ask| (session, ask)))
+            .collect();
+        terminal.sort_by(|(_, a), (_, b)| a.at.total_cmp(&b.at));
+        let mut entries: Vec<_> = terminal
+            .into_iter()
+            .map(|(session, ask)| {
+                let mut session = session.clone();
+                session.asks.clear();
+                Entry::Terminal(session, ask.clone())
+            })
+            .collect();
+        if let Some(notices) = notices {
+            entries.extend(
+                notices
+                    .heads_ups
+                    .iter()
+                    .filter(|notice| {
+                        Self::is_action_heads_up(notice)
+                            && !(notice.id.starts_with("perm:")
+                                && notice.action.as_ref().is_some_and(|action| {
+                                    action.kind == HeadsUpActionKind::Review
+                                        && self
+                                            .heads_up
+                                            .visible
+                                            .iter()
+                                            .any(|visible| visible.id == action.target)
+                                }))
+                            && !notice.ask.as_ref().is_some_and(|ask| {
+                                pins.iter().any(|pin| {
+                                    pin.ask.session_id == ask.session_id && pin.ask.id == ask.id
+                                })
+                            })
+                    })
+                    .cloned()
+                    .map(Entry::Notice),
+            );
+        }
+        if session
+            .as_ref()
+            .is_some_and(|id| self.store.plugin_bands.contains_key(id))
+        {
+            entries.push(Entry::Plugin);
+        }
+        if self.heads_up.capture_fixture {
+            entries.extend([Entry::Capture("Review changes"), Entry::Capture("Command finished")]);
+        }
+        let keys: Vec<_> = entries.iter().map(Entry::key).collect();
+        let many = entries.len() > 1;
+        let switched = self.heads_up.session != session;
+        if switched {
+            self.heads_up.session.clone_from(&session);
+            self.heads_up.fresh = None;
+            self.heads_up.timer = None;
+            self.heads_up.open = false;
+            self.heads_up.expanded.clear();
+        } else if let Some(added) = keys.iter().find(|key| !self.heads_up.seen.contains(*key)) {
+            self.heads_up.fresh = Some(added.clone());
+            let timer = cx.background_executor().timer(Duration::from_secs(4));
+            self.heads_up.timer = Some(cx.spawn(async move |weak, cx| {
+                timer.await;
+                let _ = weak.update(cx, |app, cx| {
+                    app.heads_up.fresh = None;
+                    cx.notify();
+                });
+            }));
+        }
+        if !switched {
+            for entry in &entries {
+                let key = entry.key();
+                if entry.claims().is_some() && !self.heads_up.seen.contains(&key) {
+                    self.heads_up.expanded.insert(key);
+                    self.heads_up.open = many;
+                }
+            }
+        }
+        self.heads_up.expanded.retain(|key| keys.contains(key));
+        self.heads_up.seen = keys.iter().cloned().collect();
+        if !many {
+            self.heads_up.open = false;
+        }
+        if entries.is_empty() && pins.is_empty() {
+            return None;
+        }
+        let pinned: Vec<_> = pins
+            .iter()
+            .map(|pin| self.render_pinned_ask(pin, cx))
+            .collect();
+        let p = self.palette;
+        let mut column = div()
+            .id("action-heads-ups")
+            .role(Role::Group)
+            .aria_label("Heads-ups")
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .mb(px(30.))
+            .w_full()
+            .max_w(px(620.))
+            .text_size(self.text_scale.size(TypeRole::Ui))
+            .children(pinned);
+        if !many {
+            return Some(
+                column
+                    .children(
+                        entries.first().and_then(|entry| {
+                            self.heads_up_row(entry, session.as_deref(), false, window, cx)
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let fresh = self
+            .heads_up
+            .fresh
+            .as_ref()
+            .and_then(|key| keys.iter().position(|id| id == key));
+        let top = &entries[fresh.unwrap_or(0)];
+        let label = top.label();
+        let count = entries.len() - 1;
+        let open = self.heads_up.open;
+        let stack_trigger = self.heads_up.stack_trigger.get_or_insert_with(|| cx.focus_handle()).clone();
+        let ring = window.use_keyed_state(
+            (
+                gpui::ElementId::from("heads-up-ring"),
+                gpui::SharedString::from(session.clone().unwrap_or_default()),
+            ),
+            cx,
+            |_, _| crate::theme::HoverFade::default(),
+        );
+        let ring_opacity = ring.update(cx, |ring, cx| {
+            ring.opacity_over(fresh.is_some(), 0.3, window, cx)
+        });
+        let detail_button = (top.diff().is_some() || top.claims().is_some()).then(|| {
+            let key = top.key();
+            self.heads_up_button(
+                "heads-up-badge-detail",
+                if top.diff().is_some() { "Diff" } else { "Show" },
+                false,
+                cx,
+            )
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.heads_up.expanded.insert(key.clone());
+                app.heads_up.open = true;
+                cx.notify();
+            }))
+        });
+        // The web `.hu-badge` fits its content up to 420px instead of stretching.
+        let badge = div()
+            .id("heads-up-badge")
+            .relative()
+            .self_start()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .max_w(px(420.))
+            .min_h(px(36.))
+            .pr(px(5.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(
+                if matches!(top, Entry::Terminal(..))
+                    || matches!(top, Entry::Notice(notice) if notice.need)
+                {
+                    p.accent.opacity(0.45)
+                } else {
+                    p.line
+                },
+            )
+            .bg(p.surface)
+            .child(
+                div()
+                    .id("heads-up-stack-status")
+                    .flex_shrink_1()
+                    .min_w_0()
+                    .aria_expanded(open)
+                    .child(
+                        Button::new("heads-up-stack").cursor_pointer()
+                            .track_focus(&stack_trigger)
+                            .ghost()
+                            .small()
+                            .min_w_0()
+                            .max_w_full()
+                            .tooltip(if open {
+                                "Hide heads-ups"
+                            } else {
+                                "Show all heads-ups"
+                            })
+                            .accessibility_label(format!("{label}, {count} more heads-ups"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .min_w_0()
+                                    .child(
+                                        div().size(px(7.)).flex_none().rounded_full().bg(p.amber),
+                                    )
+                                    .child(div().min_w_0().truncate().text_color(p.ink).child(label))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(6.))
+                                            .rounded(px(6.))
+                                            .bg(p.soft)
+                                            .text_size(px(12.))
+                                            .text_color(p.muted)
+                                            .child(format!("+{count}")),
+                                    ),
+                            )
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                if let Some(focus) = app.heads_up.stack_trigger.as_ref() {
+                                    focus.focus(window, cx);
+                                }
+                                if app.heads_up.open {
+                                    app.close_heads_up_stack(cx);
+                                } else {
+                                    app.close_chrome_menu(window, cx);
+                                    app.close_project_commands();
+                                    app.dismiss_composer_overlay(cx);
+                                    app.heads_up.open = true;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(detail_button)
+            .children(self.heads_up_buttons(top, session.as_deref(), true, cx))
+            .children((ring_opacity > 0.).then(|| {
+                div()
+                    .absolute()
+                    // Flush against the 1px border, like the web ring on its outside line.
+                    .inset(px(-1.5))
+                    .rounded(px(11.5))
+                    .border(px(1.5))
+                    .border_color(p.amber.opacity(ring_opacity))
+            }));
+        column = column.relative().child(enter_heads_up(badge, "heads-up-badge-in", cx));
+        if open {
+            // The web `.hu-panel`: one card above the stack, out of flow, so the transcript stays put.
+            let rows: Vec<_> = entries
+                .iter()
+                .filter_map(|entry| self.heads_up_row(entry, session.as_deref(), true, window, cx))
+                .enumerate()
+                .map(|(index, row)| {
+                    // `.hub + .hub` draws its top border inside the 36px row.
+                    div()
+                        .border_t_1()
+                        .border_color(if index > 0 { p.line } else { gpui::transparent_black() })
+                        .child(row)
+                })
+                .collect();
+            let viewport = window.viewport_size();
+            let panel = div()
+                .id("heads-up-list")
+                .occlude()
+                .absolute()
+                // 620 plus the ring the web draws outside its box.
+                .left(px(-7.))
+                .bottom(gpui::relative(1.))
+                .w(px(622.).min(viewport.width - px(30.)))
+                .max_h(viewport.height - px(244.))
+                .overflow_y_scroll()
+                .p(px(4.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(p.line)
+                .bg(p.surface)
+                .shadow(vec![gpui::BoxShadow {
+                    color: gpui::black().opacity(0.3),
+                    offset: gpui::point(px(0.), px(12.)),
+                    blur_radius: px(28.),
+                    spread_radius: px(-16.),
+                    inset: false,
+                }])
+                .children(rows)
+                .child({
+                    let bounds = self.heads_up.panel_bounds.clone();
+                    gpui::canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {})
+                        .absolute()
+                        .inset_0()
+                });
+            let panel = if cx.reduce_motion() {
+                panel.mb(px(0.5)).into_any_element()
+            } else {
+                panel
+                    .with_animation(
+                        "heads-up-panel-in",
+                        gpui::Animation::new(Duration::from_millis(180)),
+                        |panel, progress| {
+                            let eased = crate::dock::css_out(progress);
+                            panel
+                                .mb(px(0.5 - 4. * (1. - eased)))
+                                .w(px(622. * (0.98 + 0.02 * eased)))
+                                .opacity(eased)
+                        },
+                    )
+                    .into_any_element()
+            };
+            column = column
+                .on_mouse_down_out(cx.listener(|app, event: &gpui::MouseDownEvent, window, cx| {
+                    if app.heads_up.panel_bounds.get().is_some_and(|area| area.contains(&event.position)) {
+                        return;
+                    }
+                    if let Some(focus) = app.heads_up.stack_trigger.as_ref() {
+                        focus.focus(window, cx);
+                    }
+                    app.close_heads_up_stack(cx);
+                }))
+                .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        if let Some(focus) = app.heads_up.stack_trigger.as_ref() {
+                            focus.focus(window, cx);
+                        }
+                        app.close_heads_up_stack(cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(gpui::deferred(panel).with_priority(1));
+        }
+        Some(column.into_any_element())
+    }
+
+    fn heads_up_row(
+        &mut self,
+        entry: &Entry,
+        session: Option<&str>,
+        in_panel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if matches!(entry, Entry::Plugin) {
+            return self
+                .render_plugin_notice(in_panel, window, cx)
+                .map(IntoElement::into_any_element);
+        }
+        let label = entry.label();
+        let key = entry.key();
+        let open = self.heads_up.expanded.contains(&key);
+        let detail = entry.diff();
+        let claims = entry.claims();
+        let toggle = (detail.is_some() || claims.is_some()).then(|| {
+            let label = if open {
+                "Hide"
+            } else if detail.is_some() {
+                "Diff"
+            } else {
+                "Show"
+            };
+            let key = key.clone();
+            div().id("heads-up-disclosure").aria_expanded(open).child(
+                self.heads_up_button("toggle-heads-up-detail", label, false, cx)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if !app.heads_up.expanded.remove(&key) {
+                            app.heads_up.expanded.insert(key.clone());
+                        }
+                        cx.notify();
+                    })),
+            )
+        });
+        let command = match entry {
+            Entry::Notice(notice) => notice
+                .ask
+                .as_ref()
+                .map(|ask| {
+                    (
+                        ask.tool.as_str(),
+                        ask.command.as_deref().unwrap_or(&ask.summary),
+                    )
+                })
+                .or_else(|| notice.detail.split_once(" · ")),
+            Entry::Terminal(_, ask) => Some((
+                ask.tool.as_str(),
+                ask.command.as_deref().unwrap_or(&ask.summary),
+            )),
+            Entry::Plugin | Entry::Capture(_) => None,
+        };
+        let fallback_detail = match entry {
+            Entry::Notice(notice) if command.is_none() && !notice.detail.is_empty() => {
+                Some(notice.detail.clone())
+            }
+            _ => None,
+        };
+        let p = self.palette;
+        let row = div()
+            .id(key.clone())
+            .role(Role::Status)
+            .aria_label(label.clone())
+            .when(!in_panel, |row| {
+                row.p(px(5.)).pl(px(10.)).rounded(px(10.)).border_1().border_color(p.line).bg(p.surface)
+            })
+            // `.hu-panel .hub`: no card of its own, 36px tall, 4/5/4/12 padding.
+            .when(in_panel, |row| {
+                row.min_h(px(35.)).flex().flex_col().justify_center().pt(px(4.)).pr(px(5.)).pb(px(4.)).pl(px(12.)).rounded(px(8.))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(if in_panel { 10. } else { 6. }))
+                    .child(div().size(px(7.)).flex_none().rounded_full().bg(p.amber))
+                    .child(
+                        div()
+                            .when(!in_panel, |label| label.flex_1())
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_color(if in_panel { p.ink } else { p.muted })
+                                    .child(label),
+                            )
+                            .children(command.map(|(tool, command)| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .min_w_0()
+                                    .text_size(self.text_scale.size(TypeRole::Meta))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(tool.to_owned()),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(p.muted)
+                                            .font_family(crate::theme::CODE_FONT)
+                                            .child(command.to_owned()),
+                                    )
+                            }))
+                            .children(fallback_detail.map(|value| {
+                                div()
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(p.muted)
+                                    .text_size(self.text_scale.size(TypeRole::Meta))
+                                    .truncate()
+                                    .child(value)
+                            })),
+                    )
+                    .children(toggle)
+                    .children(self.heads_up_buttons(entry, session, false, cx)),
+            )
+            .children(
+                detail
+                    .filter(|_| open)
+                    .map(|diff| self.render_diff(diff, &key, None, &cx.entity())),
+            )
+            .children(
+                claims
+                    .zip(session)
+                    .filter(|_| open)
+                    .map(|(claim, session)| self.render_claim_details(claim, session, cx)),
+            );
+        Some(if in_panel { row.into_any_element() } else { enter_heads_up(row, "heads-up-row-in", cx) })
+    }
+
+    fn heads_up_buttons(
+        &self,
+        entry: &Entry,
+        session: Option<&str>,
+        badge: bool,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        match entry {
+            Entry::Terminal(_, ask) => self.terminal_ask_buttons(ask, cx),
+            Entry::Plugin | Entry::Capture(_) => Vec::new(),
+            Entry::Notice(notice) => {
+                let Some(session) = session else {
+                    return Vec::new();
+                };
+                let mut buttons = match &notice.ask {
+                    Some(ask) => self.peer_buttons(ask, cx),
+                    None => self
+                        .local_heads_up_ask(notice)
+                        .map(|(id, default_to_no)| {
+                            self.permission_buttons(session, id, default_to_no, cx)
+                        })
+                        .unwrap_or_default(),
+                };
+                if notice.ask.is_none()
+                    && notice.claims.is_none()
+                    && let Some(action) = &notice.action
+                {
+                    let action = action.clone();
+                    let session = session.to_owned();
+                    let label = match action.kind {
+                        HeadsUpActionKind::Review => Some("Review"),
+                        HeadsUpActionKind::Switch => Some("Switch"),
+                        HeadsUpActionKind::ForceStop => Some("Force stop"),
+                        HeadsUpActionKind::Agent => Some("Open agents"),
+                        HeadsUpActionKind::Model => Some("Change model"),
+                        _ => None,
+                    };
+                    if let Some(label) = label {
+                        buttons.push(
+                            self.heads_up_button(label, label, false, cx)
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    if !app.is_selected(&session) {
+                                        return;
+                                    }
+                                    match action.kind {
+                                        HeadsUpActionKind::Review => {
+                                            if !app.jump_to_conversation_item(
+                                                &action.target,
+                                                window,
+                                                cx,
+                                            ) {
+                                                app.store.notice =
+                                                    Some("The message could not be opened.".into());
+                                            }
+                                        }
+                                        HeadsUpActionKind::Switch => {
+                                            app.open_session(action.target.clone(), window, cx)
+                                        }
+                                        HeadsUpActionKind::ForceStop if app.can_write() => {
+                                            app.request(ClientMessage::ForceStop {
+                                                session_id: session.clone(),
+                                            });
+                                        }
+                                        HeadsUpActionKind::ForceStop => {
+                                            app.store.notice = Some("Not connected".into());
+                                        }
+                                        HeadsUpActionKind::Model => {
+                                            app.open_composer_model_picker(window, cx)
+                                        }
+                                        HeadsUpActionKind::Agent => {
+                                            app.panel = crate::panels::PanelId::Agents;
+                                            app.set_side_panel_hidden(false, window, cx);
+                                        }
+                                        _ => {}
+                                    }
+                                    app.heads_up.open = false;
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                        );
+                    }
+                }
+                if !badge && let Some(ask) = &notice.ask {
+                    let destination = notice
+                        .action
+                        .as_ref()
+                        .filter(|action| action.kind == HeadsUpActionKind::Switch)
+                        .map(|action| action.target.clone())
+                        .unwrap_or_else(|| ask.session_id.clone());
+                    buttons.push(
+                        self.heads_up_button("switch-heads-up", "Switch", false, cx)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.open_session(destination.clone(), window, cx);
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                if !badge && notice.dismissable {
+                    let id = notice.id.clone();
+                    buttons.push(
+                        Button::new("dismiss-heads-up").cursor_pointer()
+                            .small()
+                            .ghost()
+                            .size(px(26.))
+                            .rounded(px(6.))
+                            .icon(chrome_icon(IconName::Close))
+                            .tooltip("Dismiss")
+                            .accessibility_label("Dismiss heads-up")
+                            .disabled(!self.can_write())
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if let Some(session_id) = app.store.current.clone()
+                                    && app.request(ClientMessage::Dismiss {
+                                        session_id: session_id.clone(),
+                                        id: id.clone(),
+                                    })
+                                    && let Some(notices) =
+                                        app.store.notifications.get_mut(&session_id)
+                                {
+                                    notices.heads_ups.retain(|notice| notice.id != id);
+                                    cx.notify();
+                                }
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                buttons
+            }
+        }
+    }
+
+    fn render_pinned_ask(&self, pin: &PinnedAsk, cx: &Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let label = format!(
+            "{} · {}",
+            pin.name,
+            pin.ask.title.as_deref().unwrap_or(&pin.ask.summary)
+        );
+        div()
+            .id(pin.id.clone())
+            .role(Role::Group)
+            .aria_label(label.clone())
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .p(px(5.))
+            .pl(px(10.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(p.line)
+            .bg(p.surface)
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .children(self.peer_buttons(&pin.ask, cx))
+            .into_any_element()
+    }
+
+    fn peer_buttons(&self, ask: &PeerAsk, cx: &Context<Self>) -> Vec<AnyElement> {
+        self.permission_buttons(&ask.session_id, &ask.id, false, cx)
+    }
+
+    fn permission_buttons(
+        &self,
+        session: &str,
+        id: &str,
+        default_to_no: bool,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        [(false, "Deny"), (true, "Allow")]
+            .into_iter()
+            .map(|(allow, label)| {
+                let (session_id, id) = (session.to_owned(), id.to_owned());
+                self.heads_up_button(label, label, allow != default_to_no, cx)
+                    .disabled(!self.can_write() || self.permission_reply_pending(session, &id))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.send_permission_answer(
+                            ClientMessage::PermissionAnswer {
+                                session_id: session_id.clone(),
+                                id: id.clone(),
+                                allow,
+                                reply: None,
+                            },
+                            cx,
+                        );
+                    }))
+                    .into_any_element()
+            })
+            .collect()
+    }
+}
+
+fn enter_heads_up<E>(element: E, id: &'static str, cx: &App) -> AnyElement
+where
+    E: Styled + IntoElement + 'static,
+{
+    if cx.reduce_motion() {
+        return element.into_any_element();
+    }
+    element
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(200))
+                .with_easing(|t| crate::theme::bezier(crate::theme::OUT, t)),
+            |el, t| el.relative().top(px(6. * (1. - t))).opacity(t),
+        )
+        .into_any_element()
+}
