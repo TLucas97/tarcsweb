@@ -989,10 +989,16 @@ pub(super) fn stats(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> 
                         .flex()
                         .flex_wrap()
                         .items_center()
+                        .w_full()
+                        .min_w_0()
                         .gap(px(6.))
                         .child(
+                            // Like the web, a value too wide for its tile wraps instead of being cut.
                             div()
+                                .min_w_0()
+                                .max_w_full()
                                 .text_size(px(24.))
+                                .line_height(px(29.))
                                 .font_weight(FontWeight::BOLD)
                                 .child(value),
                         )

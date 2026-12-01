@@ -210,10 +210,14 @@ pub(super) fn diagram(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement
                     .as_ref()
                     .map_or(0., |sub| sub.chars().count() as f32 * 6.6),
             );
-            (
-                (width + 28.).clamp(64., 176.),
-                if node.subtitle.is_some() { 50. } else { 36. },
-            )
+            let width = (width + 28.).clamp(64., 176.);
+            // Text that hits the width cap wraps, so the box grows by its estimated line count.
+            let lines = |text: &str, glyph: f32| {
+                ((text.chars().count() as f32 * glyph) / ((width - 14.) * 0.9)).ceil().max(1.)
+            };
+            let name = lines(&node.name, 7.4);
+            let sub = node.subtitle.as_deref().map_or(0., |sub| lines(sub, 6.6));
+            (width, 19. + 17. * name + 15. * sub)
         })
         .collect::<Vec<_>>();
     let column_widths = groups
