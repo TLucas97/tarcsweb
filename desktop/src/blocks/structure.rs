@@ -743,10 +743,12 @@ pub(super) fn checklist(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyEleme
                             .child(
                                 div()
                                     .text_color(if done { p.muted } else { p.ink })
-                                    .child(item.label),
+                                    .child(gpui_base::SelectableText::new(("checklist-label", i), item.label)),
                             )
                             .children(item.note.map(|note| {
-                                muted(p, note).text_color(if blocked { p.red } else { p.muted })
+                                muted(p, "")
+                                    .text_color(if blocked { p.red } else { p.muted })
+                                    .child(gpui_base::SelectableText::new(("checklist-note", i), note))
                             })),
                     )
             }),

@@ -6486,6 +6486,7 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "futures-lite",
+ "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",

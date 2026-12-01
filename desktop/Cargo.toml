@@ -9,6 +9,8 @@ async-channel = "2.5"
 gpui = { package = "gpui-pre", version = "=0.3.12" }
 gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["wayland", "x11"] }
 gpui-component = { version = "=0.9.1", features = ["syntect"] }
+# Already in the tree through gpui-component, which does not re-export its SelectableText.
+gpui-base = "=0.9.1"
 gpui-kit-assets = "=0.9.1"
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 icu_properties = "2.4"
