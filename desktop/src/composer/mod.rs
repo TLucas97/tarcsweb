@@ -737,7 +737,9 @@ impl Desktop {
             editor.set_selected_range(range, cx);
             editor.replace(text, window, cx);
             if focus {
-                editor.focus(window, cx);
+                // `replace` never scrolls; re-placing the caret brings it into view, as typing does.
+                let caret = editor.cursor_position();
+                editor.set_cursor_position(caret, window, cx);
             }
         });
     }
