@@ -228,20 +228,22 @@ impl Desktop {
     }
 
     pub(super) fn latest_gap(&self) -> Pixels {
+        self.measured_latest_gap().unwrap_or(px(f32::INFINITY))
+    }
+
+    fn measured_latest_gap(&self) -> Option<Pixels> {
         if self.list.is_following_tail() {
-            return px(0.);
+            return Some(px(0.));
         }
-        let Some(last) = self.list.item_count().checked_sub(1) else {
-            return px(0.);
-        };
         let viewport = self.list.viewport_bounds();
-        if viewport.size.height <= px(0.) || self.list.logical_scroll_top().item_ix > last {
-            return px(0.);
+        let count = self.list.item_count();
+        if viewport.size.height <= px(0.) || self.list.logical_scroll_top().item_ix >= count {
+            return Some(px(0.));
         }
         // Use the last message's bounds so reserved space below it doesn't count as unread.
-        self.list.bounds_for_item(last).map_or(px(f32::INFINITY), |tail| {
-            (tail.bottom() - viewport.bottom()).max(px(0.))
-        })
+        self.list
+            .bounds_for_item(count - 1)
+            .map(|tail| (tail.bottom() - viewport.bottom()).max(px(0.)))
     }
 
     pub(crate) fn latest_is_far(&self) -> bool {
@@ -250,7 +252,16 @@ impl Desktop {
         } else {
             self.list.viewport_bounds().size.height * 0.6
         };
-        self.latest_gap() > threshold
+        // Streaming invalidates row bounds before layout, but the list retains their height hints.
+        let gap = self.measured_latest_gap().unwrap_or_else(|| {
+            let end = self.list.max_offset_for_scrollbar().y;
+            if end > px(0.) {
+                end + self.list.scroll_px_offset_for_scrollbar().y
+            } else {
+                px(0.)
+            }
+        });
+        gap > threshold
     }
 
     pub(crate) fn remember_conversation_position(&mut self, next: &str) {
