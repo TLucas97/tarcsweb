@@ -9,7 +9,7 @@ import { gitBranch } from '../dirs.ts';
 import { configuredLinkRelay, parseLinkRelay } from '../config.ts';
 import { formatCode, inviteRoom, newCode, normalizeCode, startPake, type Channel, type Handshake, type Pake, type Role } from './crypto.ts';
 
-// Session link: one per session, in memory only. The relay sees rooms and opaque frames; see notes/remote-sessions/SPEC.md.
+// Session link: one per session, in memory only. The relay sees rooms and opaque frames (relay/README.md).
 const INVITE_MS = 10 * 60_000;
 const JOIN_WAIT_MS = 8000;
 const CONFIRM_WAIT_MS = 10_000;
