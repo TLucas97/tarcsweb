@@ -89,6 +89,14 @@ export function SessionMenu({ target, onClose, onRename }: { target: MenuTarget 
   const widget = useWidgets((s) => s.list.some((w) => w.id === id));
   const widgetsFull = useWidgets((s) => s.list.length >= WIDGET_MAX);
   const pinned = usePins().includes(id);
+  // Another open tab's live link can move to this one when this one has none.
+  const links = useStore((s) => s.links);
+  const moveFrom = target && !target.past && !links[id]
+    ? roster.flatMap((r) => {
+      const l = r.id !== id ? links[r.id] : undefined;
+      return l?.phase === 'linked' ? [{ from: r.id, peer: l.peer.name }] : [];
+    })
+    : [];
   const act = (fn: () => void) => () => {
     popRef.current!.hidePopover();
     fn();
@@ -185,6 +193,12 @@ export function SessionMenu({ target, onClose, onRename }: { target: MenuTarget 
             <span className="nm2"><LinkIcon />Link with someone</span>
             <small>See each other's sessions live</small>
           </button>
+          {moveFrom.map((m) => (
+            <button key={m.from} className="mi" role="menuitem" onClick={act(() => send({ type: 'link-move', sessionId: id, from: m.from }))}>
+              <span className="nm2"><LinkIcon />Move link here</span>
+              <span className="side lk-mv">{m.peer}</span>
+            </button>
+          ))}
           {parent && (
             <button className="mi" role="menuitem" onClick={act(() => resumeSession(parent.id))}>
               <span className="nm2"><BranchIcon />Branched from</span><small>{parent.name}</small>

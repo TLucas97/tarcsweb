@@ -587,7 +587,7 @@ export type Chapter = {
   reads: number;
 };
 // force-stop, model and challenge target the session; agent targets an agents panel row id.
-export type HeadsUpAction = { kind: 'review' | 'log' | 'switch' | 'force-stop' | 'agent' | 'model' | 'challenge'; target: string };
+export type HeadsUpAction = { kind: 'review' | 'log' | 'switch' | 'force-stop' | 'agent' | 'model' | 'challenge' | 'link' | 'link-copy'; target: string };
 // A plain permission waiting in another session, answerable from this one.
 export type PeerAsk = { sessionId: string; id: string; tool: string; summary: string; command?: string; title?: string; detail?: DiffDetail };
 // The shared prefix keeps the one-round limit for older clients too.
@@ -646,10 +646,13 @@ export const SWITCH_PREFIX = 'This conversation moved here from another agent. A
 export const TRANSFER_PREFIX = 'This session was opened from another session. A handoff document written for it is at ';
 // The same, from a source with no conversation yet: only the task follows.
 export const TASK_PREFIX = 'This session was opened from another session, which had no conversation to hand off yet.';
+// The prompt of a link's wake-on-notes turn; the conversation shows it as a link row, never as a user message.
+export const LINK_WAKE_PREFIX = '<linked_session_wake from="';
 // The chapter and timeline label for a note message, or null for an ordinary prompt.
 export const noteLabel = (text: string) =>
   text.startsWith(HANDOFF_PREFIX) ? 'Context handoff' : text.startsWith(SWITCH_PREFIX) ? 'Provider handoff' : text.startsWith(TRANSFER_PREFIX) ? 'Session handoff'
-    : text.startsWith(TASK_PREFIX) ? 'Session task' : text.startsWith(SUMMARY_PREFIX) ? 'Compaction summary' : null;
+    : text.startsWith(TASK_PREFIX) ? 'Session task' : text.startsWith(SUMMARY_PREFIX) ? 'Compaction summary'
+    : text.startsWith(LINK_WAKE_PREFIX) ? 'Linked session note' : null;
 // A message typed in the agents panel for a Claude subagent; the main thread relays it with SendMessage.
 export const AGENT_NOTE_PREFIX = '[Message for agent ';
 export const agentNote = (name: string, agentId: string, text: string) =>
@@ -724,6 +727,8 @@ export type SessionSummary = Settings & {
   workRoots?: WorkRoot[];
   state: DockState;
   needsYou: boolean;
+  // Incoming link notes the user has not opened yet.
+  linkUnread?: number;
   // Background agents still running after the turn ended.
   background: boolean;
   // Background work of any kind, except recognized persistent services (a dev server).
@@ -783,24 +788,28 @@ export type LinkPeer = {
   overlap: string[];
 };
 // author 'app': the app wrote it (Linked, Unlinked). held: an incoming note waiting for "Send to my agent" (bypass sessions).
-// delivered: an incoming note already handed to this session's agent.
+// delivered: an incoming note already handed to this session's agent. seen: the user opened the link view since it came.
+// secret: name is the secret's name; text is the value while a received one is unexpired (expiresAt, ms), else ''.
 export type LinkFeedItem = {
   id: string;
   at: number;
   from: 'me' | 'peer';
   author: 'user' | 'agent' | 'app';
-  kind: 'note' | 'waiting' | 'tests' | 'event';
+  kind: 'note' | 'waiting' | 'tests' | 'event' | 'secret';
   text: string;
+  name?: string;
+  expiresAt?: number;
   held?: true;
   delivered?: true;
+  seen?: true;
 };
 export type LinkState =
   // The host shows code until expiresAt (ms). request: a guest passed the code check and waits for Accept.
   | { phase: 'inviting'; code: string; relay?: string; expiresAt: number; request: { name: string; sas: string[] } | null }
   // status failed carries the one error copy the UI shows.
   | { phase: 'joining'; code: string; status: 'connecting' | 'waiting-approval' | 'failed'; sas: string[] | null; error?: string }
-  // feed: newest first, capped at 50.
-  | { phase: 'linked'; peer: LinkPeer; sas: string[]; feed: LinkFeedItem[] };
+  // feed: newest first, capped at 50. wake: a new note starts a report-only turn when the session is idle.
+  | { phase: 'linked'; peer: LinkPeer; sas: string[]; feed: LinkFeedItem[]; wake?: true };
 
 // One optional MCP set from ~/.claude/mcp; state is the worst status of its servers once known.
 export type McpPack = { key: string; on: boolean; state?: 'connected' | 'pending' | 'failed' | 'needs-auth'; error?: string };
@@ -1270,6 +1279,14 @@ export type ClientMessage =
   | { type: 'link-answer'; sessionId: string; accept: boolean }
   | { type: 'link-note'; sessionId: string; text: string }
   | { type: 'link-forward'; sessionId: string; itemId: string }
+  | { type: 'link-seen'; sessionId: string }
+  // secret: a named value for the peer. move: takes session from's live link into sessionId. env: writes a received
+  // secret's NAME=value line to path; the reply is a notice.
+  | { type: 'link-secret'; sessionId: string; name: string; value: string }
+  | { type: 'link-wake'; sessionId: string; on: boolean }
+  | { type: 'link-move'; sessionId: string; from: string }
+  | { type: 'link-forward-all'; sessionId: string }
+  | { type: 'link-env'; sessionId: string; itemId: string; path: string }
   // fresh: the user is looking at the list (Ctrl+K, Start), so stale Codex rows may boot the app-server to refresh.
   | { type: 'list-past'; fresh?: boolean }
   | { type: 'find-dirs'; query: string }

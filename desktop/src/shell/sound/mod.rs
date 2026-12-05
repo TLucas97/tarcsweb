@@ -641,6 +641,11 @@ impl Audio {
         self.effect(clips::SENT, 0.4);
     }
 
+    // A link note arrived; it follows the effects switch like the web chime.
+    pub fn link_note(&mut self) {
+        self.effect(clips::NEEDS, 0.3);
+    }
+
     fn effect(&mut self, clip: Clip, gain: f32) {
         if self.active && self.options.effects {
             self.player.effects.retain(|sink| !sink.empty());

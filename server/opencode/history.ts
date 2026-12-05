@@ -4,6 +4,7 @@ import { Chapters } from '../chapters.ts';
 import { tuning } from '../profile.ts';
 import { NOTE_START, oneLine, wakeOfNote } from '../text.ts';
 import { readOrigin } from '../sessionOrigin.ts';
+import { linkWakeMark } from '../link/tools.ts';
 import { TOOL_SERVERS } from '../mcpHost.ts';
 import { PANEL_SERVERS } from '../mcp.ts';
 import { changeDetail } from '../codex/agents.ts';
@@ -95,7 +96,8 @@ function eventsOf(messages: Message[], cwd: string, chapters: Chapters, tools: T
         put({ type: 'wake', id: `wake:${id}`, from: w ? [w] : [] });
         continue;
       }
-      put({ type: 'user', id, ...decoded });
+      const mark = linkWakeMark(text);
+      put(mark ? { type: 'link-mark', id: `link:${id}`, text: mark, at: at ?? 0 } : { type: 'user', id, ...decoded });
       if (chapters.size) chapters.end(at);
       chapters.start(id, noteLabel(text) ?? text, at);
       continue;

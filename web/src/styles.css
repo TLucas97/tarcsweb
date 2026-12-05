@@ -4400,7 +4400,7 @@ li[data-k=rich] .ov-ic,li[data-k=other] .ov-ic{border:0;background:radial-gradie
 .rc-from{flex-basis:100%;display:flex;align-items:center;gap:6px;margin:0 0 5px 2px;font-size:var(--fs-meta);color:var(--faint)}
 @media (prefers-reduced-motion:reduce){.rc-chip.connecting svg,.rc-tab.connecting svg,.rc-head.connecting i{animation:none}}
 
-/* Session link (Link.tsx): title chip, its popover (Invite, Join, linked view) and the divider row in the conversation */
+/* Session link (Link.tsx): title chip, its popover (start, invite, request, linked view) and the divider row in the conversation */
 .lk-chip{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 9px;border-radius:999px;font-size:var(--fs-meta);white-space:nowrap;flex:none;pointer-events:auto;color:var(--ink);box-shadow:inset 0 0 0 1px var(--coral-soft);transition:background-color 120ms ease,color 120ms ease,box-shadow 120ms ease,transform 160ms var(--out)}
 .lk-chip span{max-width:140px;overflow:hidden;text-overflow:ellipsis}
 .lk-chip i{flex:none;width:7px;height:7px;border-radius:50%;background:var(--amber)}
@@ -4409,17 +4409,13 @@ li[data-k=rich] .ov-ic,li[data-k=other] .ov-ic{border:0;background:radial-gradie
 .lk-chip.on i{background:var(--green)}
 .lk-chip.off{color:var(--muted);box-shadow:inset 0 0 0 1px var(--line2)}
 .lk-chip.off i,.lk-chip.idle i{background:none;box-shadow:inset 0 0 0 1.5px var(--faint)}
+.lk-count{min-width:16px;height:16px;padding:0 4px;margin-right:-4px;border-radius:999px;background:var(--amber);color:var(--on-accent);font-size:11px;font-weight:600;line-height:16px;text-align:center;font-variant-numeric:tabular-nums}
 .lk-chip[aria-expanded="true"]:not(.req){background:var(--soft)}
 @media (hover:hover){.lk-chip:not(.req):hover{background:var(--soft)}}
 .pop.lk-pop{width:340px;max-width:calc(100vw - 24px);box-sizing:border-box;padding:10px;overflow:hidden;transform-origin:top center;transform:translateY(-4px) scale(.98)}
 .pop.lk-pop:popover-open{display:flex;flex-direction:column;gap:10px;transform:none}
 @starting-style{.pop.lk-pop:popover-open{transform:translateY(-4px) scale(.98)}}
 .lk-pop .num{font-variant-numeric:tabular-nums}
-.lk-tabs{flex:none;display:grid;grid-template-columns:1fr 1fr;gap:2px;padding:3px;border-radius:9px;background:var(--bg)}
-.lk-tabs button{height:28px;border-radius:7px;color:var(--muted);font-size:var(--fs-ui);transition:background-color 120ms ease,color 120ms ease}
-.lk-tabs button[aria-selected=true]{background:var(--soft);color:var(--ink);box-shadow:inset 0 0 0 1px var(--line2)}
-.lk-tabs button:focus-visible{outline-offset:-2px}
-@media (hover:hover){.lk-tabs button:not([aria-selected=true]):hover{color:var(--ink)}}
 .lk-btn{height:30px;display:inline-flex;align-items:center;justify-content:center;padding:0 12px;border-radius:8px;font-size:var(--fs-ui);color:var(--ink);background:var(--soft);box-shadow:inset 0 0 0 1px var(--line2);white-space:nowrap;transition:background-color 120ms ease,color 120ms ease,transform 160ms var(--out)}
 .lk-btn:active{transform:scale(.97)}
 .lk-btn.go{background:var(--accent-solid);color:var(--on-accent);box-shadow:none;font-weight:600}
@@ -4429,32 +4425,43 @@ li[data-k=rich] .ov-ic,li[data-k=other] .ov-ic{border:0;background:radial-gradie
 .lk-btn.go[aria-disabled=true]:not(.busy,.ok){opacity:.45}
 .lk-btn.go.busy{background:var(--soft);color:var(--muted);box-shadow:inset 0 0 0 1px var(--line2);font-weight:400}
 .lk-btn.go.ok{background:var(--greenT);color:var(--green);box-shadow:inset 0 0 0 1px var(--greenL)}
-@media (hover:hover){.lk-btn:not(.go,[aria-disabled=true]):hover{background:var(--hover)}.lk-btn.go:not([aria-disabled=true]):hover{background:var(--coral)}}
-.lk-code{display:flex;align-items:center;gap:8px;height:50px;padding:0 8px 0 14px;border-radius:10px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--line)}
-.lk-code .mono{flex:1;min-width:0;font-size:22px;letter-spacing:.16em;color:var(--ink);user-select:all}
-.lk-code.none .mono{color:var(--faint);user-select:none}
-.lk-code .cpb{width:86px;height:30px;justify-content:center;font-size:var(--fs-ui);color:var(--ink);background:var(--soft);box-shadow:inset 0 0 0 1px var(--line2)}
-.lk-code .cpb.done{color:var(--green)}
-.lk-exp{margin:6px 0 0 4px;font-size:var(--fs-meta);color:var(--muted)}
-.lk-acts{display:flex;justify-content:flex-end;gap:8px;margin-top:10px}
-.lk-req{margin-top:10px;padding:10px 12px;border-radius:10px;box-shadow:inset 0 0 0 1px var(--amber)}
+@media (hover:hover){.lk-btn:not(.go,[aria-disabled=true]):hover{background:var(--hover)}.lk-btn.go:not([aria-disabled=true],.ok):hover{background:var(--coral)}}
+/* Start: Invite someone, a rule, then the paste field with its Link button tucked inside */
+.lk-start{display:flex;flex-direction:column;gap:10px}
+.lk-sep{flex:none;height:1px;margin:0;border:0;background:var(--line)}
+.lk-in{width:100%;box-sizing:border-box;height:34px;padding:0 10px;border:0;border-radius:8px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--line2);color:var(--ink);font:inherit;font-size:var(--fs-ui);text-overflow:ellipsis}
+.lk-in.mono{font-family:"CaskaydiaCove Nerd Font Mono","Intel One Mono",ui-monospace,monospace}
+.lk-in::placeholder{color:var(--faint)}
+.lk-in:focus{outline:none;box-shadow:inset 0 0 0 1.5px var(--coral-soft)}
+.lk-in[readonly]{color:var(--muted)}
+@media (pointer:coarse){.lk-in{font-size:16px}}
+.lk-paste{position:relative}
+.lk-paste .lk-in{height:38px}
+.lk-paste.has .lk-in{padding-right:66px}
+.lk-paste .lk-btn{position:absolute;right:4px;top:4px;height:30px}
+.lk-paste.bad input{box-shadow:inset 0 0 0 1px var(--red)}
+/* Invite: the code, the full line under it, Copy invite, then time left and Cancel */
+.lk-inv{display:flex;flex-direction:column;gap:8px}
+.lk-big{display:flex;align-items:center;gap:10px;padding:2px 2px 0}
+.lk-big .mono{flex:1;min-width:0;font-size:26px;letter-spacing:.12em;color:var(--ink);user-select:all}
+.lk-big.none .mono{color:var(--faint);user-select:none}
+.lk-pie{flex:none;color:var(--amber)}
+.lk-full{margin:0 2px 2px;font-size:var(--fs-meta);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;user-select:all}
+.lk-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:2px}
+.lk-row .num{padding-left:2px;font-size:var(--fs-meta);color:var(--muted)}
+.lk-acts{display:flex;justify-content:flex-end;gap:8px}
+/* A join request: who, the four emojis to compare, Decline and Accept */
+.lk-reqv{display:flex;flex-direction:column;gap:12px;padding:2px}
+.lk-reqv .lk-sas{display:flex;gap:10px;font-size:22px}
+.lk-two{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.lk-two .lk-btn{height:34px}
 .lk-who{display:flex;align-items:center;gap:8px;min-width:0}
 .lk-who b{font-weight:600;font-size:var(--fs-body);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .lk-who>span:not(.lk-av,.lk-st){color:var(--muted);white-space:nowrap}
 .lk-av{flex:none;display:grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--track);color:var(--ink);font-size:11px;font-weight:700}
 .lk-sas{display:inline-flex;gap:8px;font-size:18px;line-height:1}
-.lk-req .lk-sas{display:flex;margin-top:10px}
-.lk-sas.mid{display:flex;justify-content:center;margin-top:12px}
-.lk-join{display:flex;flex-direction:column}
-.lk-slots{position:relative;display:flex;justify-content:center;gap:6px;padding:6px 0}
-.lk-slots input{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;border:0;opacity:0;font-size:16px;cursor:text}
-.lk-slots .slot{position:relative;display:grid;place-items:center;width:36px;height:44px;border-radius:8px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--line2);font:500 20px "CaskaydiaCove Nerd Font Mono","Intel One Mono",ui-monospace,monospace;color:var(--ink);pointer-events:none;transition:box-shadow 120ms ease}
-.lk-slots .slot.gap{margin-left:18px}
-.lk-slots .slot.gap::before{content:"";position:absolute;left:-15px;top:50%;width:9px;height:1.5px;background:var(--faint)}
-.lk-slots:focus-within .slot.cur{box-shadow:inset 0 0 0 1.5px var(--amber)}
-.lk-slots.bad .slot{box-shadow:inset 0 0 0 1px var(--red)}
-.lk-err{margin:6px 0 0;text-align:center;font-size:var(--fs-meta);color:var(--red)}
-.lk-join .lk-btn.wide{margin-top:12px}
+.lk-sas.mid{display:flex;justify-content:center;margin:2px 0}
+.lk-err{margin:-4px 0 0 2px;font-size:var(--fs-meta);color:var(--red)}
 .lk-peer{flex:none;display:flex;flex-direction:column;gap:3px;padding:10px 12px;border-radius:10px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--line)}
 .lk-st{margin-left:auto;flex:none;display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-meta);color:var(--muted)}
 .lk-st i{width:7px;height:7px;border-radius:50%;background:var(--faint)}
@@ -4474,21 +4481,57 @@ li[data-k=rich] .ov-ic,li[data-k=other] .ov-ic{border:0;background:radial-gradie
 .lk-tag.me{background:var(--greenT);color:var(--green)}
 .lk-tag.wait{background:var(--redT);color:var(--red)}
 .lk-feed{flex:0 1 auto;min-height:0;max-height:260px;margin:0;padding:0 2px;list-style:none;overflow-y:auto;overscroll-behavior:contain}
-.lk-feed li{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:12px;padding:8px 2px;border-top:1px solid var(--line);font-size:var(--fs-ui);line-height:1.45}
-.lk-feed li:first-child{border-top:0;padding-top:2px}
+.lk-feed li{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:12px;padding:8px 6px;border-top:1px solid var(--line);font-size:var(--fs-ui);line-height:1.45}
+.lk-feed li:first-child{border-top:0}
+/* Notes that arrived unseen: an amber wash until the popover closes; the rule above and below gives way to it */
+.lk-feed li.new{border-radius:8px;border-top-color:transparent;background:var(--amberT)}
+.lk-feed li.new+li{border-top-color:transparent}
+.lk-feed li.new+li.new{margin-top:4px}
 .lk-feed time{font-size:var(--fs-meta);color:var(--faint);padding-top:1px}
 .lk-msg{min-width:0;overflow-wrap:anywhere;color:var(--ink)}
 .lk-feed li.app .lk-msg,.lk-feed.off .lk-msg{color:var(--muted)}
-.lk-fwd{display:flex;width:max-content;margin-top:6px;height:26px;font-size:var(--fs-meta)}
-.lk-fwd.done{align-items:center;color:var(--green)}
-.lk-note{position:relative;flex:none}
-.lk-note input{width:100%;box-sizing:border-box;height:34px;padding:0 64px 0 10px;border:0;border-radius:8px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--line2);color:var(--ink);font:inherit;font-size:var(--fs-ui)}
-.lk-note input::placeholder{color:var(--faint)}
-.lk-note input:focus{outline:none;box-shadow:inset 0 0 0 1.5px var(--coral-soft)}
+.lk-fwds{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.lk-fwd{height:26px;font-size:var(--fs-meta)}
+.lk-fwd.done{display:flex;width:max-content;margin-top:6px;align-items:center;color:var(--green)}
+/* Secrets: a received one is a card while it lasts; sent and expired ones are the name only */
+.lk-secn{display:inline-flex;align-items:center;gap:6px;vertical-align:middle;max-width:100%}
+.lk-secn svg{flex:none;color:var(--amber)}
+.lk-secn .mono{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-meta)}
+.lk-secn.gone{color:var(--muted)}.lk-secn.gone svg{color:var(--faint)}
+.lk-sec{padding:8px 10px 10px;border-radius:8px;background:var(--surface);box-shadow:inset 0 0 0 1px var(--line2)}
+.lk-sec-h{display:flex;align-items:center;gap:7px;min-width:0}
+.lk-sec-h svg{flex:none;color:var(--amber)}
+.lk-sec-h .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-meta);color:var(--ink)}
+.lk-sec-h .t{flex:none;font-size:var(--fs-meta);color:var(--muted)}
+.lk-sec-v{margin:6px 0 9px;font-size:var(--fs-meta);line-height:1.5;color:var(--muted);overflow-wrap:anywhere}
+.lk-sec-v.shown{color:var(--ink);user-select:all}
+.lk-sec-a{display:flex;flex-wrap:wrap;gap:6px}
+.lk-sec .lk-btn{height:28px;padding:0 10px;font-size:var(--fs-meta)}
+.lk-sec .lk-btn.cp{min-width:68px}
+.lk-sec .lk-btn[aria-pressed=true]{color:var(--ink);background:var(--hover)}
+.lk-env{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}
+.lk-env .lk-in{flex:1 0 100%;height:30px;padding:0 8px;font-size:var(--fs-meta)}
+/* Composer: the lock left of the field turns it into name + masked value + Send secret */
+.lk-comp{flex:none;display:flex;gap:6px}
+.lk-comp>.lk-note,.lk-comp>.lk-name{flex:1;min-width:0}
+.lk-lock{flex:none;width:34px;height:34px;display:grid;place-items:center;border-radius:8px;color:var(--muted);background:var(--bg);box-shadow:inset 0 0 0 1px var(--line2);transition:background-color 120ms ease,color 120ms ease,box-shadow 120ms ease,transform 160ms var(--out)}
+.lk-lock:active{transform:scale(.95)}
+.lk-lock[aria-pressed=true]{color:var(--amber);background:var(--amberT);box-shadow:inset 0 0 0 1px var(--amber)}
+@media (hover:hover){.lk-lock[aria-pressed=false]:hover{color:var(--ink);background:var(--soft)}}
+.lk-sendrow{flex:none;display:flex;justify-content:flex-end;margin-top:-2px}
+.lk-sendrow .lk-btn.go[aria-disabled=true]{opacity:.45}
+.lk-note{position:relative}
+.lk-note .lk-in{padding-right:64px}
 .lk-note kbd{position:absolute;right:8px;top:50%;transform:translateY(-50%);margin:0;color:var(--faint);pointer-events:none}
-@media (pointer:coarse){.lk-note input{font-size:16px}}
-.lk-foot{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:10px;border-top:1px solid var(--line)}
-.lk-foot .lk-sas{gap:6px;font-size:15px}
+.lk-foot{flex:none;display:flex;align-items:center;gap:10px;padding-top:10px;border-top:1px solid var(--line)}
+.lk-foot .lk-sas{margin-left:auto;gap:6px;font-size:15px}
+.lk-wake{display:flex;align-items:center;gap:8px;min-width:0;font-size:var(--fs-ui);color:var(--ink)}
+.lk-wake label{white-space:nowrap;cursor:var(--hand,pointer)}
+.lk-wake .set-sw{width:30px;height:18px}
+.lk-wake .set-sw i{width:14px;height:14px}
+.lk-wake .set-sw[aria-checked="true"] i{transform:translateX(12px)}
+.lk-chip.work i{background:var(--amber)}
+.ctx .mi .side.lk-mv{max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;color:var(--muted);font-size:var(--fs-meta)}
 .lk-divider time{font-size:inherit;color:inherit}
 
 /* Updates (Update.tsx, Settings > Updates), prefix upd-: the release notice hangs under the gear, where Settings opens from.
@@ -5547,6 +5590,7 @@ body[data-board]>#root{visibility:hidden}
 :root[data-perf=lite] .fr.fshift{transition:none}
 /* A finished turn nobody opened yet: a green check badge on the session tile */
 .stile .stdone{position:absolute;right:-4px;bottom:-4px;width:12px;height:12px;padding:1px;border-radius:50%;color:var(--surface);background:var(--green);box-shadow:0 0 0 2px var(--tb,var(--surface))}
+.stile .stnotes{position:absolute;left:-6px;top:-5px;min-width:13px;height:13px;padding:0 3px;border-radius:999px;background:var(--amber);color:var(--on-accent);font-size:9px;font-weight:700;line-height:13px;text-align:center;font-variant-numeric:tabular-nums;box-shadow:0 0 0 2px var(--tb,var(--surface))}
 .pop.fpop.rail{transform-origin:top left;transform:translateX(-4px) scale(.98)}
 .pop.fpop.rail:popover-open{transform:none}
 @starting-style{.pop.fpop.rail:popover-open{transform:translateX(-4px) scale(.98)}}

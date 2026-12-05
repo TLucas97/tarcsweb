@@ -5,6 +5,7 @@ import { getPref } from './prefs.ts';
 import { useStore } from './store.ts';
 import { useSetup } from './setup.ts';
 import { inTauri, notifyAllowed, notifyPermission, notify as tauriNotify } from './tauri.ts';
+import { sfx } from './Sounds.ts';
 
 const open = new Map<string, Notification>();
 
@@ -77,6 +78,18 @@ export function useDesktopNotices() {
       const show = desktopOn() && !document.hasFocus();
       if (s.roster !== old.roster) {
         const now = new Map(s.roster.map((r) => [r.id, r]));
+        // A new link note chimes even with the window in front; the notice follows the usual rule.
+        for (const r of s.roster) {
+          const was = prev.get(r.id);
+          if (!was || (r.linkUnread ?? 0) <= (was.linkUnread ?? 0)) continue;
+          sfx('blip');
+          const link = s.links[r.id];
+          const note = link?.phase === 'linked' ? link.feed.find((f) => f.from === 'peer' && f.author !== 'app' && !f.seen) : undefined;
+          if (!show || link?.phase !== 'linked') continue;
+          // A secret's text is its value: the notice names it and never shows it.
+          const peer = link.peer.name;
+          notify(r, note?.kind === 'secret' ? `${peer} sent ${note.name || 'a secret'}` : `${peer}: ${note ? note.text.slice(0, 140) : 'new note'}`, `${r.id}:link`);
+        }
         if (show) {
           for (const r of s.roster) {
             const was = prev.get(r.id);

@@ -463,6 +463,9 @@ impl Desktop {
         if kind == ChromeMenu::Folders && self.store.connected() && self.store.past.is_empty() {
             self.request(ClientMessage::ListPast { fresh: None });
         }
+        if self.dock_motion.menu_open(&ChromeMenu::Link) {
+            self.dismiss_link_ui();
+        }
         self.dock_motion.menu = Some(Menu {
             app_rows: if kind == ChromeMenu::App {
                 ["Back to Start", "Commander log", "Settings", "Bubble mode", "Quit tarcsweb…"]
@@ -543,6 +546,9 @@ impl Desktop {
         }
         menu.closing = true;
         menu.changed = Instant::now();
+        if menu.kind == ChromeMenu::Link {
+            self.dismiss_link_ui();
+        }
         cx.notify();
     }
 
@@ -752,11 +758,6 @@ impl Desktop {
                     }))
                 })
                 .on_scroll(|_, _, cx| cx.stop_propagation())
-                .when(link, |popup| {
-                    popup.capture_action(cx.listener(|app, _: &gpui_component::input::Paste, window, cx| {
-                        app.paste_link_invite(window, cx);
-                    }))
-                })
                 .when(menu.kind == ChromeMenu::App, |popup| {
                     // Ctrl+F leaves the open app menu alone and does not open Find, as on the web.
                     popup.capture_action(cx.listener(|_, _: &crate::shell::FindInConversation, _, cx| {
@@ -778,7 +779,9 @@ impl Desktop {
                         ))
                         .on_key_down(cx.listener(move |app, key: &KeyDownEvent, window, cx| {
                             if key.keystroke.key == "escape" {
-                                app.close_chrome_menu(window, cx);
+                                if !link || !app.cancel_link_env(cx) {
+                                    app.close_chrome_menu(window, cx);
+                                }
                                 cx.stop_propagation();
                             } else if folder && matches!(key.keystroke.key.as_str(), "left" | "backspace")
                                 && app.dock_motion.menu.as_ref().is_some_and(|menu| menu.folder_page.is_some())
@@ -859,7 +862,7 @@ impl Desktop {
         label: impl Into<gpui::SharedString>,
         icon: IconName,
         detail: Option<&'static str>,
-        side: Option<&'static str>,
+        side: Option<&str>,
         enabled: bool,
         cx: &Context<Self>,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -881,7 +884,7 @@ impl Desktop {
         label: gpui::SharedString,
         icon: IconName,
         detail: Option<&'static str>,
-        side: Option<&'static str>,
+        side: Option<&str>,
         enabled: bool,
         danger: Option<(gpui::Hsla, gpui::Hsla)>,
         cx: &Context<Self>,
@@ -892,13 +895,18 @@ impl Desktop {
             (matches!(menu.kind, ChromeMenu::Tab(_)) && id.as_ref() == "Close")
                 .then(|| menu.first_row.as_ref()).flatten()
         });
+        let move_link = label.as_ref() == "Move link here";
+        let accessible = match side {
+            Some(peer) if move_link => format!("{label}, {peer}").into(),
+            _ => label.clone(),
+        };
         let glyph = match label.as_ref() {
             "Bubble mode" => super::path_icon(14, "M7.6 2.5H3a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h4.6M12.2 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0z"),
             "Regenerate title" => super::path_icon(12, "M1.6 3.4h5M1.6 6h3.4M1.6 8.6h2.6M8.8 5.2l.5 1.4 1.4.5-1.4.5-.5 1.4-.5-1.4-1.4-.5 1.4-.5z"),
             "Pin" | "Unpin" => super::path_icon(12, "M4.4 1.2h3.2M5 1.2v3.4L3 6.8h6L7 4.6V1.2M6 6.8v4"),
             "Widgets in web" => super::path_icon(12, "M3.2 1.8h5.6a2 2 0 0 1 2 2v4.4a2 2 0 0 1-2 2H3.2a2 2 0 0 1-2-2V3.8a2 2 0 0 1 2-2zM3.6 4.4h4.8M3.6 6.4h2.8"),
             "Hand off now" | "Take to a new session…" => super::path_icon(12, "M2.8 1.2h3.9l2.5 2.4v7.2H2.8zM6.6 1.2v2.4h2.6M4.4 6.2h3M4.4 8.2h3"),
-            "Link with someone" => super::link::link_menu_icon(),
+            "Link with someone" | "Move link here" => super::link::link_menu_icon(),
             _ => chrome_icon(icon),
         };
         let keyboard = self.dock_motion.menu.as_ref().is_some_and(|menu| menu.keyboard);
@@ -930,7 +938,7 @@ impl Desktop {
             .h_auto().py(px(7.))
             .px(px(10.))
             .justify_start()
-            .accessibility_label(label.clone())
+            .accessibility_label(accessible)
             .disabled(!enabled)
             .child(
                 div()
@@ -954,12 +962,12 @@ impl Desktop {
                             }))
                             .children(side.map(|side| {
                                 div()
-                                    .when(side != "✓", |hint| hint.rounded(px(4.)).border_1().border_color(p.line))
-                                    .font_family(crate::theme::CODE_FONT)
-                                    .px(px(4.))
-                                    .text_size(px(11.))
+                                    .when(move_link, |hint| hint.max_w(px(110.)).truncate().text_size(px(13.)))
+                                    .when(!move_link, |hint| hint
+                                        .when(side != "✓", |hint| hint.rounded(px(4.)).border_1().border_color(p.line))
+                                        .font_family(crate::theme::CODE_FONT).px(px(4.)).text_size(px(11.)))
                                     .text_color(p.muted)
-                                    .child(side)
+                                    .child(side.to_owned())
                             })),
                     )
                     .children(detail.map(|detail| {

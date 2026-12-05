@@ -530,7 +530,34 @@ impl Desktop {
         cx: &Context<Self>,
     ) {
         self.desktop_notices.retain_sessions(roster);
-        if !self.should_notify(window) {
+        let show = self.should_notify(window);
+        for session in roster {
+            let Some(previous) = self.store.roster.iter().find(|row| row.id == session.id) else { continue };
+            if session.link_unread.unwrap_or(0.) <= previous.link_unread.unwrap_or(0.) {
+                continue;
+            }
+            // A new link note chimes even with the window in front; the notice follows the usual rule.
+            self.audio.link_note();
+            if show {
+                let body = self.store.links.get(&session.id).and_then(|link| match link {
+                    crate::protocol::LinkState::Case3 { peer, feed, .. } => feed
+                        .iter()
+                        .find(|f| f.from == crate::protocol::LinkFeedItemFrom::Peer
+                            && f.author != crate::protocol::LinkFeedItemAuthor::App && f.seen.is_none())
+                        // A secret's text is its value; the notice names it only.
+                        .map(|f| match f.kind {
+                            crate::protocol::LinkFeedItemKind::Secret => match &f.name {
+                                Some(name) => format!("{}: secret {name}", peer.name),
+                                None => format!("{}: secret", peer.name),
+                            },
+                            _ => format!("{}: {}", peer.name, f.text.chars().take(140).collect::<String>()),
+                        }),
+                    _ => None,
+                });
+                self.desktop_notices.show(session, attention::NoticeTag::Link, body.unwrap_or_else(|| "New link note".into()), window, cx);
+            }
+        }
+        if !show {
             return;
         }
         let before: std::collections::HashMap<_, _> = self

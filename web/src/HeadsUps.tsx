@@ -14,8 +14,9 @@ import { terminalAsks, terminalName, useTerminal } from './terminal.ts';
 import { DiffFrame } from './Tools.tsx';
 import { pushEscape } from './escape.ts';
 import { attachText } from './SendToChat.tsx';
+import { isLiveLinkSecret, openLink } from './Link.tsx';
 
-const ACTION = { review: 'Review', log: 'Open log', switch: 'Switch', 'force-stop': 'Force stop', agent: 'Open agent', model: 'Change model', challenge: 'Are you sure about that?' } as const;
+const ACTION = { review: 'Review', log: 'Open log', switch: 'Switch', 'force-stop': 'Force stop', agent: 'Open agent', model: 'Change model', challenge: 'Are you sure about that?', link: 'Open', 'link-copy': 'Copy' } as const;
 // Loads with the commander's tab, or in a main session while a sub-session's ask waits.
 const CommanderPins = lazy(() => import('./Commander.tsx').then((m) => ({ default: m.CommanderPins })));
 const GroupPins = lazy(() => import('./Commander.tsx').then((m) => ({ default: m.GroupPins })));
@@ -41,6 +42,17 @@ function act(sessionId: string, h: HeadsUp) {
   else if (a.kind === 'force-stop') {
     if (!send({ type: 'force-stop', sessionId })) useStore.setState({ notice: 'Not connected', noticeInfo: false });
   } else if (a.kind === 'agent') pickAgent(sessionId, a.target);
+  else if (a.kind === 'link') openLink(a.target);
+  else if (a.kind === 'link-copy') {
+    // The value never shows in the card; it comes from the link state this client already holds.
+    const link = useStore.getState().links[sessionId];
+    const item = link?.phase === 'linked' ? link.feed.find((f) => f.id === a.target) : undefined;
+    if (item && isLiveLinkSecret(item, Date.now())) {
+      void navigator.clipboard?.writeText(item.text).then(() => useStore.setState({ notice: 'Copied', noticeInfo: true }));
+    } else {
+      useStore.setState({ notice: 'Secret expired', noticeInfo: true });
+    }
+  }
   // The composer's model menu; heads-ups show for the open tab only, so it is this session's.
   else if (a.kind === 'model') document.getElementById('modelPop')?.showPopover();
   // Claims run their checkers from the unfolded list (ClaimsBody), not from here.

@@ -2937,6 +2937,10 @@ pub enum HeadsUpActionKind {
     Model,
     #[serde(rename = "challenge")]
     Challenge,
+    #[serde(rename = "link")]
+    Link,
+    #[serde(rename = "link-copy")]
+    LinkCopy,
     #[serde(untagged)]
     Unknown(String),
 }
@@ -3774,6 +3778,8 @@ pub struct SessionSummary {
     pub state: DockState,
     #[serde(rename = "needsYou")]
     pub needs_you: bool,
+    #[serde(rename = "linkUnread", skip_serializing_if = "Option::is_none")]
+    pub link_unread: Option<f64>,
     #[serde(rename = "background")]
     pub background: bool,
     #[serde(rename = "backgroundWork", skip_serializing_if = "Option::is_none")]
@@ -3943,10 +3949,16 @@ pub struct LinkFeedItem {
     pub kind: LinkFeedItemKind,
     #[serde(rename = "text")]
     pub text: String,
+    #[serde(rename = "name", skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(rename = "expiresAt", skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<f64>,
     #[serde(rename = "held", skip_serializing_if = "Option::is_none")]
     pub held: Option<LiteralBool<true>>,
     #[serde(rename = "delivered", skip_serializing_if = "Option::is_none")]
     pub delivered: Option<LiteralBool<true>>,
+    #[serde(rename = "seen", skip_serializing_if = "Option::is_none")]
+    pub seen: Option<LiteralBool<true>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -3981,6 +3993,8 @@ pub enum LinkFeedItemKind {
     Tests,
     #[serde(rename = "event")]
     Event,
+    #[serde(rename = "secret")]
+    Secret,
     #[serde(untagged)]
     Unknown(String),
 }
@@ -4021,6 +4035,8 @@ pub enum LinkState {
         sas: Vec<String>,
         #[serde(rename = "feed")]
         feed: Vec<LinkFeedItem>,
+        #[serde(rename = "wake", skip_serializing_if = "Option::is_none")]
+        wake: Option<LiteralBool<true>>,
     },
     Unknown(Value),
 }
@@ -6868,6 +6884,48 @@ pub enum ClientMessage {
         session_id: String,
         #[serde(rename = "itemId")]
         item_id: String,
+    },
+    #[serde(rename = "link-seen")]
+    LinkSeen {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    },
+    #[serde(rename = "link-secret")]
+    LinkSecret {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "name")]
+        name: String,
+        #[serde(rename = "value")]
+        value: String,
+    },
+    #[serde(rename = "link-wake")]
+    LinkWake {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "on")]
+        on: bool,
+    },
+    #[serde(rename = "link-move")]
+    LinkMove {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "from")]
+        from: String,
+    },
+    #[serde(rename = "link-forward-all")]
+    LinkForwardAll {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    },
+    #[serde(rename = "link-env")]
+    LinkEnv {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "itemId")]
+        item_id: String,
+        #[serde(rename = "path")]
+        path: String,
     },
     #[serde(rename = "list-past")]
     ListPast {

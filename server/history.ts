@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type { SessionMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { Attachment, ServerEvent, TimedEvent, Wake } from './protocol.ts';
 import { noteLabel } from './protocol.ts';
+import { linkWakeMark } from './link/tools.ts';
 import { BUILDERS, IMAGE_NOTE, PLUMBING, ToolLog, checkIdOf, resultText } from './tools.ts';
 import { Chapters } from './chapters.ts';
 import { displayPath, fileDelta } from './agents.ts';
@@ -72,6 +73,19 @@ export function resumePoint(messages: SessionMessage[]) {
     end--;
   }
   return { at: end < messages.length ? messages[end - 1]?.uuid : undefined, trimmed: end < messages.length };
+}
+
+// The text of the newest typed prompt (not a tool result or an interruption marker), so a resume can tell what turn it continues.
+export function lastPromptText(messages: SessionMessage[]) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.type !== 'user' || m.parent_tool_use_id) continue;
+    const content = blocks(m.message);
+    const parts = typeof content === 'string' ? [{ type: 'text', text: content }] : content ?? [];
+    const text = parts.filter((b) => b.type === 'text' && b.text !== INTERRUPTED && b.text !== INTERRUPTED_TOOL).map((b) => (b as { text: string }).text).join('\n');
+    if (text) return text;
+  }
+  return null;
 }
 
 // The transcript line's time; present at runtime though SessionMessage does not declare it.
@@ -172,7 +186,15 @@ export function historyOf(messages: SessionMessage[], cwd: string, subChecks: Su
         if (w && woke.from.length < WAKE_MAX) woke.from.push(w);
         if (w?.via === 'agent') quiet ??= `quiet:${m.uuid}`;
       }
-      if ((text.trim() || files.length) && !NOISE.test(text)) {
+      // A link's wake-on-notes prompt shows as the link row the live session pushed for it.
+      const mark = linkWakeMark(text);
+      if (mark) {
+        hush(prevAt);
+        woke = null;
+        put({ type: 'link-mark', id: `link:${m.uuid}`, text: mark, at: lastAt ?? 0 });
+        if (chapters.size) chapters.end(prevAt);
+        chapters.start(m.uuid, noteLabel(text) ?? text, at);
+      } else if ((text.trim() || files.length) && !NOISE.test(text)) {
         hush(prevAt);
         woke = null;
         put({ type: 'user', id: m.uuid, ...decoded, ...(files.length ? { files } : {}), ...(linked?.pastes.length ? { pastes: linked.pastes } : {}), ...(linked?.links.length ? { links: linked.links } : {}) });

@@ -21,10 +21,10 @@ import { PHONE_NOTE, type PhoneMessage } from './remote.ts';
 import { WatchTimeline, readSubRecord, subNoted, transcriptPath } from './watch.ts';
 import { codeBroker, type CodeBroker } from './codeMode/run.ts';
 import { plainReadOnly } from './codeMode/gate.ts';
-import { WAKE_MAX, earlierMessages, historyOf, resumePoint, subagentChecks } from './history.ts';
+import { WAKE_MAX, earlierMessages, historyOf, lastPromptText, resumePoint, subagentChecks } from './history.ts';
 import { BROWSER_TOOLS, MODS, PANEL_PACKS, browserToolOf, modDir, panelServersFor, saveMcp, savedMcp, serversFor } from './mcp.ts';
 import { browser } from './browser.ts';
-import { ROUND_CANCELLED, agentNote, noteLabel, type PeerAsk, type PinnedAsk, type UiNode, type UiPromptAnswer } from './protocol.ts';
+import { LINK_WAKE_PREFIX, ROUND_CANCELLED, agentNote, noteLabel, type PeerAsk, type PinnedAsk, type UiNode, type UiPromptAnswer } from './protocol.ts';
 import { PluginSurface } from './surface.ts';
 import { AgentTracker } from './agents.ts';
 import type { LogProbe } from './procLog.ts';
@@ -75,6 +75,7 @@ import { AdvisorCalls } from './session/advisor.ts';
 import { PanelFeed } from './session/panelFeed.ts';
 import { UiReplyCheck } from './uiCheck.ts';
 import { links, type LinkHost } from './link/manager.ts';
+import { linkActMark, linkActPrompt, linkNoteMark, linkWakePrompt, wakeLockHook } from './link/tools.ts';
 
 // Handoff runs well before the SDK's auto-compact, so it only counts below the model's window.
 const handoffBelow = (max: number) => {
@@ -408,6 +409,17 @@ export class Session {
   private stretchNote: string | null = null;
   // Rides on the next prompt only, e.g. the folder change of a worktree branch.
   private onceNote: string | null = null;
+  // Set from a link's wake-on-notes send until that turn ends; wakeLockHook denies every tool call meanwhile.
+  private wakeLock = false;
+  private wakeLockHook = wakeLockHook(() => this.wakeLock);
+  // The link row send() shows in place of the user echo, for the wake prompt only.
+  private wakeMark: string | null = null;
+  // all: the wake turn takes every undelivered note (Wake on notes); otherwise only the forwarded ones.
+  private wakeAll = false;
+  // A wake asked while busy runs once the turn ends.
+  private wakeAfter: { peer: string; all: boolean } | null = null;
+  // The user's own message sent into a locked wake turn: the lock lifts when the CLI picks it up.
+  private wakeLiftId: string | null = null;
   private remote: Remote;
   // Follows the model until the first message; after that only switchTo changes it.
   provider: Provider;
@@ -745,9 +757,11 @@ export class Session {
     if (attempt.timer) clearTimeout(attempt.timer);
     this.resumeAttempt = null;
     attempt.ready.resolve();
+    this.wakeSoon();
   }
 
   private failResume(message: string) {
+    this.wakeLock = false;
     this.clearResumeAttempt();
     this.clearStopWatch();
     this.stopRequested = false;
@@ -773,6 +787,9 @@ export class Session {
       if (!messages.length) throw new Error('The interrupted turn has no saved transcript.');
       const point = resumePoint(messages);
       if (point.trimmed && !point.at) throw new Error('The interrupted turn has no saved prompt.');
+      // Read from the transcript so it holds after a server restart: a cut Wake on notes turn resumes with its tools off.
+      const last = lastPromptText(messages);
+      if (last?.startsWith(LINK_WAKE_PREFIX) && !last.includes('" act="1">')) this.wakeLock = this.wakeAll = true;
       this.startCli(new PromptQueue(), id, false, point);
       attempt.query = this.q!;
       attempt.timer = setTimeout(() => {
@@ -840,7 +857,8 @@ export class Session {
   }
 
   private requestTitle(job: TitleJob) {
-    const wantName = job.first && this.createdHere && !this.userRenamed && !this.goalNamed;
+    // Still unnamed means no prompt of the user's ran yet (a link turn did), so its chapter must not name the tab.
+    const wantName = job.first && this.named && this.createdHere && !this.userRenamed && !this.goalNamed;
     this.hub.titles.request(job, wantName, (r) => {
       this.chapters.titled(job.id, r.title);
       if (wantName && r.name && !this.userRenamed && !this.goalNamed) this.autoName(r.name, r.spoken);
@@ -954,6 +972,7 @@ export class Session {
     this.handover.seedSwitch(doc, from, name, held, instruction, origin, files);
     // Queued behind the seed turn, in the order they were sent.
     for (const h of this.takePreHeld()) this.send(h.text, h.pastes, h.files, h.thumbs, false, h.cid, undefined, h.links, h.origin);
+    this.wakeSoon();
   }
 
   // What was sent while preparing, for a tab that will never start.
@@ -1342,6 +1361,7 @@ export class Session {
     this.switching = false;
     for (const h of this.takePreHeld()) this.send(h.text, h.pastes, h.files, h.thumbs, false, h.cid, undefined, h.links, h.origin);
     this.flushCodexHeld();
+    this.wakeSoon();
   }
 
   // The past messages the provider `to` has not seen, within its budget, and the other sessions' state now.
@@ -1604,6 +1624,7 @@ export class Session {
         void this.restartCli();
       }
       this.hub.cliIdle();
+      this.wakeSoon();
     }), QUEUE_LOST_MS);
   }
 
@@ -1911,6 +1932,7 @@ export class Session {
     this.hub.cliIdle();
     this.refreshBranch();
     this.workRoots.refreshBranches();
+    this.wakeSoon();
   }
 
   // Every Claude turn end: its result, a CLI that ended mid-turn, or Force stop. before runs ahead of the
@@ -1926,6 +1948,9 @@ export class Session {
     this.flushUiCheck();
     this.turnOpen = false;
     this.prompted = false;
+    this.wakeLock = false;
+    this.wakeLiftId = null;
+    this.wakeSoon();
     this.turnEndAt = Date.now();
     const cut = !this.sentBusy && !this.queuedIds.size
       ? this.stopRequested ? 'You stopped the turn.' : kind === 'cli_exit' ? 'Claude Code exited during the turn.' : kind === 'force_stop' ? 'Claude Code was force-stopped.' : null
@@ -2195,12 +2220,13 @@ export class Session {
   }
 
   summary(): SessionSummary & { backgroundWork?: boolean } {
+    const unread = links.unread(this.id);
     return {
       activity: this.preparing || this.activity, cost: this.cost, lastReply: this.lastReply,
       id: this.id, name: this.name, cwd: this.cwd, branch: this.branch, state: this.dockState(),
       ...(this.workRoots.roots.length ? { workRoots: this.workRoots.roots.map((root) =>
         this.canContinueInWorktree(root.path) ? { ...root, canContinue: true as const } : root) } : {}),
-      needsYou: this.asks.waiting, background: this.tracker.agentsRunning(), lastActive: this.lastActive, doneAt: this.doneAt, mode: this.mode, model: this.model, effort: this.effort, speed: this.speed,
+      needsYou: this.asks.waiting, ...(unread ? { linkUnread: unread.count } : {}), background: this.tracker.agentsRunning(), lastActive: this.lastActive, doneAt: this.doneAt, mode: this.mode, model: this.model, effort: this.effort, speed: this.speed,
       codexAgentSpeed: this.codexAgentSpeed, ...(this.advisor ? { advisor: true } : {}), backgroundWork: this.tracker.workPending(),
       mcp: this.mcp.summary(), browserChoice: this.gate.choice,
       mcpCount: this.mcp.count, ...(this.remote.state ? { remote: this.remote.state } : {}), ...(this.interrupted ? { interrupted: true as const } : {}),
@@ -2458,12 +2484,17 @@ export class Session {
     const booting = this.provider === 'claude' && (!this.q || this.cancelBoot);
     const rejected = booting && !this.reserveBootMessage(id, held);
     const queued = !rejected && this.status === 'working';
-    const echo = { type: 'user' as const, id, text, ...(origin ? { origin } : {}), ...(pastes.length ? { pastes } : {}), ...(shown.length ? { files: shown } : {}), ...(links.length ? { links } : {}), ...(queued ? { queued } : {}) };
+    const user = { type: 'user' as const, id, text, ...(origin ? { origin } : {}), ...(pastes.length ? { pastes } : {}), ...(shown.length ? { files: shown } : {}), ...(links.length ? { links } : {}), ...(queued ? { queued } : {}) };
+    const linkTurn = !!this.wakeMark;
+    const echo = this.wakeMark ? { type: 'link-mark' as const, id: `link:${id}`, text: this.wakeMark, at: Date.now() } : user;
+    this.wakeMark = null;
     if (rejected) {
       this.push(echo);
       this.push({ type: 'unqueued', id, unsent: true, retryable: false });
       return;
     }
+    // The user's own message, typed or confirmed on a voice call, may fold into a locked wake turn.
+    if (this.wakeLock && human && (!origin || (origin.role === 'call' && origin.actor === 'user'))) this.wakeLiftId = id;
     if (queued) {
       this.sentBusy = true;
       this.queuedIds.add(id);
@@ -2501,8 +2532,8 @@ export class Session {
       this.used = true;
       if (this.q) this.resumeId ??= this.newTranscriptId;
     }
-    // A new session is named after its first prompt instead of its folder.
-    if (!this.named) this.nameFromPrompt(label);
+    // A new session is named after its first prompt instead of its folder; a link turn's prompt is not the user's.
+    if (!this.named && !linkTurn) this.nameFromPrompt(label);
     this.tracker.turnStart();
     this.setStatus('working');
     this.touch();
@@ -2546,7 +2577,55 @@ export class Session {
       bypass: () => this.mode === 'bypassPermissions',
       changedPaths: async () => (await this.changeIndex()).map((f) => f.path),
       mark: (text) => this.push({ type: 'link-mark', id: `link:${randomUUID()}`, text, at: Date.now() }),
+      changed: () => {
+        if (this.closed) return;
+        this.onChange();
+        this.feed.changed();
+      },
+      wake: (peer, all) => this.linkWake(peer, all),
     };
+  }
+
+  // Wake on notes (all) starts one report-only Claude turn; Send to my agent starts an acting turn on any provider.
+  // Codex and OpenCode have no tool lock, so Wake on notes skips them. Asked mid-turn, it runs once the turn ends.
+  private linkWake(peer: string, all: boolean) {
+    if (this.closed || (all && this.provider !== 'claude')) return;
+    if (this.preparing || this.switching || this.pastStale || this.turnBusy()) {
+      // A pending Send to my agent wins: its turn takes the forwarded notes and may act on them.
+      this.wakeAfter = { peer, all: all && (this.wakeAfter?.all ?? true) };
+      // A stale replay is read again on the next send; nothing else would end that state.
+      if (this.pastStale && !this.preparing && !this.switching) this.freshen();
+      return;
+    }
+    const bypass = !all && this.mode === 'bypassPermissions';
+    // The notes may already have ridden on a prompt the user sent meanwhile.
+    if (!links.deliverable(this.id, bypass)) return;
+    this.wakeMark = all ? linkNoteMark(peer) : linkActMark(peer);
+    if (this.provider !== 'claude') {
+      // No prompt hook carries the notes there, so they ride in the prompt itself.
+      this.send(`${linkActPrompt(peer)}\n\n${links.promptNote(this.id, bypass)}`, [], [], [], false, undefined, undefined, [], undefined, false);
+      return;
+    }
+    // Wake on notes only reports, so its tools are locked; Send to my agent is the user's go, so that turn acts.
+    const id = randomUUID();
+    this.wakeLock = all;
+    this.wakeAll = all;
+    this.send(all ? linkWakePrompt(peer) : linkActPrompt(peer), [], [], [], false, id, undefined, [], undefined, false);
+    // A send that did not start a turn (a boot slot refused it) leaves no turn end to clear the lock.
+    if (this.status !== 'working') this.wakeLock = false;
+  }
+
+  // A turn running, about to run or waiting on the user; background agents and processes do not hold a wake back.
+  private turnBusy() {
+    return this.status === 'working' || this.turnOpen || this.handingOff || this.asks.waiting || !!this.resumeAttempt
+      || (!this.runtime && this.queuedIds.size > 0) || this.preHeld.length > 0;
+  }
+
+  // Runs a wake that waited on a turn or on a preparing, switching or resuming tab.
+  private wakeSoon() {
+    const after = this.wakeAfter;
+    this.wakeAfter = null;
+    if (after) setTimeout(() => this.linkWake(after.peer, after.all), 0);
   }
 
   private cancelResume() {
@@ -3009,7 +3088,8 @@ export class Session {
   private promptHook: HookCallback = async (input) => {
     const own = this.resumeAttempt || input.hook_event_name !== 'UserPromptSubmit' || this.remote.ownPrompt(input.prompt);
     if (this.remote.wanted && !own) return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: PHONE_NOTE } };
-    const linked = links.promptNote(this.id, (input.permission_mode ?? this.mode) === 'bypassPermissions');
+    // A wake turn has no tools, so it gets the notes Bypass holds back too.
+    const linked = links.promptNote(this.id, !(this.wakeLock && this.wakeAll) && (input.permission_mode ?? this.mode) === 'bypassPermissions');
     const notes = [clockNote(), livePrompt.claudeReminderOf(this.model, this.effort), this.browserNote, this.stretchNote, this.onceNote, this.asks.takeUiFailNote(), linked].filter(Boolean);
     this.stretchNote = this.browserNote = this.onceNote = null;
     return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: notes.join('\n\n') } };
@@ -3254,6 +3334,7 @@ export class Session {
       hooks: {
         // The choice card and the browser check keep their own deadlines inside this timeout.
         PreToolUse: [
+          { hooks: [this.wakeLockHook] },
           ...(this.kind === 'commander' ? [{ matcher: `^${PERMISSION_ANSWER}$`, hooks: [this.commanderAnswerHook] }] : []),
           { matcher: '^(Agent|Task)$', hooks: [this.agentHook] }, { matcher: '^SendMessage$', hooks: [this.sendHook] }, { matcher: `^${VISUAL_MODE}$`, hooks: [this.visualModeHook] },
           { matcher: BROWSER_TOOLS, hooks: [this.gate.preHook], timeout: BROWSER_HOOK_SEC },
@@ -3441,7 +3522,9 @@ export class Session {
 
   private phoneStart(id: string, msg: PhoneMessage) {
     this.clearInterrupted();
-    if (this.status !== 'working') this.stopRequested = false;
+    if (this.status !== 'working') {
+      this.stopRequested = false;
+    }
     this.push({ type: 'user', id, text: msg.text, ...(msg.files.length ? { files: msg.files } : {}), phone: true });
     const label = msg.text || msg.files.map((f) => f.name).join(', ');
     this.chapters.start(id, label, Date.now());
@@ -3458,6 +3541,11 @@ export class Session {
   }
 
   private onLifecycle(uuid: string | undefined, state: string | undefined) {
+    // The user's message joined the locked wake turn, so the rest of it may use tools.
+    if (uuid && uuid === this.wakeLiftId && (state === 'started' || state === 'completed')) {
+      this.wakeLock = false;
+      this.wakeLiftId = null;
+    }
     // 'cancelled' also ends a command that already started (its turn was aborted); only a never-started one is lost.
     if (uuid && (state === 'started' || state === 'completed')) this.deliver(uuid);
     else if (uuid && this.queuedIds.has(uuid) && !this.cancelling.has(uuid) && (state === 'cancelled' || state === 'discarded' || state === 'refused')) {
