@@ -63,7 +63,9 @@ const TERM_MAX = 3;
 // A top tab shows its state only by the robot, so screen readers get it as text.
 function TabState({ x }: { x: SessionSummary }) {
   const st = needsYou(x) ? 'needs you' : x.state === 'working' ? 'working' : x.state === 'done' ? 'finished' : null;
-  return st && <span className="sr">, {st}</span>;
+  const notes = x.linkUnread ? `${x.linkUnread} new link ${x.linkUnread > 1 ? 'notes' : 'note'}` : null;
+  const all = [st, notes].filter(Boolean).join(', ');
+  return all && <span className="sr">, {all}</span>;
 }
 
 // The room CSS gives the dock (an invisible box per breakpoint and mode), in 16px steps so resizing re-renders rarely.
@@ -756,7 +758,7 @@ export function Dock() {
               onClick={() => (narrow && x.id === current ? setSheet(!sheet) : pick(x.id))}
               onContextMenu={(e) => onMenu(e, x.id)} onAuxClick={(e) => onAux(e, x.id)} onMouseDown={(e) => e.button === 1 && e.preventDefault()}
             >
-              <SessionTile id={x.id} state={x.state} needsYou={x.needsYou} background={x.background} pattern={x.id === current ? curPattern : undefined} />
+              <SessionTile id={x.id} state={x.state} needsYou={x.needsYou} background={x.background} pattern={x.id === current ? curPattern : undefined} notes={x.linkUnread} />
               <span className="nm" dir="auto">{x.name}</span>
               <TabState x={x} />
               {side && kids(x) > 0 && (

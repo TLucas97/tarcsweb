@@ -21,7 +21,7 @@ const SAID_MAX = 400;
 // Files a subagent row carries; older ones are only counted.
 const ROW_FILES = 100;
 // Quick foreground commands stay out of the Processes list; past this they show there too.
-const FG_SHOW_MS = 10_000;
+export const FG_SHOW_MS = 10_000;
 // A row's lastAt moves in 5 s steps, so a streaming agent does not patch its row on every chunk.
 export const lastStamp = (t: number) => t - (t % 5000);
 // Used until a result reports modelUsage.contextWindow; the 5.x CLI reported 1M for haiku 5.5 too.
@@ -377,7 +377,9 @@ export class AgentTracker {
       external.output = cmd.output.slice(-LOG_TAIL);
       external.bytes = Buffer.byteLength(cmd.output);
     }
-    const state = cmd.state ?? 'running';
+    // A search that found nothing exits 1; that is an answer, not a failure.
+    const noMatch = cmd.state === 'failed' && cmd.exit === 1 && !cmd.error && /^(rg|grep|egrep|fgrep|git\s+grep)\s/.test(cmd.command.trim());
+    const state = noMatch ? 'done' : cmd.state ?? 'running';
     const output = external.output;
     const summary = state === 'running' ? null : state === 'failed'
       ? (oneLine(cmd.error ?? '', 300) || failBrief(output, 300) || (cmd.exit == null ? 'Failed' : `Exit code ${cmd.exit}`))

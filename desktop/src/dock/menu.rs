@@ -813,13 +813,25 @@ impl Desktop {
                     },
                 ))
             })
-            .child(action(
-                "Link with someone",
-                IconName::ExternalLink,
-                "See each other's sessions live",
-                None,
-                enabled,
-                Self::open_link,
+            .child(self.chrome_menu_row("Link with someone", IconName::ExternalLink, None, None, enabled, cx, {
+                let id = id.clone();
+                move |app, window, cx| app.open_link(id.clone(), window, cx)
+            }))
+            .when(!self.store.links.contains_key(id), |menu| menu.children(
+                self.store.roster.iter().filter(|source| source.id != *id).filter_map(|source| {
+                    let Some(crate::protocol::LinkState::Case3 { peer, .. }) = self.store.links.get(&source.id) else {
+                        return None;
+                    };
+                    let from = source.id.clone();
+                    let session_id = id.clone();
+                    Some(self.chrome_menu_item(
+                        format!("link-move-{from}").into(), "Move link here".into(), IconName::ExternalLink,
+                        None, Some(&peer.name), enabled, None, cx,
+                    ).on_click(cx.listener(move |app, _, window, cx| {
+                        app.close_chrome_menu(window, cx);
+                        app.request(ClientMessage::LinkMove { session_id: session_id.clone(), from: from.clone() });
+                    })))
+                }),
             ))
             .children(session.parent.as_ref().map(|parent| {
                 let parent_id = parent.id.clone();

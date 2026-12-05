@@ -1,19 +1,16 @@
-// Session link (web/src/Link.tsx): the title-bar chip, its popover with Invite, Join and the linked view,
-// and the session-menu entry. Sizes and colors follow the web `/* Session link */` styles.
 use std::{cell::Cell, collections::HashSet, rc::Rc, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 use gpui::{
-    AnyElement, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable as _, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    LineFragment, ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    AnyElement, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable as _, FontWeight, Hsla, InteractiveElement, IntoElement, LineFragment, ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
     TextRun, Window, div, point, prelude::FluentBuilder, px,
 };
 use gpui_component::{
-    button::{Button, ButtonVariants as _},
+    Disableable as _, FocusableExt as _,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
-use gpui_kit_assets::IconName;
 
-use super::{ChromeMenu, chrome_icon, path_icon};
+use super::{ChromeMenu, path_icon};
 use crate::{
     conversation::local_time,
     protocol::{
@@ -28,6 +25,8 @@ pub(super) const LINK_GLYPH: &str = "M4.9 7.1 7.1 4.9M4.4 5.4 3.1 6.7a1.9 1.9 0 
 // Web `.pop.lk-pop` is 340px with its 1px ring outside; the native border sits inside the box.
 pub(super) const POPOVER_WIDTH: f32 = 342.;
 const FAIL: &str = "This code didn't work. Ask for a new one";
+const CONTENT_MAX: usize = 12_000;
+const SECRET_NAME_MAX: usize = 100;
 const FILES_SHOWN: usize = 4;
 const HOLD: Duration = Duration::from_millis(1200);
 const COPIED: Duration = Duration::from_millis(1400);
@@ -38,31 +37,33 @@ const META: f32 = 13.;
 const UI: f32 = 14.;
 const BODY: f32 = 15.;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Tab {
-    #[default]
-    Invite,
-    Join,
-}
-
 #[derive(Default)]
 pub(crate) struct LinkUi {
-    tab: Tab,
-    // The session menu asked for the popover; the chip shows before any link state arrives.
-    asked: bool,
     // "✓ Linked" stays on the Join button briefly before the linked view takes over.
     hold: Option<Instant>,
     // Editing the code hides the failure, which lives in server state until the next try.
     cleared: bool,
     shake: Option<Instant>,
-    copied: Option<Instant>,
+    copied: Option<(Option<String>, Instant)>,
     sent_to: HashSet<String>,
     code: Option<Entity<InputState>>,
-    relay: Option<String>,
+    ask_relay: bool,
     relay_save: Option<String>,
     note: Option<Entity<InputState>>,
-    first: Option<FocusHandle>,
-    tabs: Option<[FocusHandle; 2]>,
+    invite_focus: Option<FocusHandle>,
+    cancel_focus: Option<FocusHandle>,
+    secret_inputs: Vec<Subscription>,
+    pending_wake: Option<bool>,
+    wash: HashSet<String>,
+    lock: bool,
+    secret_name: Option<Entity<InputState>>,
+    secret_value: Option<Entity<InputState>>,
+    shown: HashSet<String>,
+    env_item: Option<String>,
+    env_path: Option<Entity<InputState>>,
+    env_events: Option<Subscription>,
+    invite_span: Option<(f64, f64)>,
+    capture_loaded: bool,
     // Where the popover hangs, taken from the chip once per opening as the web's place() does.
     pub(super) anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
     tick: Option<Task<()>>,
@@ -72,7 +73,7 @@ pub(crate) struct LinkUi {
 enum Phase<'a> {
     Inviting { code: &'a str, relay: Option<&'a str>, expires_at: f64, request: Option<&'a LinkStateCase1Request> },
     Joining { code: &'a str, status: &'a LinkStateErrorStatus, sas: Option<&'a [String]>, error: Option<&'a str> },
-    Linked { peer: &'a LinkPeer, sas: &'a [String], feed: &'a [LinkFeedItem] },
+    Linked { peer: &'a LinkPeer, sas: &'a [String], feed: &'a [LinkFeedItem], wake: bool },
 }
 
 fn phase(link: &LinkState) -> Option<Phase<'_>> {
@@ -83,25 +84,61 @@ fn phase(link: &LinkState) -> Option<Phase<'_>> {
         LinkState::Error { code, status, sas, error, .. } => {
             Some(Phase::Joining { code, status, sas: sas.as_deref(), error: error.as_deref() })
         }
-        LinkState::Case3 { peer, sas, feed, .. } => Some(Phase::Linked { peer, sas, feed }),
+        LinkState::Case3 { peer, sas, feed, wake, .. } => Some(Phase::Linked { peer, sas, feed, wake: wake.is_some() }),
         LinkState::Unknown(_) => None,
     }
 }
 
-// 0 none, 1 inviting, 2 joining, 3 linked; plus whether a request waits and whether the join failed.
-fn shape(link: Option<&LinkState>) -> (u8, bool, bool) {
+// Incoming notes the user has not opened the link view for.
+fn unread(link: Option<&LinkState>) -> usize {
     match link.and_then(phase) {
-        Some(Phase::Inviting { request, .. }) => (1, request.is_some(), false),
-        Some(Phase::Joining { status, .. }) => (2, false, *status == LinkStateErrorStatus::Failed),
-        Some(Phase::Linked { .. }) => (3, false, false),
-        None => (0, false, false),
+        Some(Phase::Linked { feed, .. }) => feed
+            .iter()
+            .filter(|f| is_unread(f))
+            .count(),
+        _ => 0,
     }
+}
+
+fn is_unread(item: &LinkFeedItem) -> bool {
+    item.from == LinkFeedItemFrom::Peer && item.author != LinkFeedItemAuthor::App && item.seen.is_none()
+}
+
+fn live_secret(item: &LinkFeedItem, now: f64) -> bool {
+    item.kind == LinkFeedItemKind::Secret && item.from == LinkFeedItemFrom::Peer
+        && !item.text.is_empty() && item.expires_at.is_some_and(|expiry| expiry > now)
+}
+
+fn valid_secret(name: &str, value: &str) -> bool {
+    name.len() <= SECRET_NAME_MAX
+        && name.bytes().next().is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && !value.trim().is_empty()
+        && value.encode_utf16().count() <= CONTENT_MAX
+}
+
+fn masked_secret(value: &str) -> String {
+    let mut rest = value;
+    for _ in 0..2 {
+        let Some((prefix, next)) = rest.split_once('_') else { break };
+        if !(2..=6).contains(&prefix.len()) || !prefix.bytes().all(|byte| byte.is_ascii_alphabetic()) || next.is_empty() {
+            break;
+        }
+        rest = next;
+    }
+    format!("{}••••••••••••", &value[..value.len() - rest.len()])
+}
+
+fn mmss(ms: f64) -> String {
+    let secs = (ms.max(0.) / 1000.).ceil() as u64;
+    format!("{}:{:02}", secs / 60, secs % 60)
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Chip {
     Idle,
     Wait,
+    Work,
     Req,
     On,
     Off,
@@ -110,13 +147,13 @@ enum Chip {
 fn chip_of(link: Option<&LinkState>) -> (Chip, String) {
     match link.and_then(phase) {
         None => (Chip::Idle, "Link".into()),
-        Some(Phase::Inviting { request: Some(_), .. }) => (Chip::Req, "1 request".into()),
+        Some(Phase::Inviting { request: Some(request), .. }) => (Chip::Req, format!("{} wants to link", request.name)),
         Some(Phase::Inviting { .. }) => (Chip::Wait, "Waiting for link".into()),
         Some(Phase::Joining { status, .. }) => {
             (if *status == LinkStateErrorStatus::Failed { Chip::Idle } else { Chip::Wait }, "Link".into())
         }
         Some(Phase::Linked { peer, .. }) => {
-            (if peer.state == LinkPeerState::Offline { Chip::Off } else { Chip::On }, peer.name.clone())
+            (match peer.state { LinkPeerState::Offline => Chip::Off, LinkPeerState::Working => Chip::Work, _ => Chip::On }, peer.name.clone())
         }
     }
 }
@@ -124,6 +161,21 @@ fn chip_of(link: Option<&LinkState>) -> (Chip, String) {
 // The server may send the code with or without its dash.
 fn clean(raw: &str) -> String {
     raw.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect()
+}
+
+fn parse_invite(raw: &str) -> Option<(String, Option<&str>)> {
+    let mut parts = raw.split_whitespace();
+    let code = parts.next()?;
+    let relay = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    match code.as_bytes() {
+        [a, b, c, b'-', d, e, f] if [*a, *b, *c, *d, *e, *f].iter().all(u8::is_ascii_alphanumeric) => {}
+        bytes if bytes.len() == 6 && bytes.iter().all(u8::is_ascii_alphanumeric) => {}
+        _ => return None,
+    }
+    Some((clean(code), relay))
 }
 
 fn pretty(raw: &str) -> String {
@@ -196,8 +248,8 @@ impl Desktop {
                 && self.dock_motion.link.relay_save.as_ref() == Some(&reply.id)
             {
                 self.dock_motion.link.relay_save = None;
+                self.dock_motion.link.ask_relay = false;
                 if self.dock_motion.menu_open(&ChromeMenu::Link)
-                    && self.dock_motion.link.tab == Tab::Invite
                     && let Some(session_id) = self.store.current.clone()
                 {
                     self.request(ClientMessage::LinkInvite { session_id });
@@ -209,71 +261,98 @@ impl Desktop {
         if !self.is_selected(session_id) {
             return;
         }
-        let (was, was_request, was_failed) = shape(self.store.links.get(session_id));
-        let (now, request, failed) = shape(link.as_ref());
+        let old = self.store.links.get(session_id).and_then(phase);
+        let next = link.as_ref().and_then(phase);
         let open = self.dock_motion.menu_open(&ChromeMenu::Link);
-        let reduced = cx.reduce_motion();
         let ui = &mut self.dock_motion.link;
-        if now == 3 && was == 2 && open {
+        let entering_link = matches!(old, Some(Phase::Joining { .. }))
+            && matches!(next, Some(Phase::Linked { .. }));
+        if entering_link && open {
             let start = Instant::now();
             ui.hold = Some(start);
-            cx.spawn(async move |desktop, cx| {
+            cx.spawn_in(window, async move |desktop, cx| {
                 cx.background_executor().timer(HOLD).await;
-                let _ = desktop.update(cx, |app, cx| {
+                let _ = desktop.update_in(cx, |app, window, cx| {
                     if app.dock_motion.link.hold == Some(start) {
                         app.dock_motion.link.hold = None;
+                        if app.dock_motion.menu_open(&ChromeMenu::Link) {
+                            app.focus_link_first(window, cx);
+                        }
                         cx.notify();
                     }
                 });
-            })
-            .detach();
+            }).detach();
         }
-        if now == 2 {
-            ui.tab = Tab::Join;
+        if let Some(Phase::Inviting { expires_at, .. }) = next
+            && ui.invite_span.is_none_or(|(previous, _)| previous != expires_at)
+        {
+            let total = (((expires_at - now_ms()) / 60_000.).ceil() * 60_000.).max(60_000.);
+            ui.invite_span = Some((expires_at, total));
+            ui.copied = None;
         }
-        if request && !was_request {
-            ui.tab = Tab::Invite;
+        if let Some(Phase::Joining { status, .. }) = next
+            && !matches!(old, Some(Phase::Joining { status: previous, .. }) if previous == status)
+        {
+            if *status == LinkStateErrorStatus::Failed {
+                ui.cleared = false;
+                ui.shake = (!cx.reduce_motion()).then(Instant::now);
+            }
+            if open {
+                let target = if *status == LinkStateErrorStatus::Failed { &ui.invite_focus } else { &ui.cancel_focus };
+                if let Some(focus) = target {
+                    focus.focus(window, cx);
+                }
+            }
         }
-        if failed && !was_failed {
-            ui.cleared = false;
-            ui.shake = (!reduced).then(Instant::now);
+        if let Some(Phase::Linked { feed, wake, .. }) = next {
+            if !matches!(old, Some(Phase::Linked { wake: previous, .. }) if previous == wake) {
+                ui.pending_wake = None;
+            }
+            ui.sent_to.retain(|id| feed.iter().any(|item| item.id == *id));
+            ui.shown.retain(|id| feed.iter().any(|item| item.id == *id && live_secret(item, now_ms())));
+            if open {
+                ui.wash.retain(|id| feed.iter().any(|item| item.id == *id));
+                ui.wash.extend(feed.iter().filter(|item| is_unread(item)).map(|item| item.id.clone()));
+            }
         }
-        // The link ended while its view was open: nothing is left to show.
-        if now == 0 && was == 3 && open {
+        if next.is_none() && matches!(old, Some(Phase::Linked { .. })) && open {
             self.close_chrome_menu(window, cx);
+        }
+        if open && unread(link.as_ref()) > 0 {
+            self.request(ClientMessage::LinkSeen { session_id: session_id.clone() });
         }
     }
 
-    // Web keys LinkChip by session, so a typed code, note draft or tab never carries over.
+    pub(super) fn dismiss_link_ui(&mut self) {
+        let ui = &mut self.dock_motion.link;
+        ui.ask_relay = false;
+        ui.relay_save = None;
+        ui.tick = None;
+        ui.hold = None;
+        ui.copied = None;
+        ui.wash.clear();
+        ui.lock = false;
+        ui.secret_name = None;
+        ui.secret_value = None;
+        ui.shown.clear();
+        ui.env_path = None;
+        ui.env_events = None;
+        ui.env_item = None;
+        ui.secret_inputs.clear();
+    }
+
     pub(crate) fn reset_link_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dock_motion.menu_open(&ChromeMenu::Link) {
             self.close_chrome_menu(window, cx);
         }
-        let ui = &mut self.dock_motion.link;
-        ui.tab = Tab::Invite;
-        ui.asked = false;
-        ui.hold = None;
-        ui.cleared = false;
-        ui.shake = None;
-        ui.copied = None;
-        ui.relay = None;
-        ui.relay_save = None;
-        ui.sent_to.clear();
-        for input in [ui.code.clone(), ui.note.clone()].into_iter().flatten() {
-            input.update(cx, |input, cx| input.set_value("", window, cx));
-        }
+        self.dock_motion.link = LinkUi::default();
     }
 
-    // The session menu item: opens the popover on that session, starting an invite only when it has no link yet.
     pub(super) fn open_link(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.store.links.contains_key(&id) && self.store.settings.as_ref().is_some_and(|s| s.link_relay.is_some()) {
-            self.request(ClientMessage::LinkInvite { session_id: id.clone() });
-        }
         if !self.is_selected(&id) {
-            self.select(id, window, cx);
+            self.select(id.clone(), window, cx);
         }
-        self.dock_motion.link.tab = Tab::Invite;
-        self.dock_motion.link.asked = true;
+        if !self.is_selected(&id) { return; }
         self.show_link_popover(window, cx);
     }
 
@@ -286,8 +365,17 @@ impl Desktop {
             if !self.dock_motion.menu_open(&ChromeMenu::Link) {
                 return;
             }
-            self.dock_motion.link.asked = false;
             self.start_link_tick(window, cx);
+        }
+        if let Some(id) = self.store.current.clone()
+            && let Some(Phase::Linked { feed, .. }) = self.store.links.get(&id).and_then(phase)
+        {
+            let fresh = feed.iter().filter(|item| is_unread(item)).map(|item| item.id.clone());
+            let wash = &mut self.dock_motion.link.wash;
+            wash.extend(fresh);
+            if !wash.is_empty() {
+                self.request(ClientMessage::LinkSeen { session_id: id });
+            }
         }
         self.focus_link_first(window, cx);
         cx.notify();
@@ -295,19 +383,57 @@ impl Desktop {
 
     // TARCSWEB_GPUI_CAPTURE_LINK=<file.json> applies a local link state to the current session, as the web captures do.
     pub(crate) fn capture_link_fixture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dock_motion.link.capture_loaded { return; }
         let Some(path) = std::env::var_os("TARCSWEB_GPUI_CAPTURE_LINK") else { return };
         let Some(session_id) = self.store.current.clone() else { return };
-        let link = std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str::<LinkState>(&text).ok());
+        self.dock_motion.link.capture_loaded = true;
+        let link = std::fs::read_to_string(path).ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|fixture| {
+                let state = fixture.get("link").unwrap_or(&fixture);
+                (!state.is_null()).then(|| serde_json::from_value::<LinkState>(state.clone()).ok()).flatten()
+            });
         let message = ServerMessage::Link { session_id, link };
         self.observe_link(&message, window, cx);
         self.store.apply_message(message);
         cx.notify();
     }
 
-    pub(crate) fn capture_link_popover(&mut self, join: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.dock_motion.link.tab = if join { Tab::Join } else { Tab::Invite };
-        self.dock_motion.link.asked = true;
+    pub(crate) fn capture_link_popover(&mut self, _join: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_link_fixture(window, cx);
         self.show_link_popover(window, cx);
+        let Some(path) = std::env::var_os("TARCSWEB_GPUI_CAPTURE_LINK") else { return };
+        let Some(fixture) = std::fs::read_to_string(path).ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) else { return };
+        let preview = &fixture["preview"];
+        if let Some(invite) = preview["invite"].as_str() && let Some(input) = &self.dock_motion.link.code {
+            input.update(cx, |input, cx| {
+                input.set_value(invite.to_owned(), window, cx);
+                input.focus(window, cx);
+            });
+        }
+        if let Some(name) = preview["name"].as_str() {
+            self.flip_link_lock(true, window, cx);
+            let ui = &self.dock_motion.link;
+            if let (Some(n), Some(v)) = (&ui.secret_name, &ui.secret_value) {
+                n.update(cx, |input, cx| input.set_value(name.to_owned(), window, cx));
+                v.update(cx, |input, cx| {
+                    input.set_value(preview["value"].as_str().unwrap_or_default().to_owned(), window, cx);
+                    input.focus(window, cx);
+                });
+            }
+        }
+        if let Some(id) = preview["show"].as_str() { self.dock_motion.link.shown.insert(id.into()); }
+        if let Some(id) = preview["env"].as_str() { self.begin_link_env(id.into(), window, cx); }
+        if preview["copied"] == true || preview["copied"].is_string() {
+            self.dock_motion.link.copied = Some((preview["copied"].as_str().map(str::to_owned), Instant::now()));
+        }
+        if let Some(ids) = preview["sent"].as_array() {
+            self.dock_motion.link.sent_to.extend(ids.iter().filter_map(|id| id.as_str()).map(str::to_owned));
+            window.blur(cx);
+        }
+        if preview["show"].is_string() { window.blur(cx); }
+        cx.notify();
     }
 
     fn toggle_link_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -318,38 +444,22 @@ impl Desktop {
         }
     }
 
-    // Web `[data-first]`: Copy or New code on Invite, the code on Join, the note in the linked view.
-    fn focus_link_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let linked = self.linked_view();
+    fn focus_link_first(&self, window: &mut Window, cx: &mut Context<Self>) {
         let ui = &self.dock_motion.link;
-        let first = ui.first.clone();
-        let input = if linked {
-            ui.note.clone()
-        } else if ui.tab == Tab::Join {
-            ui.code.clone()
-        } else if self.store.settings.as_ref().and_then(|s| s.link_relay.as_ref()).is_none()
-            && !matches!(
-                self.store.current.as_ref().and_then(|id| self.store.links.get(id)).and_then(phase),
-                Some(Phase::Inviting { expires_at, .. }) if expires_at > now_ms()
-            )
-        {
-            Some(self.ensure_link_relay_input(window, cx))
-        } else {
-            None
-        };
-        match input {
-            Some(input) => input.update(cx, |input, cx| input.focus(window, cx)),
-            None => {
-                if let Some(first) = first {
-                    first.focus(window, cx);
+        let link = self.store.current.as_ref().and_then(|id| self.store.links.get(id));
+        match link.and_then(phase) {
+            Some(Phase::Linked { .. }) if ui.hold.is_none() => {
+                if let Some(input) = &ui.note {
+                    input.update(cx, |input, cx| input.focus(window, cx));
                 }
             }
+            Some(Phase::Joining { status, .. }) if *status != LinkStateErrorStatus::Failed => {
+                if let Some(focus) = &ui.cancel_focus { focus.focus(window, cx); }
+            }
+            _ => {
+                if let Some(focus) = &ui.invite_focus { focus.focus(window, cx); }
+            }
         }
-    }
-
-    fn linked_view(&self) -> bool {
-        let link = self.store.current.as_ref().and_then(|id| self.store.links.get(id));
-        matches!(link.and_then(phase), Some(Phase::Linked { .. })) && self.dock_motion.link.hold.is_none()
     }
 
     // Ticks once a second only while the popover is open, for "Expires in m:ss".
@@ -374,46 +484,30 @@ impl Desktop {
 
     fn ensure_link_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ui = &mut self.dock_motion.link;
-        if ui.first.is_none() {
-            ui.first = Some(cx.focus_handle());
-            ui.tabs = Some([cx.focus_handle(), cx.focus_handle()]);
+        if ui.invite_focus.is_none() {
+            ui.invite_focus = Some(cx.focus_handle());
+            ui.cancel_focus = Some(cx.focus_handle());
         }
         if ui.code.is_none() {
             let code = cx.new(|cx| InputState::new(window, cx));
-            let events = cx.subscribe_in(&code, window, |app, input, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    let raw = input.read(cx).value();
-                    let value: String = clean(&raw).chars().take(6).collect();
-                    if value != raw.as_ref() {
-                        let end = value.len();
-                        input.update(cx, |input, cx| {
-                            input.set_value(value, window, cx);
-                            input.set_selected_range(end..end, cx);
-                        });
-                    }
-                    app.dock_motion.link.cleared = true;
-                    app.dock_motion.link.relay = None;
-                    cx.notify();
+            let events = cx.subscribe_in(&code, window, |app, _, event: &InputEvent, _, cx| {
+                match event {
+                    InputEvent::Change => app.dock_motion.link.cleared = true,
+                    InputEvent::PressEnter { .. } => app.link_join(cx),
+                    _ => {}
                 }
-                InputEvent::PressEnter { .. } => app.link_join(cx),
-                InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                cx.notify();
             });
             ui.code = Some(code);
             ui._inputs.push(events);
         }
         if ui.note.is_none() {
-            let note = cx.new(|cx| InputState::new(window, cx).validate(|text, _| text.chars().count() <= 2000));
-            let events = cx.subscribe_in(&note, window, |app, input, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => {
-                    let text = input.read(cx).value().trim().to_owned();
-                    let Some(session_id) = app.store.current.clone() else { return };
-                    if text.is_empty() {
-                        return;
-                    }
-                    app.request(ClientMessage::LinkNote { session_id, text });
-                    input.update(cx, |input, cx| input.set_value("", window, cx));
+            let note = cx.new(|cx| InputState::new(window, cx).validate(|text, _| text.encode_utf16().count() <= CONTENT_MAX));
+            let events = cx.subscribe_in(&note, window, |app, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    app.send_link_note(window, cx);
                 }
-                _ => cx.notify(),
+                cx.notify();
             });
             ui.note = Some(note);
             ui._inputs.push(events);
@@ -426,54 +520,29 @@ impl Desktop {
 
     fn link_join(&mut self, cx: &mut Context<Self>) {
         let Some(session_id) = self.store.current.clone() else { return };
-        let code = self.link_code(cx);
+        let text = self.link_code(cx);
+        let Some((code, relay)) = parse_invite(&text) else { return };
         let locked = matches!(
             self.store.links.get(&session_id).and_then(phase),
             Some(Phase::Joining { status: LinkStateErrorStatus::Connecting | LinkStateErrorStatus::WaitingApproval, .. })
         ) || self.dock_motion.link.hold.is_some();
-        if code.len() != 6 || locked {
+        if locked {
             return;
         }
         self.dock_motion.link.cleared = false;
-        let relay = self.dock_motion.link.relay.clone();
+        let relay = relay.map(str::to_owned);
         self.request(ClientMessage::LinkJoin { session_id, code, relay });
         cx.notify();
     }
 
-    pub(super) fn paste_link_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ui = &self.dock_motion.link;
-        let Some(input) = ui.code.clone() else { return };
-        if ui.tab != Tab::Join || !input.focus_handle(cx).is_focused(window) {
-            return;
+    fn send_link_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session_id) = self.store.current.clone() else { return };
+        let Some(input) = self.dock_motion.link.note.clone() else { return };
+        let text = input.read(cx).value().trim().to_owned();
+        if !text.is_empty() && text.encode_utf16().count() <= CONTENT_MAX {
+            self.request(ClientMessage::LinkNote { session_id, text });
+            input.update(cx, |input, cx| input.set_value("", window, cx));
         }
-        let current = self.store.current.as_ref().and_then(|id| self.store.links.get(id)).and_then(phase);
-        if ui.hold.is_some() || matches!(
-            current,
-            Some(Phase::Joining { status: LinkStateErrorStatus::Connecting | LinkStateErrorStatus::WaitingApproval, .. })
-        ) {
-            return;
-        }
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return };
-        let text = text.trim();
-        let invite = text.split_once(char::is_whitespace).filter(|(code, _)| {
-            let code = code.as_bytes();
-            match code {
-                [a, b, c, b'-', d, e, f] => [a, b, c, d, e, f].into_iter().all(u8::is_ascii_alphanumeric),
-                [_, _, _, _, _, _] => code.iter().all(u8::is_ascii_alphanumeric),
-                _ => false,
-            }
-        });
-        let mut code = clean(invite.map_or(text, |(code, _)| code));
-        code.truncate(6);
-        let end = code.len();
-        input.update(cx, |input, cx| {
-            input.set_value(code, window, cx);
-            input.set_selected_range(end..end, cx);
-        });
-        self.dock_motion.link.relay = invite.map(|(_, relay)| relay.trim().to_owned());
-        self.dock_motion.link.cleared = true;
-        cx.stop_propagation();
-        cx.notify();
     }
 
     fn link_send(&mut self, message: ClientMessage, close: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -487,18 +556,19 @@ impl Desktop {
     // Room the chip takes in the title row, estimated like the branch chip for the notice stack.
     pub(crate) fn link_chip_width(&self) -> f32 {
         let link = self.store.current.as_ref().and_then(|id| self.store.links.get(id));
-        if link.is_none() && !self.dock_motion.link.asked && !self.dock_motion.menu_open(&ChromeMenu::Link) {
+        if link.is_none() && !self.dock_motion.menu_open(&ChromeMenu::Link) {
             return 0.;
         }
         let (_, label) = chip_of(link);
-        37. + label.chars().count().min(20) as f32 * 7.
+        let badge = if unread(link) > 0 { 22. } else { 0. };
+        37. + label.chars().count().min(20) as f32 * 7. + badge
     }
 
     pub(super) fn render_link_chip(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let id = self.store.current.as_ref()?;
         let link = self.store.links.get(id);
         let open = self.dock_motion.menu_open(&ChromeMenu::Link);
-        if link.is_none() && !self.dock_motion.link.asked && !open {
+        if link.is_none() && !open {
             return None;
         }
         let p = self.palette;
@@ -519,7 +589,12 @@ impl Desktop {
         let anchor = self.dock_motion.link.anchor.clone();
         let follow = open;
         let req = kind == Chip::Req;
-        let a11y = format!("Session link: {label}{}", if kind == Chip::Off { ", offline" } else { "" });
+        let notes = unread(link);
+        let a11y = format!(
+            "Session link: {label}{}{}",
+            match kind { Chip::Off => ", offline", Chip::Work => ", working", _ => "" },
+            match notes { 0 => String::new(), 1 => ", 1 new note".into(), n => format!(", {n} new notes") }
+        );
         Some(
             div()
                 .relative()
@@ -553,6 +628,12 @@ impl Desktop {
                         .whitespace_nowrap()
                         .child(dot)
                         .child(div().max_w(px(140.)).truncate().child(label))
+                        .when(notes > 0, |chip| chip.child(
+                            div().flex_none().min_w(px(16.)).h(px(16.)).px(px(4.)).mr(px(-4.)).rounded_full()
+                                .bg(p.amber).text_color(t.on_go).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD)
+                                .flex().items_center().justify_center()
+                                .child(notes.to_string()),
+                        ))
                         .on_click(cx.listener(|app, _: &gpui::ClickEvent, window, cx| app.toggle_link_popover(window, cx))),
                 )
                 .child(
@@ -576,10 +657,12 @@ impl Desktop {
         let Some(id) = self.store.current.clone() else { return div().into_any_element() };
         let link = self.store.links.get(&id);
         let view = match link.and_then(phase) {
-            Some(Phase::Linked { peer, sas, feed }) if self.dock_motion.link.hold.is_none() => {
-                self.link_linked(&id, peer, sas, feed, window, cx)
+            Some(Phase::Linked { peer, sas, feed, wake }) if self.dock_motion.link.hold.is_none() => {
+                self.link_linked(&id, peer, sas, feed, wake, window, cx)
             }
-            phase => self.link_tabs(&id, phase, window, cx),
+            Some(Phase::Inviting { request: Some(request), .. }) => self.link_request(&id, request, window, cx),
+            Some(Phase::Inviting { code, relay, expires_at, .. }) => self.link_invite(&id, code, relay, expires_at, window, cx),
+            phase => self.link_start(&id, phase, window, cx),
         };
         // The web body line height; GPUI's default is taller.
         div().flex().flex_col().min_h_0().line_height(gpui::relative(1.5)).child(view).into_any_element()
@@ -599,10 +682,6 @@ impl Desktop {
             .text_size(px(UI))
             .text_color(p.ink)
             .child(label.into())
-    }
-
-    fn link_acts(&self, children: Vec<AnyElement>) -> gpui::Div {
-        div().flex().justify_end().gap(px(8.)).mt(px(10.)).children(children)
     }
 
     fn link_emojis(&self, sas: &[String], size: f32, gap: f32) -> gpui::Stateful<gpui::Div> {
@@ -633,70 +712,9 @@ impl Desktop {
             .child(initial(name))
     }
 
-    fn link_tabs(&self, id: &str, phase: Option<Phase<'_>>, window: &Window, cx: &Context<Self>) -> AnyElement {
-        let p = self.palette;
-        let ui = &self.dock_motion.link;
-        let tab_button = |tab: Tab, label: &'static str, focus: Option<&FocusHandle>| {
-            let selected = ui.tab == tab;
-            div()
-                .id(label)
-                .role(Role::Tab)
-                .aria_label(label)
-                .when_some(focus, |button, focus| button.track_focus(focus))
-                .cursor_pointer()
-                .flex_1()
-                .h(px(28.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.))
-                .text_size(px(UI))
-                .text_color(if selected { p.ink } else { p.muted })
-                .when(selected, |button| button.bg(p.soft).border_1().border_color(p.line2))
-                .when(!selected, |button| button.hover(|style| style.text_color(p.ink)))
-                .child(label)
-                .on_click(cx.listener(move |app, _: &gpui::ClickEvent, window, cx| {
-                    app.dock_motion.link.tab = tab;
-                    app.focus_link_first(window, cx);
-                    cx.notify();
-                }))
-        };
-        let focus = ui.tabs.as_ref();
-        let tabs = div()
-            .id("link-tabs")
-            .role(Role::TabList)
-            .aria_label("Link")
-            .flex_none()
-            .flex()
-            .gap(px(2.))
-            .p(px(3.))
-            .rounded(px(9.))
-            .bg(p.bg)
-            .on_key_down(cx.listener(|app, key: &KeyDownEvent, window, cx| {
-                if !matches!(key.keystroke.key.as_str(), "left" | "right") {
-                    return;
-                }
-                cx.stop_propagation();
-                let ui = &mut app.dock_motion.link;
-                ui.tab = if ui.tab == Tab::Invite { Tab::Join } else { Tab::Invite };
-                if let Some(tabs) = &ui.tabs {
-                    tabs[usize::from(ui.tab == Tab::Join)].focus(window, cx);
-                }
-                cx.notify();
-            }))
-            .child(tab_button(Tab::Invite, "Invite", focus.map(|tabs| &tabs[0])))
-            .child(tab_button(Tab::Join, "Join", focus.map(|tabs| &tabs[1])));
-        let body = match ui.tab {
-            Tab::Invite => self.link_invite(id, phase, window, cx),
-            Tab::Join => self.link_join_view(id, phase, window, cx),
-        };
-        div().flex().flex_col().gap(px(10.)).child(tabs).child(body).into_any_element()
-    }
-
-    // The code in mono at 22px with the web's .16em letter spacing, one fixed cell per character.
     fn link_code_text(&self, text: &str, color: Hsla, window: &Window) -> gpui::Div {
-        let size = px(22.);
-        let cell = text_width(window, "0", CODE_FONT, size, FontWeight::NORMAL) + size * 0.16;
+        let size = px(26.);
+        let cell = text_width(window, "0", CODE_FONT, size, FontWeight::NORMAL) + size * 0.12;
         div()
             .flex_1()
             .min_w_0()
@@ -707,176 +725,124 @@ impl Desktop {
             .children(text.chars().map(|c| div().flex_none().w(cell).child(c.to_string())))
     }
 
-    fn link_invite(&self, id: &str, phase: Option<Phase<'_>>, window: &Window, cx: &Context<Self>) -> AnyElement {
+    fn link_first_button(&self, button: Button, focus: &FocusHandle, window: &Window) -> Button {
         let p = self.palette;
-        let t = tones(&p);
-        let ui = &self.dock_motion.link;
-        let invite = match phase {
-            Some(Phase::Inviting { code, relay, expires_at, request }) => Some((code, relay, expires_at, request)),
-            _ => None,
-        };
-        let left = invite.map_or(0., |(_, _, expires_at, _)| (expires_at - now_ms()).max(0.));
-        let expired = invite.is_some() && left <= 0.;
-        let live = invite.is_some() && !expired;
-        if !live && self.store.settings.as_ref().and_then(|s| s.link_relay.as_ref()).is_none() {
-            let error = ui.relay_save.as_ref().filter(|_| self.panel_ui.settings_request.is_none())
-                .and(self.panel_ui.settings_result.as_ref());
-            return div().flex().flex_col().gap(px(8.))
-                .children(self.link_relay_field(cx.listener(|app, _, _, cx| {
-                    if app.panel_ui.settings_request.is_none() {
-                        app.save_link_relay(cx);
-                        app.dock_motion.link.relay_save = app.panel_ui.settings_request.clone();
-                    }
-                }), cx))
-                .children(error.map(|error| div().id("link-relay-error").role(Role::Alert).text_color(p.red).text_size(px(META)).child(error.clone())))
-                .into_any_element();
-        }
-        let code = invite.map(|(code, ..)| pretty(code)).unwrap_or_default();
-        let session = id.to_owned();
-        let copied = ui.copied.is_some_and(|at| at.elapsed() < COPIED);
-        let action: AnyElement = if live {
-            let text = invite.and_then(|(_, relay, ..)| relay)
-                .map_or_else(|| code.clone(), |relay| format!("{code} {relay}"));
-            Button::new("link-copy")
-                .cursor_pointer()
-                .ghost()
-                .when_some(ui.first.as_ref(), |button, focus| button.track_focus(focus))
-                .w(px(86.))
-                .h(px(30.))
-                .rounded(px(6.))
-                .bg(p.soft)
-                .border_1()
-                .border_color(p.line2)
-                .gap(px(6.))
-                .text_size(px(UI))
-                .text_color(if copied { t.green } else { p.ink })
-                // Web `.lk-code .cpb.done` outranks :hover, so "Copied" stays green under the pointer.
-                .when(copied, |button| button.hover(move |style| style.text_color(t.green)))
-                .accessibility_label(if copied { "Copied" } else { "Copy invite" })
-                .child(chrome_icon(if copied { IconName::Check } else { IconName::Copy }).size(px(12.)))
-                .child(if copied { "Copied" } else { "Copy" })
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
-                    let start = Instant::now();
-                    app.dock_motion.link.copied = Some(start);
-                    cx.spawn(async move |desktop, cx| {
-                        cx.background_executor().timer(COPIED).await;
-                        let _ = desktop.update(cx, |app, cx| {
-                            if app.dock_motion.link.copied == Some(start) {
-                                app.dock_motion.link.copied = None;
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .detach();
-                    cx.notify();
-                }))
-                .into_any_element()
-        } else {
-            let session = session.clone();
-            self.link_button("link-new-code", "New code")
-                .when_some(ui.first.as_ref(), |button, focus| button.track_focus(focus))
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    app.link_send(ClientMessage::LinkInvite { session_id: session.clone() }, false, window, cx)
-                }))
-                .into_any_element()
-        };
-        let secs = (left / 1000.).ceil() as u64;
-        div()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(50.))
-                    .pl(px(13.))
-                    .pr(px(7.))
-                    .rounded(px(10.))
-                    .bg(p.bg)
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        self.link_code_text(if live { &code } else { "···-···" }, if live { p.ink } else { p.faint }, window)
-                            .id("link-code")
-                            .aria_label(if live {
-                                format!("Code {}", code.chars().map(String::from).collect::<Vec<_>>().join(" "))
-                            } else {
-                                "No code".into()
-                            }),
-                    )
-                    .child(action),
-            )
-            .when(invite.is_some(), |view| {
-                view.child(
-                    div()
-                        .mt(px(6.))
-                        .ml(px(4.))
-                        .text_size(px(META))
-                        .text_color(p.muted)
-                        .map(|line| {
-                            if expired {
-                                line.child("Expired")
-                            } else {
-                                line.flex()
-                                    .child("Expires in ")
-                                    .child(div().font_features(tnum()).child(format!("{}:{:02}", secs / 60, secs % 60)))
-                            }
-                        }),
-                )
+        button.track_focus(focus).focus_ring(false).when(focus.is_focused(window), |button| {
+            Styled::shadow(button, vec![
+                gpui::BoxShadow::new(px(0.), px(0.), p.accent_text).spread_radius(px(4.)),
+                gpui::BoxShadow::new(px(0.), px(0.), p.surface).spread_radius(px(2.)),
+            ])
+        })
+    }
+
+    fn link_request(&self, id: &str, request: &LinkStateCase1Request, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let answer = |accept| {
+            let session_id = id.to_owned();
+            cx.listener(move |app, _: &gpui::ClickEvent, _, _| {
+                app.request(ClientMessage::LinkAnswer { session_id: session_id.clone(), accept });
             })
-            .map(|view| match invite {
-                Some((_, _, _, Some(request))) => {
-                    let (decline, accept) = (session.clone(), session.clone());
-                    view.child(
-                        div()
-                            .mt(px(10.))
-                            .px(px(11.))
-                            .py(px(9.))
-                            .rounded(px(10.))
-                            .border_1()
-                            .border_color(p.amber)
-                            .child(self.link_who(&request.name, Some("wants to link"), None))
-                            .child(self.link_emojis(&request.sas, 18., 8.).mt(px(10.))),
-                    )
-                    .child(self.link_acts(vec![
-                        self.link_button("link-decline", "Decline")
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.link_send(
-                                    ClientMessage::LinkAnswer { session_id: decline.clone(), accept: false },
-                                    false,
-                                    window,
-                                    cx,
-                                )
-                            }))
-                            .into_any_element(),
-                        self.link_go_button("link-accept", "Accept", false, false, false)
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.link_send(
-                                    ClientMessage::LinkAnswer { session_id: accept.clone(), accept: true },
-                                    false,
-                                    window,
-                                    cx,
-                                )
-                            }))
-                            .into_any_element(),
-                    ]))
+        };
+        div().flex().flex_col().gap(px(12.)).p(px(2.))
+            .child(self.link_who(&request.name, None))
+            .child(self.link_emojis(&request.sas, 22., 10.))
+            .child(div().flex().gap(px(8.))
+                .child(self.link_button("link-decline", "Decline")
+                    .flex_1().h(px(34.))
+                    .when_some(self.dock_motion.link.invite_focus.as_ref(), |button, focus| self.link_first_button(button, focus, window))
+                    .on_click(answer(false)))
+                .child(self.link_go_button("link-accept", "Accept", false, false, false, cx)
+                    .flex_1().h(px(34.)).on_click(answer(true))))
+            .into_any_element()
+    }
+
+    fn link_relay_prompt(&self, cx: &Context<Self>) -> AnyElement {
+        let error = self.dock_motion.link.relay_save.as_ref().filter(|_| self.panel_ui.settings_request.is_none())
+            .and(self.panel_ui.settings_result.as_ref());
+        div().flex().flex_col().gap(px(8.))
+            .children(self.link_relay_field(cx.listener(|app, _, _, cx| {
+                if app.panel_ui.settings_request.is_none() {
+                    app.save_link_relay(cx);
+                    app.dock_motion.link.relay_save = app.panel_ui.settings_request.clone();
                 }
-                Some(_) => view.child(self.link_acts(vec![
-                    self.link_button("link-cancel", "Cancel")
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.link_send(ClientMessage::LinkClose { session_id: session.clone() }, true, window, cx)
-                        }))
-                        .into_any_element(),
-                ])),
-                None => view,
-            })
+            }), cx))
+            .children(error.map(|error| div().id("link-relay-error").role(Role::Alert)
+                .text_color(self.palette.red).text_size(px(META)).child(error.clone())))
+            .into_any_element()
+    }
+
+    fn copy_link_text(&mut self, item: Option<String>, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        let start = Instant::now();
+        self.dock_motion.link.copied = Some((item, start));
+        cx.spawn(async move |desktop, cx| {
+            cx.background_executor().timer(COPIED).await;
+            let _ = desktop.update(cx, |app, cx| {
+                if app.dock_motion.link.copied.as_ref().is_some_and(|(_, at)| *at == start) {
+                    app.dock_motion.link.copied = None;
+                    cx.notify();
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn link_invite(&self, id: &str, code: &str, relay: Option<&str>, expires_at: f64, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let ui = &self.dock_motion.link;
+        let left = expires_at - now_ms();
+        let live = left > 0.;
+        if !live && self.store.settings.as_ref().and_then(|s| s.link_relay.as_ref()).is_none() {
+            return self.link_relay_prompt(cx);
+        }
+        let code = pretty(code);
+        let line = relay.map(|relay| format!("{code} {relay}"));
+        let full = line.clone().unwrap_or_else(|| code.clone());
+        let copied = matches!(&ui.copied, Some((None, _)));
+        let label = if !live { "New code" } else if copied { "Copied" } else { "Copy invite" };
+        let session_id = id.to_owned();
+        let cancel_id = session_id.clone();
+        let span = ui.invite_span.map_or(600_000., |(_, span)| span);
+        let fraction = (left / span).clamp(0., 1.) as f32;
+        div().flex().flex_col().gap(px(8.))
+            .child(div().flex().items_center().gap(px(10.)).px(px(2.)).pt(px(2.))
+                .child(self.link_code_text(if live { &code } else { "···-···" }, if live { p.ink } else { p.faint }, window)
+                    .id("link-code").aria_label(if live { format!("Code {code}") } else { "No code".into() }))
+                .when(live, |row| row.child(
+                    div().relative().flex_none().size(px(18.)).rounded_full().border_1().border_color(p.amber.opacity(0.45))
+                        .child(gpui::canvas(|bounds, _, _| bounds.center(), move |_, center, window, _| {
+                            let mut path = gpui::PathBuilder::fill();
+                            path.move_to(center);
+                            let steps = (fraction * 48.).ceil() as usize;
+                            for step in 0..=steps {
+                                let angle = (step as f32 / 48.).min(fraction) * std::f32::consts::TAU;
+                                path.line_to(center + point(px(angle.sin() * 7.), px(-angle.cos() * 7.)));
+                            }
+                            path.close();
+                            if let Ok(path) = path.build() { window.paint_path(path, p.amber); }
+                        }).absolute().inset_0()),
+                )))
+            .children(line.filter(|_| live).map(|line| div().mx(px(2.)).mb(px(2.)).truncate()
+                .font_family(CODE_FONT).text_size(px(META)).text_color(p.muted).child(line)))
+            .child(self.link_go_button("link-copy", label, false, copied, false, cx).w_full().h(px(34.))
+                .when_some(ui.invite_focus.as_ref(), |button, focus| self.link_first_button(button, focus, window))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if expires_at > now_ms() {
+                        app.copy_link_text(None, full.clone(), cx);
+                    } else if !live {
+                        app.request(ClientMessage::LinkInvite { session_id: session_id.clone() });
+                    }
+                })))
+            .child(div().flex().items_center().justify_between().mt(px(2.))
+                .child(div().pl(px(2.)).text_size(px(META)).text_color(p.muted).font_features(tnum())
+                    .child(if live { mmss(left) } else { "Expired".into() }))
+                .child(self.link_button("link-cancel", "Cancel").on_click(cx.listener(move |app, _, window, cx| {
+                    app.link_send(ClientMessage::LinkClose { session_id: cancel_id.clone() }, true, window, cx);
+                }))))
             .into_any_element()
     }
 
     // Web `.lk-btn.go`, and its busy, linked and disabled looks for the stateful Link button.
-    fn link_go_button(&self, id: &'static str, label: &'static str, busy: bool, ok: bool, disabled: bool) -> Button {
+    fn link_go_button(&self, id: impl Into<gpui::ElementId>, label: &'static str, busy: bool, ok: bool, disabled: bool, cx: &Context<Self>) -> Button {
         let p = self.palette;
         let t = tones(&p);
         let (bg, fg, ring) = if ok {
@@ -886,9 +852,10 @@ impl Desktop {
         } else {
             (t.go, t.on_go, None)
         };
+        let hover = if ok || busy || disabled { bg } else { p.accent };
         Button::new(id)
             .cursor_pointer()
-            .ghost()
+            .custom(ButtonCustomVariant::new(cx).color(bg).foreground(fg).hover(hover).active(hover))
             .h(px(30.))
             .px(px(12.))
             .rounded(px(8.))
@@ -898,11 +865,10 @@ impl Desktop {
             .text_color(fg)
             .font_weight(if busy { FontWeight::NORMAL } else { FontWeight::SEMIBOLD })
             .when(disabled && !busy && !ok, |button| button.opacity(0.45))
-            .when(!disabled, |button| button.hover(|style| style.bg(p.accent)))
             .child(label)
     }
 
-    fn link_who(&self, name: &str, note: Option<&'static str>, state: Option<&LinkPeerState>) -> gpui::Div {
+    fn link_who(&self, name: &str, state: Option<&LinkPeerState>) -> gpui::Div {
         let p = self.palette;
         div()
             .flex()
@@ -920,7 +886,6 @@ impl Desktop {
                     .line_height(px(23.))
                     .child(name.to_owned()),
             )
-            .children(note.map(|note| div().flex_none().text_color(p.muted).child(note)))
             .children(state.map(|state| {
                 let (label, color) = match state {
                     LinkPeerState::Working => ("Working", Some(p.amber)),
@@ -946,135 +911,105 @@ impl Desktop {
             }))
     }
 
-    fn link_join_view(&self, id: &str, phase: Option<Phase<'_>>, window: &Window, cx: &Context<Self>) -> AnyElement {
+    #[allow(clippy::too_many_arguments)]
+    fn link_input(&self, input: &Entity<InputState>, label: impl Into<SharedString>, placeholder: &str,
+        size: f32, height: f32, mono: bool, readonly: bool, reserved: f32, failed: bool,
+        window: &Window, cx: &Context<Self>,
+    ) -> gpui::Div {
+        let p = self.palette;
+        let focused = !readonly && input.focus_handle(cx).is_focused(window);
+        let ring = if failed { p.red } else if focused { tones(&p).coral_soft } else { p.line2 };
+        div().relative().min_w_0().h(px(height)).rounded(px(8.)).bg(p.bg)
+            .border(px(if focused && !failed { 1.5 } else { 1. })).border_color(ring)
+            .text_color(if readonly { p.muted } else { p.ink })
+            .when(mono, |field| field.font_family(CODE_FONT))
+            .child(Input::new(input).appearance(false).h_full().w_full()
+                .pl(px(if focused { 8.5 } else { 9. })).pr(px(reserved))
+                .text_size(px(size)).readonly(readonly).aria_label(label))
+            .when(!placeholder.is_empty() && input.read(cx).value().is_empty(), |field| {
+                field.child(div().absolute().left(px(9.)).top_0().bottom_0().flex().items_center()
+                    .text_size(px(size)).text_color(p.faint).child(placeholder.to_owned()))
+            })
+    }
+
+    fn link_start(&self, id: &str, phase: Option<Phase<'_>>, window: &Window, cx: &Context<Self>) -> AnyElement {
         let p = self.palette;
         let ui = &self.dock_motion.link;
+        if ui.ask_relay {
+            return self.link_relay_prompt(cx);
+        }
         let hold = ui.hold.is_some();
-        let linked_sas = match (&phase, hold) {
-            (Some(Phase::Linked { sas, .. }), true) => Some(*sas),
-            _ => None,
-        };
         let (status, sas, error, join_code) = match phase {
             Some(Phase::Joining { code, status, sas, error }) => (Some(status), sas, error, code),
-            _ => (None, linked_sas, None, ""),
+            Some(Phase::Linked { sas, .. }) if hold => (None, Some(sas), None, ""),
+            _ => (None, None, None, ""),
         };
         let failed = status == Some(&LinkStateErrorStatus::Failed) && !ui.cleared;
         let busy = matches!(status, Some(LinkStateErrorStatus::Connecting | LinkStateErrorStatus::WaitingApproval));
         let locked = busy || hold;
-        let code = self.link_code(cx);
-        // After a reload or a session switch the typed code is gone; the join in progress still shows its code.
-        let shown = if busy && code.is_empty() { clean(join_code) } else { code.clone() };
-        let focused = ui.code.as_ref().is_some_and(|input| input.focus_handle(cx).is_focused(window));
+        let text = self.link_code(cx);
+        let has_action = !text.is_empty() && !locked;
         let shift = ui.shake.map_or(0., |at| {
             let elapsed = at.elapsed().as_secs_f32() * 1000.;
-            if elapsed < SHAKE_MS {
-                window.request_animation_frame();
-            }
+            if elapsed < SHAKE_MS { window.request_animation_frame(); }
             shake_offset(elapsed)
         });
-        let slots = (0..6).map(|index| {
-            let current = index == code.len() && !locked && focused;
-            div()
-                .relative()
-                .flex_none()
-                .w(px(36.))
-                .h(px(44.))
-                .when(index == 3, |slot| {
-                    slot.ml(px(18.)).child(
-                        div().absolute().left(px(-15.)).top(px(21.25)).w(px(9.)).h(px(1.5)).bg(p.faint),
-                    )
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(8.))
-                .bg(p.bg)
-                .map(|slot| {
-                    if failed {
-                        slot.border_1().border_color(p.red)
-                    } else if current {
-                        slot.border(px(1.5)).border_color(p.amber)
-                    } else {
-                        slot.border_1().border_color(p.line2)
-                    }
-                })
-                .font_family(CODE_FONT)
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(px(20.))
-                .text_color(p.ink)
-                .children(shown.chars().nth(index).map(|c| c.to_string()))
-        });
-        let session = id.to_owned();
-        let label = if hold {
-            "✓ Linked"
-        } else if busy {
-            "Waiting for approval"
-        } else {
-            "Link"
-        };
-        div()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .id("link-slots")
-                    .relative()
-                    .left(px(shift))
-                    .flex()
-                    .justify_center()
-                    .gap(px(6.))
-                    .py(px(6.))
-                    .children(slots)
-                    .children(ui.code.as_ref().map(|input| {
-                        div().absolute().inset_0().opacity(0.).child(
-                            Input::new(input)
-                                .appearance(false)
-                                .h_full()
-                                .readonly(locked)
-                                .aria_label(if failed { format!("Code, {FAIL}") } else { "Code".into() }),
-                        )
+        let id = id.to_owned();
+        let cancel = id.clone();
+        div().flex().flex_col().gap(px(10.))
+            .when(!locked, |view| view
+                .child(self.link_go_button("link-invite", "Invite someone", false, false, false, cx).w_full().h(px(34.))
+                    .when_some(ui.invite_focus.as_ref(), |button, focus| self.link_first_button(button, focus, window))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if app.store.settings.as_ref().and_then(|s| s.link_relay.as_ref()).is_some() {
+                            app.request(ClientMessage::LinkInvite { session_id: id.clone() });
+                        } else {
+                            app.dock_motion.link.ask_relay = true;
+                            let setup = app.ensure_link_relay_input(window, cx);
+                            setup.update(cx, |input, cx| input.focus(window, cx));
+                        }
+                        cx.notify();
+                    })))
+                .child(div().h(px(1.)).bg(p.line)))
+            .children(ui.code.as_ref().map(|code| {
+                let field = if locked && text.is_empty() {
+                    div().flex().items_center().h(px(38.)).px(px(9.)).rounded(px(8.))
+                        .bg(p.bg).border_1().border_color(p.line2).font_family(CODE_FONT)
+                        .text_color(p.muted).text_size(px(UI)).child(pretty(join_code))
+                } else {
+                    self.link_input(code, "Invite", "Paste an invite", UI, 38., !text.is_empty(),
+                        locked, if has_action { 65. } else { 9. }, failed, window, cx)
+                };
+                field.left(px(shift)).when(has_action, |field| field.child(
+                    div().absolute().right(px(3.)).top(px(3.))
+                        .child(self.link_go_button("link-join", "Link", false, false, parse_invite(&text).is_none(), cx)
+                            .on_click(cx.listener(|app, _, _, cx| app.link_join(cx)))),
+                ))
+            }))
+            .when(failed, |view| view.child(div().id("link-error").role(Role::Alert).mt(px(-4.)).ml(px(2.))
+                .text_size(px(META)).text_color(p.red).child(error.unwrap_or(FAIL).to_owned())))
+            .when_some(sas, |view, sas| view.child(div().my(px(2.)).flex().justify_center().child(self.link_emojis(sas, 18., 8.))))
+            .when(locked, |view| view.child(self.link_go_button(
+                "link-join-status", if hold { "✓ Linked" } else { "Waiting for approval" }, busy, hold, true, cx,
+            ).disabled(true).w_full().h(px(34.))))
+            .when(busy, |view| view.child(div().flex().justify_end().child(
+                self.link_button("link-join-cancel", "Cancel")
+                    .when_some(ui.cancel_focus.as_ref(), |button, focus| self.link_first_button(button, focus, window))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.link_send(ClientMessage::LinkClose { session_id: cancel.clone() }, false, window, cx);
                     })),
-            )
-            .when(failed, |view| {
-                view.child(
-                    div()
-                        .id("link-error")
-                        .role(Role::Alert)
-                        .mt(px(6.))
-                        .text_center()
-                        .text_size(px(META))
-                        .text_color(p.red)
-                        .child(error.unwrap_or(FAIL).to_owned()),
-                )
-            })
-            .when_some(sas, |view, sas| {
-                view.child(div().mt(px(12.)).flex().justify_center().child(self.link_emojis(sas, 18., 8.)))
-            })
-            .child(
-                self.link_go_button("link-join", label, busy, hold, locked || code.len() != 6)
-                    .w_full()
-                    .h(px(34.))
-                    .mt(px(12.))
-                    .on_click(cx.listener(|app, _, _, cx| app.link_join(cx))),
-            )
-            .when(busy, |view| {
-                view.child(self.link_acts(vec![
-                    self.link_button("link-join-cancel", "Cancel")
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.link_send(ClientMessage::LinkClose { session_id: session.clone() }, false, window, cx)
-                        }))
-                        .into_any_element(),
-                ]))
-            })
+            )))
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn link_linked(
         &self,
         id: &str,
         peer: &LinkPeer,
         sas: &[String],
         feed: &[LinkFeedItem],
+        wake: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -1116,7 +1051,7 @@ impl Desktop {
             .bg(p.bg)
             .border_1()
             .border_color(p.line)
-            .child(self.link_who(&peer.name, None, Some(&peer.state)))
+            .child(self.link_who(&peer.name, Some(&peer.state)))
             .child(
                 div()
                     .flex()
@@ -1164,16 +1099,26 @@ impl Desktop {
 
         let ui_size = px(UI);
         let meta = px(META);
-        // Web grid: 340 - 20 padding - 4 list padding - 4 row padding, then the time and a 12px gap.
         let time_width = text_width(window, "00:00", UI_FONT, meta, FontWeight::NORMAL);
-        let column = px(POPOVER_WIDTH - 2. - 28.) - time_width - px(12.);
+        let column = px(POPOVER_WIDTH - 2. - 36.) - time_width - px(12.);
+        let ui = &self.dock_motion.link;
+        let now = now_ms();
+        let held: Vec<_> = feed.iter().filter(|item| item.kind != LinkFeedItemKind::Secret
+            && item.held.is_some() && !ui.sent_to.contains(&item.id)).map(|item| &item.id).collect();
+        let mut prev_new = false;
         let items = feed.iter().enumerate().map(|(index, item)| {
-            let tags = self.link_tags(item, &peer.name);
+            let new = ui.wash.contains(&item.id);
+            let after_new = std::mem::replace(&mut prev_new, new);
+            let secret = item.kind == LinkFeedItemKind::Secret;
+            let live = secret && live_secret(item, now);
+            let tags = if live { Vec::new() } else { self.link_tags(item, &peer.name) };
             let tag_width: Pixels = tags.iter().map(|(label, _)| {
                 text_width(window, label, UI_FONT, caption, FontWeight::NORMAL) + px(18.)
             }).fold(px(0.), |sum, width| sum + width);
             // The tags sit inline before the text, so its first line is shorter, as in the web's inline flow.
-            let (first, rest) = if tags.is_empty() {
+            let (first, rest) = if secret {
+                (String::new(), String::new())
+            } else if tags.is_empty() {
                 (item.text.clone(), String::new())
             } else {
                 let mut wrapper = window.text_system().line_wrapper(gpui::font(UI_FONT), ui_size);
@@ -1194,15 +1139,18 @@ impl Desktop {
                 }
             };
             let app_item = item.author == LinkFeedItemAuthor::App;
-            let held = item.held.is_some();
+            let is_held = !secret && item.held.is_some();
             let sent = self.dock_motion.link.sent_to.contains(&item.id);
             let item_id = item.id.clone();
             let session = id.to_owned();
             div()
                 .flex()
                 .gap(px(12.))
-                .px(px(2.))
-                .map(|row| if index == 0 { row.pt(px(2.)).pb(px(8.)) } else { row.py(px(8.)).border_t_1().border_color(p.line) })
+                .px(px(6.))
+                .py(px(8.))
+                .when(index > 0, |row| row.border_t_1().border_color(if new || after_new { p.line.opacity(0.) } else { p.line }))
+                .when(new, |row| row.rounded(px(8.)).bg(p.amber_bg))
+                .when(new && after_new, |row| row.mt(px(4.)))
                 .text_size(ui_size)
                 .line_height(ui_size * 1.45)
                 .child(
@@ -1219,7 +1167,8 @@ impl Desktop {
                         .flex_1()
                         .min_w_0()
                         .text_color(if app_item || off { p.muted } else { p.ink })
-                        .child(
+                        .when(live, |message| message.child(self.link_secret_card(id, item, now, window, cx)))
+                        .when(!live, |message| message.child(
                             div()
                                 .flex()
                                 .items_center()
@@ -1231,10 +1180,17 @@ impl Desktop {
                                     };
                                     tag(label, bg, fg).mr(px(6.))
                                 }))
-                                .child(div().min_w_0().child(first)),
-                        )
+                                .child(if secret {
+                                    div().flex().items_center().gap(px(6.)).min_w_0().text_color(p.muted)
+                                        .child(self.link_lock_icon(if item.from == LinkFeedItemFrom::Peer { p.faint } else { p.amber }))
+                                        .child(div().truncate().font_family(CODE_FONT).text_size(meta)
+                                            .child(item.name.clone().unwrap_or_else(|| "Secret".into())))
+                                } else {
+                                    div().min_w_0().child(first)
+                                }),
+                        ))
                         .when(!rest.is_empty(), |message| message.child(div().child(rest)))
-                        .when(held, |message| {
+                        .when(is_held || sent, |message| {
                             message.child(if sent {
                                 div()
                                     .mt(px(6.))
@@ -1246,32 +1202,31 @@ impl Desktop {
                                     .child("Sent to your agent")
                                     .into_any_element()
                             } else {
-                                // Web `width: max-content`: a flex row keeps the button at its own width.
-                                div().flex().child(self.link_button(SharedString::from(format!("link-forward-{item_id}")), "Send to my agent")
-                                    .h(px(26.))
-                                    .mt(px(6.))
-                                    .text_size(meta)
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        app.request(ClientMessage::LinkForward {
-                                            session_id: session.clone(),
-                                            item_id: item_id.clone(),
-                                        });
-                                        // Keeps only ids still held in the feed, so the set never outgrows it.
-                                        let held: HashSet<String> = app.store.links.get(&session)
-                                            .and_then(phase)
-                                            .map(|phase| match phase {
-                                                Phase::Linked { feed, .. } => feed.iter()
-                                                    .filter(|item| item.held.is_some())
-                                                    .map(|item| item.id.clone())
-                                                    .collect(),
-                                                _ => HashSet::new(),
-                                            })
-                                            .unwrap_or_default();
-                                        let sent = &mut app.dock_motion.link.sent_to;
-                                        sent.insert(item_id.clone());
-                                        sent.retain(|id| held.contains(id));
-                                        cx.notify();
-                                    })))
+                                div().flex().flex_wrap().gap(px(6.)).mt(px(6.))
+                                    .child(self.link_button(SharedString::from(format!("link-forward-{item_id}")), "Send to my agent")
+                                        .h(px(26.)).text_size(meta)
+                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                            if app.request(ClientMessage::LinkForward { session_id: session.clone(), item_id: item_id.clone() }) {
+                                                app.dock_motion.link.sent_to.insert(item_id.clone());
+                                                cx.notify();
+                                            }
+                                        })))
+                                    .when(held.len() > 1 && held[0] == &item.id, |row| {
+                                        let session_id = id.to_owned();
+                                        let item_ids: Vec<_> = held.iter().map(|id| (*id).clone()).collect();
+                                        row.child(self.link_button("link-forward-all", "Send all").h(px(26.)).text_size(meta)
+                                            .on_click(cx.listener(move |app, _, _, cx| {
+                                                for item_id in &item_ids {
+                                                    if app.request(ClientMessage::LinkForward {
+                                                        session_id: session_id.clone(),
+                                                        item_id: item_id.clone(),
+                                                    }) {
+                                                        app.dock_motion.link.sent_to.insert(item_id.clone());
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })))
+                                    })
                                     .into_any_element()
                             })
                         }),
@@ -1290,68 +1245,25 @@ impl Desktop {
                 .children(items)
         });
 
-        let note = self.dock_motion.link.note.as_ref().map(|input| {
-            let focused = input.focus_handle(cx).is_focused(window);
-            let empty = input.read(cx).value().is_empty();
-            div()
-                .relative()
-                .flex_none()
-                .h(px(34.))
-                .rounded(px(8.))
-                .bg(p.bg)
-                .map(|field| {
-                    if focused {
-                        field.border(px(1.5)).border_color(t.coral_soft)
-                    } else {
-                        field.border_1().border_color(p.line2)
-                    }
-                })
-                .child(
-                    Input::new(input)
-                        .appearance(false)
-                        .h_full()
-                        .pl(px(if focused { 8.5 } else { 9. }))
-                        .pr(px(64.))
-                        .text_size(ui_size)
-                        .aria_label(format!("Note to {}", peer.name)),
-                )
-                .when(empty, |field| {
-                    field.child(
-                        div()
-                            .absolute()
-                            .left(px(9.))
-                            .top_0()
-                            .bottom_0()
-                            .flex()
-                            .items_center()
-                            .text_size(ui_size)
-                            .text_color(p.faint)
-                            .child(format!("Note to {}", peer.name)),
-                    )
-                })
-                .child(
-                    div()
-                        .absolute()
-                        .right(px(7.))
-                        .top_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .px(px(5.))
-                                .rounded(px(5.))
-                                .border_1()
-                                .border_b_2()
-                                .border_color(p.line)
-                                .bg(p.surface)
-                                .font_family(CODE_FONT)
-                                .text_size(caption)
-                                .text_color(p.faint)
-                                .child("Enter"),
-                        ),
-                )
-        });
+        let wake = ui.pending_wake.unwrap_or(wake);
+        let wake_session = id.to_owned();
+        let track = div().relative().flex_none().w(px(30.)).h(px(18.)).rounded_full()
+            .bg(if wake { t.go } else { t.track }).border_1()
+            .border_color(p.muted.opacity(if wake { 0. } else { 1. }))
+            .child(div().absolute().top(px(1.)).left(px(if wake { 13. } else { 1. }))
+                .size(px(14.)).rounded_full().bg(p.surface).shadow_sm());
+        let switch = div().id("link-wake").role(Role::Switch)
+            .aria_toggled(if wake { gpui::accesskit::Toggled::True } else { gpui::accesskit::Toggled::False })
+            .aria_label("Wake on notes").focusable().tab_stop(true).cursor_pointer()
+            .focus_visible(|style| style.shadow(vec![super::coral_halo(p)]))
+            .flex().items_center().gap(px(8.)).text_size(px(UI)).whitespace_nowrap()
+            .child(track).child("Wake on notes")
+            .on_click(cx.listener(move |app, _, _, cx| {
+                if app.request(ClientMessage::LinkWake { session_id: wake_session.clone(), on: !wake }) {
+                    app.dock_motion.link.pending_wake = Some(!wake);
+                    cx.notify();
+                }
+            }));
         let session = id.to_owned();
         div()
             .flex()
@@ -1360,18 +1272,18 @@ impl Desktop {
             .min_h_0()
             .child(card)
             .children(feed_view)
-            .children(note)
+            .child(self.link_composer(peer, window, cx))
             .child(
                 div()
                     .flex_none()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(8.))
+                    .gap(px(10.))
                     .pt(px(10.))
                     .border_t_1()
                     .border_color(p.line)
-                    .child(self.link_emojis(sas, 15., 6.))
+                    .child(switch)
+                    .child(self.link_emojis(sas, 15., 6.).ml_auto())
                     .child(self.link_button("link-unlink", "Unlink").on_click(cx.listener(move |app, _, window, cx| {
                         app.link_send(ClientMessage::LinkClose { session_id: session.clone() }, true, window, cx)
                     }))),
@@ -1379,7 +1291,216 @@ impl Desktop {
             .into_any_element()
     }
 
-    // Web tagsOf: their agent's waiting and test lines speak for themselves.
+    fn link_lock_icon(&self, color: Hsla) -> gpui_component::Icon {
+        path_icon(12, "M3.6 5.2h4.8a1.3 1.3 0 0 1 1.3 1.3v2.7a1.3 1.3 0 0 1-1.3 1.3H3.6a1.3 1.3 0 0 1-1.3-1.3V6.5a1.3 1.3 0 0 1 1.3-1.3zM3.9 5.2V3.9a2.1 2.1 0 0 1 4.2 0v1.3")
+            .size(px(12.)).text_color(color)
+    }
+
+    fn flip_link_lock(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let ui = &mut self.dock_motion.link;
+        ui.lock = on;
+        if on && ui.secret_name.is_none() {
+            let name = cx.new(|cx| InputState::new(window, cx));
+            let value = cx.new(|cx| InputState::new(window, cx).masked(true)
+                .validate(|text, _| text.encode_utf16().count() <= CONTENT_MAX));
+            ui.secret_inputs.push(cx.subscribe_in(&name, window, |app, input, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::PressEnter { .. } => {
+                        if let Some(value) = &app.dock_motion.link.secret_value {
+                            value.update(cx, |input, cx| input.focus(window, cx));
+                        }
+                    }
+                    InputEvent::Change => {
+                        let raw = input.read(cx).value();
+                        let filtered = raw.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .skip_while(char::is_ascii_digit).take(SECRET_NAME_MAX).collect::<String>();
+                        if filtered != raw.as_ref() {
+                            let end = filtered.len();
+                            input.update(cx, |input, cx| {
+                                input.set_value(filtered, window, cx);
+                                input.set_selected_range(end..end, cx);
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            }));
+            ui.secret_inputs.push(cx.subscribe_in(&value, window, |app, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    app.send_link_secret(window, cx);
+                }
+                cx.notify();
+            }));
+            ui.secret_name = Some(name);
+            ui.secret_value = Some(value);
+        }
+        if let Some(input) = if on { &ui.secret_name } else { &ui.note } {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn send_link_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session_id) = self.store.current.clone() else { return };
+        let ui = &self.dock_motion.link;
+        let (Some(name), Some(value)) = (&ui.secret_name, &ui.secret_value) else { return };
+        let name = name.read(cx).value().to_string();
+        let value = value.read(cx).value().to_string();
+        if ui.lock && valid_secret(&name, &value)
+            && self.request(ClientMessage::LinkSecret { session_id, name, value })
+        {
+            let ui = &mut self.dock_motion.link;
+            ui.secret_name = None;
+            ui.secret_value = None;
+            ui.secret_inputs.clear();
+            self.flip_link_lock(false, window, cx);
+        }
+    }
+
+    fn link_composer(&self, peer: &LinkPeer, window: &Window, cx: &Context<Self>) -> gpui::Div {
+        let p = self.palette;
+        let ui = &self.dock_motion.link;
+        let lock = ui.lock;
+        let toggle = Button::new("link-lock").ghost().size(px(34.)).p(px(0.)).flex_none().rounded(px(8.))
+            .bg(if lock { p.amber_bg } else { p.bg }).border_1()
+            .border_color(if lock { p.amber } else { p.line2 }).cursor_pointer()
+            .accessibility_label(if lock { "Back to a note" } else { "Send a secret" })
+            .child(self.link_lock_icon(if lock { p.amber } else { p.muted }).size(px(13.)))
+            .on_click(cx.listener(move |app, _, window, cx| app.flip_link_lock(!lock, window, cx)));
+        let row = div().flex().gap(px(6.)).child(toggle);
+        let box_view = div().flex_none().flex().flex_col().gap(px(10.));
+        if let (true, Some(name), Some(value)) = (lock, &ui.secret_name, &ui.secret_value) {
+            let ready = valid_secret(&name.read(cx).value(), &value.read(cx).value());
+            return box_view
+                .child(row.child(self.link_input(name, "Secret name", "NAME", UI, 34., true, false, 9., false, window, cx).flex_1()))
+                .child(self.link_input(value, "Secret value", "Value", UI, 34., true, false, 9., false, window, cx))
+                .child(div().flex().justify_end().mt(px(-2.))
+                    .child(self.link_go_button("link-send-secret", "Send secret", false, false, !ready, cx)
+                        .on_click(cx.listener(|app, _, window, cx| app.send_link_secret(window, cx)))));
+        }
+        let placeholder = format!("Note to {}", peer.name);
+        box_view.child(row.children(ui.note.as_ref().map(|note| {
+            self.link_input(note, placeholder.clone(), &placeholder, UI, 34., false, false, 56., false, window, cx)
+                .flex_1()
+                .child(div().absolute().right(px(7.)).top_0().bottom_0().flex().items_center()
+                    .child(Button::new("link-send-note").ghost().px(px(5.)).h(px(17.)).rounded(px(5.))
+                        .border_1().border_b_2().border_color(p.line).bg(p.surface)
+                        .font_family(CODE_FONT).text_size(px(CAPTION)).text_color(p.faint)
+                        .accessibility_label("Send note").child("Enter")
+                        .on_click(cx.listener(|app, _, window, cx| app.send_link_note(window, cx)))))
+        })))
+    }
+
+    pub(crate) fn current_link_secret(&self, session: &str, item_id: &str) -> Option<&LinkFeedItem> {
+        let now = now_ms();
+        match self.store.links.get(session).and_then(phase) {
+            Some(Phase::Linked { feed, .. }) => feed.iter().find(|item| item.id == item_id && live_secret(item, now)),
+            _ => None,
+        }
+    }
+
+    fn begin_link_env(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.store.current.as_ref().is_some_and(|session| self.current_link_secret(session, &id).is_some()) {
+            cx.notify();
+            return;
+        }
+        let cwd = self.store.current.as_ref()
+            .and_then(|id| self.store.roster.iter().find(|session| session.id == *id))
+            .map_or("", |session| session.cwd.as_str());
+        let path = std::path::Path::new(cwd).join(".env").to_string_lossy().into_owned();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(path));
+        let events = cx.subscribe_in(&input, window, |app, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) { app.save_link_env(cx); }
+            cx.notify();
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        let ui = &mut self.dock_motion.link;
+        ui.env_path = Some(input);
+        ui.env_item = Some(id);
+        ui.env_events = Some(events);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_link_env(&mut self, cx: &mut Context<Self>) -> bool {
+        let ui = &mut self.dock_motion.link;
+        if ui.env_item.take().is_none() { return false; }
+        ui.env_path = None;
+        ui.env_events = None;
+        cx.notify();
+        true
+    }
+
+    fn save_link_env(&mut self, cx: &mut Context<Self>) {
+        let ui = &self.dock_motion.link;
+        let (Some(session_id), Some(item_id), Some(input)) = (
+            self.store.current.clone(), ui.env_item.as_ref(), ui.env_path.as_ref(),
+        ) else { return };
+        let path = input.read(cx).value().trim().to_owned();
+        if !path.is_empty() && self.current_link_secret(&session_id, item_id).is_some()
+            && self.request(ClientMessage::LinkEnv { session_id, item_id: item_id.clone(), path })
+        {
+            self.cancel_link_env(cx);
+        }
+    }
+
+    fn link_secret_card(&self, session: &str, item: &LinkFeedItem, now: f64, window: &Window, cx: &Context<Self>) -> gpui::Div {
+        let p = self.palette;
+        let ui = &self.dock_motion.link;
+        let item_id = item.id.clone();
+        let show_id = item_id.clone();
+        let env_id = item_id.clone();
+        let session_id = session.to_owned();
+        let shown = ui.shown.contains(&item.id);
+        let copied = ui.copied.as_ref().is_some_and(|(id, _)| id.as_ref() == Some(&item.id));
+        let controls = if ui.env_item.as_ref() == Some(&item.id) && let Some(input) = &ui.env_path {
+            div().flex().flex_col().gap(px(6.))
+                .child(self.link_input(input, ".env file", "", META, 30., true, false, 7., false, window, cx))
+                .child(div().flex().justify_end().gap(px(6.))
+                    .child(self.link_go_button((SharedString::from(item.id.clone()), 0usize), "Save", false, false, input.read(cx).value().trim().is_empty(), cx)
+                        .h(px(28.)).px(px(10.)).text_size(px(META))
+                        .on_click(cx.listener(|app, _, _, cx| app.save_link_env(cx))))
+                    .child(self.link_button((SharedString::from(item.id.clone()), 1usize), "Cancel").h(px(28.)).px(px(9.)).text_size(px(META))
+                        .on_click(cx.listener(|app, _, _, cx| { app.cancel_link_env(cx); }))))
+        } else {
+            div().flex().flex_wrap().gap(px(6.))
+                .child(self.link_go_button(SharedString::from(format!("link-secret-copy-{item_id}")),
+                    if copied { "Copied" } else { "Copy" }, false, copied, false, cx)
+                    .h(px(28.)).min_w(px(68.)).px(px(10.)).text_size(px(META))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if let Some(item) = app.current_link_secret(&session_id, &item_id) {
+                            app.copy_link_text(Some(item_id.clone()), item.text.clone(), cx);
+                        } else {
+                            cx.notify();
+                        }
+                    })))
+                .child(self.link_button(SharedString::from(format!("link-secret-show-{show_id}")), if shown { "Hide" } else { "Show" })
+                    .h(px(28.)).px(px(9.)).text_size(px(META)).when(shown, |button| button.bg(p.hover))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if app.store.current.as_ref().is_some_and(|session| app.current_link_secret(session, &show_id).is_some()) {
+                            let shown = &mut app.dock_motion.link.shown;
+                            if !shown.remove(&show_id) { shown.insert(show_id.clone()); }
+                        }
+                        cx.notify();
+                    })))
+                .child(self.link_button(SharedString::from(format!("link-secret-env-{env_id}")), "Add to .env")
+                    .h(px(28.)).px(px(9.)).text_size(px(META))
+                    .on_click(cx.listener(move |app, _, window, cx| app.begin_link_env(env_id.clone(), window, cx))))
+        };
+        div().flex().flex_col().min_w_0().px(px(9.)).pt(px(7.)).pb(px(9.))
+            .rounded(px(8.)).bg(p.surface).border_1().border_color(p.line2)
+            .child(div().flex().items_center().gap(px(7.)).text_size(px(META))
+                .child(self.link_lock_icon(p.amber))
+                .child(div().flex_1().min_w_0().truncate().font_family(CODE_FONT).text_color(p.ink)
+                    .child(item.name.clone().unwrap_or_else(|| "Secret".into())))
+                .child(div().flex_none().text_color(p.muted).font_features(tnum())
+                    .child(mmss(item.expires_at.unwrap_or_default() - now))))
+            .child(div().min_w_0().mt(px(6.)).mb(px(9.)).font_family(CODE_FONT)
+                .text_size(px(META)).line_height(px(19.5)).text_color(if shown { p.ink } else { p.muted })
+                .child(if shown { item.text.clone() } else { masked_secret(&item.text) }))
+            .child(controls)
+    }
+
     fn link_tags(&self, item: &LinkFeedItem, name: &str) -> Vec<(String, &'static str)> {
         if item.author == LinkFeedItemAuthor::App {
             return Vec::new();

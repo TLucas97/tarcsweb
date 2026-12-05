@@ -375,9 +375,20 @@ function parse(raw: string, helperControls: boolean): ClientMessage | null {
       case 'link-answer':
         return str(m.sessionId) && typeof m.accept === 'boolean' ? m : null;
       case 'link-note':
-        return str(m.sessionId) && short(m.text, 2000) && !!m.text.trim() ? m : null;
+        return str(m.sessionId) && short(m.text, 12_000) && !!m.text.trim() ? m : null;
       case 'link-forward':
         return str(m.sessionId) && short(m.itemId, 100) ? m : null;
+      case 'link-seen':
+      case 'link-forward-all':
+        return str(m.sessionId) ? m : null;
+      case 'link-secret':
+        return str(m.sessionId) && short(m.name, 100) && short(m.value, 12_000) ? m : null;
+      case 'link-wake':
+        return str(m.sessionId) && typeof m.on === 'boolean' ? m : null;
+      case 'link-move':
+        return str(m.sessionId) && short(m.from, 100) ? m : null;
+      case 'link-env':
+        return str(m.sessionId) && short(m.itemId, 100) && short(m.path, 4096) ? m : null;
       case 'claims-verify':
         return str(m.sessionId) && (m.claimId === undefined || short(m.claimId, 100)) && Array.isArray(m.agents)
           && m.agents.length > 0 && m.agents.length <= CLAIM_CHECKERS_MAX && m.agents.every((a: unknown) => short(a, 180)) ? m : null;
@@ -988,6 +999,29 @@ wss.on('connection', (ws, req) => {
       case 'link-forward':
         links.forward(msg.sessionId, msg.itemId);
         return;
+      case 'link-seen':
+        links.seen(msg.sessionId);
+        return;
+      case 'link-forward-all':
+        links.forward(msg.sessionId, null);
+        return;
+      case 'link-secret':
+        links.secret(msg.sessionId, msg.name, msg.value);
+        return;
+      case 'link-wake':
+        links.setWake(msg.sessionId, msg.on);
+        return;
+      case 'link-move': {
+        const s = manager.get(msg.sessionId);
+        const why = s ? links.move(s.linkHost, msg.from) : 'That session is not open.';
+        if (why) sendTo(ws, { type: 'notice', message: why });
+        return;
+      }
+      case 'link-env': {
+        const r = await links.env(msg.sessionId, msg.itemId, msg.path);
+        sendTo(ws, { type: 'notice', message: r.message, ...(r.ok ? { tone: 'info' as const } : {}) });
+        return;
+      }
       case 'link-close':
         links.close(msg.sessionId);
         return;

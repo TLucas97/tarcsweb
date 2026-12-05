@@ -616,6 +616,14 @@ impl Desktop {
                     .flex().items_center().justify_center()
                     .child(chrome_icon(IconName::Check).size(px(8.))),
             ))
+            .when_some(session.link_unread.filter(|n| *n > 0.), |tile, n| tile.child(
+                div().absolute().left(px(-6.)).top(px(-5.)).min_w(px(13.)).h(px(13.)).px(px(3.)).rounded_full()
+                    .bg(p.accent).text_color(p.surface).text_size(px(9.)).font_weight(gpui::FontWeight::BOLD)
+                    .shadow(ring(background))
+                    .group_hover("session-tile-row", |badge| badge.shadow(ring(hover_background)))
+                    .flex().items_center().justify_center()
+                    .child(if n > 9. { "9+".to_owned() } else { format!("{}", n as u32) }),
+            ))
     }
 
     pub(super) fn folder_attention_badge(&self) -> Option<gpui::Div> {

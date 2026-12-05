@@ -10,6 +10,7 @@ import { TOOL_SERVERS } from '../mcpHost.ts';
 import { codex } from './client.ts';
 import { changeDetail } from './agents.ts';
 import { plainError } from './main.ts';
+import { linkWakeMark } from '../link/tools.ts';
 import { toItem } from './threads.ts';
 import type { ThreadItem, Turn, UserMessageContent } from './types.ts';
 import { readOrigin } from '../sessionOrigin.ts';
@@ -137,7 +138,9 @@ function eventsOf(turns: HistoryTurn[], cwd: string, chapters: Chapters, tools: 
             if (raw === turn.items[0]) put({ type: 'wake', id: `wake:${id}`, from: w ? [w] : [] });
             break;
           }
-          put({ type: 'user', id, ...decoded, ...(files.length ? { files } : {}), ...(pastes?.length ? { pastes } : {}), ...(links?.length ? { links } : {}) });
+          const mark = linkWakeMark(text);
+          put(mark ? { type: 'link-mark', id: `link:${id}`, text: mark, at: start ?? 0 }
+            : { type: 'user', id, ...decoded, ...(files.length ? { files } : {}), ...(pastes?.length ? { pastes } : {}), ...(links?.length ? { links } : {}) });
           if (chapters.size) chapters.end(start);
           chapters.start(id, text.trim() ? noteLabel(text) ?? text : files.map((f) => f.name).join(', '), start);
           break;

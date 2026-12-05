@@ -1,7 +1,9 @@
 import { execFile } from 'node:child_process';
 import { createHmac, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, readFile, writeFile } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import WebSocket from 'ws';
 import type { DockState, LinkFeedItem, LinkPeer, LinkState } from '../protocol.ts';
 import { repoRoot } from '../changes/git.ts';
@@ -15,7 +17,13 @@ const JOIN_WAIT_MS = 8000;
 const CONFIRM_WAIT_MS = 10_000;
 const FAILS_MAX = 3;
 const FEED_MAX = 50;
-const NOTE_MAX = 2000;
+const NOTE_MAX = 12_000;
+// A received secret's value is kept in memory this long, then only its name stays.
+const SECRET_MS = 10 * 60_000;
+const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SECRET_NAME_MAX = 100;
+// .env or .env.<suffix> (.env.local); .envrc and the like are other formats.
+const ENV_FILE = /^\.env(?:\.[^/]+)?$/;
 const FILES_MAX = 50;
 const STATUS_MS = 2000;
 const BACKOFF_MS = [1000, 2000, 5000, 10_000, 30_000];
@@ -43,7 +51,15 @@ export type LinkHost = {
   // Paths the session changed, as its change index shows them (cwd-relative, ~ or absolute).
   changedPaths: () => Promise<string[]>;
   mark: (text: string) => void;
+  // The link's state changed; the session refreshes its heads-ups and dock row.
+  changed: () => void;
+  // A peer note arrived while Wake on notes is on (all: every undelivered note), or the user forwarded notes.
+  wake: (peer: string, all: boolean) => void;
 };
+
+// What the agent and heads-ups read for an incoming item: a secret's value stays with the user.
+export const linkNoteText = (f: LinkFeedItem, peer: string) =>
+  f.kind === 'secret' ? `${peer} sent a secret named ${f.name}; the user holds the value.` : f.text;
 
 const run = (cwd: string, args: string[]) =>
   new Promise<string | null>((done) => execFile('git', args, { cwd, timeout: 2000, encoding: 'utf8' }, (err, out) => done(err ? null : out.trim() || null)));
@@ -190,6 +206,10 @@ class Link {
   private sentAt: number[] = [];
   // Incoming notes the user passed on with "Send to my agent"; ids leave with their feed item.
   private forwarded = new Set<string>();
+  // Received secrets' values by feed id, memory only; each leaves at its expiry, with its feed item or when the link ends.
+  private secrets = new Map<string, { value: string; timer: ReturnType<typeof setTimeout> }>();
+  // Wake on notes; off for every new link.
+  wake = false;
   private bypassShown = false;
   // This side's origin key (normalized URL), and the tag the peer must send for the same repo.
   private myOrigin: string | null = null;
@@ -200,7 +220,8 @@ class Link {
   private statusSent = '';
   private statusForce = false;
 
-  readonly host: LinkHost;
+  // Swapped when the user moves the link to another session.
+  host: LinkHost;
   readonly emit: (link: Link, gone?: boolean) => void;
   private readonly relay: string;
   private me: string;
@@ -219,8 +240,14 @@ class Link {
     if (this.phase === 'joining') {
       return { phase: 'joining', code: this.code ? formatCode(this.code) : '', status: this.joinStatus, sas: this.hs && this.ch ? this.hs.sas : null, ...(this.joinStatus === 'failed' ? { error: FAILED } : {}) };
     }
-    const feed = this.host.bypass() ? this.feed.map((f) => (this.waiting(f, true) ? { ...f, held: true as const } : f)) : this.feed.slice();
-    return { phase: 'linked', peer: { ...this.peer!, ...(this.peerOn ? { state: this.peerShown } : { state: 'offline' }) }, sas: this.hs!.sas, feed };
+    const bypass = this.host.bypass();
+    const feed = this.feed.map((f) => {
+      const held = bypass && this.waiting(f, true);
+      const value = f.kind === 'secret' ? this.secrets.get(f.id)?.value : undefined;
+      return held || value ? { ...f, ...(held ? { held: true as const } : {}), ...(value ? { text: value } : {}) } : f;
+    });
+    const peer = { ...this.peer!, ...(this.peerOn ? { state: this.peerShown } : { state: 'offline' as const }) };
+    return { phase: 'linked', peer, sas: this.hs!.sas, feed, ...(this.wake ? { wake: true as const } : {}) };
   }
 
   // An incoming note the agent has not had; under bypass it waits until the user forwards it.
@@ -489,10 +516,61 @@ class Link {
   }
 
   private peerNote(m: Frame) {
-    const text = typeof m.text === 'string' ? m.text.trim().slice(0, NOTE_MAX) : '';
-    if (!text || (m.author !== 'user' && m.author !== 'agent')) return;
-    const kind = KINDS.includes(m.kind as LinkKind) ? (m.kind as LinkKind) : 'note';
-    this.add({ id: randomUUID(), at: Date.now(), from: 'peer', author: m.author, kind, text });
+    if (m.author !== 'user' && m.author !== 'agent') return;
+    const at = Date.now();
+    if (m.kind === 'secret') {
+      // The value rides in its own field, so a peer that predates secrets drops the frame instead of showing it.
+      const name = typeof m.name === 'string' ? m.name.trim() : '';
+      const value = typeof m.value === 'string' ? m.value : '';
+      if (name.length > SECRET_NAME_MAX || !SECRET_NAME.test(name) || !value.trim() || value.length > NOTE_MAX) return;
+      const id = randomUUID();
+      this.secrets.set(id, { value, timer: setTimeout(() => this.expire(id), SECRET_MS) });
+      this.add({ id, at, from: 'peer', author: m.author, kind: 'secret', name, text: '', expiresAt: at + SECRET_MS });
+    } else {
+      const text = typeof m.text === 'string' ? m.text.trim().slice(0, NOTE_MAX) : '';
+      if (!text) return;
+      const kind = KINDS.includes(m.kind as LinkKind) ? (m.kind as LinkKind) : 'note';
+      this.add({ id: randomUUID(), at, from: 'peer', author: m.author, kind, text });
+    }
+    this.emit(this);
+    if (this.wake) this.host.wake(this.peerName, true);
+  }
+
+  private expire(id: string) {
+    if (!this.secrets.delete(id)) return;
+    this.emit(this);
+  }
+
+  private dropSecret(id: string) {
+    const s = this.secrets.get(id);
+    if (!s) return;
+    clearTimeout(s.timer);
+    this.secrets.delete(id);
+  }
+
+  // Received secrets still holding a value, newest first: names only.
+  liveSecrets() {
+    return this.feed.filter((f) => f.kind === 'secret' && f.from === 'peer' && f.name && this.secrets.has(f.id)).map((f) => ({ id: f.id, name: f.name! }));
+  }
+
+  // A received, unexpired secret, for "Add to .env".
+  secretOf(itemId: string) {
+    const f = this.feed.find((x) => x.id === itemId && x.kind === 'secret' && x.from === 'peer');
+    const value = f && this.secrets.get(f.id)?.value;
+    return f?.name && value ? { name: f.name, value } : null;
+  }
+
+  setWake(on: boolean) {
+    if (this.wake === on) return;
+    this.wake = on;
+    this.emit(this);
+  }
+
+  // Another session takes this live link: the peer gets its title at once, and the new tab gets a divider.
+  moveTo(host: LinkHost) {
+    this.host = host;
+    host.mark('Link moved here');
+    this.scheduleStatus(true);
     this.emit(this);
   }
 
@@ -511,17 +589,25 @@ class Link {
     if (this.ended || !this.peerOn || !this.sock?.open) return;
     // Stamped before the git and file lookups, so changes during them wait for the next slot.
     this.statusAt = Date.now();
-    const repo = await repoOf(this.host.cwd);
+    const host = this.host;
+    // A move during the lookups would mix the old session's repo with the new one's branch and files.
+    const moved = () => {
+      if (this.host === host) return false;
+      this.scheduleStatus(true);
+      return true;
+    };
+    const repo = await repoOf(host.cwd);
+    if (moved()) return;
     this.myOrigin = repo?.origin ?? null;
     const match = !!repo && this.sameRepo();
-    const [branch, files] = match ? await Promise.all([gitBranch(this.host.cwd), this.files(repo.root)]) : [null, []];
-    if (this.ended || !this.sock?.open) return;
+    const [branch, files] = match ? await Promise.all([gitBranch(host.cwd), this.files(host, repo.root)]) : [null, []];
+    if (this.ended || !this.sock?.open || moved()) return;
     if (files.join('\n') !== this.mine.join('\n')) {
       this.mine = files;
       this.overlap();
       this.emit(this);
     }
-    const s = this.host.status();
+    const s = host.status();
     const msg = { k: 'status', title: s.title, state: peerState(s.state), line: s.line || null, repo: repo ? { id: this.repoTag(this.role, repo.origin), ...(match ? { branch, files } : {}) } : null };
     const json = JSON.stringify(msg);
     if (json === this.statusSent && !this.statusForce) return;
@@ -531,10 +617,10 @@ class Link {
   }
 
   // The session's changed paths, relative to the repo root; anything outside it stays home.
-  private async files(root: string) {
+  private async files(host: LinkHost, root: string) {
     const out: string[] = [];
-    for (const p of await this.host.changedPaths().catch(() => [])) {
-      const abs = p.startsWith('~/') ? join(homedir(), p.slice(2)) : resolve(this.host.cwd, p);
+    for (const p of await host.changedPaths().catch(() => [])) {
+      const abs = p.startsWith('~/') ? join(homedir(), p.slice(2)) : resolve(host.cwd, p);
       const rel = relative(root, abs);
       if (rel && !rel.startsWith('..') && !isAbsolute(rel)) out.push(rel.split('\\').join('/'));
       if (out.length >= FILES_MAX) break;
@@ -546,13 +632,28 @@ class Link {
   note(author: LinkAuthor, kind: LinkKind, raw: string): string | null {
     const text = raw.trim().slice(0, NOTE_MAX);
     if (!text) return 'the note is empty';
-    const now = Date.now();
+    const id = randomUUID();
+    const at = Date.now();
+    return this.ship({ id, at, from: 'me', author, kind, text }, { k: 'note', id, author, kind, text, at });
+  }
+
+  // The user's secret; this side's feed keeps only its name.
+  secret(raw: string, value: string): string | null {
+    const name = raw.trim();
+    if (name.length > SECRET_NAME_MAX || !SECRET_NAME.test(name)) return 'a secret name uses letters, digits and _, and does not start with a digit';
+    if (!value.trim()) return 'the secret is empty';
+    if (value.length > NOTE_MAX) return `a secret holds at most ${NOTE_MAX} characters`;
+    const id = randomUUID();
+    const at = Date.now();
+    return this.ship({ id, at, from: 'me', author: 'user', kind: 'secret', name, text: '' }, { k: 'note', id, author: 'user', kind: 'secret', name, value, at });
+  }
+
+  private ship(item: LinkFeedItem, frame: Frame): string | null {
+    const now = item.at;
     while (this.sentAt.length && now - this.sentAt[0] >= 60_000) this.sentAt.shift();
     if (this.sentAt.length >= NOTES_PER_MIN) return `at most ${NOTES_PER_MIN} notes a minute go to ${this.peerName}; try again in ${Math.ceil((this.sentAt[0] + 60_000 - now) / 1000)} s`;
     this.sentAt.push(now);
-    const item: LinkFeedItem = { id: randomUUID(), at: now, from: 'me', author, kind, text };
     this.add(item);
-    const frame = { k: 'note', id: item.id, author, kind, text, at: item.at };
     if (this.peerOn && this.sock?.open) this.sock.send(this.ch!.seal(frame));
     else if (this.outbox.push(frame) > OUTBOX_MAX) this.outbox.shift();
     this.emit(this);
@@ -578,20 +679,44 @@ class Link {
     return out.reverse();
   }
 
+  // Held notes the user can pass on; the clients offer no Send to my agent on a secret, so those stay out.
   held(bypass: boolean) {
-    return this.feed.filter((f) => this.waiting(f, bypass)).length;
+    return this.feed.filter((f) => f.kind !== 'secret' && this.waiting(f, bypass)).length;
   }
 
-  forward(itemId: string) {
-    const f = this.feed.find((x) => x.id === itemId);
-    if (!f || f.from !== 'peer' || f.author === 'app' || f.delivered || this.forwarded.has(itemId)) return;
-    this.forwarded.add(itemId);
+  // "Send to my agent" on one held note, or on every one when itemId is null; secrets match the clients and never go.
+  forward(itemId: string | null) {
+    const picked = new Set(this.feed.filter((f) => (itemId === null || f.id === itemId) && f.kind !== 'secret' && this.waiting(f, true)).map((f) => f.id));
+    if (!picked.size) return;
+    for (const id of picked) this.forwarded.add(id);
+    this.feed = this.feed.map((x) => (picked.has(x.id) ? { ...x, seen: true as const } : x));
+    this.emit(this);
+    // Forwarding is the user's ask for the agent to read them now.
+    this.host.wake(this.peerName, false);
+  }
+
+  // How many notes take() would hand over now.
+  deliverable(bypass: boolean) {
+    return this.feed.filter((f) => f.from === 'peer' && f.author !== 'app' && !f.delivered && !this.waiting(f, bypass)).length;
+  }
+
+  // Incoming notes the user has not opened the link view for, newest first.
+  unseen() {
+    return this.feed.filter((f) => f.from === 'peer' && f.author !== 'app' && !f.seen);
+  }
+
+  markSeen() {
+    if (!this.unseen().length) return;
+    this.feed = this.feed.map((f) => (f.from === 'peer' && f.author !== 'app' && !f.seen ? { ...f, seen: true as const } : f));
     this.emit(this);
   }
 
   private add(item: LinkFeedItem) {
     this.feed.unshift(item);
-    if (this.feed.length > FEED_MAX) this.forwarded.delete(this.feed.pop()!.id);
+    if (this.feed.length <= FEED_MAX) return;
+    const gone = this.feed.pop()!.id;
+    this.forwarded.delete(gone);
+    this.dropSecret(gone);
   }
 
   // ---- shared ----
@@ -633,6 +758,8 @@ class Link {
     this.disarm();
     if (this.retryTimer) clearTimeout(this.retryTimer);
     if (this.statusTimer) clearTimeout(this.statusTimer);
+    for (const id of [...this.secrets.keys()]) this.dropSecret(id);
+    this.outbox = [];
     this.sock?.close();
     this.sock = null;
     if (mark && this.phase === 'linked') this.host.mark(mark);
@@ -667,6 +794,7 @@ class LinkManager {
     if (gone) this.links.delete(id);
     const state = gone ? null : l.shown();
     for (const fn of this.listeners) fn(id, state);
+    l.host.changed();
   };
 
   // Ends an open invite or join first; a linked session must unlink before a new one. Returns a refusal or null.
@@ -714,8 +842,82 @@ class LinkManager {
     if (why) l.refused(why);
   }
 
-  forward(id: string, itemId: string) {
+  forward(id: string, itemId: string | null) {
     this.links.get(id)?.forward(itemId);
+  }
+
+  secret(id: string, name: string, value: string) {
+    const l = this.links.get(id);
+    if (l?.phase !== 'linked') return;
+    const why = l.secret(name, value);
+    if (why) l.refused(why);
+  }
+
+  setWake(id: string, on: boolean) {
+    const l = this.links.get(id);
+    if (l?.phase === 'linked') l.setWake(on);
+  }
+
+  // Moves session from's live link to target, same socket and keys. Returns a refusal or null.
+  move(target: LinkHost, from: string): string | null {
+    const l = this.links.get(from);
+    if (l?.phase !== 'linked') return 'That session has no live link to move.';
+    if (this.links.has(target.id) || this.starts.has(target.id)) return 'This session already has a link. Unlink it first.';
+    const old = l.host;
+    this.links.delete(from);
+    for (const fn of this.listeners) fn(from, null);
+    old.changed();
+    this.links.set(target.id, l);
+    l.moveTo(target);
+    return null;
+  }
+
+  // "Add to .env": writes NAME='value' into path, replacing an existing NAME line. The value is never logged.
+  async env(id: string, itemId: string, path: string): Promise<{ ok: boolean; message: string }> {
+    const l = this.links.get(id);
+    const s = l?.phase === 'linked' ? l.secretOf(itemId) : null;
+    if (!s) return { ok: false, message: 'That secret is gone: it expired or the link ended.' };
+    if (!isAbsolute(path) || !ENV_FILE.test(basename(path))) return { ok: false, message: 'Pick an absolute path to a .env or .env.<name> file.' };
+    // Single quotes keep $, # and spaces literal; a quote or line break inside would end the value early.
+    if (s.value.includes("'")) return { ok: false, message: `${s.name} contains a single quote, so it can't go in a .env file. Copy it instead.` };
+    if (/[\r\n]/.test(s.value)) return { ok: false, message: `${s.name} has line breaks, so it can't go in a .env file. Copy it instead.` };
+    try {
+      const link = await lstat(path).then((st) => st.isSymbolicLink(), (err: NodeJS.ErrnoException) => (err.code === 'ENOENT' ? false : Promise.reject(err)));
+      if (link) return { ok: false, message: `${path} is a symbolic link. Pick the file itself.` };
+      const old = await readFile(path, 'utf8').catch((err: NodeJS.ErrnoException) => (err.code === 'ENOENT' ? '' : Promise.reject(err)));
+      const line = `${s.name}='${s.value}'`;
+      const same = new RegExp(`^\\s*(?:export\\s+)?${s.name}\\s*=`);
+      let found = false;
+      const lines = old.split('\n').map((x) => (same.test(x) ? ((found = true), line) : x));
+      const out = found ? lines.join('\n') : `${old}${old && !old.endsWith('\n') ? '\n' : ''}${line}\n`;
+      // O_NOFOLLOW also refuses a link swapped in after the check.
+      await writeFile(path, out, { mode: 0o600, flag: constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW });
+      return { ok: true, message: found ? `Updated ${s.name} in ${path}` : `Added ${s.name} to ${path}` };
+    } catch (err) {
+      return { ok: false, message: `Couldn't write ${path}: ${(err as NodeJS.ErrnoException).code ?? 'unknown error'}` };
+    }
+  }
+
+  seen(id: string) {
+    this.links.get(id)?.markSeen();
+  }
+
+  liveSecrets(id: string) {
+    const l = this.links.get(id);
+    return l?.phase === 'linked' ? { peer: l.peerName, secrets: l.liveSecrets() } : null;
+  }
+
+  deliverable(id: string, bypass: boolean) {
+    const l = this.links.get(id);
+    return l?.phase === 'linked' ? l.deliverable(bypass) : 0;
+  }
+
+  // A linked session's unseen incoming notes, for its heads-up and dock badge.
+  unread(id: string) {
+    const l = this.links.get(id);
+    if (l?.phase !== 'linked') return null;
+    const notes = l.unseen();
+    return notes.length ? { name: l.peerName, count: notes.length, latest: notes[0] } : null;
   }
 
   // The user's Cancel or Unlink.
@@ -803,7 +1005,7 @@ class LinkManager {
 }
 
 function wrap(name: string, notes: LinkFeedItem[]) {
-  const body = notes.map((n) => `[${n.author}${n.kind === 'note' ? '' : `, ${n.kind}`}, ${clock(n.at)}] ${defuse(n.text)}`);
+  const body = notes.map((n) => `[${n.author}${n.kind === 'note' ? '' : `, ${n.kind}`}, ${clock(n.at)}] ${defuse(linkNoteText(n, name))}`);
   return `<linked_session_notes from="${name}">\n${body.join('\n')}\n</linked_session_notes>\n${WRAP_TAIL}`;
 }
 

@@ -823,6 +823,8 @@ impl Desktop {
                 HeadsUpActionKind::Switch => "Switch",
                 HeadsUpActionKind::ForceStop => "Force stop",
                 HeadsUpActionKind::Agent => "Open agents",
+                HeadsUpActionKind::Link => "Open",
+                HeadsUpActionKind::LinkCopy => "Copy",
                 _ => return controls,
             };
             let session = session.to_owned();
@@ -856,6 +858,16 @@ impl Desktop {
                         }
                         HeadsUpActionKind::Agent => {
                             app.panel = crate::panels::PanelId::Agents;
+                        }
+                        HeadsUpActionKind::Link => app.show_link_popover(window, cx),
+                        // The card names the secret only; the value comes from the link state this client holds.
+                        HeadsUpActionKind::LinkCopy => {
+                            if let Some(item) = app.current_link_secret(&session, &action.target) {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(item.text.clone()));
+                                app.store.notice = Some("Copied".into());
+                            } else {
+                                app.store.notice = Some("Secret expired".into());
+                            }
                         }
                         _ => {}
                     }

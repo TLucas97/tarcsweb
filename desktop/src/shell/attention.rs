@@ -20,6 +20,7 @@ enum Activation {
 pub(super) enum NoticeTag {
     Turn,
     Batch,
+    Link,
     Agent(String),
 }
 

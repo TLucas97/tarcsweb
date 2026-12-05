@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { AdvisorTotals, ClaimClosing, CommanderRows, ContextUsage, HandoffState, HeadsUp, LimitKey, Limits, PeerAsk, PinnedAsk, SessionMap, SessionSummary, Status, Toast, UiNode } from '../protocol.ts';
 import type { SideCalls } from './sideCalls.ts';
-import type { AgentTracker } from '../agents.ts';
+import { FG_SHOW_MS, type AgentTracker } from '../agents.ts';
 import { APP_TOOLS, EDIT_TOOLS, VISUAL_MODE, toolName } from '../tools.ts';
 import { oneLine } from '../text.ts';
 import { tuning } from '../profile.ts';
@@ -9,6 +9,7 @@ import { FOREVER } from '../dismissals.ts';
 import { waitingText, type Ask } from './asks.ts';
 import { guard } from './util.ts';
 import { diffRows } from './panelFeed.ts';
+import { linkNoteText, links } from '../link/manager.ts';
 
 export const TOAST_MS = 5000;
 const CTX_WARN = 60;
@@ -156,6 +157,8 @@ export class MapFeed {
       this.host.dismissAccount(id);
       return;
     }
+    // Closing a note's heads-up counts as having seen it, so the dock badge clears too.
+    if (id.startsWith('link-note:')) return links.seen(this.host.id);
     this.dismissed.add(id);
     this.changed();
   }
@@ -204,6 +207,17 @@ export class MapFeed {
       add({ id, need: false, text, detail: '', action: null, closing: { items, checks } });
     }
     if (v.interrupted && !v.cutTurn) add({ id: 'interrupted', need: false, text: 'Interrupted by a server restart', detail: v.interrupted, action: null });
+    // Shown by the app alone: no agent turn starts when a note arrives.
+    const unread = links.unread(this.host.id);
+    if (unread) {
+      const text = unread.count > 1 ? `${unread.name} sent ${unread.count} notes` : `${unread.name} sent a note`;
+      add({ id: `link-note:${unread.latest.id}`, need: false, text, detail: oneLine(linkNoteText(unread.latest, unread.name), 160), action: { kind: 'link', target: this.host.id } });
+    }
+    // One per secret until it expires; the client copies the value it already holds, and the card names it only.
+    const live = links.liveSecrets(this.host.id);
+    for (const s of live?.secrets ?? []) {
+      add({ id: `link-secret:${s.id}`, need: false, text: `${live!.peer} sent ${s.name}`, detail: '', action: { kind: 'link-copy', target: s.id } });
+    }
     if (v.stuck && (v.status === 'working' || v.turnOpen)) {
       add({
         id: `stop-stuck:${v.turnNo}`, need: true, text: 'Claude Code is not responding',
@@ -229,8 +243,12 @@ export class MapFeed {
       add({ id: `limit-rejected:${limits.type}:${minute(limits.resetsAt)}`, need: true, text: 'Usage limit reached', detail: `The ${label} limit${limits.resetsAt ? ` resets ${clock(limits.resetsAt)}` : ' is used up'}`, action: null });
     }
     for (const p of this.host.tracker().procState().failed) {
-      const detail = [p.exit !== null ? `Exit code ${p.exit}` : '', p.summary ?? ''].filter(Boolean).join(' · ') || 'See the log';
-      add({ id: `proc:${p.id}`, need: false, text: `${oneLine(p.command, 60)} failed`, detail, action: { kind: 'log', target: p.id } });
+      // A Codex or OpenCode agent handles its own quick failures; only a long command is worth a notice.
+      const external = p.owner?.kind === 'codex' || p.owner?.kind === 'opencode';
+      if (external && (p.ms ?? (p.endedAt ?? 0) - p.startedAt) < FG_SHOW_MS) continue;
+      const detail = [external ? oneLine(p.command, 80) : '', p.exit !== null ? `Exit code ${p.exit}` : '', p.summary ?? ''].filter(Boolean).join(' · ') || 'See the log';
+      const text = external ? `Command failed in ${p.owner!.label}` : `${oneLine(p.command, 60)} failed`;
+      add({ id: `proc:${p.id}`, need: false, text, detail, action: { kind: 'log', target: p.id } });
     }
     for (const a of this.host.failedAgents()) {
       add({ id: `agent-failed:${a.id}:${a.endedAt}`, need: false, text: `${oneLine(a.name, 60)} failed`, detail: oneLine(a.error, 160), action: { kind: 'agent', target: a.id } });
