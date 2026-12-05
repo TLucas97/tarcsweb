@@ -1,6 +1,6 @@
 //! The GitHub pane's Changes tree and its full-screen diff column (main's GitHubPane.tsx ChangesView, ChangeTree, DiffPane).
 
-use super::github::{Mode, Picked, ago_iso, coral_t, chevron, green, no_git, num, outline, plural, ring, stroke_icon, tok};
+use super::github::{Mode, Picked, ago_iso, coral_t, chevron, disclosure_frame, disclosure_turn, green, no_git, num, outline, plural, ring, stroke_icon, tok};
 use crate::{
     protocol::gh::{GhChanges, GhCommit, GhDiffSpec, GhFileChange, GhKind, GhList, GhState},
     shell::Desktop,
@@ -317,6 +317,10 @@ impl Desktop {
         let mode = self.github.mode;
         let nodes = change_nodes(ch, mode);
         let rows = rows_of(&nodes, &self.github.toggled);
+        let motion = self.github.tree_motion.as_ref()
+            .filter(|_| !self.lite_mode() && !cx.reduce_motion());
+        let elapsed = motion.map_or(f32::INFINITY, |(_, at)| at.elapsed().as_secs_f32() * 1000.);
+        let mut revealed: Option<(usize, usize)> = None;
         let session = self.gh_session().unwrap_or_default().to_owned();
         let picked = self.github.picked.as_ref().filter(|(id, _)| *id == session).map(|(_, pk)| pk.k.clone());
         let root = state.root.clone();
@@ -334,12 +338,26 @@ impl Desktop {
                 let pad = 8. + d.min(1.) * 20. + (d - 1.).max(0.) * 14.;
                 let k = n.k.clone();
                 let open = r.open;
+                let toggled = motion.is_some_and(|(key, _)| *key == k);
+                let row_elapsed = if let Some((depth, start)) = revealed
+                    && r.depth > depth
+                {
+                    elapsed - (i - start).min(2) as f32 * 25.
+                } else {
+                    revealed = (toggled && open == Some(true)).then_some((r.depth, i + 1));
+                    f32::INFINITY
+                };
                 let cv = |on: Option<bool>| match on {
-                    Some(open) => div().flex_none().w(px(12.)).text_color(p.muted).child(chevron(10., true).when(open, |i| i.rotate(gpui::percentage(0.25)))).into_any_element(),
+                    Some(open) => {
+                        let turn = disclosure_turn(open, if toggled { elapsed } else { f32::INFINITY });
+                        div().flex_none().w(px(12.)).text_color(p.muted)
+                            .child(chevron(10., true).rotate(gpui::percentage(turn * 0.25)))
+                            .into_any_element()
+                    }
                     None => div().flex_none().w(px(12.)).into_any_element(),
                 };
                 let base = div()
-                    .id(("gh-row", i))
+                    .id(k.clone())
                     .role(Role::TreeItem)
                     .relative()
                     .flex()
@@ -353,6 +371,11 @@ impl Desktop {
                     .text_color(p.ink)
                     .line_height(px(20.))
                     .when(open.is_some(), |d| d.aria_expanded(open == Some(true)))
+                    .when(row_elapsed < 180., |d| {
+                        let amount = crate::dock::css_out((row_elapsed / 180.).max(0.));
+                        d.top(px(-4. * (1. - amount))).opacity(amount)
+                    })
+                    .children((row_elapsed < 180. || toggled && elapsed < 160.).then(disclosure_frame))
                     // Indent guides: one 1px line per level past the first, 14px apart from 34px (styles.css:1004).
                     .children((1..r.depth).map(|level| div().absolute().top_0().bottom_0().left(px(34. + (level as f32 - 1.) * 14.)).w(px(1.)).bg(line2)));
                 let toggle_click = {
@@ -361,6 +384,7 @@ impl Desktop {
                         if !app.github.toggled.remove(&k) {
                             app.github.toggled.insert(k.clone());
                         }
+                        app.github.tree_motion = Some((k.clone(), std::time::Instant::now()));
                         cx.notify();
                     })
                 };

@@ -14,6 +14,7 @@
 | Hand off now | Request a handoff on an idle session that supports it. |
 | Take to a new session | Open the web app. |
 | Turn Remote Control on or off | Update Remote Control on a session that supports it. |
+| Link with someone | Switch to the session and open the link popover under its title-bar chip. Start an invite only when the session has no link yet. |
 | Branched from | Switch to or reopen the parent session. |
 | Read shared summary | Open the web app. |
 | Delete group | Ask for confirmation, then remove the group and its summary. |

@@ -273,14 +273,15 @@ export function CommanderWork({ tab, rows }: { tab: 'tasks' | 'agents'; rows: Wo
   const total = shown.reduce((n, x) => n + (x.w.tasks?.total ?? 0), 0);
   return (
     <div className="cmd-others" role="group" aria-label="Other sessions">
-      <div className="pr-h"><span>Other sessions</span>{shown.length > 0 && <span>{byAgents ? <Flap text={`${live} running`} /> : `${done} of ${total}`}</span>}</div>
+      <div className="pr-h"><span>Other sessions</span>{shown.length > 0 && <span>{byAgents ? <Flap text={`${live} active`} /> : `${done} of ${total}`}</span>}</div>
       <div className="cmd-ol">
         {shown.length ? shown.map(({ r, w }) => {
           const t = byAgents ? undefined : w.tasks;
           const agents = w.agents.filter(isLive);
+          const running = byAgents ? agents.some((a) => a.state === 'running') : r.state === 'working';
           const more = t ? t.total - t.steps.length : 0;
           return (
-            <div key={r.id} className={`wk-g cmd-wg${byAgents || r.state === 'working' ? ' live' : ''}`}>
+            <div key={r.id} className={`wk-g cmd-wg${running ? ' live' : ''}`}>
               <button type="button" className="wk-gh" title={`Go to ${r.name} · ${r.cwd}`} onClick={() => openSession(r.id)}>
                 <SessionTile id={r.id} state={r.state} needsYou={r.needsYou} background={r.background} />
                 <b dir="auto">{r.name}</b>

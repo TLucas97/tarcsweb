@@ -22,6 +22,7 @@ export type Config = {
   language: Language;
   voice: { name: string; speed: number };
   ntfy: { topic: string; server: string } | null;
+  linkRelay: string | null;
   // Tokens at which a session hands off and compacts; false turns it off, null means the default.
   handoffAt: number | false | null;
   // A big Claude session left idle hands off just before its prompt cache expires.
@@ -30,6 +31,8 @@ export type Config = {
   codeMode: boolean;
   // Hooks may swap commands inside code programs; read on each program.
   codeHookRewrites: boolean;
+  // The tarcs-tutor skill's prompt and ask_predict tool; read when a session starts.
+  tutor: boolean;
   showReasoning: boolean;
   // The screen stays on and the machine out of sleep while any session works.
   keepAwake: boolean;
@@ -78,10 +81,12 @@ const DEFAULTS: Omit<Config, 'voice'> & { voice: { speed: number } } = {
   language: 'en',
   voice: { speed: 1 },
   ntfy: null,
+  linkRelay: null,
   handoffAt: null,
   idleHandoff: true,
   codeMode: false,
   codeHookRewrites: true,
+  tutor: true,
   showReasoning: true,
   keepAwake: true,
   youShouldKnow: true,
@@ -109,6 +114,14 @@ export const CACHE_DIR = process.env.CW_CACHE || (() => {
 })();
 
 export type Raw = Record<string, unknown>;
+
+export function parseLinkRelay(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 2048) return null;
+  const relay = value.trim();
+  if (!/^wss?:\/\/[^/]/i.test(relay) || /[\s\\#]/.test(relay)) return null;
+  const url = URL.parse(relay);
+  return url?.hostname && !url.username && !url.password ? relay : null;
+}
 
 export function validClaimCheckers(value: unknown): value is ClaimChecker[] {
   if (!Array.isArray(value) || !value.length || value.length > CLAIM_CHECKERS_MAX) return false;
@@ -166,10 +179,12 @@ export function normalize(raw: Raw): Config {
     language,
     voice: { name: str(v.name, VOICES[language]), speed: num(v.speed, DEFAULTS.voice.speed) },
     ntfy: topic ? { topic, server: str(n.server, 'https://ntfy.sh').replace(/\/+$/, '') } : null,
+    linkRelay: parseLinkRelay(raw.linkRelay),
     handoffAt: raw.handoffAt === false ? false : typeof raw.handoffAt === 'number' && raw.handoffAt > 0 ? raw.handoffAt : null,
     idleHandoff: raw.idleHandoff !== false,
     codeMode: raw.codeMode === true,
     codeHookRewrites: raw.codeHookRewrites !== false,
+    tutor: raw.tutor !== false,
     showReasoning: raw.showReasoning !== false,
     keepAwake: raw.keepAwake !== false,
     youShouldKnow: raw.youShouldKnow !== false,
@@ -194,6 +209,8 @@ export const rawConfig: { value: Raw } = { value: readRaw() };
 
 // Read at boot; the settings screen updates it in place, but values copied at boot (voice) wait for a restart.
 export const config = normalize(rawConfig.value);
+export const linkRelayOverride = parseLinkRelay(process.env.CW_LINK_RELAY);
+export const configuredLinkRelay = () => linkRelayOverride ?? config.linkRelay;
 
 // Picks the variant for the configured language.
 export const t = <T>(by: Record<Language, T>): T => by[config.language];

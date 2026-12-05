@@ -13,12 +13,15 @@ mod recovery;
 mod rows;
 mod scroll;
 mod stretch;
+mod robot_director;
 mod working;
 
 pub(crate) use find::ConversationFind;
-pub(crate) use images::open_viewer as open_conversation_image;
+pub(crate) use images::{open_image_focus, open_viewer as open_conversation_image};
 pub(crate) use markdown::{local_image_path, markdown_view, tool_image_thumbnail};
+pub(crate) use markdown::open_app_link;
 pub(crate) use notices::PluginAttachment;
+pub(crate) use notices::notice_rows;
 pub(crate) use reading::ConversationReading;
 pub(crate) use rows::{Kind, Row, Transcript};
 pub(crate) use scroll::ConversationScroll;
@@ -30,7 +33,10 @@ use crate::{
         SessionOriginRole, Status, TextLink,
     },
     shell::{Desktop, JumpToLatest, NextPage, PreviousPage},
-    theme::{CODE_FONT, ConversationIcon, TypeRole},
+    theme::{
+        CODE_FONT, ConversationIcon, TypeRole,
+        focus_overlay::{FocusMode, FocusOverlay, open_focus},
+    },
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, App, ClipboardItem, Context, ElementId, Entity,
@@ -39,15 +45,49 @@ use gpui::{
     accesskit::Live, div, image_cache, img, list, prelude::FluentBuilder, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenuItem},
 };
 use markdown::browser_url;
 use rows::{Activity, Tool};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Instant,
+};
 
 type PermissionVisibility = Rc<RefCell<Vec<(i64, crate::shell::VisiblePermission)>>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyListen {
+    Listen,
+    Preparing,
+    Stop,
+    Replay,
+}
+
+#[derive(IntoElement)]
+struct NavigationAnchor {
+    rise: f32,
+    desktop: gpui::WeakEntity<Desktop>,
+    pill: gpui::Div,
+}
+
+impl RenderOnce for NavigationAnchor {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        div().absolute().children(self.desktop.upgrade().map(|desktop| {
+            let bottom = desktop.read(cx).bottom_obstruction(window) + px(14. - self.rise);
+            gpui::deferred(
+                gpui::anchored()
+                    .anchor(gpui::Anchor::BottomLeft)
+                    .position(gpui::point(px(0.), viewport.height - bottom))
+                    .child(self.pill.w(viewport.width)),
+            )
+        }))
+    }
+}
 
 impl Desktop {
     pub(crate) fn capture_action(
@@ -235,9 +275,33 @@ impl Desktop {
             || self.conversation_scroll.permission_viewport_reported)
             .then(PermissionVisibility::default);
         let transcript = &self.store.active.transcript;
-        let show_latest = self.conversation_scroll.updates > 0 || self.latest_gap() > px(1.);
+        if self.store.current.is_some() || !self.store.connected() {
+            self.conversation_scroll.start_fetched.set(false);
+        } else if self.stress.is_none() && !self.conversation_scroll.start_fetched.replace(true) {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |app, _| {
+                    if app.store.current.is_none() {
+                        app.request(ClientMessage::ListPast { fresh: Some(true) });
+                    }
+                });
+            });
+        }
+        let row_count = transcript.rows.len();
+        let total = row_count + self.outgoing_rows().count();
+        let measured = self.list.item_count();
+        if total != measured {
+            self.list.splice(row_count.min(measured)..measured, total - row_count);
+        }
+        if let Some((id, mut anchor)) = self.conversation_scroll.outgoing_anchor.take()
+            && let Some(index) = transcript.lookup(Kind::User, &id)
+        {
+            anchor.item_ix = index;
+            self.list.scroll_to(anchor);
+        }
+        let show_latest = self.conversation_scroll.updates_held || self.latest_is_far();
         let show_footer = !self.latest_is_far();
-        let bottom_inset = px(56.);
+        let compact_tail = self.heads_up_capture_open();
         let card_width = width;
         let announcement = transcript.announcement.clone();
         let session = self.store.selected();
@@ -253,17 +317,8 @@ impl Desktop {
                 || "Loading the conversation…".to_owned(),
                 |session| format!("{} · Loading the conversation…", session.name),
             )
-        } else if let Some(session) = session {
-            let branch = session
-                .branch
-                .as_ref()
-                .map_or(String::new(), |branch| format!(" on {branch}"));
-            format!(
-                "New session in {}{branch}. Ask anything to start.",
-                session.cwd
-            )
         } else {
-            "Open a session to view its conversation.".to_owned()
+            String::new()
         };
 
         div()
@@ -286,7 +341,7 @@ impl Desktop {
             })
             .on_aux_click(
                 cx.listener(|app, event: &gpui::ClickEvent, window, cx| {
-                    if event.is_middle_click() && !window.has_active_dialog(cx) {
+                    if event.is_middle_click() && !crate::shell::modal_open(window, cx) {
                         app.toggle_reading_lens(window, cx);
                         cx.stop_propagation();
                     }
@@ -324,7 +379,9 @@ impl Desktop {
                     element.child(
                         action("lineage", "Open the parent conversation")
                             .icon(crate::dock::chrome_icon(gpui_kit_assets::IconName::GitBranch))
-                            .label(format!("Branched from {}", parent.name))
+                            .child(div()
+                                .text_size(self.text_scale.reading_size(TypeRole::Meta))
+                                .child(format!("Branched from {}", parent.name)))
                             .tooltip("Open the conversation this one was branched from")
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 app.select(id.clone(), window, cx);
@@ -333,47 +390,15 @@ impl Desktop {
                     )
                 },
             )
-            .when(
-                self.opening.is_none()
-                    && (self.list.logical_scroll_top().item_ix == 0
-                        || (self.store.active.older.is_none()
-                            && self.list.max_offset_for_scrollbar().y == px(0.)))
-                    && !transcript.rows.is_empty(),
-                |element| {
-                    let loading = self.store.active.history_loading;
-                    let failed = self.conversation_scroll.history_error.is_some();
-                    let control = div()
-                        .id("history-top")
-                        .flex()
-                        .flex_none()
-                        .h(px(28.))
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.))
-                        .text_sm()
-                        .text_color(self.palette.muted);
-                    element.child(if loading {
-                        control
-                            .role(Role::Status)
-                            .child("Loading earlier messages…")
-                    } else if self.store.active.older.is_none() {
-                        control.child("Start of conversation")
+            .when(total == 0, |element| {
+                if self.opening.is_none() && self.store.connected() {
+                    return element.child(if let Some(session) = session {
+                        self.render_fresh_conversation(session)
                     } else {
-                        control
-                            .when(failed, |el| el.child("Couldn't load earlier messages"))
-                            .child(
-                                action("older", if failed { "Retry" } else { "Older messages" })
-                                    .label(if failed { "Retry" } else { "Older messages" })
-                                    .on_click(cx.listener(|app, _, window, cx| {
-                                        app.load_history_page(None, window, cx);
-                                    })),
-                            )
-                    })
-                },
-            )
-            .when(transcript.rows.is_empty(), |element| {
-                element.child(
-                    div()
+                        self.render_conversation_start(cx)
+                    });
+                }
+                let empty = div()
                         .id("conversation-empty")
                         .flex_1()
                         .content_center()
@@ -386,33 +411,42 @@ impl Desktop {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(14.))
+                                    .gap(px(18.))
                                     .pt(px(16.))
-                                    .max_w(px(520.))
-                                    .children(
-                                        [
-                                            (0.55, 32., true),
-                                            (0.82, 12., false),
-                                            (0.42, 10., false),
-                                            (0.68, 12., false),
-                                        ]
-                                        .into_iter()
-                                        .map(
-                                            |(width, height, user)| {
-                                                div()
-                                                    .w(gpui::relative(width))
-                                                    .h(px(height))
-                                                    .rounded_full()
-                                                    .bg(self.palette.line.opacity(0.7))
-                                                    .when(user, |row| row.ml_auto())
-                                            },
-                                        ),
-                                    ),
+                                    .w_full()
+                                    .max_w(px(700.))
+                                    .child(div().w(gpui::relative(0.46)).h(px(40.)).ml_auto()
+                                        .rounded(px(12.)).bg(palette.line.opacity(0.7)))
+                                    .children([[0.94, 0.88, 0.65], [0.92, 0.78, 0.52]].into_iter().enumerate()
+                                        .flat_map(|(index, widths)| {
+                                            let reply = div().flex().flex_col().gap(px(9.)).children(
+                                                widths.map(|width| div().w(gpui::relative(width)).h(px(12.))
+                                                    .rounded(px(4.)).bg(palette.line.opacity(0.7))),
+                                            );
+                                            [
+                                                (index == 1).then(|| div().w(gpui::relative(0.27)).h(px(14.))
+                                                    .rounded(px(4.)).bg(palette.line.opacity(0.7))),
+                                                Some(reply),
+                                            ].into_iter().flatten()
+                                        })),
                             )
-                        }),
-                )
+                        });
+                let Some(opened) = self.opening else {
+                    return element.child(empty);
+                };
+                let reduced = cx.reduce_motion() || self.lite_mode();
+                let elapsed = opened.elapsed().as_secs_f32();
+                let opacity = if elapsed < 0.2 { 0. } else if reduced { 1. } else {
+                    crate::theme::bezier(crate::theme::OUT, ((elapsed - 0.2) / 0.24).min(1.))
+                };
+                element.child(empty.opacity(opacity).children(
+                    (opacity < 1. && self.window_visible).then(|| {
+                        gpui::canvas(|_, _, _| (), |_, _, window, _| window.request_animation_frame())
+                            .absolute().size_0()
+                    }),
+                ))
             })
-            .when(!transcript.rows.is_empty(), |element| {
+            .when(total > 0, |element| {
                 let row_visibility = permission_visibility.clone();
                 let viewport_top = self.list.viewport_bounds().top();
                 element.child(
@@ -429,139 +463,73 @@ impl Desktop {
                         .flex_1()
                         .min_h_0()
                         .w_full()
+                        .children(self.inline_reading_visibility().map(|visible| {
+                            // A bottom-aligned list can report its end sentinel as the scroll top.
+                            gpui::canvas(|_, _, _| (), move |_, _, _, _| visible.set(false))
+                                .absolute()
+                                .inset_0()
+                        }))
                         .child(
                             list(self.list.clone(), move |index, _, cx| {
+                                let app = row_entity.read(cx);
+                                let row = app.render_row(
+                                    index,
+                                    &row_entity,
+                                    row_visibility.as_ref(),
+                                    card_width,
+                                    viewport_top,
+                                    narrow,
+                                    cx,
+                                );
                                 image_cache(image_cache_entity.clone())
                                     .w_full()
-                                    .child(row_entity.read(cx).render_row(
-                                        index,
-                                        &row_entity,
-                                        row_visibility.as_ref(),
-                                        card_width,
-                                        viewport_top,
-                                    ))
+                                    .child(if index == 0 && row_count > 0 && app.opening.is_none() {
+                                        // Keep the top slot below the opaque edge of the transcript fade.
+                                        div()
+                                            .w_full()
+                                            .pt(px(48.))
+                                            .child(app.history_top(&row_entity, cx))
+                                            .child(row)
+                                            .into_any_element()
+                                    } else {
+                                        row
+                                    })
                                     .into_any_element()
                             })
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .pb(self.conversation_scroll.room.max(bottom_inset)),
+                            .pb(self.conversation_scroll.room.max(if compact_tail { px(12.) } else { scroll::BOTTOM_INSET })),
                         )
-                        .child(
+                        .child({
+                            // Carbon's backdrop is not one colour, so its fades reuse the backdrop's pixels.
+                            let carbon = (palette.appearance == crate::theme::Appearance::Carbon)
+                                .then(|| self.parts.carbon.clone());
                             gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+                                let top = px(72.).min(bounds.size.height / 3.);
+                                let bottom = if compact_tail { px(20.) } else { scroll::BOTTOM_INSET + px(8.) };
                                 for (size, y, angle) in [
-                                    (px(72.), bounds.top(), 180.),
-                                    (bottom_inset + px(8.), bounds.bottom() - bottom_inset - px(8.), 0.),
+                                    (top, bounds.top(), 180.),
+                                    (bottom, bounds.bottom() - bottom, 0.),
                                 ] {
+                                    let band = gpui::Bounds {
+                                        origin: gpui::point(bounds.left(), y),
+                                        size: gpui::size(bounds.size.width, size),
+                                    };
+                                    if carbon.as_ref().is_some_and(|carbon| carbon.paint_fade(band, angle == 180., window)) {
+                                        continue;
+                                    }
                                     let fade = gpui::linear_gradient(
                                         angle,
                                         gpui::linear_color_stop(palette.bg, 0.),
                                         gpui::linear_color_stop(palette.bg.opacity(0.), 1.),
                                     );
-                                    window.paint_quad(gpui::fill(
-                                        gpui::Bounds {
-                                            origin: gpui::point(bounds.left(), y),
-                                            size: gpui::size(bounds.size.width, size),
-                                        },
-                                        fade,
-                                    ));
+                                    window.paint_quad(gpui::fill(band, fade));
                                 }
                             })
                             .absolute()
-                            .inset_0(),
-                        )
-                        .when(show_latest, |el| {
-                            let pill = div()
-                                .id("latest-pill")
-                                .absolute()
-                                // The web's `.tolatest` rests 66 px above the composer plus any heads-up; measured against it.
-                                .bottom(px(50.))
-                                .left_0()
-                                .w_full()
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    Button::new("latest").cursor_pointer()
-                                        .custom(
-                                            gpui_component::button::ButtonCustomVariant::new(cx)
-                                                .color(palette.fill)
-                                                .foreground(palette.on_fill)
-                                                .hover(
-                                                    palette
-                                                        .appearance
-                                                        .color("--fill-hover")
-                                                        .unwrap_or(palette.fill),
-                                                ),
-                                        )
-                                        .bg(palette.fill)
-                                        .text_color(palette.on_fill)
-                                        .icon(IconName::ArrowDown)
-                                        .rounded_full()
-                                        .h(px(36.))
-                                        .pl(px(14.))
-                                        .pr(px(16.))
-                                        .text_size(self.text_scale.size(TypeRole::Ui))
-                                        .label(if self.conversation_scroll.updates == 1 {
-                                            "1 new update".into()
-                                        } else if self.conversation_scroll.updates > 1 {
-                                            format!(
-                                                "{} new updates",
-                                                self.conversation_scroll.updates
-                                            )
-                                        } else if transcript.status == Status::Working {
-                                            "Jump to live".into()
-                                        } else {
-                                            "Jump to latest".into()
-                                        })
-                                        .on_click(cx.listener(|app, _, window, cx| {
-                                            if let Some(id) =
-                                                app.conversation_scroll.first_update.take()
-                                            {
-                                                app.conversation_scroll.updates = 0;
-                                                app.jump_to_conversation_item(&id, window, cx);
-                                            } else {
-                                                app.jump_to_latest();
-                                                app.conversation_scrolled(window, cx);
-                                            }
-                                            cx.notify();
-                                        })),
-                                );
-                            el.child(if cx.reduce_motion() {
-                                pill.into_any_element()
-                            } else {
-                                pill.with_animation(
-                                    "latest-pill-in",
-                                    Animation::new(std::time::Duration::from_millis(180))
-                                        .with_easing(|t| {
-                                            crate::theme::bezier(crate::theme::OUT, t)
-                                        }),
-                                    |pill, t| pill.bottom(px(44. + 6. * t)).opacity(t),
-                                )
-                                .into_any_element()
-                            })
+                            .inset_0()
                         })
-                        .when_some(
-                            self.conversation_scroll
-                                .return_to
-                                .as_ref()
-                                .filter(|_| !show_latest),
-                            |el, id| {
-                                let id = id.clone();
-                                el.child(
-                                    div().absolute().bottom(px(8.)).left(px(16.)).child(
-                                        Button::new("return-to-message").cursor_pointer()
-                                            .rounded_full()
-                                            .label("Back to where you were")
-                                            .on_click(cx.listener(move |app, _, window, cx| {
-                                                if app.jump_to_conversation_item(&id, window, cx) {
-                                                    app.conversation_scroll
-                                                        .clear_return_position(app.store.current.as_deref());
-                                                }
-                                            })),
-                                    ),
-                                )
-                            },
-                        ),
                 )
             })
             .when(show_footer, |el| {
@@ -570,6 +538,7 @@ impl Desktop {
                     .children(self.render_handoff(cx))
             })
             .children(self.render_conversation_notices(narrow, cx))
+            .children((total > 0).then(|| self.conversation_navigation(show_latest, cx)).flatten())
             .children(self.reading_chip(cx).map(|chip| {
                 gpui::deferred(div()
                     .absolute()
@@ -599,6 +568,320 @@ impl Desktop {
             )
     }
 
+    fn history_top(&self, entity: &Entity<Self>, cx: &App) -> impl IntoElement {
+        let p = self.palette;
+        let font_size = self.text_scale.reading_size(TypeRole::Meta);
+        let control = div()
+            .id("history-top")
+            .ml(px(16.))
+            .mr(px(64.))
+            .max_w(px(1000.))
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .text_size(font_size)
+            .text_color(p.faint);
+        if self.store.active.history_loading {
+            return control.role(Role::Status).child("Loading earlier messages…");
+        }
+        if self.store.active.older.is_none() {
+            return control
+                .role(Role::Splitter)
+                .child(div().flex_1().h(px(1.)).bg(p.line))
+                .child("Start of conversation")
+                .child(div().flex_1().h(px(1.)).bg(p.line));
+        }
+        let failed = self.conversation_scroll.history_error.is_some();
+        let label = if failed { "Retry" } else { "Older messages" };
+        let desktop = entity.downgrade();
+        control
+            .role(Role::Status)
+            .when(failed, |el| el.child("Couldn't load earlier messages"))
+            .child(
+                action("older", label)
+                    .rounded(px(6.))
+                    .px(px(7.))
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .foreground(p.muted)
+                            .hover(p.soft)
+                            .active(p.hover),
+                    )
+                    .child(div().text_size(font_size).child(label))
+                    .on_click(move |_, window, cx| {
+                        let _ = desktop.update(cx, |app, cx| app.load_history_page(None, window, cx));
+                    }),
+            )
+    }
+
+    fn start_mascot(&self) -> impl IntoElement {
+        let accent = self.palette.accent;
+        gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+            let unit = 112. / 512.;
+            let rect = |x, y, w, h| gpui::Bounds::new(
+                bounds.origin + gpui::point(px(x * unit), px(y * unit)),
+                gpui::size(px(w * unit), px(h * unit)),
+            );
+            for (column, (x, w)) in [(64., 132.), (200., 112.), (316., 132.)].into_iter().enumerate() {
+                window.paint_quad(gpui::fill(rect(x, 69., w, 374.), gpui::rgb(0x252421)).corner_radii(px(2.)));
+                let inset = if column == 0 { 13. } else { 3. };
+                window.paint_quad(gpui::fill(rect(x + inset, 72., w - 16., 368.), gpui::rgb(0x383530)).corner_radii(px(1.5)));
+                for seam in [210., 313.] {
+                    window.paint_quad(gpui::fill(rect(x + 4., seam, w - 8., 9.), gpui::rgb(0x1a1916)));
+                }
+                for (row, y) in [158., 262., 364.].into_iter().enumerate() {
+                    let lit = row == 1 && column == 1;
+                    let d = if lit { 32. } else { 56. };
+                    let tint = if lit { accent } else { gpui::rgb(0x201e1a).into() };
+                    window.paint_quad(gpui::fill(rect(x + (w - d) / 2., y - d / 2., d, d), tint).corner_radii(px(d * unit / 2.)));
+                }
+            }
+        }).size(px(112.)).flex_none()
+    }
+
+    fn render_fresh_conversation(&self, session: &crate::protocol::SessionSummary) -> AnyElement {
+        let p = self.palette;
+        div().id("fresh-conversation").flex_1().flex().items_end().px(px(16.)).pb(px(8.))
+            .child(div().w_full().max_w(px(640.)).flex().items_center().gap(px(14.))
+                .child(div().flex_none().child(self.start_mascot()))
+                .child(div().min_w_0().flex().flex_wrap().items_baseline().gap(px(5.))
+                    .text_size(px(16. * self.text_scale.multiplier())).text_color(p.muted)
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child("New session"))
+                    .child("in")
+                    .child(div().max_w_full().truncate().font_family(CODE_FONT).child(session.cwd.clone()))
+                    .children(session.branch.as_ref().map(|branch| {
+                        div().flex().min_w_0().gap(px(5.)).child("on")
+                            .child(div().min_w_0().truncate().font_family(CODE_FONT).child(branch.clone()))
+                    }))
+                    .child("Ask anything to start.")))
+            .into_any_element()
+    }
+
+    fn render_conversation_start(&self, cx: &Context<Self>) -> AnyElement {
+        use crate::protocol::DockState;
+        let p = self.palette;
+        let status = |session: &crate::protocol::SessionSummary| {
+            if session.needs_you || session.state == DockState::Waiting { 0 }
+            else if session.state == DockState::Done { 1 }
+            else if session.state == DockState::Working { 2 }
+            else if session.background { 3 }
+            else { 4 }
+        };
+        let mut open: Vec<_> = self.store.roster.iter()
+            .filter(|session| self.store.tab_order.contains(&session.id)).collect();
+        open.sort_by_key(|session| (status(session), std::cmp::Reverse(session.last_active)));
+        let mut recent: Vec<_> = self.store.past.iter().filter(|session| !session.archived && !open.iter().any(|open| open.id == session.id)).collect();
+        recent.sort_by(|a, b| b.last_modified.total_cmp(&a.last_modified));
+        let mut by_folder = std::collections::BTreeMap::new();
+        for (cwd, at) in open.iter().map(|s| (&s.cwd, s.last_active as f64))
+            .chain(self.store.past.iter().filter(|s| !s.archived).map(|s| (&s.cwd, s.last_modified)))
+        {
+            by_folder.entry(cwd).and_modify(|time: &mut f64| *time = time.max(at)).or_insert(at);
+        }
+        let mut folders: Vec<_> = by_folder.into_iter().collect();
+        folders.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+        let folder_name = |cwd: &str| {
+            if cwd == self.store.home { "~".to_owned() }
+            else { std::path::Path::new(cwd).file_name().map_or(cwd.to_owned(), |name| name.to_string_lossy().into_owned()) }
+        };
+        let ui = self.text_scale.size(TypeRole::Meta);
+        let body = self.text_scale.size(TypeRole::Body);
+        let bar = |label| div().px(px(4.)).pb(px(6.)).min_h(px(28.)).flex().items_center()
+            .justify_between().text_size(ui).text_color(p.faint).child(label);
+        let card = || div().flex().flex_col().gap(px(2.)).p(px(4.)).border_1().border_color(p.line)
+            .rounded(px(13.)).bg(p.surface);
+        let row = |id: String, name: &str, cwd: &str, state: String, icon: gpui_component::Icon, at_risk| {
+            div().id((ElementId::from("start-session"), SharedString::from(id.clone())))
+                .role(Role::Button).tab_stop(true).cursor_pointer()
+                .min_h(px(40.)).px(px(10.)).py(px(7.)).rounded(px(9.))
+                .flex().items_center().gap(px(12.)).text_size(body).text_color(p.ink)
+                .hover(|style| style.bg(p.soft)).focus_visible(|style| style.bg(p.soft))
+                .child(icon.size(px(16.)).text_color(p.faint))
+                .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
+                .child(div().min_w_0().max_w(px(180.)).truncate().text_size(ui).text_color(p.faint).child(folder_name(cwd)))
+                .child(div().flex_none().text_size(ui).text_color(if at_risk { p.accent_text } else { p.muted }).child(state))
+                .on_click(cx.listener(move |app, _, window, cx| app.open_session(id.clone(), window, cx)))
+        };
+        let more = |id, label: SharedString| Button::new(id).cursor_pointer().label(label)
+            .small().ghost().on_click(cx.listener(|app, _, window, cx| app.open_all_sessions(window, cx)));
+        let chip = |id: ElementId| Button::new(id).ghost().h(px(34.)).pl(px(11.)).pr(px(13.))
+            .bg(p.surface).rounded(px(9.)).border_1().border_color(p.line).cursor_pointer();
+        let mut counts = [0; 5];
+        for session in &open { counts[status(session)] += 1; }
+        let states = ["need you", "finished", "working", "with agents running", "idle"];
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+        div().id("conversation-start").role(Role::Group).aria_label("Start")
+            .tab_group().tab_index(0).flex_1().min_h_0().flex().flex_col().overflow_y_scroll().px(px(16.))
+            .on_key_down(|event, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "up" => window.focus_prev(cx),
+                    "down" => window.focus_next(cx),
+                    _ => return,
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .child(div().mt_auto().flex_none().w_full().max_w(px(640.)).pt(px(4.)).pb(px(12.))
+                .flex().flex_col().gap(px(28.))
+                .child(div().flex().items_center().gap(px(14.))
+                    .child(div().flex_none().child(self.start_mascot()))
+                    .child(div().min_w_0().flex().flex_col().gap(px(6.))
+                        .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child("No session open"))
+                        .child(div().id("start-status").role(Role::Status)
+                            .flex().flex_wrap().gap(px(10.)).text_size(body).text_color(p.muted)
+                            .when(open.is_empty(), |el| el.child("Nothing is running."))
+                            .children([0, 2, 3, 1, 4].into_iter().filter(|&index| counts[index] > 0).map(|index| {
+                                let label = if index == 0 && counts[index] == 1 { "needs you" } else { states[index] };
+                                let ink = if index == 0 { p.accent_text } else { p.muted };
+                                div().flex().items_center().gap(px(7.)).text_color(ink)
+                                    .child(div().size(px(7.)).rounded_full().bg(ink))
+                                    .child(format!("{} {label}", counts[index]))
+                            })))))
+                .when(!open.is_empty(), |layout| layout.child(div().child(bar("Open now"))
+                    .child(card()
+                        .children(open.iter().take(6).map(|session| {
+                            let index = status(session);
+                            let state = match index {
+                                0 => "Needs you",
+                                1 => "Finished",
+                                2 => "Working",
+                                3 => "Agents running",
+                                _ => "Idle",
+                            };
+                            row(session.id.clone(), &session.name, &session.cwd, state.into(),
+                                crate::dock::path_icon(12, "M6 2a4 4 0 1 0 0 8 4 4 0 1 0 0-8"), index == 0)
+                        }))
+                        .children((open.len() > 6).then(|| more("start-more", format!("{} more open…", open.len() - 6).into())))))))
+                .child(div().child(bar("New session in"))
+                    .child(div().flex().flex_wrap().gap(px(8.))
+                        .children(folders.into_iter().take(3).map(|(cwd, _)| {
+                            let name = folder_name(cwd);
+                            let cwd = cwd.clone();
+                            chip((ElementId::from("start-folder"), SharedString::from(cwd.clone())).into())
+                                .icon(IconName::Folder).label(name)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.open_folder(cwd.clone());
+                                    cx.notify();
+                                }))
+                        }))
+                        .child(chip(ElementId::from("start-other-folder")).icon(IconName::Plus).label("Other folder")
+                            .on_click(cx.listener(|app, _, window, cx| app.open_all_folders(window, cx)))))
+                .when(!recent.is_empty(), |layout| layout.child(div()
+                    .child(bar("Pick up again").child(more("start-all-sessions", "All sessions".into())))
+                    .child(card().children(recent.iter().take(5).map(|session| {
+                        row(session.id.clone(), &session.name, &session.cwd,
+                            crate::panels::relative_session_time(session.last_modified as i64, now),
+                            crate::dock::path_icon(12, "M6 2a4 4 0 1 0 0 8 4 4 0 1 0 0-8M6 3.5V6l1.5 1"), false)
+                    }))))))
+            .into_any_element()
+    }
+
+    fn conversation_navigation(
+        &self,
+        latest: bool,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.store.current.is_none() || self.opening.is_some() {
+            self.conversation_scroll.navigation_entrance.set(None);
+            return None;
+        }
+        let back = self.conversation_scroll.return_to.clone().filter(|_| !latest);
+        if !latest && back.is_none() {
+            self.conversation_scroll.navigation_entrance.set(None);
+            return None;
+        }
+        let up = back.is_some();
+        let entrance = &self.conversation_scroll.navigation_entrance;
+        let (session, started) = match entrance.take() {
+            Some((session, direction, started)) if direction == up && self.is_selected(&session) => (session, started),
+            _ => (self.store.current.clone().unwrap_or_default(), std::time::Instant::now()),
+        };
+        entrance.set(Some((session, up, started)));
+        let time = (started.elapsed().as_secs_f32() / 0.18).min(1.);
+        let fade = crate::theme::bezier(crate::theme::OUT, time);
+        let motion = !cx.reduce_motion() && !self.lite_mode() && self.window_visible;
+        let rise = if motion { 6. * (1. - fade) } else { 0. };
+        let (scale, press_animating) = self.conversation_scroll.navigation_press.sample(0.18, crate::theme::OUT, motion);
+        let p = self.palette;
+        let label: SharedString = match (up, self.conversation_scroll.updates) {
+            (true, _) => "Back to where you were".into(),
+            (_, 1) => "1 new update".into(),
+            (_, count) if count > 1 => format!("{count} new updates").into(),
+            _ if self.store.active.transcript.status == Status::Working => "Jump to live".into(),
+            _ => "Jump to latest".into(),
+        };
+        let shadow_color = match p.appearance {
+            crate::theme::Appearance::Light => gpui::Hsla::from(gpui::rgb(0x3c321e)).opacity(0.55),
+            crate::theme::Appearance::Dark => gpui::black().opacity(0.88),
+            crate::theme::Appearance::Carbon => gpui::black(),
+        };
+        let shadow = gpui::BoxShadow::new(px(0.), px(10.), shadow_color)
+            .blur_radius(px(14.))
+            .spread_radius(px(-10.));
+        const UP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 10V2M2.5 5.5 6 2l3.5 3.5"/></svg>"#;
+        const DOWN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v8M2.5 6.5 6 10l3.5-3.5"/></svg>"#;
+        let glyph = gpui_component::Icon::empty()
+            .data(if up { UP } else { DOWN })
+            .size(px(12. * scale))
+            .text_color(p.on_fill);
+        Some(NavigationAnchor { rise, desktop: cx.weak_entity(), pill: div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .opacity(fade)
+            .children(((time < 1. || press_animating) && self.window_visible).then(|| {
+                gpui::canvas(|_, _, _| (), |_, _, window, _| window.request_animation_frame())
+                    .absolute().size_0()
+            }))
+            .child(div()
+                .id(if up { "return-to-message" } else { "latest" })
+                .role(Role::Button)
+                .group("conversation-navigation")
+                .tab_stop(true)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .h(px(36.))
+                .rounded_full()
+                .focus_visible(|style| style.shadow(vec![
+                    gpui::BoxShadow::new(px(0.), px(0.), p.bg).spread_radius(px(2.)),
+                    gpui::BoxShadow::new(px(0.), px(0.), p.accent_text).spread_radius(px(4.)),
+                ]))
+                .child(div().id("navigation-disc").flex().items_center().gap(px(8. * scale))
+                    .h(px(36. * scale)).pl(px(14. * scale)).pr(px(16. * scale)).rounded_full()
+                    .bg(p.fill).text_color(p.on_fill).text_size(self.text_scale.size(TypeRole::Ui) * scale)
+                    .shadow(vec![shadow])
+                    .group_hover("conversation-navigation", |style| style.bg(p.appearance.color("--fill-hover").unwrap_or(p.fill)))
+                    .child(glyph).child(label))
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|app, _, _, cx| {
+                    if app.conversation_scroll.navigation_press.set(true, 0.18, crate::theme::OUT) {
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(gpui::MouseButton::Left, cx.listener(|app, _, _, cx| {
+                    if app.conversation_scroll.navigation_press.set(false, 0.18, crate::theme::OUT) {
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(|app, _, _, cx| {
+                    if app.conversation_scroll.navigation_press.set(false, 0.18, crate::theme::OUT) {
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    if let Some(id) = &back {
+                        app.conversation_scroll.clear_return_position(app.store.current.as_deref());
+                        app.jump_to_conversation_item(id, window, cx);
+                    } else {
+                        app.navigate_conversation_latest(window, cx);
+                    }
+                    cx.notify();
+                }))),
+        }.into_any_element())
+    }
+
     pub(crate) fn scroll_conversation_gutter(
         &mut self,
         event: &gpui::ScrollEvent,
@@ -610,7 +893,7 @@ impl Desktop {
             || event.position.y < viewport.top()
             || event.position.y > viewport.bottom()
             || viewport.contains(&event.position)
-            || window.has_active_dialog(cx)
+            || crate::shell::modal_open(window, cx)
         {
             return;
         }
@@ -620,9 +903,6 @@ impl Desktop {
         }
         self.conversation_scroll.manual_scroll();
         self.scroll_list_by(delta);
-        if delta < px(0.) && self.list.logical_scroll_top().item_ix < 3 {
-            self.load_history_page(None, window, cx);
-        }
         self.conversation_scrolled(window, cx);
         cx.stop_propagation();
         cx.notify();
@@ -721,8 +1001,25 @@ impl Desktop {
         permission_visibility: Option<&PermissionVisibility>,
         card_width: gpui::Pixels,
         viewport_top: gpui::Pixels,
+        narrow: bool,
+        cx: &App,
     ) -> AnyElement {
-        let row = &self.store.active.transcript.rows[index];
+        let Some(row) = self.store.active.transcript.rows.get(index) else {
+            let offset = index - self.store.active.transcript.rows.len();
+            return self.outgoing_rows().nth(offset).map_or_else(
+                || div().into_any_element(),
+                |outgoing| div()
+                    .id((ElementId::from("outgoing"), outgoing.message.id.clone()))
+                    .w_full()
+                    .pl(px(16.))
+                    .pr(px(64.))
+                    .py(px(8.))
+                    .child(div().w_full().max_w(px(1080.))
+                        .child(div().w_full().h(px(1.)).mt(px(16.)).mb(px(8.)).bg(self.palette.line))
+                        .child(self.render_user(&outgoing.message, index, card_width, entity, Some(outgoing), cx)))
+                    .into_any_element(),
+            );
+        };
         if row.removed_from_queue() || (row.kind == Kind::Tool && row.activities.is_empty()) {
             return div().into_any_element();
         }
@@ -735,8 +1032,8 @@ impl Desktop {
                 Activity::Thought { text, .. } => text.trim().is_empty(),
             });
         let content = match row.kind {
-            Kind::User => self.render_user(row, index, card_width, entity),
-            Kind::Assistant => self.render_reply(row, index, entity, viewport_top),
+            Kind::User => self.render_user(row, index, card_width, entity, None, cx),
+            Kind::Assistant => self.render_reply(row, index, entity, viewport_top, narrow, cx),
             Kind::Tool => match row.activities.as_slice() {
                 [Activity::Tool(tool)]
                     if tool.detail.as_ref().is_some_and(|detail| {
@@ -768,7 +1065,7 @@ impl Desktop {
                 .w_full()
                 .items_center()
                 .gap(px(8.))
-                .text_size(self.text_scale.size(TypeRole::Caption))
+                .text_size(self.text_scale.reading_size(TypeRole::Caption))
                 .text_color(palette.muted)
                 .child(div().flex_1().h(px(1.)).bg(palette.line))
                 .child(
@@ -779,6 +1076,28 @@ impl Desktop {
                 .children(self.row_time(row))
                 .child(div().flex_1().h(px(1.)).bg(palette.line))
                 .into_any_element(),
+            // Web `.prov-switch.lk-mark`: "Ana unlinked · 17:52", the time in the label's own size and color.
+            Kind::Notice if row.summary.as_ref() == "link-mark" => {
+                let label = match row.at.and_then(local_time::clock) {
+                    Some(time) => format!("{} · {time}", row.text),
+                    None => row.text.clone(),
+                };
+                div()
+                    .id("link-mark")
+                    .role(Role::Splitter)
+                    .aria_label(label.replace(" · ", ", "))
+                    .flex()
+                    .w_full()
+                    .max_w(px(1000.))
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(self.text_scale.reading_size(TypeRole::Ui))
+                    .text_color(palette.muted)
+                    .child(div().flex_1().h(px(1.)).bg(palette.line))
+                    .child(div().min_w_0().truncate().child(label))
+                    .child(div().flex_1().h(px(1.)).bg(palette.line))
+                    .into_any_element()
+            }
             Kind::Notice => div()
                 .id("transcript-notice")
                 .role(Role::Status)
@@ -794,7 +1113,7 @@ impl Desktop {
                 .bg(palette.surface)
                 .px(px(12.))
                 .py(px(7.))
-                .text_size(self.text_scale.size(TypeRole::Ui))
+                .text_size(self.text_scale.reading_size(TypeRole::Ui))
                 .text_color(palette.muted)
                 .child(
                     div()
@@ -872,7 +1191,14 @@ impl Desktop {
                             .gap(px(8.))
                             .max_w_full()
                             .child(card)
-                            .child(self.render_diff_frame(detail, &row.id, None, true, entity))
+                            .child(self.render_diff_frame(
+                                detail,
+                                &row.id,
+                                None,
+                                true,
+                                self.text_scale.reading_size(TypeRole::Meta),
+                                entity,
+                            ))
                             .into_any_element(),
                         None => card,
                     })
@@ -900,14 +1226,15 @@ impl Desktop {
                 .aria_label("Conversation error")
                 .text_color(palette.red)
                 .child(row.text.clone())
-                .when(index + 1 == self.store.active.transcript.rows.len(), |el| {
-                    el.child(copy_button(
-                        "copy-error",
-                        "Copy error",
-                        row.text.clone().into(),
-                    ))
-                    .children(self.error_recovery(row, index, entity))
-                })
+                .when(
+                    index + 1 == self.store.active.transcript.rows.len()
+                        && self.store.active.transcript.status == Status::Idle
+                        && !row.open.contains("error-recovery-used")
+                        && !self.recovering_conversation_prompt(),
+                    |el| el.child(div().flex().items_center().gap(px(2.))
+                        .children(self.error_recovery(row, index, entity))
+                        .child(copy_button("copy-error", "Copy error", row.text.clone().into()))),
+                )
                 .into_any_element(),
         };
         let content = if let Some(relay) = &row.relay {
@@ -928,7 +1255,7 @@ impl Desktop {
                         .items_center()
                         .gap(px(8.))
                         .text_color(palette.muted)
-                        .text_size(self.text_scale.size(TypeRole::Meta))
+                        .text_size(self.text_scale.reading_size(TypeRole::Meta))
                         .child(format!("From {name}"))
                         .when(relay.gone, |el| el.child("No longer waiting"))
                         .child(
@@ -960,6 +1287,29 @@ impl Desktop {
             .pl(px(16.))
             .pr(px(64.))
             .py(px(8.))
+            .when_some(
+                self.reader_mark(&row.id)
+                    .and_then(|_| self.inline_reading_visibility()),
+                |row, visible| {
+                    let desktop = entity.downgrade();
+                    row.on_mouse_down_out(move |event, window, cx| {
+                        if event.button == gpui::MouseButton::Left && !crate::shell::modal_open(window, cx) {
+                            let _ = desktop.update(cx, |app, cx| {
+                                app.stop_conversation_reading();
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .child(
+                        gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+                            let clipped = bounds.intersect(&window.content_mask().bounds);
+                            visible.set(clipped.size.height > px(0.) && clipped.size.width > px(0.));
+                        })
+                        .absolute()
+                        .inset_0(),
+                    )
+                },
+            )
             .when(
                 row.kind == Kind::Tool
                     && row.activities.iter().any(|activity| matches!(activity, Activity::Tool(_))),
@@ -1011,7 +1361,7 @@ impl Desktop {
             )
             .child(
                 div()
-                    .max_w(px(1016.))
+                    .max_w(px(1080.))
                     .w_full()
                     .flex()
                     .flex_col()
@@ -1020,25 +1370,37 @@ impl Desktop {
                         self.conversation_scroll.divider.as_ref() == Some(&row.id),
                         |el| {
                             let at = row.at.and_then(local_time::clock);
+                            let fading = self.conversation_scroll.divider_fade;
+                            let fade = fading.map_or(0., |at| (at.elapsed().as_secs_f32() / 0.3).min(1.));
+                            let coral = palette.appearance.color("--coral").unwrap_or(palette.accent).opacity(0.45);
                             el.child(
                                 div()
                                     .id("new-messages")
-                                    .role(Role::Status)
+                                    .role(Role::Splitter)
                                     .w_full()
-                                    .border_t_1()
-                                    .border_color(palette.accent)
-                                    .pt(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
                                     .mb(px(8.))
-                                    .text_sm()
+                                    .opacity(1. - crate::theme::bezier([0.25, 0.1, 0.25, 1.], fade))
+                                    .text_size(self.text_scale.reading_size(TypeRole::Ui))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.accent_text)
+                                    .child(div().flex_none().w(px(18.)).h(px(1.)).bg(coral))
                                     .child(
                                         at.map_or_else(|| "New".into(), |at| format!("New · {at}")),
-                                    ),
+                                    )
+                                    .child(div().flex_1().h(px(1.)).bg(coral))
+                                    .children((fading.is_some() && fade < 1. && self.window_visible).then(|| {
+                                        gpui::canvas(|_, _, _| (), |_, _, window, _| window.request_animation_frame())
+                                            .absolute().size_0()
+                                    })),
                             )
                         },
                     )
-                    .when((row.kind == Kind::User || row.wake) && index > 0, |el| {
-                        el.child(div().w_full().h(px(1.)).mt(px(16.)).mb(px(8.)).bg(palette.line))
+                    .when((row.kind == Kind::User || row.wake) && index > 0
+                        && self.conversation_scroll.divider.as_ref() != Some(&row.id), |el| {
+                        el.child(div().w_full().h(px(1.)).mt(px(6.)).mb(px(8.)).bg(palette.line))
                     })
                     .child(content)
                     // The web draws the interrupted-turn note in the column, right under the newest row.
@@ -1100,31 +1462,24 @@ impl Desktop {
         index: usize,
         entity: &Entity<Self>,
         viewport_top: gpui::Pixels,
+        narrow: bool,
+        cx: &App,
     ) -> AnyElement {
         let palette = self.palette;
         let scale = self.text_scale.multiplier();
         let live = self.store.active.transcript.live == Some(index);
+        let action_size = self.text_scale.reading_size(TypeRole::Meta);
         let current = self.store.current.as_deref().unwrap_or_default();
         let text = markdown::visible_source(current, row, live);
         let shown = text.shown.clone();
         let item = row.id.to_string();
         let capture_hover = self.conversation_scroll.capture_hover.as_ref() == Some(&row.id);
+        let animate = !cx.reduce_motion() && !self.lite_mode() && self.window_visible;
         div()
             .id("assistant")
             .group("assistant-reply")
             .role(Role::Article)
             .aria_label("Assistant reply")
-            .when(self.reader_mark(&row.id).is_some(), |el| {
-                let desktop = entity.downgrade();
-                el.on_mouse_down_out(move |event, window, cx| {
-                    if event.button == gpui::MouseButton::Left && !window.has_active_dialog(cx) {
-                        let _ = desktop.update(cx, |app, cx| {
-                            app.stop_conversation_reading();
-                            cx.notify();
-                        });
-                    }
-                })
-            })
             .a11y_synthetic_children(move |tree| {
                 if live {
                     tree.parent_node().set_live(Live::Polite);
@@ -1132,7 +1487,7 @@ impl Desktop {
             })
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(12.))
             .max_w(px(1000.))
             .w_full()
             .relative()
@@ -1145,25 +1500,12 @@ impl Desktop {
                 },
             )
             .line_height(px(28.8 * scale))
-            .children(row.tldr.as_ref().map(|(text, words)| {
-                div()
-                    .id("summary")
-                    .role(Role::Complementary)
-                    .aria_label("Summary")
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(palette.line)
-                    .bg(palette.surface)
-                    .p(px(12.))
-                    .text_size(self.text_scale.size(TypeRole::Ui))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.muted)
-                            .child(format!("TL;DR · {words} words")),
-                    )
-                    .child(text.clone())
-            }))
+            .child(ReplySummary {
+                summary: row.tldr.clone(),
+                palette,
+                scale,
+                animate,
+            })
             // The web's Read and ⤢ gutter stack sits in flow, so short reply text takes at least 49 px.
             .child(
                 div()
@@ -1231,11 +1573,54 @@ impl Desktop {
                     return reply.into_any_element();
                 }
                 let raw = shown;
+                let reading = self.reader_mark(&row.id).is_some();
+                let row_id = row.id.clone();
+                let desktop = entity.downgrade();
+                let reader_source = raw.clone();
+                let check = self.store.selected()
+                    .is_some_and(|session| session.provider == Provider::Claude)
+                    .then(|| {
+                        transcript_action_style(
+                            request_button(
+                                "check",
+                                "Check",
+                                current,
+                                entity,
+                                reply_action_content(
+                                    gpui_component::Icon::new(IconName::Check).size(px(14.)),
+                                    "Check",
+                                    action_size,
+                                ),
+                                move |session_id| ClientMessage::ClaimsCheck {
+                                    session_id,
+                                    reply_id: item.clone(),
+                                },
+                            ),
+                            palette,
+                            cx,
+                        )
+                        .tooltip("Check factual claims in this reply")
+                        .into_any_element()
+                    });
+                let send = draft_reply(current, raw.clone(), action_size, entity);
+                let listen_state = self.reply_listen(current, &row.id);
+                let listen = (row.relay.is_none() && self.store.voice_on && !self.lite_mode())
+                    .then(|| self.listen_button(current, row, listen_state, entity, cx));
+                let listening = listen.is_some() && matches!(listen_state, ReplyListen::Preparing | ReplyListen::Stop);
+                let branch = self.conversation_branch(row, current, entity, cx);
                 ReplyActions {
                     reply,
                     measure: (raw.clone(), scale),
-                    reading: self.reader_mark(&row.id).is_some(),
+                    reading,
+                    listening,
+                    compact_gutter: narrow,
                     capture_hover,
+                    animate,
+                    copy: CopyButton {
+                        palette: Some(palette),
+                        font_size: Some(action_size),
+                        ..copy_button("copy-reply", "Copy message", raw.clone())
+                    },
                     viewport_top,
                     floating: self.reader_mark(&row.id).is_none()
                         && index + 1 < self.store.active.transcript.rows.len(),
@@ -1244,67 +1629,31 @@ impl Desktop {
                         .flex_col()
                         .items_start()
                         .gap(px(4.))
-                        .child(self.reading_toolbar(row.id.clone(), raw.clone(), entity))
-                        .when(self.reader_mark(&row.id).is_none(), |el| {
-                            el.child(
+                        .child(self.reading_toolbar(row.id.clone(), raw.clone(), entity, narrow))
+                        .when(!reading, |el| {
+                            el.child(images::ViewerTrigger(
+                                "reply-reader-trigger".into(),
                                 reply_action_style(
-                                    reader_button(
-                                        "read-reply",
-                                        "Read full screen",
-                                        "Assistant reply",
-                                        raw.clone(),
-                                        palette,
-                                        scale,
-                                    ),
+                                    action("read-reply", "Read full screen")
+                                        .tooltip("Read full screen")
+                                        .on_click(move |_, window, cx| {
+                                            let _ = desktop.update(cx, |app, cx| {
+                                                app.open_reply_reader(row_id.clone(), reader_source.clone(), window, cx);
+                                            });
+                                        }),
                                     palette,
                                 )
                                 .label("")
                                 .child(div().text_size(px(16.)).child("⤢"))
                                 .size(px(22.))
                                 .px_0(),
-                            )
+                            ))
                         })
                         .into_any_element(),
-                    content: div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(4.))
-                        .ml(px(-5.))
-                        .text_size(px(12.))
-                        .text_color(palette.muted)
-                        .child(CopyButton {
-                            palette: Some(palette),
-                            ..copy_button("copy-reply", "Copy message", raw.clone())
-                        })
-                        .child(draft_reply(current, raw.clone(), entity))
-                        .children(self.listen_in_web(current))
-                        .children(self.conversation_branch(row, current, entity))
-                        .when(
-                            self.store
-                                .selected()
-                                .is_some_and(|session| session.provider == Provider::Claude),
-                            |el| {
-                                el.child(
-                                    reply_action_style(
-                                        request_button(
-                                            "check",
-                                            "Check",
-                                            current,
-                                            entity,
-                                            move |session_id| ClientMessage::ClaimsCheck {
-                                                session_id,
-                                                reply_id: item.clone(),
-                                            },
-                                        ),
-                                        palette,
-                                    )
-                                    .icon(IconName::Check)
-                                    .tooltip("Check factual claims in this reply"),
-                                )
-                            },
-                        )
-                        .into_any_element(),
+                    send,
+                    listen,
+                    branch,
+                    check,
                 }
                 .into_any_element()
             })
@@ -1317,6 +1666,8 @@ impl Desktop {
         index: usize,
         column_width: gpui::Pixels,
         entity: &Entity<Self>,
+        outgoing: Option<&crate::composer::outbox::Outgoing>,
+        cx: &App,
     ) -> AnyElement {
         if let Some(note) = self.render_transcript_note(row) {
             return note;
@@ -1332,11 +1683,20 @@ impl Desktop {
         let status = details.and_then(|user| user.state);
         let queued = status == Some("Queued");
         let stopped = status == Some("Stopped before a reply");
+        let decorative = p.appearance.color("--decor").unwrap_or(p.faint);
+        let animate = !cx.reduce_motion() && self.window_visible && !self.lite_mode();
+        let delivery = row.delivered_at.filter(|_| animate)
+            .map_or(1., |at| crate::theme::bezier(crate::theme::OUT, (at.elapsed().as_secs_f32() / 0.24).min(1.)));
+        let in_flight = outgoing.is_some_and(|row| row.in_flight());
         let (prompt, skills) = markdown::split_sent_skills(&row.text);
         div()
             .id("user")
-            .group("user-message")
             .role(Role::Article)
+            .a11y_synthetic_children(move |tree| {
+                if in_flight {
+                    tree.parent_node().set_busy();
+                }
+            })
             .aria_label(if via {
                 "Message from another agent"
             } else {
@@ -1348,22 +1708,38 @@ impl Desktop {
             .items_end()
             .gap(px(4.))
             .when(via, |element| element.items_start())
+            .children(outgoing.and_then(|row| self.outgoing_status(row, entity)))
             .children(details.and_then(|user| user.state).map(|status| {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(7.))
                     .when(queued, |el| el.flex_wrap())
-                    .text_color(p.muted)
-                    .text_size(self.text_scale.size(TypeRole::Caption))
+                    .text_color(p.faint)
+                    .text_size(self.text_scale.reading_size(TypeRole::Meta))
                     .when(
                         status == "Queued" || status == "Stopped before a reply",
                         |el| {
                             el.child(
-                                div()
-                                    .size(px(6.))
-                                    .rounded(px(if stopped { 1. } else { 3. }))
-                                    .bg(p.muted.opacity(0.55)),
+                                gpui::canvas(|_, _, _| (), move |bounds, _, window, cx| {
+                                    let mut size = px(6.);
+                                    if queued && animate && !cx.reduce_motion()
+                                        && window.is_visible()
+                                        && bounds.intersects(&window.content_mask().bounds)
+                                    {
+                                        static BREATH_START: std::sync::OnceLock<std::time::Instant> =
+                                            std::sync::OnceLock::new();
+                                        let phase = BREATH_START.get_or_init(std::time::Instant::now)
+                                            .elapsed().as_secs_f32() % 3.2;
+                                        let travel = 1. - (phase / 1.6 - 1.).abs();
+                                        let ease = crate::theme::bezier([0.42, 0., 0.58, 1.], travel);
+                                        size *= 0.85 + 0.3 * ease;
+                                        window.request_animation_frame();
+                                    }
+                                    let bead = gpui::Bounds::centered_at(bounds.center(), gpui::size(size, size));
+                                    window.paint_quad(gpui::fill(bead, decorative)
+                                        .corner_radii(if stopped { px(1.) } else { size / 2. }));
+                                }).size(px(6.)),
                             )
                         },
                     )
@@ -1377,13 +1753,15 @@ impl Desktop {
                     .when(queued, |el| {
                         let queued_action = |id, label, tooltip, then: ClientMessageUnqueueThen| {
                             let item = item.clone();
-                            request_button(id, label, current, entity, move |session_id| {
-                                ClientMessage::Unqueue {
+                            request_button(
+                                id, label, current, entity,
+                                div().text_size(self.text_scale.reading_size(TypeRole::Caption)).child(label),
+                                move |session_id| ClientMessage::Unqueue {
                                     session_id,
                                     id: item.clone(),
                                     then: then.clone(),
-                                }
-                            })
+                                },
+                            )
                             .tooltip(tooltip)
                             .disabled(!self.can_write())
                         };
@@ -1431,62 +1809,62 @@ impl Desktop {
                     })
             }))
             .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(4.))
-                    .max_w(column_width.min(px(794.)))
-                    .when(queued, |el| el.flex_wrap().justify_end())
-                    .when(!row.text.trim().is_empty(), |el| {
-                        el.child(
-                            div()
-                                .id("user-copy-action")
-                                .opacity(0.)
-                                .group_hover("user-message", |style| style.opacity(1.))
-                                .in_focus(|style| style.opacity(1.))
-                                .child(copy_button(
-                                    "copy-prompt",
-                                    "Copy message",
-                                    row.text.clone().into(),
-                                )),
-                        )
-                    })
-                    .when(
-                        details.is_some_and(|user| {
-                            !matches!(
-                                user.state,
-                                Some("Queued" | "Not sent" | "Removed from queue")
-                            )
-                        }) && is_prompt_id(&item)
-                            && self
-                                .store
-                                .selected()
-                                .is_some_and(|session| session.caps.branch),
-                        |el| {
-                            el.child(
-                                div()
-                                    .id("user-branch-action")
-                                    .opacity(0.)
-                                    .group_hover("user-message", |style| style.opacity(1.))
-                                    .in_focus(|style| style.opacity(1.))
-                                    .children(self.conversation_branch(row, current, entity)),
-                            )
-                        },
-                    )
-                    .child(
+                UserMessageActions {
+                    width: column_width.min(px(800.)),
+                    via,
+                    queued,
+                    animate,
+                    copy: (outgoing.is_none() && !row.text.trim().is_empty())
+                        .then(|| row.text.clone().into()),
+                    branch: (outgoing.is_none()
+                        && details.is_some_and(|user| {
+                            !matches!(user.state, Some("Queued" | "Not sent" | "Removed from queue"))
+                        })
+                        && is_prompt_id(&item))
+                        .then(|| self.conversation_branch(row, current, entity, cx))
+                        .flatten(),
+                    palette: p,
+                    bubble: {
+                        let shadow = match p.appearance {
+                            crate::theme::Appearance::Light => gpui::Hsla::from(gpui::rgb(0x3c321e)).opacity(0.06),
+                            crate::theme::Appearance::Dark => gpui::black().opacity(0.096),
+                            crate::theme::Appearance::Carbon => gpui::black().opacity(0.12),
+                        };
                         div()
                             .max_w(px(760.))
                             .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(8.))
-                            .when(via, |el| el.border_l_2().border_color(p.line))
+                            .when(outgoing.is_some_and(|row| row.failed()), |el| el.opacity(0.6))
+                            .when(via, |el| el.border_l_2().border_color(p.line2))
                             .when(!via, |el| {
-                                el.when(!queued && !stopped, |el| el.bg(p.soft))
-                                    .when(queued || stopped, |el| el.text_color(p.muted))
-                                    .when(stopped, |el| el.line_through())
-                                    .border_1()
-                                    .border_color(p.line)
+                                el.when(!queued && !stopped, |el| {
+                                    el.bg(p.soft.opacity(delivery))
+                                        .text_color(p.muted.blend(p.ink.opacity(delivery)))
+                                        .shadow(vec![
+                                            gpui::BoxShadow::new(px(0.), px(0.), p.line).spread_radius(px(1.)),
+                                            gpui::BoxShadow::new(px(0.), px(1.), shadow.opacity(delivery)).blur_radius(px(2.)),
+                                        ])
+                                })
+                                    .when(!queued && !stopped && delivery < 1., |el| {
+                                        el.relative().child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+                                            if window.is_visible()
+                                                && bounds.intersects(&window.content_mask().bounds)
+                                            {
+                                                window.request_animation_frame();
+                                            }
+                                        }).absolute().inset_0())
+                                    })
+                                    .when(queued, |el| el.text_color(p.muted))
+                                    .when(stopped, |mut el| {
+                                        el.text_style().strikethrough = Some(gpui::StrikethroughStyle {
+                                            thickness: px(1.),
+                                            color: Some(p.ink.opacity(0.25)),
+                                        });
+                                        el.text_color(p.faint)
+                                    })
+                                    .when(queued || stopped, |el| el.border_1().border_color(p.line))
                                     .rounded(px(12.))
                                     .when(queued, |el| {
                                         el.relative().child(
@@ -1500,6 +1878,13 @@ impl Desktop {
                             .py(px(8.))
                             .text_size(px(16. * scale))
                             .line_height(px(24. * scale))
+                            .when(via, |el| {
+                                el.gap(px(4.))
+                                    .pt_0()
+                                    .pb(px(1.))
+                                    .pr_0()
+                                    .text_size(TypeRole::Body.scaled(scale))
+                            })
                             .children(origin.map(|origin| {
                                 let name = self
                                     .store
@@ -1538,9 +1923,34 @@ impl Desktop {
                                     .items_center()
                                     .gap(px(8.))
                                     .text_color(p.muted)
-                                    .text_size(self.text_scale.size(TypeRole::Caption))
-                                    .child(label)
-                                    .children(self.row_time(row))
+                                    .text_size(self.text_scale.reading_size(TypeRole::Caption))
+                                    .when(via, |el| {
+                                        let size = TypeRole::Meta.scaled(scale);
+                                        el.gap(px(6.))
+                                            .min_w_0()
+                                            .text_size(size)
+                                            .line_height(size * 1.4)
+                                            .child(
+                                                gpui_component::Icon::empty()
+                                                    .data(notes::GROUP_ICON.as_bytes())
+                                                    .size(px(14.))
+                                                    .text_color(p.faint),
+                                            )
+                                    })
+                                    .child(div().min_w_0().truncate().child(label))
+                                    .children(if via {
+                                        row.at.and_then(local_time::clock).map(|time| {
+                                            div()
+                                                .flex_none()
+                                                .font_family(CODE_FONT)
+                                                .text_size(TypeRole::Caption.scaled(scale))
+                                                .text_color(p.faint)
+                                                .child(time)
+                                                .into_any_element()
+                                        })
+                                    } else {
+                                        self.row_time(row).map(|time| time.into_any_element())
+                                    })
                             }))
                             .when(details.is_some_and(|user| user.phone), |el| {
                                 el.child(
@@ -1549,7 +1959,7 @@ impl Desktop {
                                         .items_center()
                                         .gap(px(4.))
                                         .text_color(p.muted)
-                                        .text_size(self.text_scale.size(TypeRole::Caption))
+                                        .text_size(self.text_scale.reading_size(TypeRole::Caption))
                                         .child(
                                             crate::dock::chrome_icon(
                                                 gpui_kit_assets::IconName::Phone,
@@ -1689,6 +2099,8 @@ impl Desktop {
                                         } else {
                                             format!("{} {}", i + 1, file.name)
                                         };
+                                        let src = file.src.clone();
+                                        let desktop = entity.downgrade();
                                         action(("file", i), "File attachment")
                                             .accessibility_label(name.clone())
                                             .label(format!(
@@ -1701,7 +2113,12 @@ impl Desktop {
                                                 }
                                             ))
                                             .disabled(url.is_none())
-                                            .on_click(move |_, _, cx| {
+                                            .on_click(move |_, window, cx| {
+                                                if src.as_deref().is_some_and(|src| {
+                                                    open_app_link(src, &desktop, window, cx)
+                                                }) {
+                                                    return;
+                                                }
                                                 if let Some(url) = &url {
                                                     cx.open_url(url);
                                                 }
@@ -1751,26 +2168,17 @@ impl Desktop {
                                             .tooltip("Open the pasted text")
                                             .on_click(move |_, window, cx| {
                                                 let source = source.clone();
-                                                window.open_dialog(cx, move |dialog, window, _| {
-                                                    dialog
-                                                        .title("Pasted text")
-                                                        .width(px(900.).min(window.viewport_size().width - px(48.)))
-                                                        .child(
-                                                            div()
-                                                                .id("pasted-text-reader")
-                                                                .overflow_y_scroll()
-                                                                .role(Role::Document)
-                                                                .max_h(
-                                                                    (window.viewport_size().height
-                                                                        - px(180.))
-                                                                    .max(px(120.)),
-                                                                )
-                                                                .font_family(CODE_FONT)
-                                                                .text_size(px(14.))
-                                                                .line_height(px(22.))
-                                                                .child(source.clone()),
+                                                open_focus(FocusOverlay::new(
+                                                    "Pasted text",
+                                                    p,
+                                                    FocusMode::Text,
+                                                    move |_, _, _| {
+                                                        gpui_base::SelectableText::new(
+                                                            "pasted-text-reader",
+                                                            source.clone(),
                                                         )
-                                                });
+                                                    },
+                                                ), window, cx);
                                             });
                                         images::ViewerTrigger(
                                             ("sent-pasted-text", i).into(),
@@ -1801,7 +2209,7 @@ impl Desktop {
                                                     .bg(p.surface)
                                                     .px(px(7.))
                                                     .text_size(
-                                                        self.text_scale.size(TypeRole::Caption),
+                                                        self.text_scale.reading_size(TypeRole::Caption),
                                                     )
                                                     .child(
                                                         gpui_component::Icon::new(
@@ -1821,7 +2229,9 @@ impl Desktop {
                                 )
                             })
                             .when(!prompt.is_empty(), |el| {
-                                let content = if links.is_empty() {
+                                let content = if links.is_empty() && outgoing.is_some() {
+                                    markdown_view("outgoing-prompt", markdown::typed_source(prompt), p, scale).into_any_element()
+                                } else if links.is_empty() {
                                     self.markdown(
                                         row,
                                         index,
@@ -1839,13 +2249,10 @@ impl Desktop {
                                         &mut 0,
                                     ).into_any_element()
                                 };
-                                if stopped {
-                                    el.child(div().opacity(0.58).child(content))
-                                } else {
-                                    el.child(content)
-                                }
-                            }),
-                    ),
+                                el.child(content)
+                            })
+                    },
+                },
             )
             .into_any_element()
     }
@@ -1915,7 +2322,7 @@ impl Desktop {
                 .ml_auto()
                 .flex_none()
                 .font_family(CODE_FONT)
-                .text_size(self.text_scale.size(TypeRole::Caption))
+                .text_size(self.text_scale.reading_size(TypeRole::Caption))
                 .text_color(self.palette.muted)
                 .child(text),
         )
@@ -1926,27 +2333,26 @@ impl Desktop {
         row: &Row,
         session: &str,
         entity: &Entity<Self>,
+        cx: &App,
     ) -> Option<AnyElement> {
         let selected = self.store.selected()?;
         if !selected.caps.branch {
             return None;
         }
         let user = row.kind == Kind::User;
-        let label = if user { "" } else { "Branch" };
         let tooltip = if user {
             "Branch from here: a new tab with this turn and everything before it"
         } else {
             "Branch from here: a new tab with the conversation up to this reply"
         };
-        let button = action("branch-row", "Branch from here")
-            .child(ConversationIcon(gpui_kit_assets::IconName::GitBranch, px(12.)))
-            .when(!user, |button| button.child(label))
+        let icon = ConversationIcon(gpui_kit_assets::IconName::GitBranch, px(12.));
+        let button = transcript_action_style(action("branch-row", "Branch from here"), self.palette, cx)
             .tooltip(tooltip)
             .disabled(!self.can_write());
         let button = if user {
-            button.w(px(24.))
+            button.size(px(24.)).px_0().child(icon)
         } else {
-            reply_action_style(button, self.palette)
+            button.child(reply_action_content(icon, "Branch", TypeRole::Meta.scaled(self.text_scale.multiplier())))
         };
         let item = row.id.to_string();
         let session_id = session.to_owned();
@@ -2041,25 +2447,61 @@ impl Desktop {
             })
     }
 
-    fn listen_in_web(&self, session: &str) -> Option<Button> {
-        if !self.store.voice_on
-            || self
-                .store
-                .settings
-                .as_ref()
-                .and_then(|settings| settings.perf.as_ref())
-                == Some(&crate::protocol::PerfProfile::Lite)
-        {
-            return None;
-        }
-        let url = format!("{}/?resume={session}", self.web_url()?);
-        Some(
-            reply_action_style(action("listen-in-web", "Listen in web"), self.palette)
-                .child(ConversationIcon(gpui_kit_assets::IconName::Volume2, px(12.)))
-                .child("Listen")
-                .tooltip("Open this conversation in the browser to listen")
-                .on_click(move |_, _, cx| cx.open_url(&url)),
-        )
+    fn listen_button(
+        &self,
+        session: &str,
+        row: &Row,
+        state: ReplyListen,
+        entity: &Entity<Self>,
+        cx: &App,
+    ) -> Button {
+        use gpui_kit_assets::IconName as Icon;
+        let (action_id, label, tooltip, icon) = match state {
+            ReplyListen::Listen => ("listen-reply", "Listen", "Listen to a spoken summary", Icon::Volume2),
+            ReplyListen::Preparing => ("prepare-reply", "Preparing", "Preparing audio", Icon::Loader),
+            ReplyListen::Stop => ("stop-reply", "", "Stop and close", Icon::Square),
+            ReplyListen::Replay => ("replay-reply", "Replay", "Listen to a spoken summary", Icon::Volume2),
+        };
+        let icon = if state == ReplyListen::Preparing && self.window_visible && !cx.reduce_motion() {
+            gpui_component::spinner::Spinner::new().color(self.palette.faint).with_size(px(12.))
+                .into_any_element()
+        } else {
+            ConversationIcon(icon, px(12.)).into_any_element()
+        };
+        let desktop = entity.downgrade();
+        let session = session.to_owned();
+        let id = row.id.clone();
+        let mut button = transcript_action_style(action(action_id, tooltip), self.palette, cx)
+            .child(
+                div().flex().items_center().gap(px(6.))
+                    .text_size(self.text_scale.reading_size(TypeRole::Meta))
+                    .child(icon)
+                    .child(div().relative()
+                        .child(div().invisible().child("Preparing"))
+                        .child(div().absolute().inset_0().child(label))),
+            )
+            .disabled(row.text.is_empty() || !self.can_write())
+            .on_click(move |_, _, cx| {
+                let _ = desktop.update(cx, |app, cx| {
+                    if !app.is_selected(&session) {
+                        return;
+                    }
+                    let transcript = &app.store.active.transcript;
+                    let Some(index) = transcript.lookup(Kind::Assistant, &id) else { return };
+                    if transcript.live == Some(index) {
+                        return;
+                    }
+                    let text = transcript.rows[index].text.clone();
+                    let prompt = transcript.rows[..index].iter().rev().find(|row| row.kind == Kind::User)
+                        .map(|row| row.text.clone()).unwrap_or_default();
+                    app.toggle_reply_recap(session.clone(), id.to_string(), prompt, text, cx);
+                });
+            });
+        // GPUI's keyed tooltip disappears in the same frame as the action it describes.
+        button.interactivity().tooltip(move |window, cx| {
+            gpui_component::tooltip::Tooltip::new(tooltip).build(window, cx)
+        });
+        button
     }
 
     fn render_cut_turn(&self, entity: &Entity<Self>) -> Option<impl IntoElement + use<>> {
@@ -2068,6 +2510,8 @@ impl Desktop {
         }
         let session = self.store.current.as_deref()?;
         let cut = self.store.notifications.get(session)?.cut_turn.as_ref()?;
+        let resume = if cut.pending { "Resuming…" } else { "Resume" };
+        let font_size = self.text_scale.reading_size(TypeRole::Meta);
         Some(
             div()
                 .id("cut-turn")
@@ -2076,7 +2520,7 @@ impl Desktop {
                 .mt(px(12.))
                 .max_w(px(1000.))
                 .text_color(self.palette.muted)
-                .text_size(self.text_scale.size(TypeRole::Caption))
+                .text_size(self.text_scale.reading_size(TypeRole::Caption))
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -2085,9 +2529,10 @@ impl Desktop {
                 .child(
                     request_button(
                         "resume-turn",
-                        if cut.pending { "Resuming…" } else { "Resume" },
+                        resume,
                         session,
                         entity,
+                        div().text_size(font_size).child(resume),
                         |session_id| ClientMessage::ResumeTurn {
                             session_id,
                             style: None,
@@ -2097,7 +2542,6 @@ impl Desktop {
                     .h(px(22.))
                     .px(px(8.))
                     .rounded(px(6.))
-                    .text_size(self.text_scale.size(TypeRole::Meta))
                     .disabled(cut.pending || !self.can_write()),
                 )
                 .when(cut.pending, |el| {
@@ -2107,6 +2551,7 @@ impl Desktop {
                             "Stop",
                             session,
                             entity,
+                            div().text_size(font_size).child("Stop"),
                             |session_id| ClientMessage::Interrupt { session_id },
                         )
                         .bg(self.palette.soft)
@@ -2177,6 +2622,7 @@ impl Desktop {
             title_font: self.panel_ui.preferences.app_font(),
             title_controls: px(48.
                 + if title.remote.is_some() { 91. } else { 0. }
+                + self.link_chip_width()
                 + title
                     .branch
                     .as_ref()
@@ -2275,21 +2721,121 @@ impl Desktop {
 }
 
 #[derive(IntoElement)]
+struct ReplySummary {
+    summary: Option<(SharedString, f64)>,
+    palette: crate::theme::Palette,
+    scale: f32,
+    animate: bool,
+}
+
+#[derive(Clone, Copy)]
+enum SummaryEntrance {
+    Unseen,
+    Awaiting,
+    Fading(Instant),
+    Settled,
+}
+
+impl RenderOnce for ReplySummary {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let entrance = window.use_keyed_state("tldr-entrance", cx, |_, _| {
+            Cell::new(SummaryEntrance::Unseen)
+        });
+        let motion = entrance.read(cx);
+        let Some((text, words)) = self.summary else {
+            if matches!(motion.get(), SummaryEntrance::Unseen) {
+                return gpui::canvas(|_, _, _| (), move |bounds, _, window, cx| {
+                    if window.is_visible() && bounds.intersects(&window.content_mask().bounds) {
+                        entrance.read(cx).set(SummaryEntrance::Awaiting);
+                    }
+                })
+                .absolute().inset_0().into_any_element();
+            }
+            return div().absolute().size_0().into_any_element();
+        };
+        let started = match motion.get() {
+            SummaryEntrance::Awaiting => {
+                let at = Instant::now();
+                motion.set(SummaryEntrance::Fading(at));
+                Some(at)
+            }
+            SummaryEntrance::Fading(at) => Some(at),
+            _ => None,
+        };
+        let opacity = started
+            .filter(|_| self.animate && window.is_visible())
+            .map_or(1., |at| {
+                crate::theme::bezier(crate::theme::OUT, at.elapsed().as_secs_f32() / 0.26)
+            });
+        if opacity >= 1. {
+            motion.set(SummaryEntrance::Settled);
+        }
+        let body_size = TypeRole::Body.scaled(self.scale);
+        let meta_size = TypeRole::Meta.scaled(self.scale);
+        let p = self.palette;
+        div()
+            .id("summary")
+            .role(Role::Complementary)
+            .aria_label("Summary")
+            .relative()
+            .top(px(-2. * (1. - opacity)))
+            .opacity(opacity)
+            .rounded(px(10.))
+            .shadow(vec![gpui::BoxShadow::new(px(0.), px(0.), p.line).spread_radius(px(1.))])
+            .bg(p.surface)
+            .pt(px(9.))
+            .px(px(14.))
+            .pb(px(10.))
+            .text_size(body_size)
+            .line_height(body_size * 1.55)
+            .text_color(p.muted)
+            .child(
+                div().flex().items_baseline().gap(px(4.)).mb(px(2.))
+                    .text_size(meta_size).line_height(meta_size * 1.55).text_color(p.faint)
+                    .child(div().text_color(p.muted).font_weight(FontWeight::SEMIBOLD).child("TL;DR"))
+                    .child(format!("· {words} words")),
+            )
+            .child(text)
+            .when(opacity < 1., |summary| {
+                summary.child(gpui::canvas(|_, _, _| (), |bounds, _, window, _| {
+                    if window.is_visible() && bounds.intersects(&window.content_mask().bounds) {
+                        window.request_animation_frame();
+                    }
+                }).absolute().inset_0())
+            })
+            .into_any_element()
+    }
+}
+
+#[derive(IntoElement)]
 struct ReplyActions {
     reply: gpui::Stateful<gpui::Div>,
-    content: AnyElement,
+    copy: CopyButton,
+    send: DraftText,
+    listen: Option<Button>,
+    branch: Option<AnyElement>,
+    check: Option<AnyElement>,
     gutter: AnyElement,
     measure: (SharedString, f32),
     viewport_top: gpui::Pixels,
     reading: bool,
+    listening: bool,
+    compact_gutter: bool,
     floating: bool,
     capture_hover: bool,
+    animate: bool,
 }
 
 impl RenderOnce for ReplyActions {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focus = window.use_keyed_state("reply-toolbar-focus", cx, |_, cx| cx.focus_handle());
         let focus = focus.read(cx).clone();
+        let listen = self.listen.map(|button| {
+            let focus = window.use_keyed_state("reply-listen-focus", cx, |_, cx| cx.focus_handle());
+            button.track_focus(focus.read(cx))
+        });
+        let copy = window.use_keyed_state("copy-reply-status", cx, |_, _| None::<Instant>);
+        let copied = copy.read(cx).is_some_and(|until| until > Instant::now());
         let fade = window.use_keyed_state("reply-toolbar-hover", cx, |_, _| {
             crate::theme::HoverFade::default()
         });
@@ -2300,7 +2846,13 @@ impl RenderOnce for ReplyActions {
             || focus.contains_focused(window, cx)
             || window.last_input_was_touch();
         let opacity = fade.update(cx, |state, cx| {
-            state.opacity(forced || state.hovered, window, cx)
+            if self.animate && window.is_visible() {
+                state.opacity(forced || state.hovered, window, cx)
+            } else if forced || state.hovered {
+                1.
+            } else {
+                0.
+            }
         });
         let gutter_offset = window.use_keyed_state("reply-gutter-offset", cx, |_, _| px(1.));
         let top = *gutter_offset.read(cx);
@@ -2322,6 +2874,11 @@ impl RenderOnce for ReplyActions {
         let content_width = (opacity > 0. || forced)
             .then(|| reading::reply_content_width(&self.measure.0, self.measure.1, window))
             .flatten();
+        let (right, width) = match (self.compact_gutter, self.reading) {
+            (true, false) => (-22., 22.),
+            (true, true) => (-22., 50.),
+            _ => (-64., 56.),
+        };
         let gutter = div()
             .when(opacity > 0. || forced, |gutter| {
                 gutter.on_children_prepainted(move |children, window, cx| {
@@ -2337,8 +2894,8 @@ impl RenderOnce for ReplyActions {
             .id("reply-gutter")
             .absolute()
             .top(top)
-            .right(px(-64.))
-            .w(px(56.))
+            .right(px(right))
+            .w(px(width))
             .opacity(opacity)
             .on_hover(watch(1))
             .child(self.gutter);
@@ -2350,12 +2907,23 @@ impl RenderOnce for ReplyActions {
                     .id("reply-toolbar")
                     .role(Role::Toolbar)
                     .aria_label("Reply actions")
+                    .self_start()
+                    .max_w_full()
+                    .ml(px(-7.))
+                    .mt(px(if self.floating { -2. } else { -6. }))
                     .when(self.floating, |el| {
-                        el.absolute().top(gpui::relative(1.)).left_0().right_0()
+                        el.absolute().top(gpui::relative(1.)).left_0()
                     })
-                    .opacity(opacity)
+                    .opacity(if copied || self.listening { 1. } else { opacity })
                     .on_hover(watch(4))
-                    .child(self.content),
+                    .child(
+                        div().flex().flex_wrap().items_center().gap(px(4.))
+                            .child(CopyButton { state: Some(copy), ..self.copy })
+                            .child(self.send)
+                            .children(listen)
+                            .children(self.branch)
+                            .children(self.check),
+                    ),
             )
             .child(match content_width {
                 // A box as wide as the reply's widest block; the gutter hangs off its right edge.
@@ -2369,6 +2937,66 @@ impl RenderOnce for ReplyActions {
                     .into_any_element(),
                 None => gutter.into_any_element(),
             })
+    }
+}
+
+#[derive(IntoElement)]
+struct UserMessageActions {
+    width: gpui::Pixels,
+    via: bool,
+    queued: bool,
+    animate: bool,
+    copy: Option<SharedString>,
+    branch: Option<AnyElement>,
+    palette: crate::theme::Palette,
+    bubble: gpui::Div,
+}
+
+impl RenderOnce for UserMessageActions {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let wrap = div()
+            .id("user-message-content")
+            .flex()
+            .items_start()
+            .gap(px(4.))
+            .max_w(self.width)
+            .when(!self.via, |el| el.flex_row_reverse())
+            .when(self.queued, |el| el.flex_wrap())
+            .child(self.bubble);
+        if self.copy.is_none() && self.branch.is_none() {
+            return wrap;
+        }
+        let focus = window.use_keyed_state("user-actions-focus", cx, |_, cx| cx.focus_handle());
+        let focus = focus.read(cx).clone();
+        let fade = window.use_keyed_state("user-actions-hover", cx, |_, _| crate::theme::HoverFade::default());
+        let forced = focus.contains_focused(window, cx) || window.last_input_was_touch();
+        let opacity = fade.update(cx, |state, cx| {
+            if self.animate && window.is_visible() {
+                state.opacity(forced || state.hovered, window, cx)
+            } else if forced || state.hovered {
+                1.
+            } else {
+                0.
+            }
+        });
+        wrap.track_focus(&focus)
+            .on_hover(move |hovered, window, cx| {
+                fade.update(cx, |state, _| state.hovered = *hovered);
+                window.refresh();
+            })
+            .children(self.copy.map(|text| {
+                let state = window.use_keyed_state("copy-prompt-status", cx, |_, _| None::<Instant>);
+                let copied = state.read(cx).is_some_and(|until| until > Instant::now());
+                div().flex_none().mt(px(6.)).opacity(if copied { 1. } else { opacity })
+                    .child(CopyButton {
+                        palette: Some(self.palette),
+                        state: Some(state),
+                        ..copy_button("copy-prompt", "Copy message", text)
+                    })
+            }))
+            .children(self.branch.map(|branch| {
+                div().flex_none().mt(px(6.)).opacity(opacity).child(branch)
+            }))
     }
 }
 
@@ -2416,18 +3044,15 @@ pub(crate) fn open_reader(
     window: &mut Window,
     cx: &mut App,
 ) {
-    window.open_dialog(cx, move |dialog, window, _| {
-        dialog.title(title).width(px(1000.)).child(
-            div()
-                .id("reader-scroll")
-                .role(Role::Document)
-                .aria_label(title)
-                .overflow_y_scroll()
-                .max_h((window.viewport_size().height - px(180.)).max(px(120.)))
-                .pr(px(8.))
-                .child(markdown_view("reader-text", source.clone(), palette, scale)),
-        )
+    let overlay = FocusOverlay::new(title, palette, FocusMode::Text, move |stage, _, _| {
+        let reader_scale = stage.text_size.map_or(scale, |size| f32::from(size) / 16.);
+        div()
+            .id("reader-text-document")
+            .role(Role::Document)
+            .aria_label(title)
+            .child(markdown_view("reader-text", source.clone(), palette, reader_scale))
     });
+    open_focus(overlay, window, cx);
 }
 
 pub(crate) fn file_location(raw: &str) -> (String, Option<usize>) {
@@ -2540,10 +3165,29 @@ fn reply_action_style(button: Button, palette: crate::theme::Palette) -> Button 
         .xsmall()
         .h(px(24.))
         .px(px(7.))
-        .gap(px(9.))
         .text_size(px(12.))
-        .text_color(palette.appearance.color("--faint").unwrap_or(palette.muted))
-        .hover(move |style| style.text_color(palette.ink).bg(palette.soft))
+        .text_color(palette.faint)
+}
+
+fn transcript_action_style(button: Button, palette: crate::theme::Palette, cx: &App) -> Button {
+    reply_action_style(button, palette)
+        .rounded(px(6.))
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(palette.faint)
+                .hover(palette.soft)
+                .active(palette.soft),
+        )
+}
+
+fn reply_action_content(
+    icon: impl IntoElement,
+    label: impl Into<SharedString>,
+    font_size: gpui::Pixels,
+) -> impl IntoElement {
+    div().flex().items_center().gap(px(6.)).text_size(font_size)
+        .child(icon)
+        .child(label.into())
 }
 
 fn is_prompt_id(id: &str) -> bool {
@@ -2563,35 +3207,42 @@ struct CopyButton {
     label: &'static str,
     text: SharedString,
     palette: Option<crate::theme::Palette>,
+    font_size: Option<gpui::Pixels>,
+    state: Option<Entity<Option<Instant>>>,
 }
 
 impl RenderOnce for CopyButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        use std::time::{Duration, Instant};
-        let state = window.use_keyed_state(self.id, cx, |_, _| None::<Instant>);
+        use std::time::Duration;
+        let state = self.state
+            .unwrap_or_else(|| window.use_keyed_state(self.id, cx, |_, _| None::<Instant>));
         let copied = state.read(cx).is_some_and(|until| until > Instant::now());
         let code = self.id == "copy-code";
         let duration = Duration::from_millis(if code { 1200 } else { 1400 });
         let button = action(self.id, self.label);
         let button = match self.palette {
-            Some(palette) => reply_action_style(button, palette),
+            Some(palette) => transcript_action_style(button, palette, cx),
             None => button,
         };
+        let icon = gpui_component::Icon::new(if copied { IconName::Check } else { IconName::Copy })
+            .size(px(14.));
+        let label = if copied { "Copied" } else { "Copy" };
         button
             .tooltip(self.label)
             .accessibility_label(if copied { "Copied" } else { self.label })
-            .when(!code, |el| {
-                el.icon(if copied {
-                    IconName::Check
-                } else {
-                    IconName::Copy
-                })
+            .when(self.id == "copy-prompt", |el| {
+                el.size(px(24.)).px_0().child(icon.clone())
             })
-            .when(matches!(self.id, "copy-code" | "copy-reply"), |el| {
-                el.label(if copied { "Copied" } else { "Copy" })
+            .when_some(self.font_size, |el, size| {
+                el.child(reply_action_content(icon, label, size))
+            })
+            .when_some(self.palette.filter(|_| copied).and_then(|p| p.appearance.color("--green")), |el, green| {
+                el.text_color(green)
             })
             // Room for "Copied" so the buttons beside it stay put.
-            .when(code, |el| el.min_w(px(60.)))
+            .when(code, |el| {
+                el.min_w(px(60.)).when(self.font_size.is_none(), |el| el.label(label))
+            })
             .on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(self.text.to_string()));
                 state.update(cx, |until, cx| {
@@ -2615,7 +3266,7 @@ impl RenderOnce for CopyButton {
 }
 
 fn copy_button(id: &'static str, label: &'static str, text: SharedString) -> CopyButton {
-    CopyButton { id, label, text, palette: None }
+    CopyButton { id, label, text, palette: None, font_size: None, state: None }
 }
 
 fn toggle_button(
@@ -2742,11 +3393,12 @@ fn request_button(
     label: &'static str,
     session: &str,
     entity: &Entity<Desktop>,
+    content: impl IntoElement,
     message: impl Fn(String) -> ClientMessage + 'static,
 ) -> Button {
     let session = session.to_owned();
     let entity = entity.downgrade();
-    action(id, label).label(label).on_click(move |_, _, cx| {
+    action(id, label).child(content).on_click(move |_, _, cx| {
         let _ = entity.update(cx, |app, cx| {
             if !app.is_selected(&session) {
                 return;
@@ -2761,7 +3413,7 @@ fn request_button(
     })
 }
 
-#[derive(IntoElement)]
+#[derive(Clone, IntoElement)]
 struct DraftText {
     session: String,
     desktop: gpui::WeakEntity<Desktop>,
@@ -2769,6 +3421,7 @@ struct DraftText {
     prefix: &'static str,
     tooltip: &'static str,
     icon_only: bool,
+    font_size: gpui::Pixels,
 }
 
 impl RenderOnce for DraftText {
@@ -2778,12 +3431,15 @@ impl RenderOnce for DraftText {
         let button = action("draft-text", "Send to chat");
         let button = self.desktop.upgrade().map_or_else(
             || action("draft-text", "Send to chat"),
-            |app| reply_action_style(button, app.read(cx).palette),
+            |app| transcript_action_style(button, app.read(cx).palette, cx),
         );
+        let icon = ConversationIcon(gpui_kit_assets::IconName::ArrowDownToLine, px(12.));
+        let button = if self.icon_only {
+            button.child(icon).size(px(22.)).px_0()
+        } else {
+            button.child(reply_action_content(icon, label, self.font_size))
+        };
         button
-            .child(ConversationIcon(gpui_kit_assets::IconName::ArrowDownToLine, px(12.)))
-            .when(!self.icon_only, |button| button.child(label))
-            .when(self.icon_only, |button| button.size(px(22.)).px_0())
             .tooltip(self.tooltip)
             .on_click(move |_, window, cx| {
                 let result = if self.text.trim().is_empty() {
@@ -2824,7 +3480,12 @@ impl RenderOnce for DraftText {
     }
 }
 
-fn draft_reply(session: &str, reply: SharedString, entity: &Entity<Desktop>) -> DraftText {
+fn draft_reply(
+    session: &str,
+    reply: SharedString,
+    font_size: gpui::Pixels,
+    entity: &Entity<Desktop>,
+) -> DraftText {
     DraftText {
         session: session.to_owned(),
         desktop: entity.downgrade(),
@@ -2832,5 +3493,6 @@ fn draft_reply(session: &str, reply: SharedString, entity: &Entity<Desktop>) -> 
         prefix: "Your earlier reply:\n\n",
         tooltip: "Attach this reply to your message",
         icon_only: false,
+        font_size,
     }
 }

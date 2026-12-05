@@ -353,6 +353,17 @@ export const claudeReminder = (model: string | null | undefined, effort?: string
 export const opencodeReminder = (language: 'en' | 'pt-BR', model: string | null | undefined, effort?: string | null) =>
   promptFamily(model) === 'claude' ? claudeReminder(model, effort) : codexReminder(language);
 
+// Appended when Settings' tutor is on; TUTOR_OFF replaces it when off, since the skill still shows in the skill list.
+export const TUTOR_PROMPT = `# Teaching
+
+When the user wants to understand or learn something (a PR or diff, a feature, how some code or system works, a concept), load the tarcs-tutor skill and follow it. It teaches by asking: mcp__app__ask_predict shows a picture of the situation with one question, and a render_ui animation reveals the outcome once the answer is right.
+- Use it when asked ("me ensina", "quero entender", "teach me", "quiz me", "walk me through this").
+- When the user wants a plain answer or is busy with other work, answer directly. If the point is one they will need to hold (a tricky mechanism, a PR they must review or merge), end that answer with one line offering to go through it with the tutor.
+- "só me fala" or "just tell me" means a direct answer for that point; the questions resume after it.`;
+export const TUTOR_OFF = `# Teaching
+
+The tarcs-tutor skill and mcp__app__ask_predict are turned off in this app's Settings. Explain and teach directly, in your own words and visuals.`;
+
 // Appended after VISUAL_PROMPT when the reader picked stretch replies. Based on cc-stretch's GUIDE (MIT, https://github.com/pro-vi/cc-stretch).
 export const STRETCH_GUIDE = `# Stretchtext replies
 

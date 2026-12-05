@@ -192,7 +192,7 @@ pub(crate) fn render_tool_card(
                     .child(
                         muted(p, image.path.clone())
                             .font_family(CODE_FONT)
-                            .text_size(ctx.text_scale.size(TypeRole::Caption))
+                            .text_size(ctx.text_scale.reading_size(TypeRole::Caption))
                             .line_height(px(18. * ctx.text_scale.multiplier()))
                             .max_w_full()
                             .truncate(),
@@ -209,7 +209,7 @@ pub(crate) fn render_tool_card(
                 .border_color(p.line)
                 .bg(p.surface)
                 .text_color(p.ink)
-                .text_size(ctx.text_scale.size(TypeRole::Meta))
+                .text_size(ctx.text_scale.reading_size(TypeRole::Meta))
                 .line_height(px(18. * ctx.text_scale.multiplier()))
                 .child(
                     div()
@@ -229,7 +229,7 @@ pub(crate) fn render_tool_card(
                                 .bg(p.soft)
                                 .text_color(p.muted)
                                 .font_family(CODE_FONT)
-                                .text_size(ctx.text_scale.size(TypeRole::Caption))
+                                .text_size(ctx.text_scale.reading_size(TypeRole::Caption))
                                 .child("show_image"),
                         )
                         .child(div().min_w_0().truncate().child(label)),
@@ -237,90 +237,20 @@ pub(crate) fn render_tool_card(
                 .child(body)
                 .into_any_element()
         }
-        ToolDetail::Image { prompt, .. } => {
-            let label = title(prompt, "Image");
-            let elapsed = match result {
-                Some(ServerEvent::ToolResult { ms: Some(ms), .. }) => {
-                    let seconds = (*ms / 1000.) as u64;
-                    Some(format!("{}:{:02}", seconds / 60, seconds % 60))
+        ToolDetail::Image { prompt, count } => ImageJob {
+            prompt: title(prompt, "Image"),
+            count: (*count as usize).clamp(1, 4),
+            result: result.and_then(|event| match event {
+                ServerEvent::ToolResult { error, ms, images, .. } => {
+                    Some(ImageResult { error: error.clone(), ms: *ms, images: images.clone().unwrap_or_default() })
                 }
                 _ => None,
-            };
-            let body = match (error, result) {
-                (Some(error), _) => message(p, error, true).into_any_element(),
-                (
-                    _,
-                    Some(ServerEvent::ToolResult {
-                        images: Some(images),
-                        ..
-                    }),
-                ) if !images.is_empty() => div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .p(px(10.))
-                    .children(images.iter().enumerate().map(|(index, image)| {
-                        let path = image.path.clone();
-                        let name = Path::new(&path).file_name().and_then(|name| name.to_str())
-                            .unwrap_or("Image").to_owned();
-                        div()
-                            .id(("generated-image", index))
-                            .w(px(if images.len() > 1 { 188. } else { 620. }))
-                            .max_w_full()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(crate::conversation::tool_image_thumbnail(
-                                &path, name.into(), ctx.desktop.clone(), p,
-                            ))
-                            .child(muted(p, path.clone())
-                                .id("saved-image-path")
-                                .truncate()
-                                .font_family(CODE_FONT)
-                                .text_size(ctx.text_scale.size(TypeRole::Caption))
-                                .tooltip(move |window, cx| {
-                                    gpui_component::tooltip::Tooltip::new(path.clone()).build(window, cx)
-                                }))
-                    }))
-                    .into_any_element(),
-                (_, Some(_)) => message(p, "No image came back.", false).into_any_element(),
-                _ => message(p, "Generating the image…", false).into_any_element(),
-            };
-            div()
-                .w(px(660.))
-                .max_w_full()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(p.line)
-                .overflow_hidden()
-                .bg(p.surface)
-                .text_color(p.ink)
-                .text_size(ctx.text_scale.size(TypeRole::Meta))
-                .child(div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .py(px(7.))
-                    .border_b_1()
-                    .border_color(p.line)
-                    .bg(color(p, "--surface2", p.soft))
-                    .child(tag(p, "generate_image", "neutral").flex_none().font_family(CODE_FONT))
-                    .child(div().id("image-prompt").flex_1().min_w_0().truncate()
-                        .child(label.clone())
-                        .tooltip(move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
-                        }))
-                    .children(elapsed.map(|time| muted(p, time).flex_none()))
-                    .when(!partial && result.is_none(), |header| {
-                        header.child(Button::new("stop-image").small().ghost().label("Stop")
-                            .on_click(move |_, _, cx| {
-                                target.send(cx, |session_id, id| ClientMessage::ImageStop { session_id, id });
-                            }))
-                    }))
-                .child(body)
-                .into_any_element()
-        }
+            }),
+            partial,
+            target,
+            palette: p,
+            text_scale: ctx.text_scale,
+        }.into_any_element(),
         ToolDetail::Visual {
             html,
             title: name,
@@ -362,7 +292,7 @@ pub(crate) fn render_tool_card(
                 let key = id.to_owned();
                 actions.push(
                     Button::new("replay-live")
-                        .small()
+                        .size(px(22.))
                         .ghost()
                         .icon(gpui_kit_assets::IconName::RotateCw)
                         .tooltip("Replay animation")
@@ -373,9 +303,11 @@ pub(crate) fn render_tool_card(
                     let attach = target.clone();
                     actions.push(
                         Button::new("attach-preview")
-                            .small()
+                            .size(px(22.))
                             .ghost()
-                            .label("Send image")
+                            .icon(gpui_kit_assets::IconName::ExternalLink)
+                            .accessibility_label("Send image")
+                            .tooltip("Send image")
                             .on_click(move |_, window, cx| {
                                 let _ = attach.desktop.update(cx, |app, cx| {
                                     if app.is_selected(&attach.session) {
@@ -388,7 +320,7 @@ pub(crate) fn render_tool_card(
                 let desktop = target.desktop.clone();
                 actions.push(
                     Button::new("focus-preview")
-                        .small()
+                        .size(px(22.))
                         .ghost()
                         .icon(gpui_kit_assets::IconName::Maximize)
                         .tooltip("Full screen")
@@ -396,19 +328,19 @@ pub(crate) fn render_tool_card(
                         .on_click(move |_, window, cx| {
                             let mut spec = spec.clone();
                             spec.origin = live_frame::origin(&desktop, cx);
-                            live_frame::open_full(spec, window, cx)
+                            live_frame::open_full(spec, p, window, cx)
                         }),
                 );
             }
-            let header = if let Some(kb) = wrote.filter(|_| partial) {
-                format!("render_ui · {label} · {kb} KB")
-            } else {
-                format!("render_ui · {label}")
-            };
+            let heading = div().flex_1().min_w_0().flex().items_center().gap(px(9.))
+                .child(div().flex_none().rounded(px(5.)).px(px(6.)).bg(p.soft)
+                    .font_family(CODE_FONT).text_size(px(12.)).text_color(p.muted).child("render_ui"))
+                .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                .children(wrote.filter(|_| partial).map(|kb| muted(p, format!("{kb} KB")).flex_none()));
             // The measured page can be wider than the declared canvas; the card follows it.
             let page_width = live_frame::known_size(id).map_or(*width as f32, |(w, _)| w);
             let frame_width = if ready { page_width + 2. } else { (*width as f32 + 2.).clamp(260., 762.) };
-            frame(p, ctx.text_scale, header, frame_width.max(260.), body, actions)
+            frame_with_heading(p, ctx.text_scale, label, frame_width.max(260.), body, actions, heading)
         }
         ToolDetail::Prototype {
             html,
@@ -543,14 +475,321 @@ pub(crate) fn render_tool_card(
     )
 }
 
+struct ImageResult {
+    error: Option<String>,
+    ms: Option<f64>,
+    images: Vec<crate::protocol::GenImage>,
+}
+
+#[derive(IntoElement)]
+struct ImageJob {
+    prompt: String,
+    count: usize,
+    result: Option<ImageResult>,
+    partial: bool,
+    target: Target,
+    palette: Palette,
+    text_scale: TextScale,
+}
+
+impl RenderOnce for ImageJob {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        const STALE_MS: f64 = 7. * 60_000.;
+        let p = self.palette;
+        let scale = self.text_scale;
+        let started_at = self
+            .result
+            .is_none()
+            .then(|| self.target.desktop.upgrade())
+            .flatten()
+            .and_then(|desktop| {
+                let app = desktop.read(cx);
+                app.is_selected(&self.target.session)
+                    .then(|| app.image_job_start(&self.target.id))
+                    .flatten()
+                    .map(|(_, at)| (at, app.lite_mode()))
+            });
+        let elapsed = started_at.map(|(at, _)| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            (now.as_secs_f64() * 1000. - at).max(0.)
+        });
+        let stale = elapsed.is_some_and(|ms| ms >= STALE_MS);
+        let clock = match &self.result {
+            Some(result) => result.ms,
+            None => elapsed.filter(|_| !stale),
+        }
+        .map(|ms| {
+            let seconds = (ms / 1000.) as u64;
+            format!("{}:{:02}", seconds / 60, seconds % 60)
+        });
+        let body = match self.result {
+            Some(ImageResult {
+                error: Some(error), ..
+            }) => message(p, &error, true),
+            Some(result) if result.images.is_empty() => message(p, "No image came back.", false),
+            Some(result) => {
+                let many = result.images.len() > 1;
+                div().flex().flex_col().gap(px(12.)).p(px(12.)).children(
+                    result.images.chunks(if many { 2 } else { 1 }).map(|row| {
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .children(row.iter().map(|image| {
+                                let path = image.path.clone();
+                                let name = Path::new(&path)
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("Image");
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(6.))
+                                    .child(crate::conversation::tool_image_thumbnail(
+                                        &path,
+                                        name.to_owned().into(),
+                                        self.target.desktop.clone(),
+                                        p,
+                                    ))
+                                    .child(
+                                        muted(p, path.clone())
+                                            .id("saved-image-path")
+                                            .truncate()
+                                            .font_family(CODE_FONT)
+                                            .text_size(scale.reading_size(TypeRole::Caption))
+                                            .tooltip(move |window, cx| {
+                                                gpui_component::tooltip::Tooltip::new(path.clone())
+                                                    .build(window, cx)
+                                            }),
+                                    )
+                            }))
+                            .when(many && row.len() == 1, |row| row.child(div().flex_1()))
+                    }),
+                )
+            }
+            None if stale => message(p, "This generation did not finish.", false),
+            None => {
+                let many = self.count > 1;
+                let rows = (0..self.count).step_by(2).map(|first| {
+                    let slot = || {
+                        div()
+                            .aspect_ratio(1.)
+                            .max_h(px(240.))
+                            .rounded(px(10.))
+                            .bg(p.soft)
+                    };
+                    if many {
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .child(slot().flex_1().min_w_0())
+                            .child(
+                                if first + 1 < self.count {
+                                    slot()
+                                } else {
+                                    div()
+                                }
+                                .flex_1()
+                                .min_w_0(),
+                            )
+                    } else {
+                        div().child(slot().w(px(240.)).max_w_full())
+                    }
+                });
+                let target = self.target.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .p(px(12.))
+                    .children(rows)
+                    .child(
+                        div()
+                            .id("image-pending")
+                            .role(Role::Status)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(pending_activity(
+                                if many {
+                                    format!("Generating {} images with Codex…", self.count)
+                                } else {
+                                    "Generating the image with Codex…".to_owned()
+                                },
+                                p,
+                                scale,
+                            ))
+                            .when(!self.partial, |row| {
+                                row.child(
+                                    Button::new("stop-image")
+                                        .small()
+                                        .ghost()
+                                        .label("Stop")
+                                        .on_click(move |_, _, cx| {
+                                            target.send(cx, |session_id, id| {
+                                                ClientMessage::ImageStop { session_id, id }
+                                            });
+                                        }),
+                                )
+                            }),
+                    )
+            }
+        };
+        let card = div()
+            .w(px(660.))
+            .max_w_full()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(p.line)
+            .overflow_hidden()
+            .bg(p.surface)
+            .text_color(p.ink)
+            .text_size(scale.reading_size(TypeRole::Meta))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(7.))
+                    .border_b_1()
+                    .border_color(p.line)
+                    .bg(color(p, "--surface2", p.soft))
+                    .child(
+                        tag(p, "generate_image", "neutral")
+                            .flex_none()
+                            .font_family(CODE_FONT),
+                    )
+                    .child(
+                        div()
+                            .id("image-prompt")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(self.prompt.clone())
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(self.prompt.clone())
+                                    .build(window, cx)
+                            }),
+                    )
+                    .children(clock.map(|time| muted(p, time).flex_none().font_family(CODE_FONT))),
+            )
+            .child(body);
+        let Some(elapsed) = elapsed.filter(|_| !stale) else {
+            return card;
+        };
+        let until_stale = STALE_MS - elapsed;
+        let still = started_at.is_some_and(|(_, lite)| lite) || cx.reduce_motion();
+        let delay = if still {
+            until_stale
+        } else {
+            (1000. - elapsed % 1000.).min(until_stale)
+        };
+        let state = window.use_keyed_state(
+            (
+                ElementId::from("image-clock"),
+                SharedString::from(self.target.id.clone()),
+            ),
+            cx,
+            |_, _| None::<(Instant, gpui::Task<()>)>,
+        );
+        div()
+            .child(card)
+            .on_children_prepainted(move |bounds, window, cx| {
+                if !window.is_visible()
+                    || !bounds
+                        .first()
+                        .is_some_and(|bounds| bounds.intersects(&window.content_mask().bounds))
+                {
+                    return;
+                }
+                let wait = Duration::from_secs_f64(delay / 1000.);
+                let deadline = Instant::now() + wait;
+                if state.read(cx).as_ref().is_some_and(|(scheduled, _)| {
+                    *scheduled <= deadline + Duration::from_millis(20)
+                }) {
+                    return;
+                }
+                let weak = state.downgrade();
+                let target = self.target.clone();
+                let task = window.spawn(cx, async move |cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = cx.update(|window, cx| {
+                        let Some(state) = weak.upgrade() else { return };
+                        if let Some((_, task)) = state.update(cx, |scheduled, _| scheduled.take()) {
+                            task.detach();
+                        }
+                        if delay == until_stale
+                            && let Some(desktop) = target.desktop.upgrade()
+                        {
+                            let app = desktop.read(cx);
+                            if app.is_selected(&target.session)
+                                && let Some((index, _)) = app.image_job_start(&target.id)
+                            {
+                                app.list.remeasure_items(index..index + 1);
+                            }
+                        }
+                        if window.is_visible() {
+                            window.refresh();
+                        }
+                    });
+                });
+                state.update(cx, |scheduled, _| *scheduled = Some((deadline, task)));
+            })
+    }
+}
+
 pub(crate) fn render_plan_card(plan: &PlanSpec, ctx: &BlockContext<'_>) -> AnyElement {
     let p = ctx.palette;
+    let title = title(&plan.title, "Plan");
+    let scale = ctx.text_scale;
+    let bounds = Rc::new(Cell::new(size(px(458.), px(60. + 33. * plan.steps.len() as f32))));
+    let measured = bounds.clone();
+    let plan_source = plan.clone();
+    frame(
+        p,
+        scale,
+        title.clone(),
+        458.,
+        div().relative()
+            .child(canvas(move |rect, _, _| measured.set(rect.size), |_, _, _, _| {})
+                .absolute().inset_0().size_full())
+            .child(plan_body(plan, p)),
+        [Button::new("focus-plan")
+            .size(px(22.))
+            .ghost()
+            .icon(gpui_kit_assets::IconName::Maximize)
+            .accessibility_label("Open plan full screen")
+            .tooltip("Full screen")
+            .on_click(move |_, window, cx| {
+                let plan = plan_source.clone();
+                open_focus(FocusOverlay::new(title.clone(), p, FocusMode::Element(bounds.get()), move |stage, _, _| {
+                    let scale = scale.multiplier() * stage.scale;
+                    plan_body(&plan, p)
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(p.line)
+                        .bg(p.surface)
+                        .text_size(TypeRole::Ui.scaled(scale))
+                        .line_height(px(21. * scale))
+                }), window, cx);
+            })],
+    )
+}
+
+fn plan_body(plan: &PlanSpec, p: Palette) -> gpui::Stateful<Div> {
     let done = plan
         .steps
         .iter()
         .filter(|step| step.status == StepStatus::Done)
         .count();
-    let body = div()
+    div()
         .id("plan-steps")
         .role(Role::List)
         .p(px(12.))
@@ -580,15 +819,7 @@ pub(crate) fn render_plan_card(plan: &PlanSpec, ctx: &BlockContext<'_>) -> AnyEl
                 .gap(px(8.))
                 .child(tag(p, mark, kind))
                 .child(step.text.clone())
-        }));
-    frame(
-        p,
-        ctx.text_scale,
-        title(&plan.title, "Plan"),
-        458.,
-        body,
-        None,
-    )
+        }))
 }
 
 pub(crate) fn render_show_plan(detail: &ToolDetail, ctx: &BlockContext<'_>) -> Option<AnyElement> {
@@ -627,7 +858,7 @@ impl RenderOnce for TableCard {
             desktop: self.desktop,
             find: None,
         };
-        layout_table(&self.table, &ctx, window)
+        layout_table(&self.table, &ctx, window, None)
     }
 }
 
@@ -640,10 +871,12 @@ fn table_status(value: &str) -> Option<&'static str> {
     }
 }
 
-fn layout_table(table: &TableSpec, ctx: &BlockContext<'_>, window: &mut Window) -> AnyElement {
+fn layout_table(table: &TableSpec, ctx: &BlockContext<'_>, window: &mut Window, stage: Option<FocusStage>) -> AnyElement {
     let p = ctx.palette;
     let name = title(&table.title, "Table");
-    let cell_padding = if window.viewport_size().width < px(1130.) { 10. } else { 14. };
+    let zoom = stage.map_or(1., |stage| stage.scale);
+    let scale = ctx.text_scale.multiplier() * zoom;
+    let cell_padding = if window.viewport_size().width < px(1130.) { 10. } else { 14. } * zoom;
     let widths = table
         .columns
         .iter()
@@ -656,7 +889,7 @@ fn layout_table(table: &TableSpec, ctx: &BlockContext<'_>, window: &mut Window) 
             );
             let (mut minimum, mut natural) = (0_f32, 0_f32);
             for (cell, role, pill_padding) in cells {
-                let size = ctx.text_scale.size(role);
+                let size = if stage.is_some() { role.scaled(scale) } else { ctx.text_scale.size(role) };
                 for line in cell.lines() {
                     let line_width = text_width(window, line, size) + pill_padding;
                     natural = natural.max(line_width);
@@ -717,10 +950,10 @@ fn layout_table(table: &TableSpec, ctx: &BlockContext<'_>, window: &mut Window) 
             .px(px(cell_padding))
             .pt(px(if header { 8. } else { 7. }))
             .pb(px(if header { 4. } else { 7. }))
-            .line_height(px(19.5 * ctx.text_scale.multiplier()))
+            .line_height(px(19.5 * scale))
             .when(header, |el| {
                 el.font_weight(FontWeight::NORMAL)
-                    .text_size(ctx.text_scale.size(TypeRole::Caption))
+                    .text_size(TypeRole::Caption.scaled(scale))
                     .text_color(color(p, "--faint", p.muted))
             })
             .map(|el| match align {
@@ -782,6 +1015,18 @@ fn layout_table(table: &TableSpec, ctx: &BlockContext<'_>, window: &mut Window) 
                         .map(|(index, values)| row(index + 1, values, false)),
                 ),
         );
+    if stage.is_some() {
+        return div().rounded(px(10.))
+            .border_1()
+            .border_color(p.line)
+            .overflow_hidden()
+            .bg(p.surface)
+            .text_size(TypeRole::Ui.scaled(scale))
+            .child(body)
+            .into_any_element();
+    }
+    let bounds = Rc::new(Cell::new(size(px(width), px(38. + 34. * table.rows.len() as f32))));
+    let measured = bounds.clone();
     let markdown_row = |cells: &[String]| {
         format!(
             "| {} |",
@@ -812,19 +1057,37 @@ fn layout_table(table: &TableSpec, ctx: &BlockContext<'_>, window: &mut Window) 
     }
     let actions = (!table.columns.is_empty()).then(|| {
         let source = markdown.join("\n");
-        let scale = ctx.text_scale.multiplier();
         let send = draft_button(ctx, source.clone());
-        let source: SharedString = source.into();
+        let table = table.clone();
+        let session = ctx.session_id.to_owned();
+        let desktop = ctx.desktop.clone();
+        let text_scale = ctx.text_scale;
+        let name = name.clone();
         [
             send,
             Button::new("focus-table")
-                .small()
+                .size(px(22.))
                 .ghost()
                 .icon(gpui_kit_assets::IconName::Maximize)
                 .accessibility_label("Open table full screen")
                 .tooltip("Full screen")
                 .on_click(move |_, window, cx| {
-                    crate::conversation::open_reader("Table", source.clone(), p, scale, window, cx)
+                    let view_table = table.clone();
+                    let view_session = session.clone();
+                    let view_desktop = desktop.clone();
+                    let action_session = session.clone();
+                    let action_desktop = desktop.clone();
+                    let source = source.clone();
+                    let overlay = FocusOverlay::new(name.clone(), p, FocusMode::Element(bounds.get()), move |stage, window, _| {
+                        layout_table(&view_table, &BlockContext {
+                            session_id: &view_session, palette: p, text_scale, desktop: view_desktop.clone(), find: None,
+                        }, window, Some(stage))
+                    }).actions(move |_, _| {
+                        draft_button(&BlockContext {
+                            session_id: &action_session, palette: p, text_scale, desktop: action_desktop.clone(), find: None,
+                        }, source.clone()).flex_none()
+                    });
+                    open_focus(overlay, window, cx);
                 }),
         ]
     });
@@ -833,7 +1096,10 @@ fn layout_table(table: &TableSpec, ctx: &BlockContext<'_>, window: &mut Window) 
         ctx.text_scale,
         name,
         width + 2.,
-        body,
+        div().relative()
+            .child(canvas(move |rect, _, _| measured.set(rect.size), |_, _, _, _| {})
+                .absolute().inset_0().size_full())
+            .child(body),
         actions.into_iter().flatten(),
         (!table.note.is_empty()).then(|| muted(p, table.note.clone()).into_any_element()),
     )

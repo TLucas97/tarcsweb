@@ -83,7 +83,7 @@ function headOf(local: LocalFacts): Head | null {
 const badRemote = (local: LocalFacts) => [local.github?.remote, local.upstreamRemote].some((r) => r?.startsWith('-'));
 
 // at is when the read started, so the client can drop a state older than one it already has.
-function emptyState(gh: GhAuth, at: number, error?: string): RepoState {
+export function emptyState(gh: GhAuth, at: number, error?: string): RepoState {
   return {
     gh, repo: null, remote: null, root: null, branch: null, defaultBranch: null, upstream: null, upstreamRemote: null, ahead: 0, behind: 0,
     dirty: 0, pr: null, counts: { prs: 0, issues: 0, branches: 0 }, at, ...(error ? { error } : {}),

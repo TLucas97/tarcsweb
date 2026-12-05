@@ -23,7 +23,7 @@ import { codexAccount } from './codex/account.ts';
 import { connect } from './connect.ts';
 import { CodexPast } from './codex/past.ts';
 import { codexHistory } from './codex/history.ts';
-import { archiveThread, deleteThread, readThread, setThreadName, unarchiveThread } from './codex/threads.ts';
+import { archiveThread, deleteThread, forkThread, readThread, setThreadName, unarchiveThread } from './codex/threads.ts';
 import type { Thread } from './codex/types.ts';
 import { LineageStore, type Worktree } from './lineage.ts';
 import { forkPoint, moveTranscript } from './branch.ts';
@@ -993,36 +993,64 @@ export class SessionManager {
   // A new tab whose transcript is a saved fork of this one through item, with the same settings; the source stays as it is.
   // In a worktree, the fork moves to a new git worktree at the source's HEAD (uncommitted changes are not copied).
   async branch(id: string, item: string, inWorktree: boolean) {
+    return this.forkConversation(id, { item, inWorktree });
+  }
+
+  async continueInWorktree(id: string, path: string) {
+    return this.forkConversation(id, { path });
+  }
+
+  private async forkConversation(id: string, target: { item: string; inWorktree: boolean } | { path: string }) {
     const src = this.sessions.get(id);
     if (!src) throw new Error('That session is not open.');
     if (src.kind) throw new Error('The commander cannot be branched.');
-    if (src.provider !== 'claude') throw new Error(`${PROVIDER_LABEL[src.provider]} conversations cannot be branched yet.`);
-    const tid = src.transcriptId;
-    if (!tid) throw new Error('Nothing is saved yet. Send a message first.');
     if (this.branching.has(id)) throw new Error('A branch of this session is already being made.');
     this.branching.add(id);
     try {
-      const at = forkPoint(await getSessionMessages(tid, { dir: src.cwd }), item, src.turnRunning);
-      const title = `${src.name} (branch)`;
-      const { sessionId: fork } = await forkSession(tid, { dir: src.cwd, upToMessageId: at, title });
       let cwd = src.cwd;
-      let worktree: Worktree | null = null;
-      if (inWorktree) {
+      if ('path' in target) {
+        const root = await src.workRoots.authorize(target.path);
+        if (!root || root === src.cwd) throw new Error('That worktree is not available for this session.');
+        if (this.sessions.get(id) !== src || !src.canContinueInWorktree(root)) throw new Error('This session cannot continue in that worktree right now.');
+        cwd = root;
+      } else if (src.provider !== 'claude') {
+        throw new Error(`${PROVIDER_LABEL[src.provider]} conversations cannot be branched yet.`);
+      }
+      const title = `${src.name} (branch)`;
+      const settings = src.settings();
+      if (src.provider === 'codex' && src.codexThreadId) {
+        const { thread } = await forkThread(src.codexThreadId, { ...settings, cwd, ephemeral: false });
+        await thread.close();
         try {
-          ({ worktree, cwd } = await addWorktree(src.cwd, fork.slice(0, 8), sourceFolder(src.cwd, this.worktrees())));
-          await moveTranscript(fork, src.cwd, cwd);
-        } catch (e) {
-          if (worktree) await dropFreshWorktree(worktree).catch((err) => console.log(`branch: could not undo worktree ${worktree?.path}: ${String(err)}`));
-          await deleteSession(fork).catch(() => {});
-          throw e;
+          if (thread.cwd !== cwd) throw new Error('Codex saved the fork in a different folder.');
+          await setThreadName(thread.id, title);
+          return this.add(await this.codexTab(thread.id, undefined, settings));
+        } catch (err) {
+          await deleteThread(thread.id).catch(() => {});
+          throw err;
         }
       }
-      this.lineage.add({ child: fork, parent: tid, parentName: src.name, name: title, at, worktree, createdAt: Date.now() });
+      const tid = src.transcriptId;
+      if (!tid) throw new Error('Nothing is saved yet. Send a message first.');
+      const at = 'item' in target ? forkPoint(await getSessionMessages(tid, { dir: src.cwd }), target.item, src.turnRunning) : undefined;
+      const { sessionId: fork } = await forkSession(tid, { dir: src.cwd, upToMessageId: at, title });
+      let worktree: Worktree | null = null;
+      try {
+        if ('inWorktree' in target && target.inWorktree) {
+          ({ worktree, cwd } = await addWorktree(src.cwd, fork.slice(0, 8), sourceFolder(src.cwd, this.worktrees())));
+        }
+        if (cwd !== src.cwd) await moveTranscript(fork, src.cwd, cwd);
+      } catch (e) {
+        if (worktree) await dropFreshWorktree(worktree).catch((err) => console.log(`branch: could not undo worktree ${worktree?.path}: ${String(err)}`));
+        await deleteSession(fork).catch(() => {});
+        throw e;
+      }
+      if (at) this.lineage.add({ child: fork, parent: tid, parentName: src.name, name: title, at, worktree, createdAt: Date.now() });
       const info = await getSessionInfo(fork, { dir: cwd });
       if (!info) throw new Error('The branch was saved but could not be read back. Open it from the session list.');
-      const tab = this.add(await this.claudeTab(fork, info, undefined, src.settings(), true, src.sides().key));
+      const tab = this.add(await this.claudeTab(fork, info, undefined, settings, true, src.sides().key));
       // Earlier messages still name the source checkout; edits there would land outside this branch.
-      if (worktree) tab.noteOnce(`This conversation was branched into a git worktree. Work in ${cwd} from now on; paths under ${src.cwd} in earlier messages belong to the original checkout, so do not edit files there.`);
+      if (cwd !== src.cwd) tab.noteOnce(`This conversation was branched into a git worktree. Work in ${cwd} from now on; paths under ${src.cwd} in earlier messages belong to the original checkout, so do not edit files there.`);
       return tab;
     } finally {
       this.branching.delete(id);
@@ -1114,18 +1142,18 @@ export class SessionManager {
     return this.add(await this.codexTab(id));
   }
 
-  private async codexTab(id: string, tab?: Tab) {
+  private async codexTab(id: string, tab?: Tab, from?: Settings) {
     const t = await readThread(id).catch(() => {
       throw new Error('That session was not found.');
     });
     if (!(await isDir(t.cwd))) throw new Error(`Its folder no longer exists: ${t.cwd}`);
-    const [history, branch, model] = await Promise.all([codexHistory(id, t.cwd), gitBranch(t.cwd), codexModel(t)]);
+    const [history, branch, model] = await Promise.all([codexHistory(id, t.cwd), gitBranch(t.cwd), from?.model ?? codexModel(t)]);
     const name = tab?.name ?? shortTitle(oneLine(t.name || this.codexPast.get(id)?.name || t.preview || 'Untitled', 80));
     const effort = CODEX_EFFORTS.includes(t.reasoningEffort as Effort) ? (t.reasoningEffort as Effort) : 'medium';
     const { events, chapters, tools, earlier } = history;
     const recall = this.workspace.recall(id);
     const link = switchLinks.find(id);
-    const settings = (tab && settingsOf(tab)) || { mode: defaults().mode, model, effort, speed: recall?.speed ?? 'standard', codexAgentSpeed: link?.codexAgentSpeed ?? recall?.codexAgentSpeed };
+    const settings = (tab && settingsOf(tab)) || from || { mode: defaults().mode, model, effort, speed: recall?.speed ?? 'standard', codexAgentSpeed: link?.codexAgentSpeed ?? recall?.codexAgentSpeed };
     const s = new Session(
       {
         id: tab?.id ?? id, cwd: t.cwd, name, ...(tab?.spoken ? { spoken: tab.spoken } : {}), branch, resumeId: null, codexThreadId: id, chapters, tools, ...(earlier ? { earlier } : {}),

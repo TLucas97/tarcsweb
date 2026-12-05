@@ -10,7 +10,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, WeakEntity, Window, div, point, prelude::FluentBuilder, px,
     relative,
 };
-use gpui_component::{Icon, tooltip::Tooltip};
+use gpui_component::{Disableable as _, Icon};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const STEPS: [(HandoffPhase, &str); 3] = [
@@ -34,6 +34,7 @@ impl Desktop {
             scale: self.text_scale,
             writable: self.can_write(),
             busy: self.store.active.transcript.status != Status::Idle,
+            animate_step: !self.lite_mode() && self.window_visible,
             pulse: live.then(|| self.work_pulse(self.palette.accent)),
         })
     }
@@ -116,6 +117,7 @@ struct HandoffCard {
     scale: TextScale,
     writable: bool,
     busy: bool,
+    animate_step: bool,
     pulse: Option<WorkPulse>,
 }
 
@@ -152,9 +154,9 @@ impl RenderOnce for HandoffCard {
             .token("--coralT")
             .and_then(|t| t.trim_end_matches(')').rsplit(',').next()?.trim().parse::<f32>().ok())
             .unwrap_or(0.16);
-        let ui = self.scale.size(TypeRole::Ui);
-        let meta = self.scale.size(TypeRole::Meta);
-        let caption = self.scale.size(TypeRole::Caption);
+        let ui = self.scale.reading_size(TypeRole::Ui);
+        let meta = self.scale.reading_size(TypeRole::Meta);
+        let caption = self.scale.reading_size(TypeRole::Caption);
 
         let title = match h.phase {
             HandoffPhase::Done => "Context handed off",
@@ -218,10 +220,7 @@ impl RenderOnce for HandoffCard {
             None => div().child(elapsed(h.started_at, window, cx)),
         };
         let close_disabled = !self.writable || (live && requested == Some(false));
-        let close = div()
-            .id("dismiss-handoff")
-            .role(Role::Button)
-            .aria_label(close_label)
+        let close = super::action("dismiss-handoff", close_label)
             .flex_none()
             .self_center()
             .size(px(24.))
@@ -230,18 +229,11 @@ impl RenderOnce for HandoffCard {
             .ml(px(-4.))
             .mr(px(-6.))
             .rounded(px(6.))
-            .flex()
-            .items_center()
-            .justify_center()
             .text_color(faint)
             .child(svg_icon(X_SVG, 14.))
-            .tooltip(move |window, cx| Tooltip::new(close_label).build(window, cx))
-            .when(close_disabled, |el| el.opacity(0.4))
-            .when(!close_disabled, |el| {
-                el.cursor_pointer()
-                    .hover(|s| s.bg(p.soft).text_color(p.ink))
-                    .on_click(command(false))
-            });
+            .tooltip(close_label)
+            .disabled(close_disabled)
+            .on_click(command(false));
 
         let top = div()
             .flex()
@@ -307,6 +299,22 @@ impl RenderOnce for HandoffCard {
                 Some(until) => div().child(dur(until - from)),
                 None => div().child(elapsed(from, window, cx)),
             });
+            let label = div().font_family(CODE_FONT).whitespace_nowrap()
+                .h(px(20.)).line_height(px(20.)).child(*label);
+            let label = if step == Step::Now && self.animate_step && !cx.reduce_motion()
+                && window.is_visible() && from.is_some_and(|from| now - from < 300.)
+            {
+                div().h(px(20.)).child(
+                    label.overflow_hidden().with_animation(
+                        ("handoff-step", i),
+                        Animation::new(Duration::from_millis(116)),
+                        |label, progress| label.h(px(10. + 10. * (progress * 2. - 1.).max(0.)))
+                            .opacity((progress * 2.).min(1.)),
+                    ),
+                ).into_any_element()
+            } else {
+                label.into_any_element()
+            };
             div()
                 .flex()
                 .items_center()
@@ -319,7 +327,7 @@ impl RenderOnce for HandoffCard {
                     Step::Todo => faint,
                 })
                 .child(marker)
-                .child(div().font_family(CODE_FONT).whitespace_nowrap().child(*label))
+                .child(label)
                 .children(time.map(|time| {
                     time.ml_auto().font_family(CODE_FONT).text_size(caption).text_color(faint)
                 }))
@@ -339,23 +347,17 @@ impl RenderOnce for HandoffCard {
                 .items_center()
                 .gap(px(10.))
                 .child(
-                    div()
-                        .id("retry-handoff")
-                        .role(Role::Button)
-                        .aria_label("Try again")
+                    super::action("retry-handoff", "Try again")
                         .flex_none()
                         .h(px(28.))
                         .px(px(12.))
                         .rounded(px(8.))
-                        .flex()
-                        .items_center()
                         .bg(p.soft)
                         .text_size(ui)
                         .text_color(if retry_disabled { decor } else { p.ink })
-                        .child("Try again")
-                        .when(!retry_disabled, |el| {
-                            el.cursor_pointer().hover(|s| s.bg(p.hover)).on_click(command(true))
-                        }),
+                        .label("Try again")
+                        .disabled(retry_disabled)
+                        .on_click(command(true)),
                 )
                 .when(self.busy, |el| {
                     el.child(div().text_size(meta).text_color(faint).child("Available once it finishes"))
@@ -413,7 +415,6 @@ impl RenderOnce for HandoffCard {
             .bg(p.surface)
             .text_size(ui)
             .line_height(relative(1.5))
-            // Stand-in for the web's 52 px robot, which the native client does not draw yet.
             .child(
                 div()
                     .flex_none()
@@ -422,7 +423,13 @@ impl RenderOnce for HandoffCard {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .children(self.pulse),
+                    .children(self.pulse)
+                    .children((!live).then(|| {
+                        div().size(px(28.)).rounded_full().flex().items_center().justify_center()
+                            .bg(if failed { red_tint } else { p.fill })
+                            .text_color(if failed { p.red } else { p.on_fill })
+                            .child(svg_icon(if failed { X_SVG } else { CHECK_SVG }, 18.))
+                    })),
             )
             .child(
                 div()

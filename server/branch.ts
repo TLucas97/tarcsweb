@@ -7,6 +7,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // The CLI hashes project folder names past this length, so a longer worktree path would not be found by resume.
 const PROJECT_NAME_MAX = 200;
 
+export const canMoveTranscript = (cwd: string) => cwd.length <= PROJECT_NAME_MAX;
+
 type Block = { type?: string } | null;
 const contentOf = (m: SessionMessage) => (m.message as { content?: unknown } | null)?.content;
 const onlyResults = (m: SessionMessage) => {
@@ -47,8 +49,8 @@ export function forkPoint(all: SessionMessage[], item: string, running: boolean)
 // The fork lands in the source's project folder. A worktree branch moves to the worktree's, with each entry's cwd
 // rewritten, so the session list, a restart and `claude --resume` there all see the worktree as its folder.
 export async function moveTranscript(id: string, from: string, to: string) {
+  if (!canMoveTranscript(to)) throw new Error('The worktree path is too long for Claude Code to find the branch there.');
   const name = to.replace(/[^a-zA-Z0-9]/g, '-');
-  if (name.length > PROJECT_NAME_MAX) throw new Error('The worktree path is too long for Claude Code to find the branch there.');
   const src = await transcriptPath(from, id);
   if (!src) throw new Error('The forked transcript was not found.');
   const remap = (cwd: unknown) => (cwd === from ? to : typeof cwd === 'string' && (cwd.startsWith(from + sep) || cwd.startsWith(from + '/')) ? to + cwd.slice(from.length) : null);

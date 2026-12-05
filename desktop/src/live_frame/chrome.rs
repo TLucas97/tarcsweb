@@ -463,13 +463,15 @@ impl Chrome {
     }
 
     // Asks for the CSS cursor under a page point; the answer lands in the slot.
-    pub(crate) fn query_cursor(&self, session: &str, slot: &Arc<Slot>, x: f64, y: f64) {
+    pub(crate) fn query_cursor(&self, session: &str, slot: &Arc<Slot>, x: f64, y: f64, canvas: bool) {
         if slot.cursor_busy.swap(true, Ordering::AcqRel) {
             return;
         }
-        let expression = format!(
-            "(()=>{{const e=document.elementFromPoint({x},{y});return e?getComputedStyle(e).cursor:''}})()"
-        );
+        let expression = if canvas {
+            format!("(()=>{{const f=document.getElementById('canvas'),r=f.getBoundingClientRect(),d=f.contentDocument,e=d?.elementFromPoint(({x}-r.left)*f.offsetWidth/r.width,({y}-r.top)*f.offsetHeight/r.height);return e?d.defaultView.getComputedStyle(e).cursor:''}})()")
+        } else {
+            format!("(()=>{{const e=document.elementFromPoint({x},{y});return e?getComputedStyle(e).cursor:''}})()")
+        };
         let (id, message) = self.message(
             "Runtime.evaluate",
             json!({ "expression": expression, "returnByValue": true }),

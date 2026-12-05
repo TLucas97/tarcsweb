@@ -1,17 +1,24 @@
-use crate::{protocol::ClientMessage, shell::Desktop, theme::TypeRole};
-use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
+use crate::{
+    protocol::{ClientMessage, GroupState, SessionSummary},
+    shell::Desktop,
+    theme::{Palette, TypeRole},
 };
-use gpui_component::{Disableable as _, Icon};
+use gpui::{
+    AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, Role, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
+};
+use gpui_component::{
+    Disableable as _, Icon,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
+};
+
+type NoteParts<'a> = (&'a SessionSummary, &'a GroupState, Option<&'a String>, Option<String>);
 
 impl Desktop {
-    pub(super) fn render_group_notes(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+    fn group_note_parts(&self) -> Option<NoteParts<'_>> {
         let selected = self.store.selected()?;
         let group_id = &selected.group.as_ref()?.id;
         let group = self.store.groups.iter().find(|item| item.id == *group_id)?;
-        let palette = self.palette;
-        let scale = self.text_scale.multiplier();
         let summary = self
             .store
             .group_summaries
@@ -21,9 +28,24 @@ impl Desktop {
             .cleanup_at
             .filter(|_| group.cleanup_notice)
             .and_then(super::local_time::month_day);
-        if summary.is_none() && cleanup.is_none() {
-            return None;
-        }
+        (summary.is_some() || cleanup.is_some()).then_some((selected, group, summary, cleanup))
+    }
+
+    /// A group note or handoff card ends the conversation; the shell keeps the heads-up row clear of it.
+    pub(crate) fn has_footer_card(&self) -> bool {
+        self.group_note_parts().is_some()
+            || self
+                .store
+                .current
+                .as_ref()
+                .and_then(|id| self.store.notifications.get(id))
+                .is_some_and(|notices| notices.handoff.is_some())
+    }
+
+    pub(super) fn render_group_notes(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let (selected, group, summary, cleanup) = self.group_note_parts()?;
+        let palette = self.palette;
+        let scale = self.text_scale.multiplier();
         let frame = |id, heading, excerpt: String, hint, action| {
             div()
                 .id(id)
@@ -64,7 +86,7 @@ impl Desktop {
                 .child(action)
         };
         let session = selected.id.clone();
-        let keep_id = group_id.clone();
+        let keep_id = group.id.clone();
         Some(
             div()
                 .flex()
@@ -181,7 +203,8 @@ impl Desktop {
             "This conversation moved here from another agent. A handoff document written right before the switch is at ",
             "This session was opened from another session. A handoff document written for it is at ",
         ].iter().find_map(|prefix| text.strip_prefix(prefix)) {
-            let path = rest.lines().next().unwrap_or_default().trim_end_matches('.');
+            let path = rest.lines().next().unwrap_or_default();
+            let path = path.strip_suffix('.').unwrap_or(path);
             let body = text.split_once("\n\n").map_or("", |(_, body)| note_body(body));
             ("Handoff", Some(path), title_of(body, "Handoff"), body)
         } else if let Some(rest) = text.strip_prefix("This session was opened from another session, which had no conversation to hand off yet.") {
@@ -195,26 +218,33 @@ impl Desktop {
         };
         let from_session = text.starts_with("This session was opened from another session")
             || text.starts_with("This conversation moved here from another agent");
+        let title_size = self.text_scale.reading_size(TypeRole::Body);
+        let caption_size = self.text_scale.reading_size(TypeRole::Caption);
         Some(
             div()
                 .id("transcript-note")
                 .role(Role::Note)
                 .aria_label(label)
                 .w_full()
-                .max_w(px(760.))
-                .rounded(px(10.))
+                .max_w(px(560.))
+                .rounded(px(12.))
                 .border_1()
                 .border_color(palette.line)
                 .bg(palette.surface)
-                .px(px(12.))
-                .py(px(8.))
+                .pl(px(12.))
+                .pr(px(10.))
+                .py(px(10.))
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(12.))
                 .child(
-                    Icon::new(gpui_kit_assets::IconName::FileText)
-                        .size(px(16.))
-                        .text_color(palette.muted),
+                    div().flex_none().flex().items_center().justify_center()
+                        .size(px(32.)).rounded(px(8.)).bg(palette.soft)
+                        .child(
+                            Icon::new(gpui_kit_assets::IconName::FileText)
+                                .size(px(16.))
+                                .text_color(palette.muted),
+                        ),
                 )
                 .child(
                     div()
@@ -222,10 +252,11 @@ impl Desktop {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(3.))
+                        .gap(px(1.))
                         .when(from_session, |el| el.child(
                             div()
-                                .text_size(self.text_scale.size(TypeRole::Caption))
+                                .text_size(caption_size)
+                                .line_height(caption_size * 1.4)
                                 .text_color(palette.muted)
                                 .child("From another session"),
                         ))
@@ -233,33 +264,62 @@ impl Desktop {
                             div()
                                 .flex()
                                 .items_baseline()
-                                .gap(px(7.))
-                                .text_size(self.text_scale.size(TypeRole::Ui))
+                                .gap(px(8.))
+                                .text_size(title_size)
+                                .line_height(title_size * 1.4)
                                 .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(label))
-                                .child(div().min_w_0().truncate().child(title)),
+                                .child(div().min_w_0().truncate().text_color(palette.muted).child(title)),
                         )
-                        .children(path.map(|path| {
+                        .children(path.filter(|path| !path.is_empty()).map(|path| {
+                            let path: gpui::SharedString = path.to_owned().into();
                             div()
+                                .id("handoff-path")
                                 .truncate()
-                                .text_color(palette.muted)
+                                .text_color(palette.faint)
                                 .font_family(crate::theme::CODE_FONT)
-                                .text_size(self.text_scale.size(TypeRole::Meta))
-                                .child(path.to_owned())
+                                .text_size(caption_size)
+                                .line_height(caption_size * 1.4)
+                                .child(path.clone())
+                                .tooltip(move |window, cx| {
+                                    gpui_component::tooltip::Tooltip::new(path.clone()).build(window, cx)
+                                })
                         })),
                 )
-                .child(super::reader_button(
-                    "read-note",
-                    "Read",
-                    label,
-                    body.to_owned().into(),
-                    palette,
-                    self.text_scale.multiplier(),
-                )
+                .child(HistoricalRead {
+                    button: super::reader_button(
+                        "read-note",
+                        "Read",
+                        label,
+                        body.to_owned().into(),
+                        palette,
+                        self.text_scale.multiplier(),
+                    )
                     .h(px(30.))
                     .px(px(12.))
                     .rounded(px(8.))
-                    .bg(palette.soft))
+                    .text_size(self.text_scale.reading_size(TypeRole::Ui)),
+                    palette,
+                })
                 .into_any_element(),
+        )
+    }
+}
+
+#[derive(IntoElement)]
+struct HistoricalRead {
+    button: Button,
+    palette: Palette,
+}
+
+impl RenderOnce for HistoricalRead {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        self.button.custom(
+            ButtonCustomVariant::new(cx)
+                .color(p.soft)
+                .foreground(p.ink)
+                .hover(p.hover)
+                .active(p.hover),
         )
     }
 }
@@ -282,4 +342,4 @@ fn title_of(body: &str, fallback: &str) -> String {
         .collect()
 }
 
-const GROUP_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="1.8" width="7.5" height="4" rx="1.2"/><path d="M4.5 5.8v6.7H8M4.5 8.5H8"/><rect x="8" y="7" width="6" height="3" rx="1"/><rect x="8" y="11" width="6" height="3" rx="1"/></svg>"#;
+pub(super) const GROUP_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="1.8" width="7.5" height="4" rx="1.2"/><path d="M4.5 5.8v6.7H8M4.5 8.5H8"/><rect x="8" y="7" width="6" height="3" rx="1"/><rect x="8" y="11" width="6" height="3" rx="1"/></svg>"#;

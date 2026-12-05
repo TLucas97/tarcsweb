@@ -1,14 +1,15 @@
 mod appearance;
 mod arrange;
 pub(crate) mod led;
+mod link;
 mod menu;
 mod morph;
 mod popover;
 pub(crate) mod runbar;
 mod subsession;
-pub(crate) use appearance::DockLayout;
+pub(crate) use appearance::{CardDrag, CardEdge, CardPlacement, DockLayout};
 pub(crate) use morph::{DockBounds, DockFlight, DockItem};
-pub(crate) use popover::{ChromeMenu, DockMotion, chrome_ease, css_ease, css_out};
+pub(crate) use popover::{ChromeMenu, DockMotion, chrome_ease, css_ease, css_out, menu_bottom_fade};
 pub(crate) use subsession::bind_keys as bind_subsession_keys;
 
 use crate::{
@@ -296,17 +297,31 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selected = self.store.selected();
+        let narrow = window.viewport_size().width < px(720.);
+        let compact = narrow && selected.is_some_and(|session| session.kind != Some(SessionKind::Commander));
         let path = selected.map(folder_path);
         let folder = path.map_or("Sessions", basename);
         let fixed = 370. + 96. + if width >= px(685.) { 34. } else { 0. };
         let fit = (1. + ((f32::from(width) - fixed - 170.) / 96.).floor()).clamp(3., 9.) as usize;
-        let tab_ids = self.fitted_tabs(fit);
+        let tab_ids = if narrow {
+            selected.into_iter().filter(|session| session.kind != Some(SessionKind::Commander)).collect()
+        } else {
+            self.fitted_tabs(fit)
+        };
         let others = tab_ids.iter().filter(|session| !self.is_selected(&session.id)).count();
         let name_max = if others == 0 { 128. } else {
             ((f32::from(width) - fixed - 170.) / others as f32 - 40.).floor().clamp(56., 128.)
         };
         let p = self.palette;
-        let (opacity, expansion, animating) = if cx.reduce_motion() {
+        let focused_tab = window.last_input_was_keyboard().then(|| {
+            tab_ids.iter().find(|session| self.dock_tab_focus.get(&session.id)
+                .is_some_and(|focus| focus.contains_focused(window, cx)))
+        }).flatten().map(|session| session.id.as_str());
+        let tab_menu = self.dock_motion.tab_menu_id();
+        let reveal_tabs = focused_tab.is_some() || tab_ids.iter().any(|session| tab_menu == Some(session.id.as_str()));
+        let (opacity, expansion, animating) = if reveal_tabs {
+            (1., 1., false)
+        } else if cx.reduce_motion() || self.lite_mode() || !window.is_visible() {
             let expanded = f32::from(self.dock_motion.hover.is_some_and(|(_, _, open)| open));
             (expanded, expanded, false)
         } else {
@@ -356,7 +371,9 @@ impl Desktop {
                             .flex()
                             .items_center()
                             .gap(px(7.))
-                            .child(div().max_w(px(160.)).truncate().child(folder.to_owned()))
+                            .children((window.viewport_size().width >= px(400.) || !compact).then(|| {
+                                div().max_w(px(if compact { 72. } else { 160. })).truncate().child(folder.to_owned())
+                            }))
                             .child(self.chrome_chevron(ChromeMenu::Folders, 200, 12., cx))
                             .children(self.folder_attention_badge())
                             .children(self.folder_done_badge()),
@@ -406,22 +423,28 @@ impl Desktop {
                     .min_w_0()
                     .items_center()
                     .gap(px(2.))
-                    .overflow_x_scroll()
+                    // The scroll mask clips both axes; 4px of room keeps an editing tab's halo whole without moving the tabs.
+                    .p(px(4.))
+                    .m(px(-4.))
+                    .when(!compact, |tabs| tabs.overflow_x_scroll())
                     .children(
                         tab_ids
                             .iter()
-                            .map(|session| self.render_tab(session, false, opacity, expansion, name_max, cx)),
+                            .map(|session| {
+                                let keyboard_focus = focused_tab == Some(session.id.as_str());
+                                self.render_tab(session, false, compact, opacity, expansion, name_max, keyboard_focus, cx)
+                            }),
                     ),
             )
-            .children(self.recent_clocks(fit.min(3).saturating_sub(tab_ids.len()), cx).into_iter().map(|(clock, session)| {
+            .children(self.recent_clocks(if compact { 0 } else { fit.min(3).saturating_sub(tab_ids.len()) }, cx).into_iter().map(|(clock, session)| {
                 clock.w_auto().h(px(28.)).px(px(8.5))
                     .when(expansion > 0., |button| button.child(Self::dock_hover_label(&session.name, opacity, expansion)))
                     .context_menu(self.recent_session_menu(session.id.clone(), cx))
             }))
-            .child(self.place_dock_control(true, DockItem::All, self.all_sessions_button(&tab_ids, cx)
+            .children((!compact).then(|| self.place_dock_control(true, DockItem::All, self.all_sessions_button(&tab_ids, cx)
                 .w_auto().h(px(28.)).px(px(9.))
-                .when(expansion > 0., |button| button.child(Self::dock_hover_label("All", opacity, expansion)))))
-            .child(
+                .when(expansion > 0., |button| button.child(Self::dock_hover_label("All", opacity, expansion))))))
+            .children((!compact).then(||
                 self.place_dock_control(true, DockItem::New, Button::new("new-session").cursor_pointer()
                     .ghost()
                     .small()
@@ -439,7 +462,7 @@ impl Desktop {
                             app.open_all_folders(window, cx);
                         }
                     }))),
-            )
+            ))
             .when(
                 width >= px(685.)
                     && !selected.is_some_and(|s| s.kind == Some(SessionKind::Commander)),
@@ -472,6 +495,7 @@ impl Desktop {
         let id = commander.map(|row| row.id.clone());
         let connected = self.store.connected() && self.stress.is_none();
         let p = self.palette;
+        let armed = id.as_ref().is_some_and(|id| self.dock_motion.tab_close_armed.as_ref() == Some(id));
         let select_id = id.clone();
         let middle_id = id.clone();
         let button = Button::new("commander-tab").cursor_pointer().ghost().small().tooltip("Commander")
@@ -494,22 +518,37 @@ impl Desktop {
                 cx.notify();
             }));
         Some(div().id("commander-control").group("commander-control").relative().flex_none().child(button)
-            .on_aux_click(cx.listener(move |app, event: &gpui::ClickEvent, window, cx| {
+            .on_aux_click(cx.listener(move |app, event: &gpui::ClickEvent, _, cx| {
                 if matches!(event, gpui::ClickEvent::Mouse(mouse) if mouse.up.button == gpui::MouseButton::Middle)
                     && let Some(id) = &middle_id
                 {
-                    app.close_session(id.clone(), window, cx);
+                    app.close_tab_direct(id, cx);
                 }
             }))
             .children(id.filter(|_| connected).map(|id| {
                 Button::new("close-commander").cursor_pointer().ghost().xsmall().absolute().right_0().top_0()
-                    .size(px(18.)).bg(p.surface).text_color(p.muted)
+                    .size(px(18.)).bg(p.surface).text_color(if armed { p.red } else { p.muted })
                     .icon(chrome_icon(IconName::Close).size(px(11.))).accessibility_label("Close Commander")
-                    .invisible().group_hover("commander-control", |button| button.visible())
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        app.close_session(id.clone(), window, cx);
+                    .when(!armed, |button| button.invisible().group_hover("commander-control", |button| button.visible()))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        cx.stop_propagation();
+                        app.close_tab_direct(&id, cx);
                     }))
-            })).into_any_element())
+            }))
+            .children(armed.then(|| self.close_tab_tip()))
+            .into_any_element())
+    }
+
+    fn close_tab_tip(&self) -> impl IntoElement {
+        let p = self.palette;
+        div().absolute().top(gpui::relative(1.)).right_0().child(gpui::deferred(
+            gpui::anchored().anchor(gpui::Anchor::TopRight).offset(point(px(0.), px(8.)))
+                .snap_to_window_with_margin(px(8.))
+                .child(div().id("tab-close-confirmation").role(Role::Status)
+                    .whitespace_nowrap().rounded(px(7.)).border_1().border_color(p.line)
+                    .py(px(5.)).px(px(9.)).bg(p.surface).text_color(p.red)
+                    .text_size(self.text_scale.size(TypeRole::Meta)).child("Stop and close? Click again")),
+        ).with_priority(2))
     }
 
     /// The session's state in a 7 px slot: an LED while it works, needs you, failed or finished unread; else a dot.
@@ -550,6 +589,33 @@ impl Desktop {
             .ink
             .blend(self.session_color(session).opacity(0.8))
             .opacity(0.55)
+    }
+
+    pub(super) fn session_tile(
+        &self,
+        session: &SessionSummary,
+        background: Hsla,
+        hover_background: Hsla,
+    ) -> gpui::Div {
+        let p = self.palette;
+        let needs = session.needs_you || session.state == DockState::Waiting;
+        let done = !needs && session.state == DockState::Done;
+        let ring = |color| vec![BoxShadow::new(px(0.), px(0.), color).spread_radius(px(2.))];
+        div().relative().flex_none().size(px(20.)).flex().items_center().justify_center()
+            .child(self.status_dot(session))
+            .when(needs, |tile| tile.child(
+                div().absolute().right(px(-3.)).top(px(-3.)).size(px(7.)).rounded_full()
+                    .bg(p.accent).shadow(ring(background))
+                    .group_hover("session-tile-row", |dot| dot.shadow(ring(hover_background))),
+            ))
+            .when(done, |tile| tile.child(
+                div().absolute().right(px(-4.)).bottom(px(-4.)).size(px(12.)).rounded_full()
+                    .bg(p.appearance.color("--green").unwrap_or(p.muted)).text_color(p.surface)
+                    .shadow(ring(background))
+                    .group_hover("session-tile-row", |badge| badge.shadow(ring(hover_background)))
+                    .flex().items_center().justify_center()
+                    .child(chrome_icon(IconName::Check).size(px(8.))),
+            ))
     }
 
     pub(super) fn folder_attention_badge(&self) -> Option<gpui::Div> {
@@ -1000,9 +1066,11 @@ impl Desktop {
         &self,
         session: &SessionSummary,
         expanded: bool,
+        compact: bool,
         opacity: f32,
         expansion: f32,
         name_max: f32,
+        keyboard_focus: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let id = session.id.clone();
@@ -1038,7 +1106,21 @@ impl Desktop {
             title: name.clone(),
         };
         let pinned = self.panel_ui.pinned.contains(&id);
-        let reorderable = self.stress.is_none() && !pinned;
+        let menu_open = !expanded && self.dock_motion.tab_menu_id() == Some(id.as_str());
+        let armed = !expanded && self.dock_motion.tab_close_armed.as_deref() == Some(id.as_str());
+        let editing = self.dock_motion.rename.as_ref()
+            .filter(|rename| !expanded && rename.id == id && rename.spot == menu::RenameSpot::Tab)
+            .map(|rename| rename.input.clone());
+        let reorderable = self.stress.is_none() && !pinned && editing.is_none();
+        let tile_background = if selected && editing.is_none() && !expanded {
+            self.palette.fill
+        } else if selected && expanded || editing.is_some() && !selected {
+            self.palette.soft
+        } else if expanded && session.needs_you {
+            self.palette.surface.blend(self.palette.amber.opacity(0.10))
+        } else {
+            self.palette.surface
+        };
         let accent = self.palette.accent;
         let close_opacity = self
             .dock_motion
@@ -1064,6 +1146,7 @@ impl Desktop {
                 SharedString::from(id.clone()),
             ))
             .role(if expanded { Role::Button } else { Role::Tab })
+            .group("session-tile-row")
             .aria_label(name.clone())
             .aria_description(if running_agents > 0 {
                 format!("{status}, {running_agents} agents")
@@ -1089,7 +1172,8 @@ impl Desktop {
             .gap(px(if expanded { 8. } else { 0. }))
             .px(px(9.))
             .h(px(if expanded { 42. } else { 28. }))
-            .flex_none()
+            .when(compact, |tab| tab.min_w_0())
+            .when(!compact, |tab| tab.flex_none())
             .rounded(px(8.))
             .text_size(px(14.))
             .when(!expanded && !selected, |tab| tab.text_color(self.palette.muted))
@@ -1101,25 +1185,39 @@ impl Desktop {
                 tab.bg(self.palette.amber.opacity(0.10))
             })
             .when(!selected, |tab| {
-                tab.hover(|style| style.bg(self.palette.soft))
+                tab.hover(|style| style.bg(self.palette.soft).text_color(self.palette.ink))
+                    .when(menu_open, |tab| tab.bg(self.palette.soft).text_color(self.palette.ink))
+            })
+            .when(!expanded && editing.is_none(), |tab| {
+                tab.active(|style| style.bg(if selected { self.palette.fill.blend(self.palette.on_fill.opacity(0.14)) } else { self.palette.hover }))
+            })
+            // Web `.tab.editing`: surface (soft when not current), ink text, 1px line2 ring over a 4px coral 12% halo.
+            .when(editing.is_some(), |tab| {
+                let ring = |color: gpui::Hsla, spread: f32| gpui::BoxShadow {
+                    color, offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(spread), inset: false,
+                };
+                tab.bg(if selected { self.palette.surface } else { self.palette.soft })
+                    .text_color(self.palette.ink)
+                    .shadow(vec![ring(self.palette.accent.opacity(0.12), 4.), ring(self.palette.line2, 1.)])
             })
             .focus_visible(|tab| tab.border_1().border_color(self.palette.accent))
-            .child(self.status_dot(session).mx(px(6.5)))
-            .when(!selected && !expanded && !session.needs_you && session.state == DockState::Done, |tab| {
-                let green = self.palette.appearance.color("--green").unwrap_or(self.palette.muted);
-                tab.child(div().absolute().left(px(18.)).bottom(px(3.)).size(px(12.)).rounded_full()
-                    .bg(green).text_color(self.palette.surface).flex().items_center().justify_center()
-                    .child(chrome_icon(IconName::Check).size(px(8.))))
+            .child(self.session_tile(session, tile_background, if selected { tile_background } else { self.palette.soft }))
+            // Web `.tab.editing .nm` / `input.nm`: 8px in, transparent, 80px to 260px wide.
+            .when_some(editing.clone(), |tab, input| {
+                tab.child(div().ml(px(8.)).child(menu::RenameField {
+                    input, font_size: px(14.), bold: false, min: px(80.), max: px(260.), pad: px(0.), fill: None,
+                    radius: px(0.), shadow: Vec::new(), height: None, grow: false, desktop: cx.weak_entity(),
+                }))
             })
-            .when(!expanded && (selected || expansion > 0.), |tab| {
+            .when(editing.is_none() && !expanded && (selected || expansion > 0.), |tab| {
                 let width = if selected {
-                    px(128.)
+                    px(if compact { 96. } else { 128. })
                 } else {
                     px(name_max * expansion)
                 };
                 tab.child(
                     div()
-                        .ml(px(if selected { 11. } else { 8. * expansion }))
+                        .ml(px(8. * if selected { 1. } else { expansion }))
                         .max_w(width)
                         .min_w_0()
                         .opacity(if selected { 1. } else { opacity })
@@ -1127,7 +1225,12 @@ impl Desktop {
                         .child(name.clone()),
                 )
             })
-            .when(!expanded && session.remote.is_some(), |tab| {
+            .when(compact && editing.is_none(), |tab| {
+                tab.aria_expanded(self.dock_open)
+                    .child(div().flex_none().ml(px(6.)).text_color(self.palette.on_fill.opacity(0.62))
+                        .child(chrome_icon(if self.dock_open { IconName::ChevronUp } else { IconName::ChevronDown }).size(px(10.))))
+            })
+            .when(editing.is_none() && !expanded && session.remote.is_some(), |tab| {
                 let state = session.remote.as_ref().map(|remote| &remote.state);
                 tab.child(
                     div()
@@ -1143,19 +1246,22 @@ impl Desktop {
                         .child(chrome_icon(IconName::Smartphone).size(px(11.))),
                 )
             })
-            .when(!expanded && opacity > 0. && close_opacity > 0. && self.can_write(), |tab| {
+            .when(editing.is_none() && !expanded && !compact && self.can_write()
+                && (armed || keyboard_focus || (selected || opacity > 0.) && close_opacity > 0.), |tab| {
                 let bg = if selected { self.palette.fill } else { self.palette.soft };
-                let color = if selected { self.palette.on_fill.opacity(0.62) } else { self.palette.muted };
+                let color = if armed { self.palette.red } else if selected { self.palette.on_fill.opacity(0.62) } else { self.palette.muted };
+                let opacity = if armed || keyboard_focus { 1. } else if selected { close_opacity } else { close_opacity.min(opacity) };
                 tab.child(Button::new("close-tab").cursor_pointer().ghost().xsmall().absolute().right(px(2.)).top(px(3.))
                     .size(px(24.)).rounded(px(6.))
-                    .bg(bg).text_color(color).opacity(close_opacity.min(opacity))
+                    .bg(bg).text_color(color).opacity(opacity)
                     .icon(chrome_icon(IconName::Close).size(px(11.)))
-                    .accessibility_label(format!("Close {}", session.name))
-                    .on_click(cx.listener(move |app, _, window, cx| {
+                    .accessibility_label(if armed { format!("Stop and close {}", session.name) } else { format!("Close {}", session.name) })
+                    .on_click(cx.listener(move |app, _, _, cx| {
                         cx.stop_propagation();
-                        app.close_session(button_close_id.clone(), window, cx);
+                        app.close_tab_direct(&button_close_id, cx);
                     })))
             })
+            .children((armed && editing.is_none()).then(|| self.close_tab_tip()))
             .when(pinned && expanded, |tab| {
                 tab.child(chrome_icon(IconName::Pin))
             })
@@ -1196,8 +1302,16 @@ impl Desktop {
                 )
             })
             .on_click(cx.listener(move |app, event, window, cx| {
-                app.select_clicked(id.clone(), event, window, cx);
-                app.dock_open = false;
+                // Clicks and keys inside the name field stay with it, as the web input stops them.
+                if app.dock_motion.rename.as_ref().is_some_and(|rename| !expanded && rename.id == id) {
+                    return;
+                }
+                if compact {
+                    app.dock_open = !app.dock_open;
+                } else {
+                    app.select_clicked(id.clone(), event, window, cx);
+                    app.dock_open = false;
+                }
                 cx.notify();
             }))
             .on_mouse_down(
@@ -1205,11 +1319,18 @@ impl Desktop {
                 cx.listener(move |app, _, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
-                    app.close_session(close_id.clone(), window, cx);
+                    if expanded {
+                        app.close_session(close_id.clone(), window, cx);
+                    } else {
+                        app.close_tab_direct(&close_id, cx);
+                    }
                 }),
             )
             .on_key_down(
                 cx.listener(move |app, event: &gpui::KeyDownEvent, window, cx| {
+                    if app.dock_motion.rename.as_ref().is_some_and(|rename| !expanded && rename.id == key_id) {
+                        return;
+                    }
                     let direction = match (expanded, event.keystroke.key.as_str()) {
                         (false, "left") | (true, "up") => -1,
                         (false, "right") | (true, "down") => 1,
@@ -1255,7 +1376,7 @@ impl Desktop {
                     }
                 }),
             )
-            .when(reorderable, |tab| {
+            .when(reorderable && !compact, |tab| {
                 tab.on_drag(dragged, |tab, _, _, cx: &mut App| cx.new(|_| tab.clone()))
                     .drag_over::<DraggedTab>(move |tab, _, _, _| {
                         tab.border_1().border_color(accent)

@@ -1,28 +1,32 @@
 use crate::{
-    panels::led_grid,
     protocol::{
         ClientMessage, ClientMessageRunSuggestion, LiteralBool, RunEdit, RunFolder, RunKind,
         RunPhase, ServerMessage, SessionKind,
     },
     shell::Desktop,
-    theme::{CODE_FONT, GAP, TypeRole},
+    theme::{CODE_FONT, GAP, TypeRole, dialog as kit},
+    theme::focus_overlay::{FocusMode, FocusOverlay, open_focus},
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, AppContext, ClipboardItem, Context, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Role, StatefulInteractiveElement, Styled, StyledText, TextRun, Window, div,
-    font, prelude::FluentBuilder, px, relative,
+    Anchor, Animation, AnimationExt, AnyElement, AppContext, ClipboardItem, Context, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Role, ScrollHandle, StatefulInteractiveElement, Styled, StyledText, TextRun, Window, div,
+    font, prelude::FluentBuilder, px,
 };
 use gpui_component::{
     Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    input::{Input, InputState},
+    input::InputState,
     menu::{DropdownMenu as _, PopupMenuItem},
 };
 use gpui_kit_assets::IconName;
+use std::time::{Duration, Instant};
+
+use super::led::{Led, LedPattern};
 
 pub(crate) const PILL_WIDTH: f32 = 212.;
 const PILL_HEIGHT: f32 = 54.;
 const CARD_GAP: f32 = 8.;
+const CARET_TURN: Duration = Duration::from_millis(200);
 pub(crate) const PILL_CLEARANCE: f32 = PILL_HEIGHT + CARD_GAP;
 
 #[derive(Default)]
@@ -30,16 +34,35 @@ pub(crate) struct RunBar {
     watched: Option<String>,
     folder: Option<RunFolder>,
     log: Option<(String, String)>,
+    log_scroll: ScrollHandle,
     pending_full_log: Option<(String, String)>,
     subscribed: bool,
     pub(crate) open: bool,
+    caret_turn: Option<(Instant, f32)>,
+    edit_open: bool,
     pill_focus: Option<gpui::FocusHandle>,
 }
 
 impl RunBar {
+    fn caret_progress(&self) -> f32 {
+        let target = f32::from(self.open);
+        self.caret_turn.map_or(target, |(start, from)| {
+            let time = (start.elapsed().as_secs_f32() / CARET_TURN.as_secs_f32()).min(1.);
+            from + (target - from) * super::css_out(time)
+        })
+    }
+
+    fn set_open(&mut self, open: bool) {
+        if self.open != open {
+            self.caret_turn = Some((Instant::now(), self.caret_progress()));
+            self.open = open;
+        }
+    }
+
     pub(crate) fn disconnected(&mut self) {
         self.subscribed = false;
         self.folder = None;
+        self.edit_open = false;
         self.log = None;
         self.pending_full_log = None;
     }
@@ -65,6 +88,9 @@ impl RunBar {
                 if let Some((open, output)) = &mut self.log
                     && open == id
                 {
+                    if self.log_scroll.offset().y + self.log_scroll.max_offset().y <= px(2.) {
+                        self.log_scroll.scroll_to_bottom();
+                    }
                     output.clone_from(text);
                 }
             }
@@ -107,42 +133,37 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.panel_ui.runbar.pending_full_log.as_ref() != Some(&(folder, id)) {
+        if !self.panel_ui.runbar.pending_full_log.as_ref().is_some_and(|pending| pending.0 == folder && pending.1 == id) {
             return;
         }
         self.panel_ui.runbar.pending_full_log = None;
+        let title = self.panel_ui.runbar.folder.as_ref()
+            .and_then(|folder| folder.commands.iter().find(|command| command.id == id))
+            .map_or_else(|| "Command log".to_owned(), |command| format!("{} log", command.label));
+        if let Some(trigger) = self.panel_ui.runbar.pill_focus.as_ref()
+            && !crate::shell::modal_open(window, cx)
+        {
+            trigger.focus(window, cx);
+        }
+        self.close_project_commands();
         let text = gpui::SharedString::from(text);
-        window.open_dialog(cx, move |dialog, window, _| {
-            let copy = text.clone();
-            dialog
-                .title("Command log")
-                .width(px(760.).min(window.viewport_size().width - px(30.)))
-                .child(
-                    div()
-                        .id("command-log-text")
-                        .role(Role::Log)
-                        .aria_label("Command output")
-                        .focusable()
-                        .tab_stop(true)
-                        .max_h(px(500.))
-                        .overflow_y_scroll()
-                        .font_family(CODE_FONT)
-                        .text_size(px(12.))
-                        .whitespace_normal()
-                        .child(
-                            div()
-                                .id("command-log-content")
-                                .role(Role::Label)
-                                .aria_label(text.clone())
-                                .child(text.clone()),
-                        ),
-                )
-                .footer(Button::new("copy-command-log").cursor_pointer().label("Copy log").on_click(
-                    move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
-                    },
-                ))
+        let copy = text.clone();
+        let p = self.palette;
+        let overlay = FocusOverlay::new(title, p, FocusMode::MonoText, move |_, _, _| {
+            div()
+                .id("command-log-text")
+                .role(Role::Log)
+                .aria_label("Command output")
+                .whitespace_normal()
+                .child(text.clone())
+        }).actions(move |_, _| {
+            let copy = copy.clone();
+            kit::secondary_button("copy-command-log", "Copy log", p).on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
+            })
         });
+        open_focus(overlay, window, cx);
+        cx.notify();
     }
 
     fn rename_project_command(
@@ -156,26 +177,15 @@ impl Desktop {
         let input = cx.new(|cx| InputState::new(window, cx).default_value(label));
         let first = std::cell::Cell::new(true);
         let desktop = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, window, cx| {
-            if first.replace(false) {
-                input.focus_handle(cx).focus(window, cx);
-            }
-            let desktop = desktop.clone();
-            let input_value = input.clone();
-            let folder = folder.clone();
-            let id = id.clone();
-            dialog
-                .title("Rename command")
-                .confirm()
-                .ok_text("Save")
-                .child(Input::new(&input).aria_label("Command name"))
-                .on_ok(move |_, _, cx| {
-                    let value = input_value.read(cx).value();
-                    let label = value.trim();
-                    if label.is_empty() {
-                        return false;
-                    }
-                    desktop
+        let p = self.palette;
+        // Returns whether the rename was sent, so the dialog closes only then.
+        let save = std::rc::Rc::new({
+            let input = input.clone();
+            move |cx: &mut gpui::App| {
+                let value = input.read(cx).value();
+                let label = value.trim();
+                !label.is_empty()
+                    && desktop
                         .update(cx, |app, _| {
                             app.can_write()
                                 && app.request(ClientMessage::RunEdit {
@@ -189,19 +199,75 @@ impl Desktop {
                                 })
                         })
                         .unwrap_or(false)
-                })
+            }
+        });
+        let cancel_focus = cx.focus_handle();
+        // Same compact pattern as `rename_session`.
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                input.focus_handle(cx).focus(window, cx);
+            }
+            let (on_ok, on_save) = (save.clone(), save.clone());
+            let cancel = cancel_focus.clone();
+            kit::compact_frame(dialog, 460., p, window)
+                .on_ok(move |_, window, cx| cancel.is_focused(window) || on_ok(cx))
+                .child(
+                    kit::compact_body("Rename command", None, p)
+                        .child(kit::field(&input, "Command name", false, p, window, cx))
+                        .child(
+                            kit::actions()
+                                .child(
+                                    kit::secondary_button("rename-command-cancel", "Cancel", p)
+                                        .track_focus(&cancel_focus)
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(kit::primary_button("rename-command-save", "Save", p, cx).on_click(
+                                    move |_, window, cx| {
+                                        if on_save(cx) {
+                                            window.close_dialog(cx);
+                                        }
+                                    },
+                                )),
+                        ),
+                )
         });
     }
 
-    pub(crate) fn render_project_commands(&self, height: gpui::Pixels, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_project_commands(
+        &self,
+        window: &Window,
+        composer_height: gpui::Pixels,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let selected = self
             .store
             .selected()
             .filter(|s| s.kind != Some(SessionKind::Commander))?;
         let p = self.palette;
+        let viewport = window.viewport_size();
+        let compact = viewport.width < px(1024.);
+        let narrow = viewport.width < px(720.);
+        let pill_width = px(if narrow { 32. } else if compact { 44. } else { PILL_WIDTH });
+        let pill_height = px(if narrow { 32. } else { PILL_HEIGHT });
+        let bottom = if narrow { composer_height + px(2. * GAP) } else { px(GAP) };
+        let card_width = px(400.).min((viewport.width - px(2. * GAP)).max(px(0.)));
+        let card_height = if narrow {
+            viewport.height - composer_height - px(120.)
+        } else {
+            viewport.height - px(PILL_CLEARANCE + 3. * GAP)
+        };
         let name = super::basename(&selected.cwd).to_owned();
         let runbar = &self.panel_ui.runbar;
         let open = runbar.open;
+        let animated = window.is_visible() && window.is_window_active() && !cx.reduce_motion() && !self.lite_mode();
+        let angle = if animated && !compact {
+            if runbar.caret_turn.is_some_and(|(start, _)| start.elapsed() < CARET_TURN) {
+                window.request_animation_frame();
+            }
+            runbar.caret_progress() * std::f32::consts::PI
+        } else {
+            f32::from(open) * std::f32::consts::PI
+        };
         let folder = runbar.folder.as_ref();
         let runs = folder.into_iter().flat_map(|folder| {
             folder.runs.iter().filter_map(|run| {
@@ -233,9 +299,9 @@ impl Desktop {
             } else {
                 format!("{} failed", c.label)
             };
-            (p.red, true, status)
+            (p.red, Some(LedPattern::Fault), status)
         } else if let Some(holder) = blocked {
-            (p.red, true, format!("Port :{} is busy", holder.port))
+            (p.red, Some(LedPattern::Fault), format!("Port :{} is busy", holder.port))
         } else if let Some((r, c)) = starting {
             let status = match c.kind {
                 RunKind::Prod if r.step.is_some_and(|(step, total)| step < total) => {
@@ -245,7 +311,7 @@ impl Desktop {
                 RunKind::Action => format!("Running {}…", c.label),
                 _ => format!("Starting {}…", c.label),
             };
-            (p.accent, true, status)
+            (p.accent, Some(LedPattern::Run), status)
         } else if !running.is_empty() {
             let count = format!("{} running", running.len());
             let status = running
@@ -262,13 +328,13 @@ impl Desktop {
                 .unwrap_or(count);
             (
                 p.appearance.color("--green").unwrap_or(p.accent),
-                false,
+                None,
                 status,
             )
         } else {
             (
                 p.line2,
-                false,
+                None,
                 folder
                     .map_or("", |f| {
                         if f.commands.iter().any(|c| c.hidden != Some(true)) {
@@ -280,12 +346,13 @@ impl Desktop {
                     .to_owned(),
             )
         };
+        let tooltip = if status.is_empty() { name.clone() } else { format!("{name} · {status}") };
         Some(
             div()
                 .id("project-commands")
                 .absolute()
-                .right(px(GAP))
-                .bottom(px(GAP))
+                .right(px(if narrow { 6. } else { GAP }))
+                .bottom(bottom)
                 .when(open, |overlay| overlay.top(px(2. * GAP)))
                 .flex()
                 .flex_col()
@@ -301,24 +368,39 @@ impl Desktop {
                         .gap(px(CARD_GAP))
                         .when(open, |content| {
                             content
-                                .on_mouse_down_out(cx.listener(|app, _, _, cx| {
-                                    app.close_project_commands();
-                                    cx.notify();
+                                .on_mouse_down_out(cx.listener(|app, _, window, cx| {
+                                    if app.panel_ui.runbar.edit_open {
+                                        // The Edit menu sits outside the card and handles dismissal first.
+                                        let desktop = cx.weak_entity();
+                                        window.on_next_frame(move |_, cx| {
+                                            let _ = desktop.update(cx, |app, cx| {
+                                                if !app.panel_ui.runbar.edit_open {
+                                                    app.close_project_commands();
+                                                    cx.notify();
+                                                }
+                                            });
+                                        });
+                                    } else {
+                                        app.close_project_commands();
+                                        cx.notify();
+                                    }
                                 }))
                                 .child({
-                                    let card = self.render_project_card(&name, height, cx);
-                                    if cx.reduce_motion() {
+                                    let card = self.render_project_card(&name, card_height, cx)
+                                        .w(card_width)
+                                        .when(narrow, |card| card.mr(px(GAP - 6.)));
+                                    if cx.reduce_motion() || self.lite_mode() || !window.is_visible() {
                                         card.into_any_element()
                                     } else {
                                         card.with_animation(
                                             "project-command-card-enter",
                                             Animation::new(std::time::Duration::from_millis(180)),
-                                            |card, progress| {
+                                            move |card, progress| {
                                                 let (opacity, travel) = super::popover::popover_progress(progress);
                                                 let shift = 1. - travel;
                                                 // translateY(4px) scale(.98) from the bottom-right corner.
                                                 card.opacity(opacity)
-                                                    .relative().top(px(4. * shift)).w(px(400. * (1. - 0.02 * shift)))
+                                                    .relative().top(px(4. * shift)).w(card_width * (1. - 0.02 * shift))
                                             },
                                         ).into_any_element()
                                     }
@@ -332,13 +414,21 @@ impl Desktop {
                                 .when_some(runbar.pill_focus.as_ref(), |pill, focus| pill.track_focus(focus))
                                 .tab_stop(true)
                                 .aria_expanded(open)
-                                .aria_label(format!("Project commands for {name}"))
-                                .w(px(PILL_WIDTH))
-                                .h(px(PILL_HEIGHT))
+                                .aria_label(if status.is_empty() {
+                                    format!("Project commands for {name}")
+                                } else {
+                                    format!("Project commands for {name}: {status}")
+                                })
+                                .tooltip(move |window, cx| {
+                                    gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+                                })
+                                .w(pill_width)
+                                .h(pill_height)
                                 .flex_none()
-                                .rounded(px(12.))
-                                .pl(px(14.))
-                                .pr(px(12.))
+                                .when(narrow, |pill| pill.rounded_full())
+                                .when(!narrow, |pill| pill.rounded(px(12.)))
+                                .when(compact, |pill| pill.justify_center())
+                                .when(!compact, |pill| pill.pl(px(14.)).pr(px(12.)))
                                 .bg(p.surface)
                                 .border_1()
                                 .border_color(p.line2)
@@ -347,14 +437,24 @@ impl Desktop {
                                 .items_center()
                                 .gap(px(10.))
                                 .cursor_pointer()
-                                .hover(|pill| pill.bg(p.hover))
+                                .hover(|pill| pill.bg(p.appearance.color("--surface2").unwrap_or(p.hover)))
+                                .active(|pill| pill.bg(p.hover))
                                 .child(div().flex_none().w(px(14.)).flex().justify_center()
-                                    .child(if led {
-                                        led_grid(color).into_any_element()
+                                    .child(if let Some(pattern) = led {
+                                        Led::new("runbar-status", pattern, color, p.faint.opacity(0.4),
+                                            pattern == LedPattern::Run && animated && self.store.connected()).into_any_element()
                                     } else {
-                                        div().size(px(8.)).rounded_full().bg(color).into_any_element()
+                                        div().size(px(8.)).rounded_full().bg(color)
+                                            .when(!running.is_empty(), |dot| dot.shadow(vec![gpui::BoxShadow {
+                                                color: p.appearance.color("--greenT").unwrap_or(color.opacity(0.15)),
+                                                offset: gpui::point(px(0.), px(0.)),
+                                                blur_radius: px(0.),
+                                                spread_radius: px(3.),
+                                                inset: false,
+                                            }]))
+                                            .into_any_element()
                                     }))
-                                .child(
+                                .children((!compact).then(|| {
                                     div()
                                         .flex_1()
                                         .min_w_0()
@@ -377,15 +477,11 @@ impl Desktop {
                                                     .truncate()
                                                     .child(status),
                                             )
-                                        }),
-                                )
-                                .child(div().flex_none().flex().items_center().text_color(p.muted).child(super::chrome_icon(
-                                    if open {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronUp
-                                    },
-                                ).size(px(12.))))
+                                        })
+                                }))
+                                .children((!compact).then(|| div().flex_none().flex().items_center().text_color(p.muted)
+                                    .child(super::chrome_icon(IconName::ChevronDown).size(px(12.))
+                                        .transform(gpui::Transformation::rotate(gpui::radians(angle))))))
                                 .on_click(cx.listener(|app, _, window, cx| {
                                     if app.panel_ui.runbar.open {
                                         app.close_project_commands();
@@ -407,13 +503,14 @@ impl Desktop {
         self.close_conversation_find(window, cx);
         let focus = self.panel_ui.runbar.pill_focus.get_or_insert_with(|| cx.focus_handle());
         focus.focus(window, cx);
-        self.panel_ui.runbar.open = true;
+        self.panel_ui.runbar.set_open(true);
         cx.notify();
     }
 
     pub(crate) fn close_project_commands(&mut self) {
         let runbar = &mut self.panel_ui.runbar;
-        runbar.open = false;
+        runbar.set_open(false);
+        runbar.edit_open = false;
         if runbar.log.take().is_some()
             && let Some(folder) = runbar.watched.clone()
         {
@@ -444,19 +541,14 @@ impl Desktop {
         let mut card = div()
             .id("project-command-card")
             .occlude()
-            .w(px(400.))
             .min_h_0()
-            .max_h((height - px(PILL_CLEARANCE + 3. * GAP)).max(px(0.)))
-            .max_w(relative(1.))
+            .max_h(height.max(px(0.)))
             .flex_shrink(1.)
             .overflow_y_scroll()
             .p(px(8.))
             .text_size(body_size)
-            .bg(if p.appearance == crate::theme::Appearance::Light {
-                p.surface
-            } else {
-                p.soft
-            })
+            // Web `.pop` is the surface in every theme, so the soft chips inside it stand out.
+            .bg(p.surface)
             .border_1()
             .border_color(p.line)
             .rounded(px(12.))
@@ -500,6 +592,7 @@ impl Desktop {
                 })
             });
         let desktop = cx.weak_entity();
+        let edit_desktop = desktop.clone();
         let snapshot = folder.clone();
         card =
             card.child(
@@ -528,16 +621,22 @@ impl Desktop {
                             .child(metadata),
                     )
                     .child(
+                        // Web `.rb-hd .hu-act`: a 28px soft chip with 6px corners.
                         Button::new("run-edit").cursor_pointer()
                             .small()
                             .custom(action_style(false))
-                            .h(px(27.))
+                            .h(px(28.))
                             .px(px(10.))
+                            .rounded(px(6.))
                             .bg(p.soft)
                             .text_size(meta_size)
                             .label("Edit")
                             .disabled(!writable)
-                            .dropdown_menu(move |mut menu, _, _| {
+                            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, window, _| {
+                                let viewport = window.viewport_size();
+                                let width = px(320.).min(viewport.width - px(24.));
+                                let mut menu = menu.min_w(width).max_w(width).scrollable(true)
+                                    .max_h(px(420.).min(viewport.height * 0.6));
                                 let mut commands: Vec<_> = snapshot.commands.iter().collect();
                                 commands.sort_by_key(|c| c.pinned != Some(true));
                                 for c in commands {
@@ -633,8 +732,20 @@ impl Desktop {
                                 }
                                 let owner = desktop.clone();
                                 let folder = snapshot.folder.clone();
+                                let find_label = if snapshot.finding {
+                                    "Looking for commands…"
+                                } else {
+                                    "Find commands"
+                                };
                                 menu.item(
-                                    PopupMenuItem::new("Find commands")
+                                    PopupMenuItem::element(move |_, _| {
+                                        div().w((width - px(36.)).max(px(0.))).flex_none()
+                                            .flex().flex_col().gap(px(2.)).py(px(9.))
+                                            .child(div().text_size(px(15.)).child(find_label))
+                                            .child(div().text_size(px(13.)).line_height(px(17.))
+                                                .w_full().text_color(p.muted).whitespace_normal()
+                                                .child("A small model reads the project files and suggests what was missed"))
+                                    })
                                         .disabled(snapshot.finding)
                                         .on_click(move |_, _, cx| {
                                             let _ = owner.update(cx, |app, _| {
@@ -646,6 +757,9 @@ impl Desktop {
                                             });
                                         }),
                                 )
+                            })
+                            .on_open_change(move |open, _, cx| {
+                                let _ = edit_desktop.update(cx, |app, _| app.panel_ui.runbar.edit_open = *open);
                             }),
                     )
                     .when(can_start_all, |header| {
@@ -682,6 +796,7 @@ impl Desktop {
             );
             for c in group {
                 let run = folder.runs.iter().find(|run| run.id == c.id);
+                let failure = run.filter(|run| run.phase == RunPhase::Failed);
                 let alive = run.is_some_and(|r| {
                     matches!(
                         r.phase,
@@ -758,6 +873,8 @@ impl Desktop {
                 let action = Button::new(format!("run-command-{}", c.id)).cursor_pointer()
                     .small()
                     .ghost()
+                    .size(px(30.)).rounded(px(8.))
+                    .text_color(if alive { p.red } else { p.appearance.color("--green").unwrap_or(p.accent) })
                     .icon(super::chrome_icon(if alive {
                         IconName::Square
                     } else {
@@ -776,10 +893,10 @@ impl Desktop {
                         .items_center()
                         .gap(px(6.))
                         .px(px(6.))
-                        .min_h(px(40.))
+                        .min_h(px(if kind == RunKind::Action { 34. } else { 40. }))
                         .rounded(px(8.))
                         .hover(|row| row.bg(p.soft))
-                        .child(div().size(px(8.)).flex_none().rounded_full().bg(color))
+                        .children((kind != RunKind::Action || alive).then(|| div().size(px(8.)).flex_none().rounded_full().bg(color)))
                         .child(
                             div()
                                 .flex_1()
@@ -787,14 +904,19 @@ impl Desktop {
                                 .flex()
                                 .flex_col()
                                 .child(div().truncate().child(c.label.clone()))
-                                .child(
+                                .children((kind != RunKind::Action).then(|| {
                                     div()
                                         .truncate()
                                         .text_size(meta_size)
-                                        .text_color(p.muted)
-                                        .child(detail),
-                                ),
+                                        .text_color(if failure.is_some() { p.red } else { p.muted })
+                                        .child(detail.clone())
+                                })),
                         )
+                        .children((kind == RunKind::Action).then(|| {
+                            div().max_w(px(150.)).min_w_0().truncate().font_family(CODE_FONT)
+                                .text_size(meta_size).text_color(if failure.is_some() { p.red } else { p.muted })
+                                .child(if alive || failure.is_some() { detail } else { c.command.clone() })
+                        }))
                         .children(
                             run.filter(|r| r.phase == RunPhase::Running && c.web == Some(true))
                                 .and_then(|r| r.ports.first())
@@ -802,6 +924,7 @@ impl Desktop {
                                     Button::new(format!("run-open-{}", c.id)).cursor_pointer()
                                         .small()
                                         .ghost()
+                                        .size(px(30.)).rounded(px(8.))
                                         .icon(IconName::ExternalLink)
                                         .accessibility_label("Open service in browser")
                                         .on_click(send(ClientMessage::RunOpen {
@@ -814,6 +937,8 @@ impl Desktop {
                                 Button::new(format!("run-log-{}", c.id)).cursor_pointer()
                                     .small()
                                     .ghost()
+                                    .size(px(30.)).rounded(px(8.))
+                                    .when(log_open, |button| button.bg(p.soft).text_color(p.ink))
                                     .icon(super::chrome_icon(IconName::TextAlignStart))
                                     .accessibility_label("Toggle command log")
                                     .on_click(cx.listener(move |app, _, _, cx| {
@@ -828,6 +953,8 @@ impl Desktop {
                                         }) {
                                             app.panel_ui.runbar.log =
                                                 id.map(|id| (id, String::new()));
+                                            app.panel_ui.runbar.log_scroll = ScrollHandle::new();
+                                            app.panel_ui.runbar.log_scroll.scroll_to_bottom();
                                             cx.notify();
                                         }
                                     })),
@@ -868,31 +995,60 @@ impl Desktop {
                             action.on_click(send(if alive { stop } else { start }))
                         }),
                 );
-                if let Some((_, log)) = runbar.log.as_ref().filter(|(id, _)| id == &c.id) {
-                    card = card
-                        .child(
-                            div()
-                                .id(format!("run-output-{}", c.id))
-                                .mx(px(12.))
-                                .p(px(8.))
-                                .bg(p.bg)
-                                .rounded(px(8.))
-                                .max_h(px(168.))
-                                .overflow_y_scroll()
-                                .text_size(caption_size)
-                                .text_color(p.muted)
-                                .font_family(CODE_FONT)
-                                .child(if log.is_empty() {
-                                    "Waiting for output…".to_owned()
-                                } else {
-                                    log.clone()
-                                }),
-                        )
+                let tail = runbar.log.as_ref().filter(|(id, _)| id == &c.id).map(|(_, log)| log.as_str());
+                let errors = failure.and_then(|run| run.errors.as_deref()).unwrap_or_default();
+                if let Some(output) = tail.or((!errors.is_empty()).then_some(errors)) {
+                    card = card.child(
+                        div()
+                            .id(format!("run-output-{}", c.id))
+                            .ml(px(26.)).mr(px(6.)).mt(px(2.)).mb(px(6.))
+                            .py(px(8.)).px(px(10.))
+                            .bg(p.bg)
+                            .rounded(px(8.))
+                            .max_h(px(168.))
+                            .overflow_y_scroll()
+                            .when(tail.is_some(), |log| log.track_scroll(&runbar.log_scroll))
+                            .text_size(caption_size)
+                            .line_height(caption_size * 1.5)
+                            .text_color(if tail.is_none() { p.red } else { p.muted })
+                            .font_family(CODE_FONT)
+                            .child(if output.is_empty() {
+                                "Waiting for output…".to_owned()
+                            } else {
+                                output.to_owned()
+                            }),
+                    );
+                }
+                if tail.is_some() || failure.is_some() {
+                    let attachment = failure.map(|run| {
+                        let step = if kind == RunKind::Prod && run.step.is_none_or(|(step, _)| step != 2.) {
+                            c.build.as_deref().unwrap_or(&c.command)
+                        } else {
+                            &c.command
+                        };
+                        let longest_run = errors.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+                        let fence = "`".repeat(longest_run.max(2) + 1);
+                        let exit = run.exit.flatten().map_or_else(|| "?".to_owned(), |exit| exit.to_string());
+                        format!("{} failed in {} (exit {exit}).\n\n$ {step}\n{fence}\n{}\n{fence}",
+                            c.label, super::basename(&path), errors.trim_end_matches('\n'))
+                    });
+                    card = card.child(div().ml(px(26.)).mr(px(6.)).mb(px(8.)).flex().items_center().gap(px(6.))
+                        .children(attachment.map(|attachment| {
+                            Button::new(format!("run-attach-log-{}", c.id)).cursor_pointer()
+                                .small().custom(action_style(true)).label("Attach to chat").disabled(!writable)
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    if app.can_write() {
+                                        app.close_project_commands();
+                                        app.attach_text(attachment.clone(), window, cx);
+                                        cx.notify();
+                                    }
+                                }))
+                        }))
                         .child(
                             Button::new(format!("run-full-log-{}", c.id)).cursor_pointer()
                                 .small()
                                 .ghost()
-                                .label("Open full log")
+                                .label("Full log")
                                 .disabled(!writable)
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     if app.request(ClientMessage::RunFullLog {
@@ -904,7 +1060,13 @@ impl Desktop {
                                         cx.notify();
                                     }
                                 })),
-                        );
+                        )
+                        .children((failure.is_some() && !errors.is_empty()).then(|| {
+                            let errors = errors.to_owned();
+                            Button::new(format!("run-copy-errors-{}", c.id)).cursor_pointer()
+                                .small().ghost().icon(IconName::Copy).accessibility_label("Copy error lines")
+                                .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(errors.clone())))
+                        })));
                 }
             }
         }

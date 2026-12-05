@@ -566,7 +566,7 @@ class Calls {
     }
   }
 
-  async startHelper(c: Client, sessionId: string, callId: string, find: () => Session | undefined | Promise<Session | undefined>) {
+  async startHelper(c: Client, sessionId: string, callId: string, native: boolean, find: () => Session | undefined | Promise<Session | undefined>) {
     const cur = this.calls.get(c);
     if (cur && active(cur)) {
       if (cur.id !== callId) return this.send(c, { type: 'notice', message: 'A call is already running in this window. End it first.' });
@@ -599,7 +599,7 @@ class Calls {
       sdp = await new Promise<string>((resolve, reject) => {
         call.firstOffer = resolve;
         call.abort.signal.addEventListener('abort', () => reject(new Error('The call ended.')), { once: true });
-        call.helper = this.helpers.reserve(c, callId);
+        call.helper = this.helpers.reserve(c, callId, native);
         this.helpers.control(call.helper, { meter: ticket.meter });
         this.emit(call);
       });

@@ -274,7 +274,10 @@ export function connect() {
 export function send(msg: ClientMessage) {
   if (ws?.readyState !== WebSocket.OPEN) return false;
   // Whatever may start a CLI says which reply style this browser wants.
-  const out = msg.type === 'send' || msg.type === 'warm' || msg.type === 'reload' || msg.type === 'resume-turn' ? { ...msg, style: getPref('replyStyle') } : msg;
+  const out = msg.type === 'send' || msg.type === 'warm' || msg.type === 'reload' || msg.type === 'resume-turn' ? { ...msg, style: getPref('replyStyle') }
+    : msg.type === 'gh-load' || msg.type === 'gh-list' || msg.type === 'gh-diff' || msg.type === 'gh-action'
+      ? { ...msg, viewRoot: useStore.getState().viewRoots[msg.sessionId] }
+      : msg;
   ws.send(JSON.stringify(out));
   if (msg.type === 'interrupt') useStore.setState((s) => ({ stops: s.stops + 1 }));
   return true;

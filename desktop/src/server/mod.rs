@@ -198,6 +198,11 @@ fn open_websocket(
     request
         .headers_mut()
         .insert("Origin", format!("http://127.0.0.1:{origin_port}").parse()?);
+    if cfg!(target_os = "linux") {
+        request
+            .headers_mut()
+            .insert("x-tarcsweb-client", "gpui".parse()?);
+    }
     // tarcsweb can send a single frame larger than tungstenite's 16 MiB default.
     let config = WebSocketConfig::default()
         .max_frame_size(Some(40 << 20))

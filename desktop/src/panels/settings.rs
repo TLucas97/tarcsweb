@@ -7,14 +7,14 @@ use crate::{
     theme::{Appearance, CODE_FONT, FONT_CHOICES, FontChoice, Palette, TextScale, TypeRole},
 };
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement,
+    AnyElement, AppContext, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement,
     IntoElement, ParentElement, Render, RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled,
     WeakEntity, Window, WindowAppearance, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{
     Disableable as _, Sizable as _, Theme, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    input::InputState,
+    input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     slider::{Slider, SliderEvent, SliderState, SliderValue},
 };
@@ -24,7 +24,6 @@ use serde_json::{Value, json};
 use std::{cell::Cell, env, fs, path::PathBuf, rc::Rc, time::Instant};
 
 pub(super) mod panes;
-#[cfg(target_os = "linux")]
 pub(super) mod rebuild;
 
 #[derive(Deserialize, Serialize)]
@@ -56,12 +55,15 @@ pub(crate) struct NativePreferences {
     pub(crate) dock_layout: crate::dock::DockLayout,
     pub(crate) dock_side_large: bool,
     pub(crate) sidebar_width: Option<u16>,
+    // The Work card's width with its rail, dragged on its left edge; None keeps the sidebar's widest.
+    pub(crate) card_width: Option<u16>,
+    pub(crate) card_placement: Option<crate::dock::CardPlacement>,
     pub(crate) side_folders_collapsed: Vec<String>,
     pub(crate) folder_colors: std::collections::HashMap<String, usize>,
     pub(crate) session_colors: std::collections::HashMap<String, usize>,
 }
 
-// A tab this client does not have (Call) falls back to the default instead of resetting every preference.
+// An unknown tab falls back to the default instead of resetting every preference; a stale Call renders as Tasks.
 fn known_side_tab<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<super::PanelId>, D::Error> {
     let value = Option::<Value>::deserialize(deserializer)?;
     Ok(value.and_then(|value| serde_json::from_value(value).ok()))
@@ -95,6 +97,8 @@ impl Default for NativePreferences {
             dock_layout: crate::dock::DockLayout::Top,
             dock_side_large: true,
             sidebar_width: None,
+            card_width: None,
+            card_placement: None,
             side_folders_collapsed: Vec::new(),
             folder_colors: Default::default(),
             session_colors: Default::default(),
@@ -273,6 +277,7 @@ pub(super) struct SettingsDialog {
     opened: Rc<Cell<Option<Instant>>>,
     work_volume: Entity<SliderState>,
     voice_volume: Entity<SliderState>,
+    desktop_updates: rebuild::DesktopUpdates,
 }
 
 pub(super) struct SettingsScrim {
@@ -291,8 +296,8 @@ pub(super) fn start_dialog_clock(opened: Rc<Cell<Option<Instant>>>, window: &Win
 const SETTINGS_MOTION_MS: f32 = 240.;
 const SETTINGS_SCRIM_MS: f32 = 180.;
 
-fn setting_meta_size(app: &Desktop) -> gpui::Pixels {
-    px((13. * app.text_scale.multiplier() / 0.9).max(12.))
+fn setting_meta_size() -> gpui::Pixels {
+    px(13.)
 }
 
 impl Desktop {
@@ -307,6 +312,7 @@ impl Desktop {
         if self.store.connected() {
             self.request(ClientMessage::SettingsLoad);
         }
+        self.ensure_link_relay_input(window, cx);
         let desktop = cx.entity();
         let login_code = super::accounts::login_code(window, cx);
         let work_volume = cx.new(|_| {
@@ -339,6 +345,9 @@ impl Desktop {
                     && view.folder_wanted == desktop.read(cx).panel_ui.integrations.folder_installed()
                 {
                     view.folder_wanted = None;
+                }
+                if view.pane == Pane::General {
+                    view.connect_desktop_updates(cx);
                 }
                 cx.notify();
             })
@@ -410,6 +419,7 @@ impl Desktop {
                 opened: opened.clone(),
                 work_volume,
                 voice_volume,
+                desktop_updates: rebuild::DesktopUpdates::default(),
             }
         });
         let first_render = std::cell::Cell::new(true);
@@ -435,7 +445,7 @@ impl Desktop {
         }
         if matches!(
             self.panel_ui.settings_pane.get(),
-            Pane::Account | Pane::Language | Pane::NewSessions | Pane::Context | Pane::Terminal | Pane::FolderMenu | Pane::Usage
+            Pane::General | Pane::Account | Pane::Language | Pane::NewSessions | Pane::Context | Pane::Terminal | Pane::FolderMenu | Pane::Usage
         ) {
             let view = view.clone();
             window.defer(cx, move |_, cx| {
@@ -459,6 +469,7 @@ impl Desktop {
                 .close_button(false)
                 .p(px(0.))
                 .rounded(px(16.))
+                .border_color(view.read(cx).desktop.read(cx).palette.line)
                 .centered()
                 .width(px(800. + 50. * expansion).min(window.viewport_size().width - px(32.)))
                 .child(view.clone())
@@ -558,6 +569,54 @@ impl Desktop {
         self.save_settings_patch(json!({ (field): value }), cx);
     }
 
+    pub(crate) fn ensure_link_relay_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(input) = &self.panel_ui.link_relay_input {
+            return input.clone();
+        }
+        let value = self.store.settings.as_ref().and_then(|s| s.link_relay.clone()).unwrap_or_default();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+        cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        }).detach();
+        self.panel_ui.link_relay_input = Some(input.clone());
+        input
+    }
+
+    pub(crate) fn sync_link_relay_input(&self, settings: &SettingsView, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.store.settings.as_ref().and_then(|s| s.link_relay.as_deref());
+        if settings.link_relay.as_deref() != previous && let Some(input) = &self.panel_ui.link_relay_input {
+            input.update(cx, |input, cx| input.set_value(settings.link_relay.as_deref().unwrap_or_default(), window, cx));
+        }
+    }
+
+    pub(crate) fn save_link_relay(&mut self, cx: &mut Context<Self>) {
+        if let Some(input) = &self.panel_ui.link_relay_input {
+            let relay = input.read(cx).value();
+            self.set_server_setting("linkRelay", json!(relay.trim()), cx);
+        }
+    }
+
+    pub(crate) fn link_relay_field(
+        &self,
+        save: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+        cx: &gpui::App,
+    ) -> Option<gpui::Div> {
+        let input = self.panel_ui.link_relay_input.as_ref()?;
+        let settings = self.store.settings.as_ref();
+        let relay = settings.and_then(|s| s.link_relay.as_deref()).unwrap_or_default();
+        let enabled = settings.is_some_and(|s| !s.link_relay_forced.unwrap_or(false))
+            && self.store.connected() && self.stress.is_none() && self.panel_ui.settings_request.is_none();
+        Some(div().flex().flex_col().gap(px(8.))
+            .child(div().text_size(self.text_scale.size(TypeRole::Body)).child("Link relay"))
+            .child(div().flex().items_center().gap(px(8.))
+                .child(div().flex_1().min_w_0().child(Input::new(input).w_full().readonly(!enabled).aria_label("Link relay")))
+                .child(Button::new("save-link-relay").primary().child("Save")
+                    .disabled(!enabled || input.read(cx).value().trim() == relay)
+                    .on_click(save))))
+    }
+
     // Saves the view engine and opens it; the server answers with engine-switch-result.
     fn switch_engine(&mut self, value: Value, cx: &mut Context<Self>) {
         let Ok(mode) = serde_json::from_value::<crate::protocol::OpenMode>(value) else {
@@ -646,6 +705,12 @@ impl Render for SettingsDialog {
             .iter()
             .find(|(pane, _)| *pane == self.pane)
             .map_or("Settings", |(_, label)| *label);
+        // Narrow panes need more room for wrapped subtitles.
+        let compact_header = window.viewport_size().width >= px(800. + 32.)
+            && matches!(
+                self.pane,
+                Pane::Appearance | Pane::NewSessions | Pane::Context | Pane::Notifications
+            );
         div()
             .id("settings")
             .role(Role::Group)
@@ -653,7 +718,8 @@ impl Render for SettingsDialog {
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .flex()
             .relative()
-            .h(px(700. + 44. * settings_overshoot(self.opened.get(), cx)).min(window.viewport_size().height - px(48.)))
+            // Follows the screen up to 900px, so tall screens show whole panes instead of a cut list.
+            .h(px(900. + 44. * settings_overshoot(self.opened.get(), cx)).min(window.viewport_size().height - px(96.)))
             .font_family(app.panel_ui.preferences.app_font())
             .child(
                 div()
@@ -747,7 +813,7 @@ impl Render for SettingsDialog {
                     .flex_1()
                     .min_w_0()
                     .bg(p.surface)
-                    .child(
+                    .child(div().relative().flex().flex_col().flex_1().min_h_0().child(
                         div()
                             .id("settings-main")
                             .role(Role::TabPanel)
@@ -765,7 +831,8 @@ impl Render for SettingsDialog {
                             .child(
                                 div()
                                     .flex()
-                                    .items_start()
+                                    .items_center()
+                                    .when(compact_header, |head| head.h(px(38.)))
                                     .gap(px(12.))
                                     .pr(px(36.))
                                     .mb(px(18.))
@@ -804,8 +871,9 @@ impl Render for SettingsDialog {
                                             )
                                             .children(self.pane.subtitle().map(|subtitle| {
                                                     div()
+                                                        .mt(px(1.))
                                                         .text_size(
-                                                            setting_meta_size(app),
+                                                            setting_meta_size(),
                                                         )
                                                         .line_height(px(19.))
                                                         .whitespace_normal()
@@ -830,8 +898,8 @@ impl Render for SettingsDialog {
                                     )
                                     .when(self.pane == Pane::Tour, |head| head.child(self.start_tour(app))),
                             )
-                            .child(self.render_pane(app, cx)),
-                    )
+                            .child(self.render_pane(app, window, cx)),
+                    ).child(crate::dock::menu_bottom_fade(self.pane_scroll.clone(), p.surface, 32.)))
                     .child(self.footer(app)),
             )
             .child(Button::new("close-settings").cursor_pointer()
@@ -880,7 +948,7 @@ impl SettingsDialog {
         div()
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(px(9.))
             .child(self.field(
                 app,
                 label,
@@ -894,7 +962,7 @@ impl SettingsDialog {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(10.))
                     .child(
                         div()
                             .id((id, 0usize))
@@ -999,8 +1067,7 @@ impl SettingsDialog {
     fn background_tiles(&self, app: &Desktop, lite: bool) -> impl IntoElement {
         let p = app.palette;
         let plain = app.panel_ui.preferences.plain_background;
-        let carbon = p.appearance == Appearance::Carbon;
-        let enabled = app.stress.is_none() && !lite && !carbon;
+        let enabled = app.stress.is_none() && !lite;
         let desktop = self.desktop.downgrade();
         div()
             .flex()
@@ -1009,11 +1076,10 @@ impl SettingsDialog {
             .child(self.field(
                 app,
                 "Background",
-                match (carbon, lite, plain) {
-                    (true, _, _) => "Carbon keeps its own still background.",
-                    (_, true, true) => "Off in Lite",
-                    (_, true, false) => "A still grid in Lite.",
-                    (_, _, true) => "Just the theme color. Nothing runs behind the app.",
+                match (lite, plain) {
+                    (true, true) => "Off in Lite",
+                    (true, false) => "A still grid in Lite.",
+                    (_, true) => "Just the theme color. Nothing runs behind the app.",
                     _ => "A faint grid that lights up under the mouse.",
                 },
             ))
@@ -1072,7 +1138,7 @@ impl SettingsDialog {
                                         .rounded(px(8.))
                                         .bg(p.bg)
                                         .when(!plain, |preview| {
-                                            preview.child(background_grid(p, 12, false))
+                                            preview.child(background_grid(p, 12))
                                         }),
                                 )
                                 .child(
@@ -1126,7 +1192,7 @@ impl SettingsDialog {
             enabled,
             palette: app.palette,
             body: app.text_scale.size(TypeRole::Body) / 0.9,
-            meta: setting_meta_size(app),
+            meta: setting_meta_size(),
             flip: Rc::new(flip),
             scroll: self.pane_scroll.clone(),
             scrolled_to: self.scrolled_to.clone(),
@@ -1272,6 +1338,11 @@ impl SettingsDialog {
 
     fn request_pane_data(&mut self, cx: &mut Context<Self>) {
         self.pane_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        if self.pane == Pane::General {
+            self.connect_desktop_updates(cx);
+        } else {
+            self.desktop_updates = rebuild::DesktopUpdates::default();
+        }
         self.desktop.update(cx, |app, cx| {
             app.panel_ui.settings_pane.set(self.pane);
             if !app.store.connected() {
@@ -1315,7 +1386,7 @@ impl SettingsDialog {
         });
     }
 
-    fn render_pane(&self, app: &Desktop, cx: &Context<Self>) -> AnyElement {
+    fn render_pane(&self, app: &Desktop, window: &Window, cx: &Context<Self>) -> AnyElement {
         let settings = app.store.settings.as_ref();
         let prefs = &app.panel_ui.preferences;
         let enabled = settings.is_some()
@@ -1391,6 +1462,9 @@ impl SettingsDialog {
                     )
             }
             Pane::General => content
+                .children(app.link_relay_field(cx.listener(|view, _, _, cx| {
+                    view.desktop.update(cx, |app, cx| app.save_link_relay(cx));
+                }), cx))
                 .child(panes::card(app).child(self.appearance_switch(
                     app,
                     "Keep the computer awake while agents work",
@@ -1437,13 +1511,8 @@ impl SettingsDialog {
                             |app, on, cx| app.set_server_setting("askEngine", json!(on), cx),
                         )))
                 })
-                .child({
-                    let version = || panes::hint(app, concat!("Version ", env!("CARGO_PKG_VERSION")));
-                    #[cfg(target_os = "linux")]
-                    let version = || self.rebuild_section(app).unwrap_or_else(version);
-                    version()
-                }),
-            Pane::Account => content.child(self.accounts(app, cx)),
+                .child(self.desktop_updates_section(app, cx)),
+            Pane::Account => content.child(self.accounts(app, window, cx)),
             Pane::Usage => {
                 let usage = app
                     .panel_ui
@@ -1539,7 +1608,8 @@ impl SettingsDialog {
                 };
                 let playing = app.previewing_sound(SoundBus::Work, Some(work));
                 content = content
-                    .child(div().flex().flex_col().gap(px(6.))
+                    .gap(px(18.))
+                    .child(div().flex().flex_col().gap(px(9.))
                         .child(self.field(app, "While agents work", if lite { "Off in Lite" } else { work.hint() }))
                         .child(div().flex().items_center().gap(px(8.))
                             .child(Button::new("working-sound").cursor_pointer()
@@ -2142,7 +2212,7 @@ fn system_preview() -> impl IntoElement {
     .left_0()
 }
 
-pub(crate) fn background_grid(p: Palette, spacing: usize, light: bool) -> impl IntoElement {
+pub(crate) fn background_grid(p: Palette, spacing: usize) -> impl IntoElement {
     gpui::canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
@@ -2158,11 +2228,6 @@ pub(crate) fn background_grid(p: Palette, spacing: usize, light: bool) -> impl I
             };
             let width = f32::from(bounds.size.width);
             let height = f32::from(bounds.size.height);
-            let cursor = window.mouse_position();
-            let x_at = f32::from(cursor.x - bounds.origin.x);
-            let y_at = f32::from(cursor.y - bounds.origin.y);
-            let illuminated = light && bounds.contains(&cursor);
-            let radius = 180.;
             for x in (0..width as usize).step_by(spacing) {
                 window.paint_quad(gpui::fill(
                     gpui::Bounds::new(
@@ -2171,19 +2236,6 @@ pub(crate) fn background_grid(p: Palette, spacing: usize, light: bool) -> impl I
                     ),
                     color,
                 ));
-                let distance = (x as f32 - x_at).abs();
-                if illuminated && distance < radius {
-                    let extent = (radius * radius - distance * distance).sqrt();
-                    let start = (y_at - extent).max(0.);
-                    let end = (y_at + extent).min(height);
-                    window.paint_quad(gpui::fill(
-                        gpui::Bounds::new(
-                            bounds.origin + gpui::point(px(x as f32), px(start)),
-                            gpui::size(px(1.), px(end - start)),
-                        ),
-                        p.accent.opacity(0.1 * (1. - distance / radius)),
-                    ));
-                }
             }
             for y in (0..height as usize).step_by(spacing) {
                 window.paint_quad(gpui::fill(
@@ -2193,19 +2245,6 @@ pub(crate) fn background_grid(p: Palette, spacing: usize, light: bool) -> impl I
                     ),
                     color,
                 ));
-                let distance = (y as f32 - y_at).abs();
-                if illuminated && distance < radius {
-                    let extent = (radius * radius - distance * distance).sqrt();
-                    let start = (x_at - extent).max(0.);
-                    let end = (x_at + extent).min(width);
-                    window.paint_quad(gpui::fill(
-                        gpui::Bounds::new(
-                            bounds.origin + gpui::point(px(start), px(y as f32)),
-                            gpui::size(px(end - start), px(1.)),
-                        ),
-                        p.accent.opacity(0.1 * (1. - distance / radius)),
-                    ));
-                }
             }
         },
     )

@@ -24,7 +24,7 @@ const SUBS_MAX = 256;
 const SUB_TEXT_MAX = 4000;
 const SUB_TEXT_BUDGET = 120_000;
 const SCAN_MS = 1000;
-const ASKS = new Set(['AskUserQuestion', 'ExitPlanMode', LEGACY_CHOICE, APP_TOOLS.round, APP_TOOLS.upload, APP_TOOLS.prototype, APP_TOOLS.checklist]);
+const ASKS = new Set(['AskUserQuestion', 'ExitPlanMode', LEGACY_CHOICE, APP_TOOLS.round, APP_TOOLS.upload, APP_TOOLS.prototype, APP_TOOLS.checklist, APP_TOOLS.predict]);
 const NOTE_ID = /<tool-use-id>([^<]+)<\/tool-use-id>/;
 const NOTE_STATUS = /<status>([^<]+)<\/status>/;
 

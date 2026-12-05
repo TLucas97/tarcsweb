@@ -19,7 +19,7 @@ mod task_header;
 use crate::{
     protocol::{
         AgentRow, AgentRowKind, AgentRowServiceTier, AgentState, ClientMessage, FileTouchMode,
-        SeqEvent, ServerEvent, Status, StepStatus, ToolDetail,
+        PlanSpec, ProcState, SeqEvent, ServerEvent, Status, StepStatus, Steps, ToolDetail,
     },
     dock::led::{self, Led, LedPattern},
     shell::Desktop,
@@ -37,12 +37,193 @@ use gpui_component::{
     input::Input,
 };
 use gpui_kit_assets::IconName;
+
+#[derive(gpui::IntoElement)]
+struct WorkSplit {
+    files: bool,
+    list: AnyElement,
+    detail: AnyElement,
+    border: Hsla,
+}
+
+#[derive(gpui::IntoElement)]
+struct CommanderTiles {
+    full: bool,
+    tiles: Vec<AnyElement>,
+}
+
+impl gpui::RenderOnce for CommanderTiles {
+    fn render(self, window: &mut gpui::Window, _: &mut gpui::App) -> impl IntoElement {
+        let width = window.viewport_size().width - RAIL_WIDTH - px(48.);
+        let columns = ((width + px(12.)) / px(352.)).floor().max(1.) as u16;
+        div().gap(px(12.))
+            .map(|list| if self.full { list.grid().grid_cols(columns) } else { list.flex().flex_col() })
+            .children(self.tiles)
+    }
+}
+
+impl WorkSplit {
+    fn list_width(files: bool, viewport: gpui::Pixels) -> gpui::Pixels {
+        let width = work_content_width(viewport);
+        if viewport < px(720.) {
+            px(0.)
+        } else if !files {
+            (width * 0.26).clamp(px(300.), px(400.))
+        } else if viewport < px(1280.) {
+            (width * 0.32).max(px(240.))
+        } else {
+            (width * 0.28).clamp(px(280.), px(420.))
+        }
+    }
+}
+
+impl gpui::RenderOnce for WorkSplit {
+    fn render(self, window: &mut gpui::Window, _: &mut gpui::App) -> impl IntoElement {
+        let viewport = window.viewport_size().width;
+        let stack = viewport < px(720.);
+        let list_width = Self::list_width(self.files, viewport);
+        div()
+            .flex().flex_1().min_h_0().min_w_0().border_t_1().border_color(self.border)
+            .when(stack, |split| split.flex_col())
+            .child(div().flex().flex_col().flex_none().min_h_0().min_w_0().border_color(self.border)
+                .map(|list| if stack {
+                    list.h(gpui::relative(if self.files { 2. / 7. } else { 0.45 })).border_b_1()
+                } else {
+                    list.w(list_width).border_r_1()
+                })
+                .child(self.list))
+            .child(div().flex().flex_col().flex_1().min_w_0().min_h_0().overflow_hidden().child(self.detail))
+    }
+}
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) use menus::PanelState;
 pub(crate) use settings::{NativePreferences, background_grid};
 pub(crate) use switcher::relative_session_time;
 pub(crate) const RAIL_WIDTH: gpui::Pixels = px(64.);
+const WORK_NARROW: gpui::Pixels = px(1024.);
+
+fn work_content_width(viewport: gpui::Pixels) -> gpui::Pixels {
+    let rail = if viewport >= WORK_NARROW { RAIL_WIDTH } else { px(0.) };
+    (viewport - rail - px(24.)).max(px(0.))
+}
+
+#[derive(gpui::IntoElement)]
+struct WorkPanelLayout {
+    frame: gpui::Stateful<gpui::Div>,
+    rail: gpui::Stateful<gpui::Div>,
+    header: AnyElement,
+    body: gpui::Div,
+    searching: bool,
+}
+
+impl gpui::RenderOnce for WorkPanelLayout {
+    fn render(self, window: &mut gpui::Window, _: &mut gpui::App) -> impl IntoElement {
+        let viewport = window.viewport_size().width;
+        let narrow = viewport < WORK_NARROW;
+        if narrow {
+            let rail = self.rail.flex_none().px(px(8.)).pt(px(8.)).pb(px(4.))
+                .overflow_x_scroll().max_w_full();
+            let header = div().min_w_0().child(self.header);
+            let top = if viewport >= px(500.) {
+                div().flex().items_center().flex_none().min_w_0().child(rail)
+                    .child(header.ml_auto().when(self.searching, |header| header.flex_1()))
+            } else {
+                div().flex().flex_col().flex_none().child(rail).child(header)
+            };
+            self.frame.flex_col().child(top).child(self.body)
+        } else {
+            let rail = self.rail.w(RAIL_WIDTH).flex_col().pt(px(6.)).pb(px(8.)).border_r_1();
+            self.frame.child(rail).child(
+                div().flex().flex_col().flex_1().min_w_0().min_h_0()
+                    .child(self.header).child(self.body),
+            )
+        }
+    }
+}
+
+#[derive(gpui::IntoElement)]
+struct WorkRailTab {
+    tab: gpui::Stateful<gpui::Div>,
+    title: &'static str,
+    divider: Option<Hsla>,
+    label_size: gpui::Pixels,
+}
+
+#[derive(gpui::IntoElement)]
+struct AgentListFades {
+    body: gpui::Stateful<gpui::Div>,
+    surface: Hsla,
+}
+
+impl gpui::RenderOnce for AgentListFades {
+    fn render(self, window: &mut gpui::Window, cx: &mut gpui::App) -> impl IntoElement {
+        let scroll = window.use_keyed_state("compact-agent-scroll", cx, |_, _| gpui::ScrollHandle::new())
+            .read(cx).clone();
+        div().relative().flex().flex_col().flex_1().min_h_0()
+            .child(self.body.track_scroll(&scroll))
+            .child(task_header::scroll_top_fade(scroll.clone(), self.surface))
+            .child(crate::dock::menu_bottom_fade(scroll, self.surface, 28.))
+    }
+}
+
+#[derive(gpui::IntoElement)]
+struct AgentRowHover {
+    row: gpui::Stateful<gpui::Div>,
+    id: gpui::SharedString,
+    hovered: bool,
+    lite: bool,
+    fill: Hsla,
+}
+
+impl gpui::RenderOnce for AgentRowHover {
+    fn render(self, window: &mut gpui::Window, cx: &mut gpui::App) -> impl IntoElement {
+        let state = window.use_keyed_state((gpui::ElementId::from("agent-hover"), self.id), cx, |_, _| {
+            std::cell::Cell::new((false, None))
+        });
+        let state = state.read(cx);
+        let (previous, mut changed) = state.get();
+        if previous != self.hovered {
+            changed = Some(std::time::Instant::now());
+            state.set((self.hovered, changed));
+        }
+        let mut amount = if self.hovered { 1. } else { 0. };
+        if !self.lite && !cx.reduce_motion() && window.is_visible()
+            && let Some(changed) = changed
+        {
+            let progress = (changed.elapsed().as_secs_f32() / 0.16).min(1.);
+            if progress < 1. {
+                let eased = crate::dock::css_ease(progress);
+                amount = if self.hovered { eased } else { 1. - eased };
+                window.request_animation_frame();
+            }
+        }
+        self.row.when(amount > 0., |row| row.bg(self.fill.opacity(amount)))
+    }
+}
+
+impl gpui::RenderOnce for WorkRailTab {
+    fn render(self, window: &mut gpui::Window, _: &mut gpui::App) -> impl IntoElement {
+        let narrow = window.viewport_size().width < WORK_NARROW;
+        let tab = self.tab.map(|tab| if narrow {
+            tab.py(px(7.)).px(px(11.))
+        } else {
+            tab.w(px(52.)).flex_col().gap(px(4.)).pt(px(8.)).pb(px(6.))
+                .child(div().whitespace_nowrap().text_size(self.label_size)
+                    .line_height(self.label_size * 1.2).child(self.title))
+        });
+        div().flex_none().flex().items_center().gap(px(2.))
+            .when(!narrow, |item| item.flex_col())
+            .children(self.divider.map(|color| {
+                if narrow {
+                    div().w(px(1.)).h(px(20.)).mx(px(4.)).bg(color)
+                } else {
+                    div().w(px(28.)).h(px(1.)).my(px(6.)).bg(color)
+                }
+            }))
+            .child(tab)
+    }
+}
 
 pub(crate) fn led_grid(color: Hsla) -> gpui::Div {
     div()
@@ -82,6 +263,32 @@ fn model_line(agent: &AgentRow) -> String {
         Some(effort) => format!("{provider}{} · {effort}", agent.model),
         None => format!("{provider}{}", agent.model),
     }
+}
+
+fn agent_match(text: &str, query: &str, p: crate::theme::Palette) -> gpui::StyledText {
+    let styled = gpui::StyledText::new(text.to_owned());
+    if query.is_empty() {
+        return styled;
+    }
+    // Preserve the original UTF-8 boundaries when lowercase expands a character.
+    let mut lower = String::new();
+    let mut boundaries = Vec::new();
+    for (offset, ch) in text.char_indices() {
+        boundaries.push((lower.len(), offset));
+        lower.extend(ch.to_lowercase());
+    }
+    boundaries.push((lower.len(), text.len()));
+    let Some(start) = lower.find(query) else { return styled };
+    let end = start + query.len();
+    let first = boundaries.partition_point(|&(at, _)| at <= start) - 1;
+    let last = boundaries.partition_point(|&(at, _)| at < end);
+    styled.with_highlights([(
+        boundaries[first].1..boundaries[last].1,
+        gpui::HighlightStyle {
+            background_color: Some(p.amber.opacity(0.32)),
+            ..Default::default()
+        },
+    )])
 }
 
 fn tier_label(agent: &AgentRow) -> Option<&'static str> {
@@ -130,6 +337,15 @@ fn steps_text(steps: &crate::protocol::Steps, now: f64) -> String {
 
 fn stop_square(color: Hsla) -> gpui::Div {
     div().flex_none().size(px(8.)).rounded(px(1.5)).bg(color)
+}
+
+fn work_shadow(p: crate::theme::Palette) -> Vec<gpui::BoxShadow> {
+    vec![
+        gpui::BoxShadow::new(px(0.), px(0.), p.line).spread_radius(px(1.)),
+        gpui::BoxShadow::new(px(0.), px(10.), gpui::black().opacity(0.22))
+            .blur_radius(px(30.))
+            .spread_radius(px(-14.)),
+    ]
 }
 
 impl Desktop {
@@ -223,7 +439,7 @@ struct TaskGroup<'a> {
     done: f64,
     total: f64,
     running: bool,
-    complete: bool,
+    end: Option<AgentState>,
     agent: Option<&'a AgentRow>,
 }
 
@@ -233,7 +449,7 @@ struct ChangedFile {
     rm: f64,
     seq: i64,
     last_touch: f64,
-    owners: Vec<(String, &'static str)>,
+    owners: Vec<(String, String, &'static str)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -241,15 +457,21 @@ struct ChangedFile {
 pub(crate) enum PanelId {
     Tasks,
     Agents,
+    Processes,
     Files,
     Github,
+    Call,
 }
 
 type PanelRenderer = fn(&Desktop, &Context<Desktop>) -> AnyElement;
 
+// Not in PANELS: the rail offers it only while a call view exists.
+const CALL_PANEL: (PanelId, &str, PanelRenderer) = (PanelId::Call, "Call", Desktop::render_call_tab);
+
 const PANELS: &[(PanelId, &str, PanelRenderer)] = &[
     (PanelId::Tasks, "Tasks", Desktop::render_tasks),
     (PanelId::Agents, "Agents", Desktop::render_agents),
+    (PanelId::Processes, "Processes", Desktop::render_process_panel),
     (PanelId::Files, "Files", Desktop::render_files),
     (PanelId::Github, "GitHub", Desktop::render_github),
 ];
@@ -264,6 +486,13 @@ pub(super) struct PanelEvents {
 }
 
 impl PanelEvents {
+    fn task_plan(&self) -> Option<&PlanSpec> {
+        match &self.plan.as_ref()?.body {
+            ServerEvent::Tool { detail: Some(ToolDetail::Plan { plan }), .. } => Some(plan),
+            _ => None,
+        }
+    }
+
     fn refresh(&mut self, store: &Store) {
         let active = &store.active;
         if self.session != store.current || self.scanned > active.last_seq {
@@ -324,22 +553,23 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn render_work_pill(&self, panel_fits: bool, cx: &Context<Self>) -> Button {
+    pub(crate) fn render_work_pill(&self, panel_fits: bool, scale: f32, leaving: bool, cx: &Context<Self>) -> Button {
         let p = self.palette;
-        let (done, total) = self.task_counts();
-        let working = self.store.active.transcript.status == Status::Working;
-        let (agent_state, agents) = self.agent_state();
-        let delegating = matches!(agent_state, WorkState::Running | WorkState::Waiting);
+        let ((done, total), working, delegating) = self.work_task_status();
+        let (agent_state, agents) = self.work_agent_status();
+        let busy = working || delegating || agent_state == WorkState::Running;
         Button::new("work-pill").cursor_pointer()
             .ghost()
-            .h(px(40.))
-            .px(px(13.))
+            .h(px(40. * scale))
+            .px(px(14. * scale))
             .rounded(px(12.))
             .track_focus(&self.panel_toggle_focus)
+            .disabled(leaving)
+            .tab_stop(!leaving)
             .bg(p.surface)
             .border_1()
             .border_color(p.line)
-            .shadow_sm()
+            .shadow(work_shadow(p))
             .accessibility_label("Open the side panel")
             .child(
                 div()
@@ -347,7 +577,7 @@ impl Desktop {
                     .items_center()
                     .gap(px(8.))
                     .child(if let Some(pattern) = led::captured("tasks", 0)
-                        .unwrap_or((working || delegating).then_some(if working { LedPattern::Think } else { LedPattern::Delegating }))
+                        .unwrap_or(busy.then_some(if working { LedPattern::Think } else { LedPattern::Delegating }))
                     {
                         self.rail_led("work-pill-led", pattern).into_any_element()
                     } else {
@@ -394,29 +624,31 @@ impl Desktop {
         &self.panel_tabs_focus[match panel {
             PanelId::Tasks => 0,
             PanelId::Agents => 1,
-            PanelId::Files => 2,
-            PanelId::Github => 3,
+            PanelId::Processes => 2,
+            PanelId::Files => 3,
+            PanelId::Github => 4,
+            PanelId::Call => 5,
         }]
     }
 
     fn select_work_tab(&mut self, id: PanelId, window: &mut gpui::Window, cx: &mut Context<Self>) {
         if self.panel != id {
             self.panel_ui.task_step_seen.borrow_mut().take();
+            self.panel_ui.agent_search = None;
         }
         self.panel = id;
         self.panel_ui.preferences.side_tab = Some(id);
         self.save_native_preferences();
         self.panel_ui.agent = None;
         self.panel_ui.agent_hovered = None;
-        if id != PanelId::Agents {
-            self.panel_ui.agent_search = None;
-        }
         self.panel_tab_focus(id).focus(window, cx);
         self.github_sync(cx);
         cx.notify();
     }
 
     pub(crate) fn watch_changed_files(&mut self, cx: &mut Context<Self>) {
+        self.sync_work_process(cx);
+        self.sync_work_file(cx);
         let Some(session) = self
             .store
             .current
@@ -473,17 +705,17 @@ impl Desktop {
 
     pub(crate) fn render_panel(&self, cx: &Context<Self>) -> impl IntoElement {
         let palette = self.palette;
-        let active = PANELS
-            .iter()
-            .find(|(id, _, _)| *id == self.panel)
-            .unwrap_or(&PANELS[0]);
+        let active = if self.panel == PanelId::Call && self.call.is_some() {
+            &CALL_PANEL
+        } else {
+            PANELS.iter().find(|(id, _, _)| *id == self.panel).unwrap_or(&PANELS[0])
+        };
         let shown = active.0;
         let expanded = self.panel_ui.expanded;
-        let steps = self.task_counts();
-        let (agent_state, agents) = self.agent_state();
+        let (steps, working, delegating) = self.work_task_status();
+        let (agent_state, agents) = self.work_agent_status();
+        let running_processes = self.processes().filter(|proc| proc.state == ProcState::Running).count();
         let files = self.changed_files().len();
-        let working = self.store.active.transcript.status == Status::Working;
-        let delegating = matches!(agent_state, WorkState::Running | WorkState::Waiting);
         let tasks_done = steps.1 > 0. && steps.0 == steps.1;
         let green = palette.appearance.color("--green").unwrap_or(palette.muted);
         let badge_text = |state: WorkState| match state {
@@ -508,11 +740,11 @@ impl Desktop {
                 .bg(palette.appearance.color("--track").unwrap_or(palette.soft))
                 .shadow(vec![gpui::BoxShadow::new(px(0.), px(0.), palette.surface).spread_radius(px(2.))])
                 .text_color(color)
-                .text_size(px(10.))
+                .text_size(px(10. * self.text_scale.multiplier().max(1.)))
                 .whitespace_nowrap()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
         };
-        div()
+        let frame = div()
             .id("side-panel")
             .role(Role::Complementary)
             .aria_label("Session panel")
@@ -521,24 +753,18 @@ impl Desktop {
             .overflow_hidden()
             .rounded(px(if expanded { 16. } else { 12. }))
             .bg(palette.surface)
-            .shadow(vec![gpui::BoxShadow::new(px(0.), px(0.), palette.line).spread_radius(px(1.))])
-            .text_size(self.text_scale.size(TypeRole::Ui))
-            .child(
-                div()
+            .when(!expanded, |frame| frame.shadow(work_shadow(palette)))
+            .text_size(self.text_scale.size(TypeRole::Ui));
+        let rail = div()
                     .id("panel-tabs")
                     .role(Role::TabList)
                     .aria_label("Session views")
-                    .w(RAIL_WIDTH)
                     .flex_none()
                     .flex()
-                    .flex_col()
                     .items_center()
                     .gap(px(2.))
-                    .pt(px(6.))
-                    .pb(px(8.))
-                    .border_r_1()
                     .border_color(palette.line)
-                    .children(PANELS.iter().map(|(id, title, _)| {
+                    .children(PANELS.iter().flat_map(|(id, title, _)| {
                         let id = *id;
                         let selected = shown == id;
                         // The web swaps the icon for a light while work runs, and badges what is left.
@@ -629,6 +855,11 @@ impl Desktop {
                                     mark,
                                 )
                             }
+                            PanelId::Processes => (
+                                crate::dock::path_icon(14, "M2.2 2.8h9.6v8.4H2.2zM4.4 5.6 6 7 4.4 8.4M7.4 8.6h2.2").size(px(16.)).into_any_element(),
+                                if running_processes > 0 { format!("{running_processes} running") } else { "Idle".to_owned() },
+                                (running_processes > 0).then(|| badge(palette.accent_text).child(running_processes.to_string())),
+                            ),
                             PanelId::Files => (
                                 crate::dock::path_icon(14, "M3.4 1.8h4.8l2.4 2.4v8H3.4zM8 1.8v2.6h2.6").size(px(16.)).into_any_element(),
                                 format!("{files} changed this session"),
@@ -643,6 +874,7 @@ impl Desktop {
                                     (failing > 0).then(|| badge(palette.surface).bg(palette.red).child(failing.to_string())),
                                 )
                             }
+                            PanelId::Call => (gpui::Empty.into_any_element(), String::new(), None),
                         };
                         let tooltip = if id == PanelId::Files {
                             format!("{files} files changed this session")
@@ -678,19 +910,15 @@ impl Desktop {
                                 app.select_work_tab(PANELS[next].0, window, cx);
                                 cx.stop_propagation();
                             }))
-                            .w(px(52.))
                             .flex_none()
                             .flex()
-                            .flex_col()
                             .items_center()
-                            .gap(px(4.))
-                            .pt(px(8.))
-                            .pb(px(6.))
                             .rounded(px(9.))
                             .cursor_pointer()
                             .text_color(if selected { palette.ink } else { palette.muted })
                             .when(selected, |tab| tab.bg(palette.soft))
                             .hover(|tab| tab.bg(palette.soft).text_color(palette.ink))
+                            .active(|tab| tab.bg(palette.hover))
                             .focus_visible(|tab| tab.border_1().border_color(palette.accent))
                             .child(
                                 div()
@@ -702,34 +930,61 @@ impl Desktop {
                                     .child(icon)
                                     .children(mark),
                             )
-                            .child(div().text_size(px(11.)).line_height(px(13.2)).child(*title))
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 app.select_work_tab(id, window, cx);
                             }));
-                        // .sc-rail-sep: 28px rule, 6px margins, before GitHub (styles.css:802).
-                        if id == PanelId::Github {
-                            div().flex().flex_col().items_center().gap(px(2.))
-                                .child(div().flex_none().w(px(28.)).h(px(1.)).my(px(6.)).bg(palette.line))
-                                .child(tab).into_any_element()
-                        } else {
-                            tab.into_any_element()
-                        }
-                    })),
-            )
-            .child(
-                div()
+                        let github = id == PanelId::Github;
+                        // SideCard.tsx: the Call tab stays until the call view is closed, even after the call ends.
+                        let call_selected = shown == PanelId::Call;
+                        let call = (github && self.call.is_some()).then(|| WorkRailTab {
+                            title: "Call",
+                            divider: None,
+                            label_size: px(11. * self.text_scale.multiplier().max(1.)),
+                            tab: div().id("work-call").role(Role::Tab)
+                                .aria_label("Call")
+                                .aria_selected(call_selected)
+                                .track_focus(self.panel_tab_focus(PanelId::Call))
+                                .tab_stop(true).cursor_pointer().rounded(px(9.))
+                                .flex().items_center()
+                                .text_color(if call_selected { palette.ink } else { palette.muted })
+                                .when(call_selected, |tab| tab.bg(palette.soft))
+                                .hover(|tab| tab.bg(palette.soft).text_color(palette.ink))
+                                .active(|tab| tab.bg(palette.hover))
+                                .focus_visible(|tab| tab.border_1().border_color(palette.accent))
+                                .tooltip({
+                                    let tip = if self.call_active { "Call · Active" } else { "Call" };
+                                    move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                                })
+                                .child(div().relative().size(px(18.)).flex().items_center().justify_center()
+                                    .child(crate::dock::path_icon(14, "M4.6 1.8H3.1a1.3 1.3 0 0 0-1.3 1.4c.5 4.8 4.2 8.5 9 9a1.3 1.3 0 0 0 1.4-1.3V9.4l-2.5-1-1.3 1.3a7.2 7.2 0 0 1-3.1-3.1l1.3-1.3z").size(px(16.)))
+                                    .when(self.call_live(), |icon| icon.child(div().absolute().top(px(-2.)).right(px(-3.)).size(px(7.))
+                                        .rounded_full().bg(green)
+                                        .shadow(vec![gpui::BoxShadow::new(px(0.), px(0.), palette.surface).spread_radius(px(2.))]))))
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    // Not saved as side_tab: the call view does not outlive the session.
+                                    app.panel = PanelId::Call;
+                                    app.panel_tab_focus(PanelId::Call).focus(window, cx);
+                                    cx.notify();
+                                })),
+                        });
+                        call.into_iter().chain(std::iter::once(WorkRailTab {
+                            tab, title, divider: github.then_some(palette.line),
+                            label_size: px(11. * self.text_scale.multiplier().max(1.)),
+                        }))
+                    }));
+        let head = {
+            let fill = gpui::StyleRefinement::default().flex_none().h(px(44.));
+            self.parts.place("panel-head", crate::shell::part::Fit::Fill(fill), move |app, _, cx| {
+                app.render_panel_head(active, cx)
+            })
+            .unwrap_or_else(|| self.render_panel_head(active, cx))
+        };
+        let body = div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .child({
-                        let fill = gpui::StyleRefinement::default().flex_none().h(px(44.));
-                        self.parts.place("panel-head", crate::shell::part::Fit::Fill(fill), move |app, _, cx| {
-                            app.render_panel_head(active, cx)
-                        })
-                        .unwrap_or_else(|| self.render_panel_head(active, cx))
-                    })
                     .when(shown == PanelId::Tasks, |panel| {
                         panel.child(div().px(px(9.)).child(self.render_tasks_header(steps)))
                     })
@@ -739,8 +994,8 @@ impl Desktop {
                             app.render_panel_content(active, cx)
                         })
                         .unwrap_or_else(|| self.render_panel_content(active, cx))
-                    }),
-            )
+                    });
+        WorkPanelLayout { frame, rail, header: head, body, searching: self.panel_ui.agent_search.is_some() }
     }
 
     fn render_panel_head(&self, active: &'static (PanelId, &'static str, PanelRenderer), cx: &Context<Self>) -> AnyElement {
@@ -755,7 +1010,7 @@ impl Desktop {
             .pl(px(14.))
             .pr(px(8.))
             .pt(px(4.))
-            .map(|head| match self.panel_ui.agent_search.as_ref().filter(|_| shown == PanelId::Agents) {
+            .map(|head| match self.panel_ui.agent_search.as_ref().filter(|_| matches!(shown, PanelId::Agents | PanelId::Processes)) {
                 Some(input) => head.child(
                     div()
                         .id("agent-search")
@@ -783,7 +1038,9 @@ impl Desktop {
                         .child(active.1),
                 ),
             })
-            .when(shown == PanelId::Agents, |head| head.child(self.render_agent_tools(cx)))
+            .when(matches!(shown, PanelId::Agents | PanelId::Processes), |head| {
+                head.child(self.render_work_tools(shown, cx))
+            })
             .child(
                 Button::new("expand-panel").cursor_pointer()
                     .ghost()
@@ -798,9 +1055,13 @@ impl Desktop {
                     } else {
                         "Expand session panel"
                     })
-                    .on_click(cx.listener(|app, _, _, cx| {
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if expanded {
+                            crate::theme::focus_overlay::close_focus(window, cx);
+                            return;
+                        }
                         app.panel_ui.agent_search = None;
-                        app.panel_ui.expanded = !app.panel_ui.expanded;
+                        app.panel_ui.expanded = true;
                         cx.notify();
                     })),
             )
@@ -821,13 +1082,25 @@ impl Desktop {
     }
 
     fn render_panel_content(&self, active: &'static (PanelId, &'static str, PanelRenderer), cx: &Context<Self>) -> AnyElement {
+        if active.0 == PanelId::Call {
+            return self.render_call_tab(cx);
+        }
         // The GitHub pane lays out its own fixed head and scrolling lists, edge to edge.
         if active.0 == PanelId::Github {
             return self.render_github(cx);
         }
         // The full-screen agents view scrolls its own columns, edge to edge like the web's `.afull`.
-        let own_scroll = active.0 == PanelId::Agents && self.panel_ui.expanded && self.agents_started();
-        div()
+        let own_scroll = match active.0 {
+            PanelId::Agents => self.panel_ui.expanded && self.agents_started(),
+            PanelId::Files => self.panel_ui.expanded,
+            PanelId::Processes => true,
+            _ => false,
+        };
+        let commander = self.is_commander() && matches!(active.0, PanelId::Tasks | PanelId::Agents);
+        let p = self.palette;
+        let content = (active.2)(self, cx);
+        let tasks = active.0 == PanelId::Tasks;
+        let body = div()
             .id("panel-content")
             .role(Role::TabPanel)
             .aria_label(active.1)
@@ -836,21 +1109,199 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .when(!own_scroll, |body| {
-                body.px(px(9.))
+                body.px(if tasks && self.panel_ui.expanded { px(24.) } else { px(9.) })
                     .pb(px(9.))
-                    .when(active.0 == PanelId::Tasks, |body| {
-                        body.track_scroll(&self.panel_ui.task_scroll)
-                    })
+                    .when(tasks, |body| body.track_scroll(&self.panel_ui.task_scroll))
                     .overflow_y_scroll()
             })
-            .child((active.2)(self, cx))
+            .child(content)
+            .when(commander && !own_scroll, |body| body.child(self.render_commander_work(active.0, cx)));
+        let body = if !own_scroll && active.0 == PanelId::Agents {
+            AgentListFades { body, surface: p.surface }.into_any_element()
+        } else {
+            body.into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .when(commander, |panel| {
+                let (all, local) = if active.0 == PanelId::Tasks {
+                    let ((done, total), _, _) = self.work_task_status();
+                    let ((own_done, own_total), _, _) = self.task_status();
+                    let summary = if total > 0. { format!("{done} of {total} steps") } else { "no tasks yet".into() };
+                    (summary, format!("{own_done} of {own_total}"))
+                } else {
+                    let (_, all) = self.work_agent_status();
+                    let (_, local) = self.agent_state();
+                    (format!("{all} active"), format!("{local} active"))
+                };
+                panel.child(div().flex_none().px(px(12.)).py(px(7.)).border_b_1().border_color(p.soft)
+                    .text_color(p.muted).child(format!("All sessions · {all}")))
+                    .child(div().flex_none().flex().justify_between().px(px(12.)).py(px(5.))
+                        .text_color(p.muted).child("This session").child(local))
+            })
+            .child(
+                div().relative().flex().flex_col().flex_1().min_h_0().child(body)
+                    .when(tasks, |body| body.child(crate::dock::menu_bottom_fade(
+                        self.panel_ui.task_scroll.clone(), p.surface, 28.,
+                    ))),
+            )
+            .when(commander && own_scroll, |panel| panel.child(
+                div().id("commander-work-full").min_h_0().max_h(gpui::relative(0.32)).px(px(12.))
+                    .overflow_y_scroll().child(self.render_commander_work(active.0, cx)),
+            ))
+            .children(self.render_work_footer(active.0, cx))
             .into_any_element()
+    }
+
+    fn is_commander(&self) -> bool {
+        self.store.selected().is_some_and(|row| row.kind == Some(crate::protocol::SessionKind::Commander))
+    }
+
+    fn commander_work(&self) -> impl Iterator<Item = (&crate::protocol::SessionSummary, &crate::protocol::CmdrAgents)> {
+        self.panel_ui.commander_work.as_ref()
+            .filter(|(session, _)| self.is_commander() && self.is_selected(session))
+            .into_iter().flat_map(|(_, rows)| rows)
+            .filter_map(|work| {
+                let session = self.store.roster.iter().find(|row| row.id == work.id
+                    && row.kind != Some(crate::protocol::SessionKind::Commander))?;
+                let working = work.tasks.as_ref().is_some_and(|tasks| {
+                    tasks.done < tasks.total || session.state == crate::protocol::DockState::Working || session.needs_you
+                });
+                (work.live > 0. || working).then_some((session, work))
+            })
+    }
+
+    fn work_task_status(&self) -> ((f64, f64), bool, bool) {
+        let ((mut done, mut total), mut working, delegating) = self.task_status();
+        for (session, work) in self.commander_work() {
+            if let Some(tasks) = &work.tasks {
+                done += tasks.done;
+                total += tasks.total;
+                working |= session.state == crate::protocol::DockState::Working;
+            }
+        }
+        ((done, total), working, delegating)
+    }
+
+    fn work_agent_status(&self) -> (WorkState, usize) {
+        let (mut state, mut active) = self.agent_state();
+        for (_, work) in self.commander_work().filter(|(_, work)| work.live > 0.) {
+            active += work.live as usize;
+            if work.agents.iter().any(|agent| agent.state == AgentState::Running) {
+                state = WorkState::Running;
+            } else if state != WorkState::Running {
+                state = WorkState::Waiting;
+            }
+        }
+        (state, active)
+    }
+
+    fn render_commander_work(&self, tab: PanelId, cx: &Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let agents = tab == PanelId::Agents;
+        let full = self.panel_ui.expanded;
+        let mut totals = (0., 0.);
+        let mut active = 0.;
+        let tiles: Vec<_> = self.commander_work()
+            .filter(|(_, work)| if agents { work.live > 0. } else { work.tasks.is_some() })
+            .map(|(session, work)| {
+                let id = session.id.clone();
+                let provider = crate::composer::PROVIDERS.iter().find(|(provider, _)| *provider == session.provider)
+                    .map(|(_, name)| *name);
+                let tasks = work.tasks.as_ref().filter(|_| !agents);
+                let status = if let Some(tasks) = tasks {
+                    totals.0 += tasks.done;
+                    totals.1 += tasks.total;
+                    format!("{} of {}", tasks.done, tasks.total)
+                } else {
+                    active += work.live;
+                    format!("{} active", work.live)
+                };
+                let represented = work.agents.iter().filter(|agent| matches!(agent.state, AgentState::Running | AgentState::Waiting));
+                let more = (work.live - represented.clone().count() as f64).max(0.);
+                div().flex().flex_col().min_w_0().gap(px(4.)).rounded(px(12.)).p(px(8.))
+                    .border_1().border_color(p.line).bg(p.surface)
+                    .child(Button::new(id.clone()).ghost().small().w_full().min_w_0()
+                        .accessibility_label(format!("Go to {}", session.name))
+                        .child(div().flex().items_center().gap(px(6.)).w_full().min_w_0()
+                            .child(div().min_w_0().flex_1().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(session.name.clone()))
+                            .children(provider.map(|name| div().flex_none().text_color(p.faint).child(name)))
+                            .child(div().flex_none().text_color(p.muted).child(status)))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.open_session(id.clone(), window, cx);
+                            if app.is_selected(&id) {
+                                app.set_side_panel_hidden(false, window, cx);
+                                app.select_work_tab(tab, window, cx);
+                            }
+                        })))
+                    .when_some(tasks, |tile, tasks| {
+                        let extra = tasks.total - tasks.steps.len() as f64;
+                        tile.children(tasks.steps.iter().map(|step| {
+                            let (icon, color) = match step.status {
+                                StepStatus::Done => (IconName::Check, p.appearance.color("--green").unwrap_or(p.muted)),
+                                StepStatus::Doing => (IconName::Circle, p.accent_text),
+                                _ => (IconName::Circle, p.faint),
+                            };
+                            div().flex().items_start().gap(px(8.)).px(px(7.))
+                                .child(crate::dock::chrome_icon(icon).size(px(13.)).text_color(color))
+                                .child(div().min_w_0().whitespace_normal()
+                                    .text_color(if step.status == StepStatus::Done { p.muted } else { p.ink })
+                                    .child(step.text.clone()))
+                        }))
+                        .when(extra > 0., |tile| tile.child(div().px(px(7.)).text_color(p.muted)
+                            .child(if tasks.steps.is_empty() { "All tasks done".into() } else { format!("+{extra} more") })))
+                    })
+                    .when(agents, |tile| tile.children(represented.map(|agent| {
+                        let id = session.id.clone();
+                        let agent_id = agent.id.clone();
+                        Button::new(format!("commander-agent-{id}-{agent_id}"))
+                            .ghost().small().w_full().min_w_0().justify_start()
+                            .child(div().truncate().child(agent.name.clone()))
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.open_session(id.clone(), window, cx);
+                                if app.is_selected(&id) {
+                                    app.select_work_tab(PanelId::Agents, window, cx);
+                                    app.panel_ui.expanded = true;
+                                    app.open_agent_inline(agent_id.clone(), window, cx);
+                                }
+                            }))
+                    })).when(more > 0., |tile| {
+                        let id = session.id.clone();
+                        tile.child(Button::new(format!("commander-more-{id}")).ghost().small().justify_start()
+                            .label(format!("+{more} more"))
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.open_session(id.clone(), window, cx);
+                                if app.is_selected(&id) {
+                                    app.select_work_tab(PanelId::Agents, window, cx);
+                                    app.panel_ui.expanded = true;
+                                }
+                            })))
+                    }))
+                    .into_any_element()
+            }).collect();
+        let empty = tiles.is_empty();
+        div().flex().flex_col().gap(px(8.)).mt(px(8.)).pt(px(8.)).border_t_1().border_color(p.soft)
+            .child(div().flex().justify_between().gap(px(8.)).text_color(p.muted)
+                .child("Other sessions")
+                .when(!empty, |head| head.child(if agents { format!("{active} active") } else { format!("{} of {}", totals.0, totals.1) })))
+            .when(empty, |section| section.child(div().text_color(p.muted)
+                .child(if agents { "No active agents" } else { "No task lists" })))
+            .child(CommanderTiles { full, tiles })
     }
 
     fn agents_started(&self) -> bool {
         self.store.current.as_ref().and_then(|id| self.store.panels.get(id)).is_some_and(|panel| {
-            panel.active || !panel.agents.is_empty() || !panel.procs.is_empty()
+            panel.active || !panel.agents.is_empty()
         })
+    }
+
+    fn work_query(&self, cx: &Context<Self>) -> String {
+        self.panel_ui.agent_search.as_ref()
+            .map(|input| input.read(cx).value().trim().to_lowercase())
+            .unwrap_or_default()
     }
 
     fn agent_state(&self) -> (WorkState, usize) {
@@ -880,8 +1331,7 @@ impl Desktop {
         (state, running)
     }
 
-    // Search and Stop all sit in the card header while Agents shows, as on the web.
-    fn render_agent_tools(&self, cx: &Context<Self>) -> gpui::Div {
+    fn render_work_tools(&self, tab: PanelId, cx: &Context<Self>) -> gpui::Div {
         let p = self.palette;
         let meta = self.text_scale.size(TypeRole::Meta);
         let session = self.store.current.clone().unwrap_or_default();
@@ -891,12 +1341,20 @@ impl Desktop {
             .map(|a| a.id.clone())
             .collect();
         let search_open = self.panel_ui.agent_search.is_some();
+        let search_label = if tab == PanelId::Processes { "Search processes or owners" } else { "Search agents or files" };
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(3.))
-            .when(stoppable.len() >= 2, |tools| {
+            .when(tab == PanelId::Processes && !search_open && self.processes().next().is_some(), |tools| {
+                let running = self.processes().filter(|proc| proc.state == ProcState::Running).count();
+                tools.child(
+                    div().px(px(4.)).text_size(meta).text_color(p.muted).font_family(CODE_FONT)
+                        .child(format!("{running} running")),
+                )
+            })
+            .when(tab == PanelId::Agents && stoppable.len() >= 2, |tools| {
                 let armed = self.panel_ui.agent_stop_armed.as_ref() == Some(&session);
                 let stop_label = if armed {
                     format!("Stop {} agents?", stoppable.len())
@@ -958,13 +1416,13 @@ impl Desktop {
                     .accessibility_label(if search_open {
                         "Close search"
                     } else {
-                        "Search agents or files"
+                        search_label
                     })
-                    .on_click(cx.listener(|app, _, window, cx| {
+                    .on_click(cx.listener(move |app, _, window, cx| {
                         if app.panel_ui.agent_search.take().is_none() {
                             let input = cx.new(|cx| {
                                 gpui_component::input::InputState::new(window, cx)
-                                    .placeholder("Search agents or files")
+                                    .placeholder(search_label)
                             });
                             input.focus_handle(cx).focus(window, cx);
                             cx.observe(&input, |_, _, cx| cx.notify()).detach();
@@ -981,12 +1439,12 @@ impl Desktop {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(36.))
-            .pl(px(6.))
-            .pr(px(2.))
+            .h(px(40.))
+            .pl(px(14.))
+            .pr(px(10.))
             .child(div()
                 .text_size(self.text_scale.size(TypeRole::Meta))
-                .font_family(crate::theme::CODE_FONT)
+                .line_height(px(16.))
                 .text_color(p.muted)
                 .child(if total > 0. {
                     format!("{done} of {total} steps")
@@ -997,13 +1455,7 @@ impl Desktop {
 
     fn render_tasks(&self, cx: &Context<Self>) -> AnyElement {
         let events = self.panel_ui.events.borrow();
-        let plan = events.plan.as_ref().and_then(|event| match &event.body {
-            ServerEvent::Tool {
-                detail: Some(ToolDetail::Plan { plan }),
-                ..
-            } => Some(plan),
-            _ => None,
-        });
+        let plan = events.task_plan();
         let working = self.store.active.transcript.status == Status::Working;
         let mut groups = Vec::new();
         if let Some(plan) = plan {
@@ -1015,28 +1467,25 @@ impl Desktop {
                 done: done as f64,
                 total: plan.steps.len() as f64,
                 running: working,
-                complete: !working && done == plan.steps.len(),
+                end: (!working && done == plan.steps.len()).then_some(AgentState::Done),
                 agent: None,
             });
         }
-        let mut agents = self.agents()
-            .filter(|agent| agent.steps.is_some() && (plan.is_none() || !agent.main))
-            .collect::<Vec<_>>();
-        agents.sort_by(|a, b| {
+        let mut agents = self.task_agents(plan.is_some()).collect::<Vec<_>>();
+        agents.sort_by(|(a, _), (b, _)| {
             (!a.main)
                 .cmp(&(!b.main))
                 .then_with(|| a.started_at.total_cmp(&b.started_at))
         });
-        groups.extend(agents.into_iter().filter_map(|agent| {
-            let steps = agent.steps.as_ref()?;
-            let running = live(agent);
-            let complete = agent.state == AgentState::Done;
+        groups.extend(agents.into_iter().map(|(agent, steps)| {
+            let running = self.task_agent_running(agent);
+            let complete = !running && agent.state == AgentState::Done;
             let log = if agent.step_log.is_empty() && !agent.now.is_empty() {
                 std::slice::from_ref(&agent.now)
             } else {
                 agent.step_log.as_slice()
             };
-            Some(TaskGroup {
+            TaskGroup {
                 id: &agent.id,
                 title: if steps.task.is_empty() { &agent.name } else { &steps.task },
                 steps: log.iter().enumerate().map(|(i, text)| {
@@ -1052,9 +1501,12 @@ impl Desktop {
                 done: steps.done,
                 total: steps.total,
                 running,
-                complete,
+                end: match agent.state {
+                    AgentState::Done | AgentState::Failed | AgentState::Stopped if !running => Some(agent.state.clone()),
+                    _ => None,
+                },
                 agent: Some(agent),
-            })
+            }
         }));
         let current_group = groups.iter().rev()
             .find(|group| group.running && group.steps.iter().any(|(_, status)| **status == StepStatus::Doing))
@@ -1066,17 +1518,26 @@ impl Desktop {
         let green = p.appearance.color("--green").unwrap_or(p.muted);
         let faint = p.appearance.color("--faint").unwrap_or(p.muted);
         let full = self.panel_ui.expanded;
-        let columns = (self.panel_ui.task_scroll.bounds().size.width / px(380.)).floor().clamp(1., 4.) as u16;
+        let single = groups.len() == 1;
+        let width = self.panel_ui.task_scroll.bounds().size.width - px(48.);
+        let columns = (((width + px(16.)) / px(396.)).floor().max(1.) as usize)
+            .min(groups.len().max(1)) as u16;
+        let lite = self.lite_mode();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs_f64()
             * 1000.;
+        let mut previous_finished = None;
         div()
             .map(|list| if full {
-                list.grid().grid_cols(columns).gap(px(12.)).pt(px(4.))
+                if single {
+                    list.flex().flex_col().items_center().pt(px(4.))
+                } else {
+                    list.grid().grid_cols(columns).gap(px(16.)).pt(px(4.))
+                }
             } else {
-                list.flex().flex_col().gap(px(6.))
+                list.flex().flex_col()
             })
             .when(groups.is_empty(), |list| {
                 list.child(
@@ -1089,11 +1550,20 @@ impl Desktop {
                 )
             })
             .children(groups.into_iter().filter_map(|group| {
-                let TaskGroup { id, title, steps, done, total, running, complete, agent } = group;
+                let TaskGroup { id, title, steps, done, total, running, end, agent } = group;
+                let finished = end.is_some();
+                let previous = previous_finished.replace(finished);
+                let divider = previous == Some(false) && finished;
+                let end_label = match end {
+                    Some(AgentState::Done) => ", done",
+                    Some(AgentState::Failed) => ", failed",
+                    Some(AgentState::Stopped) => ", stopped",
+                    _ => "",
+                };
                 let session = self.store.current.as_ref()?;
                 let toggle_key = (session.clone(), id.to_owned());
                 let expanded = self.panel_ui.task_groups.get(&toggle_key).copied().unwrap_or(true);
-                let more = (total - steps.len() as f64).max(0.);
+                let more = if running { (total - steps.len() as f64).max(0.) } else { 0. };
                 let done_lead = steps.iter().take_while(|(_, status)| **status == StepStatus::Done).count();
                 let fold = if running && done_lead >= 4 { done_lead - 2 } else { 0 };
                 let old_key = (session.clone(), format!("{id}:old"));
@@ -1132,7 +1602,7 @@ impl Desktop {
                 let header = div()
                                 .id(format!("task-group-{id}"))
                                 .role(Role::Button)
-                                .aria_label(format!("{title}, {done} of {total} steps"))
+                                .aria_label(format!("{title}, {done} of {total} steps{end_label}"))
                                 .focusable()
                                 .tab_stop(true)
                                 .aria_expanded(expanded)
@@ -1150,26 +1620,24 @@ impl Desktop {
                                 .flex()
                                 .items_center()
                                 .gap(px(7.))
-                                .child(if complete {
+                                .child(
                                     div()
-                                        .text_color(green)
                                         .flex_none()
                                         .size(px(16.))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(
-                                            crate::dock::chrome_icon(IconName::Check)
-                                                .with_size(gpui_component::Size::Size(px(12.))),
-                                        )
-                                } else {
-                                    div()
-                                        .flex_none()
-                                        .size(px(7.))
-                                        .mx(px(4.5))
-                                        .rounded_full()
-                                        .bg(if running { p.accent } else { p.muted })
-                                })
+                                        .map(|mark| match end {
+                                            Some(AgentState::Done) => mark.text_color(green).child(
+                                                crate::dock::chrome_icon(IconName::Check)
+                                                    .with_size(gpui_component::Size::Size(px(12.))),
+                                            ),
+                                            Some(AgentState::Failed) => mark.text_size(caption).text_color(p.red).child("✕"),
+                                            Some(AgentState::Stopped) => mark.text_size(caption).text_color(faint).child("–"),
+                                            _ if running => mark.child(div().size(px(6.)).rounded_full().bg(p.accent)),
+                                            _ => mark,
+                                        }),
+                                )
                                 .child(
                                     div()
                                         .min_w_0()
@@ -1203,7 +1671,7 @@ impl Desktop {
                                         .flex_none()
                                         .text_size(meta)
                                         .text_color(if running { p.accent_text } else { p.muted })
-                                        .child(if complete && !expanded {
+                                        .child(if finished && !expanded {
                                             format!("{total} {}", if total == 1. { "step" } else { "steps" })
                                         } else {
                                             format!("{progress} of {total}")
@@ -1211,12 +1679,7 @@ impl Desktop {
                                 )
                                 .child(
                                     div().text_color(p.muted).child(
-                                        crate::dock::chrome_icon(if expanded {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        })
-                                        .with_size(gpui_component::Size::Size(px(12.))),
+                                        task_header::TaskDisclosure { open: expanded, lite },
                                     ),
                                 );
                 Some(
@@ -1228,10 +1691,15 @@ impl Desktop {
                         .flex_col()
                         .gap(px(4.))
                         .p(px(6.))
+                        .when(!full && previous.is_some(), |group| {
+                            group.mt(px(if divider { 10. } else if previous == Some(true) && finished { 2. } else { 6. }))
+                                .when(divider, |group| group.pt(px(8.)).border_t_1().border_color(p.line))
+                        })
                         .relative()
                         .when(full, |group| {
                             group.p(px(10.)).rounded(px(12.)).border_1().border_color(p.line).bg(p.surface)
                         })
+                        .when(full && single, |group| group.w_full().max_w(px(820.)))
                         .child(gpui::canvas(move |bounds, _, _| measure.set(bounds.bottom()),
                             |_, _, _, _| {}).absolute().inset_0())
                         .map(|group| if full {
@@ -1290,12 +1758,15 @@ impl Desktop {
                                                 let key = (session.clone(), id.to_owned(), i);
                                                 row.relative().child(
                                                     gpui::canvas(
-                                                        move |bounds, window, _| {
+                                                        move |bounds, window, cx| {
                                                             if seen.borrow().as_ref() == Some(&key)
                                                             {
                                                                 return;
                                                             }
-                                                            *seen.borrow_mut() = Some(key);
+                                                            let animate = seen.borrow().is_some()
+                                                                && !lite && !cx.reduce_motion()
+                                                                && window.is_visible();
+                                                            *seen.borrow_mut() = Some(key.clone());
                                                             let viewport = scroll.bounds();
                                                             let delta = if bounds.top()
                                                                 < viewport.top() + px(36.)
@@ -1311,17 +1782,21 @@ impl Desktop {
                                                             };
                                                             if delta != px(0.) {
                                                                 window.on_next_frame(
-                                                                    move |window, _| {
+                                                                    move |window, cx| {
                                                                         let offset =
                                                                             scroll.offset();
-                                                                        scroll.set_offset(
-                                                                            gpui::point(
-                                                                                offset.x,
-                                                                                (offset.y - delta)
-                                                                                    .min(px(0.)),
-                                                                            ),
-                                                                        );
-                                                                        window.refresh();
+                                                                        let to = (offset.y - delta)
+                                                                            .clamp(-scroll.max_offset().y, px(0.));
+                                                                        if animate {
+                                                                            task_header::TaskScrollMotion {
+                                                                                scroll, from: offset.y, to,
+                                                                                last: offset.y, start: std::time::Instant::now(),
+                                                                                seen, key,
+                                                                            }.step(window, cx);
+                                                                        } else {
+                                                                            scroll.set_offset(gpui::point(offset.x, to));
+                                                                            window.refresh();
+                                                                        }
                                                                     },
                                                                 );
                                                             }
@@ -1341,8 +1816,10 @@ impl Desktop {
                                                 .justify_center()
                                                 .size(px(16.))
                                                 .mt(px(2.))
-                                                .child(if done {
-                                                    div()
+                                                .child(
+                                                    div().relative().size(px(16.)).flex_none()
+                                                    .child(if done {
+                                                        div()
                                                         .flex_none()
                                                         .size(px(16.))
                                                         .rounded_full()
@@ -1351,24 +1828,21 @@ impl Desktop {
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .child(
-                                                            crate::dock::chrome_icon(
-                                                                IconName::Check,
-                                                            )
-                                                            .with_size(gpui_component::Size::Size(
-                                                                px(10.),
-                                                            )),
-                                                        )
-                                                } else if doing && running {
-                                                    led_grid(p.accent)
-                                                } else {
-                                                    div()
-                                                        .size(px(13.))
-                                                        .flex_none()
-                                                        .rounded_full()
-                                                        .border_1()
-                                                        .border_color(if doing { p.accent } else { p.line2 })
-                                                }),
+                                                    } else if doing && running {
+                                                        led_grid(p.accent)
+                                                    } else {
+                                                        div()
+                                                            .size(px(13.))
+                                                            .mt(px(1.5))
+                                                            .ml(px(1.5))
+                                                            .rounded_full()
+                                                            .border_1()
+                                                            .border_color(if doing { p.accent } else { p.line2 })
+                                                    })
+                                                    .child(div().absolute().inset_0().flex().items_center()
+                                                        .justify_center().text_color(p.surface)
+                                                        .child(task_header::TaskCheck { done, lite })),
+                                                ),
                                         )
                                         .child(
                                             div()
@@ -1401,23 +1875,39 @@ impl Desktop {
             .into_any_element()
     }
 
-    fn task_counts(&self) -> (f64, f64) {
+    fn task_agents(&self, has_plan: bool) -> impl Iterator<Item = (&AgentRow, &Steps)> {
+        self.agents()
+            .filter(move |agent| !has_plan || !agent.main)
+            .filter_map(|agent| Some((agent, agent.steps.as_ref()?)))
+    }
+
+    fn task_agent_running(&self, agent: &AgentRow) -> bool {
+        if agent.main {
+            self.store.active.transcript.status == Status::Working
+        } else {
+            agent.state == AgentState::Running
+        }
+    }
+
+    fn task_status(&self) -> ((f64, f64), bool, bool) {
         let mut events = self.panel_ui.events.borrow_mut();
         events.refresh(&self.store);
-        let plan = events.plan.as_ref().and_then(|event| match &event.body {
-            ServerEvent::Tool { detail: Some(ToolDetail::Plan { plan }), .. } => Some(plan),
-            _ => None,
-        });
-        let initial = plan.map_or((0., 0.), |plan| (
+        let plan = events.task_plan();
+        let (mut done, mut total) = plan.map_or((0., 0.), |plan| (
             plan.steps.iter().filter(|step| step.status == StepStatus::Done).count() as f64,
             plan.steps.len() as f64,
         ));
-        self.agents()
-            .filter(|agent| plan.is_none() || !agent.main)
-            .filter_map(|agent| agent.steps.as_ref())
-            .fold(initial, |(done, total), steps| {
-                (done + steps.done, total + steps.total)
-            })
+        let mut working = plan.is_some() && self.store.active.transcript.status == Status::Working;
+        let mut delegating = false;
+        for (agent, steps) in self.task_agents(plan.is_some()) {
+            done += steps.done;
+            total += steps.total;
+            if self.task_agent_running(agent) {
+                working |= agent.main;
+                delegating |= !agent.main;
+            }
+        }
+        ((done, total), working, delegating)
     }
 
     fn render_agents(&self, cx: &Context<Self>) -> AnyElement {
@@ -1427,41 +1917,22 @@ impl Desktop {
         let faint = p.appearance.color("--faint").unwrap_or(p.muted);
         let green = p.appearance.color("--green").unwrap_or(p.muted);
         let ui = &self.panel_ui;
+        let lite = self.lite_mode();
+        let coral = p.appearance.color("--coral").unwrap_or(p.accent);
+        let wash = p.appearance.color("--coral-wash").unwrap_or(p.soft);
+        let coral_soft = p.appearance.color("--coral-soft").unwrap_or(coral);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs_f64()
             * 1000.;
-        let panel = self.store.current.as_ref().and_then(|id| self.store.panels.get(id));
-        let started = panel.is_some_and(|panel| {
-            panel.active || !panel.agents.is_empty() || !panel.procs.is_empty()
-        });
-        let all: Vec<_> = self.agents().filter(|agent| !agent.main).collect();
-        let used: f64 = all.iter().filter_map(|agent| agent.used).sum();
+        let started = self.agents_started();
         let session = self.store.current.clone().unwrap_or_default();
         let cleared = ui.agent_cleared.get(&session);
-        let is_cleared = |id: &str, started_at: f64| cleared.and_then(|ids| ids.get(id)) == Some(&started_at);
-        // Finished processes clear with the agents, as on the web.
-        let finished: Vec<_> = all
-            .iter()
-            .filter(|a| !live(a) && !is_cleared(&a.id, a.started_at))
-            .map(|a| (a.id.clone(), a.started_at))
-            .chain(
-                panel
-                    .into_iter()
-                    .flat_map(|panel| &panel.procs)
-                    .filter(|proc| proc.state != crate::protocol::ProcState::Running && !is_cleared(&proc.id, proc.started_at))
-                    .map(|proc| (proc.id.clone(), proc.started_at)),
-            )
-            .collect();
-        let query = ui
-            .agent_search
-            .as_ref()
-            .map(|input| input.read(cx).value().trim().to_lowercase())
-            .unwrap_or_default();
-        let agents: Vec<_> = all
-            .into_iter()
-            .filter(|a| live(a) || !is_cleared(&a.id, a.started_at))
+        let query = self.work_query(cx);
+        let agents: Vec<_> = self.agents()
+            .filter(|a| !a.main)
+            .filter(|a| live(a) || cleared.and_then(|ids| ids.get(&a.id)) != Some(&a.started_at))
             .filter(|a| {
                 query.is_empty()
                     || [&a.name, &a.model, &a.now, &a.said]
@@ -1481,12 +1952,25 @@ impl Desktop {
         } else {
             None
         };
-        let processes = self.render_processes(&session, &query, now, cleared, cx);
         // Full screen swaps the list for the timeline and the picked agent's chat (web `AgentsFull`).
         if ui.expanded && started && !session.is_empty() {
-            let footer = self.render_agent_clean(&session, finished, cleared.map_or(0, |ids| ids.len()), used, true, cx);
-            return self.render_agents_full(agents, &query, now, cleared, footer, cx);
+            return self.render_agents_full(agents, &query, now, cx);
         }
+        let visible: std::collections::HashSet<_> = agents.iter().map(|agent| agent.id.as_str()).collect();
+        let mut children = BTreeMap::<&str, Vec<&AgentRow>>::new();
+        let mut roots = Vec::new();
+        for agent in agents {
+            if let Some(parent) = agent.parent.as_deref().filter(|parent| visible.contains(parent)) {
+                children.entry(parent).or_default().push(agent);
+            } else {
+                roots.push(agent);
+            }
+        }
+        let agents = roots.into_iter().flat_map(|root| {
+            let mut kids = children.remove(root.id.as_str()).unwrap_or_default();
+            kids.sort_by(|a, b| a.started_at.total_cmp(&b.started_at));
+            std::iter::once((root, false)).chain(kids.into_iter().map(|kid| (kid, true)))
+        });
         div()
             .flex()
             .flex_col()
@@ -1501,7 +1985,7 @@ impl Desktop {
                     .children(empty.map(|text| {
                         div().p(px(6.)).text_color(p.muted).whitespace_normal().child(text)
                     }))
-                    .children(agents.into_iter().map(|agent| {
+                    .children(agents.map(|(agent, nested)| {
                         let status = match agent.state {
                             AgentState::Running => "working",
                             AgentState::Waiting => "needs you",
@@ -1532,11 +2016,24 @@ impl Desktop {
                             .is_some_and(|(session, (owner, key))| {
                                 session == owner && key == &agent.id
                             });
+                        let output = ui.agent_detail.as_ref()
+                            .filter(|detail| open && detail.session == session && detail.id == id)
+                            .and_then(|detail| detail.text.as_ref()?.as_ref())
+                            .and_then(|detail| {
+                                if detail.text.is_empty() {
+                                    (agent.kind == AgentRowKind::Workflow || agent.parent.is_some())
+                                        .then_some(detail.result.as_deref())
+                                        .flatten()
+                                } else {
+                                    Some(detail.text.as_str())
+                                }
+                            });
                         let model = model_line(agent);
                         let hover_key = (session.clone(), id.clone());
-                        let stop_visible =
-                            task_id.is_some() && ui.agent_hovered.as_ref() == Some(&hover_key);
+                        let hovered = ui.agent_hovered.as_ref() == Some(&hover_key);
+                        let stop_visible = task_id.is_some() && hovered;
                         let stop = self.stop_mark(&session, agent);
+                        let quiet = quiet_for(agent, now).map(rough_duration);
                         let icon = self.agent_state_icon(agent, false);
                         let doing = if running || agent.said.is_empty() {
                             &agent.now
@@ -1562,7 +2059,7 @@ impl Desktop {
                             } else {
                                 0
                             };
-                        div()
+                        let row = div()
                             .id(agent.id.clone())
                             .role(Role::Button)
                             .focusable()
@@ -1576,13 +2073,13 @@ impl Desktop {
                             .px(px(8.))
                             .py(px(6.))
                             .mx(px(-8.))
+                            .when(nested, |row| row.ml(px(4.)))
                             .mb(px(4.))
                             .rounded(px(8.))
                             .when(agent.state == AgentState::Waiting, |row| {
                                 row.bg(p.appearance.color("--coral-wash").unwrap_or(p.amber_bg))
                             })
-                            .when(task_id.is_some(), |row| {
-                                row.on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                            .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
                                     if *hovered {
                                         app.panel_ui.agent_hovered = Some(hover_key.clone());
                                     } else if app.panel_ui.agent_hovered.as_ref()
@@ -1591,22 +2088,13 @@ impl Desktop {
                                         app.panel_ui.agent_hovered = None;
                                     }
                                     cx.notify();
-                                }))
-                            })
+                            }))
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 if app.panel_ui.expanded {
                                     app.open_agent_inline(id.clone(), window, cx);
                                     return;
                                 }
-                                app.panel_ui.agent = if open {
-                                    None
-                                } else {
-                                    app.store
-                                        .current
-                                        .clone()
-                                        .map(|session| (session, id.clone()))
-                                };
-                                cx.notify();
+                                app.toggle_compact_agent(id.clone(), open, cx);
                             }))
                             .child(
                                 div()
@@ -1614,6 +2102,7 @@ impl Desktop {
                                     .items_center()
                                     .gap(px(8.))
                                     .h(px(24.))
+                                    .relative()
                                     .child(icon)
                                     .child(
                                         div()
@@ -1621,7 +2110,7 @@ impl Desktop {
                                             .truncate()
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(if running { p.ink } else { p.muted })
-                                            .child(agent.name.clone()),
+                                            .child(agent_match(&agent.name, &query, p)),
                                     )
                                     .children(
                                         tier.into_iter()
@@ -1660,11 +2149,15 @@ impl Desktop {
                                                 }),
                                         )
                                     })
-                                    .children(task_id.filter(|_| stop_visible).map(|_| {
+                                    .children(task_id.map(|_| {
                                         let (session, id) = (session.clone(), agent.id.clone());
-                                        Button::new(format!("stop-agent-{}", agent.id)).cursor_pointer()
+                                        div().id("agent-stop-slot").absolute().right_0().top_0()
+                                            .when(!stop_visible, |slot| slot.opacity(0.))
+                                            .in_focus(|slot| slot.opacity(1.))
+                                            .child(Button::new(format!("stop-agent-{}", agent.id)).cursor_pointer()
                                             .xsmall()
                                             .ghost()
+                                            .size(px(24.))
                                             .icon(IconName::Square)
                                             .text_color(p.muted)
                                             .tooltip(match stop {
@@ -1677,7 +2170,7 @@ impl Desktop {
                                             .on_click(cx.listener(move |app, _, _, cx| {
                                                 cx.stop_propagation();
                                                 app.stop_agent(session.clone(), &id, cx);
-                                            }))
+                                            })))
                                     })),
                             )
                             .child(
@@ -1688,21 +2181,33 @@ impl Desktop {
                                     .overflow_hidden()
                                     .text_color(faint)
                                     .text_size(meta)
-                                    .child(div().truncate().child(model))
+                                    .child(div().truncate().child(agent_match(&model, &query, p)))
+                                    .children(quiet.map(|quiet| {
+                                        let title = format!("No new activity for {quiet}{}", if agent.shell.is_some() {
+                                            " while a command runs"
+                                        } else { "" });
+                                        div().id("agent-quiet").flex_none().text_color(p.amber)
+                                            .tooltip(move |window, cx| {
+                                                gpui_component::tooltip::Tooltip::new(title.clone()).build(window, cx)
+                                            })
+                                            .child(format!("· quiet {quiet}"))
+                                    }))
                                     .children(agent.tokens.map(|tokens| {
                                         div()
+                                            .id("agent-context")
                                             .flex_none()
                                             .flex()
                                             .gap(px(4.))
                                             .items_center()
+                                            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Context in use").build(window, cx))
                                             .child("·")
                                             .children(agent.window.filter(|max| *max > 0.).map(
                                                 |max| {
                                                     div()
-                                                        .w(px(21.))
-                                                        .h(px(4.))
+                                                        .w(px(34.))
+                                                        .h(px(3.))
                                                         .rounded_full()
-                                                        .bg(p.soft)
+                                                        .bg(wash)
                                                         .child(
                                                             div()
                                                                 .h_full()
@@ -1711,7 +2216,7 @@ impl Desktop {
                                                                     (tokens / max).clamp(0.02, 1.)
                                                                         as f32,
                                                                 ))
-                                                                .bg(p.accent),
+                                                                .bg(coral_soft),
                                                         )
                                                 },
                                             ))
@@ -1756,7 +2261,7 @@ impl Desktop {
                                             .truncate()
                                             .text_color(p.red)
                                             .text_size(meta)
-                                            .child(error.clone())
+                                            .child(agent_match(error, &query, p))
                                     }),
                             )
                             .when(!doing.is_empty(), |row| {
@@ -1765,7 +2270,7 @@ impl Desktop {
                                         .truncate()
                                         .text_color(p.muted)
                                         .text_size(meta)
-                                        .child(doing.clone()),
+                                        .child(agent_match(doing, &query, p)),
                                 )
                             })
                             .children(agent.steps.as_ref().filter(|_| running).map(|steps| {
@@ -1786,18 +2291,11 @@ impl Desktop {
                                     .flex_col()
                                     .gap(px(3.))
                                     .child(div().flex().flex_wrap().gap(px(3.)).children(
-                                        (0..dots).map(move |step| {
-                                            div().flex_none().size(px(5.)).rounded_full().bg(
-                                                if (step as f64) < lit {
-                                                    p.accent
-                                                } else if (step as f64) == lit {
-                                                    p.accent.opacity(0.6)
-                                                } else {
-                                                    p.appearance
-                                                        .color("--coral-wash")
-                                                        .unwrap_or(p.soft)
-                                                },
-                                            )
+                                        (0..dots).map(move |step| task_header::ProgressDot {
+                                            index: step,
+                                            done: (step as f64) < lit,
+                                            current: (step as f64) == lit,
+                                            lite, coral, wash,
                                         }),
                                     ))
                                     .child(
@@ -1848,13 +2346,10 @@ impl Desktop {
                                                 .min_w_0()
                                                 .max_w_full()
                                                 .font_family(CODE_FONT)
-                                                .child(div().min_w_0().truncate().child(
-                                                    if full_files {
-                                                        file.path.clone()
-                                                    } else {
-                                                        crate::dock::basename(&file.path).to_owned()
-                                                    },
-                                                ))
+                                                .child(div().min_w_0().truncate().child(agent_match(
+                                                    if full_files { &file.path } else { crate::dock::basename(&file.path) },
+                                                    &query, p,
+                                                )))
                                                 .when(file.mode == FileTouchMode::Edited, |chip| {
                                                     chip.child(
                                                         div()
@@ -1883,15 +2378,16 @@ impl Desktop {
                                 )
                             })
                             .when(open, |row| {
-                                row.children(
-                                    agent.summary.iter().cloned().map(|text| div().child(text)),
-                                )
-                                .when(
-                                    running && !agent.said.is_empty() && agent.said != *doing,
-                                    |row| row.child(div().child(agent.said.clone())),
-                                )
-                                .children(agent.step_log.iter().cloned().map(|step| {
-                                    div().text_size(px(12.)).text_color(p.muted).child(step)
+                                row.children(output.map(|output| {
+                                    div().id("agent-output").max_h(px(180.)).overflow_y_scroll()
+                                        .whitespace_normal().rounded(px(8.)).bg(p.surface)
+                                        .p(px(8.)).text_size(meta).text_color(p.muted)
+                                        .on_click(|_, window, cx| {
+                                            if gpui_base::TextSelection::has_selection(window, cx) {
+                                                cx.stop_propagation();
+                                            }
+                                        })
+                                        .child(gpui_base::SelectableText::new("agent-output-text", output.to_owned()))
                                 }))
                                 .child(
                                     Button::new("agent-conversation").cursor_pointer()
@@ -1903,25 +2399,48 @@ impl Desktop {
                                             cx.stop_propagation();
                                         })),
                                 )
-                            })
+                            });
+                        AgentRowHover {
+                            row,
+                            id: agent.id.clone().into(),
+                            hovered: hovered && agent.state != AgentState::Waiting,
+                            lite,
+                            fill: p.soft,
+                        }
                     })),
             )
-            .children(self.render_agent_clean(&session, finished, cleared.map_or(0, |ids| ids.len()), used, false, cx))
-            .children(processes)
             .into_any_element()
     }
 
-    // "Clear N finished", "Show N cleared" and the token total (web `.aclean`); full screen spans the card's foot.
-    fn render_agent_clean(
-        &self,
-        session: &str,
-        finished: Vec<(String, f64)>,
-        cleared: usize,
-        used: f64,
-        full: bool,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        if session.is_empty() || (finished.is_empty() && cleared == 0 && used <= 0.) {
+    fn render_work_footer(&self, tab: PanelId, cx: &Context<Self>) -> Option<AnyElement> {
+        let session = self.store.current.as_ref()?;
+        let (hidden, used) = match tab {
+            PanelId::Agents => (
+                self.panel_ui.agent_cleared.get(session),
+                self.agents().filter(|a| !a.main).filter_map(|a| a.used).sum::<f64>(),
+            ),
+            PanelId::Processes => (self.panel_ui.process_cleared.get(session), 0.),
+            _ => return None,
+        };
+        let mut finished = Vec::new();
+        let mut cleared = 0;
+        let mut count = |id: &String, started_at| {
+            if hidden.and_then(|ids| ids.get(id)) == Some(&started_at) {
+                cleared += 1;
+            } else {
+                finished.push((id.clone(), started_at));
+            }
+        };
+        if tab == PanelId::Agents {
+            for agent in self.agents().filter(|a| !a.main && !live(a)) {
+                count(&agent.id, agent.started_at);
+            }
+        } else {
+            for proc in self.processes().filter(|p| p.state != ProcState::Running) {
+                count(&proc.id, proc.started_at);
+            }
+        }
+        if finished.is_empty() && cleared == 0 && used <= 0. {
             return None;
         }
         let p = self.palette;
@@ -1944,26 +2463,38 @@ impl Desktop {
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.))
-                .map(|row| if full {
+                .map(|row| if self.panel_ui.expanded {
                     row.px(px(20.)).py(px(8.)).border_t_1().border_color(p.soft)
                 } else {
-                    row.pt(px(2.)).pb(px(10.))
+                    row.px(px(14.)).pt(px(2.)).pb(px(10.))
                 })
                 .when(!finished.is_empty(), |row| {
                     let session = session.to_owned();
                     let count = finished.len();
-                    row.child(button("clear-agents", format!("Clear {count} finished")).on_click(cx.listener(
+                    let label = format!("Clear {count} finished");
+                    let id = if tab == PanelId::Processes { "clear-processes" } else { "clear-agents" };
+                    row.child(button(id, label).on_click(cx.listener(
                         move |app, _, _, cx| {
-                            app.panel_ui.agent_cleared.entry(session.clone()).or_default().extend(finished.clone());
+                            let hidden = if tab == PanelId::Processes {
+                                &mut app.panel_ui.process_cleared
+                            } else {
+                                &mut app.panel_ui.agent_cleared
+                            };
+                            hidden.entry(session.clone()).or_default().extend(finished.iter().cloned());
                             cx.notify();
                         },
                     )))
                 })
                 .when(cleared > 0, |row| {
                     let session = session.to_owned();
-                    row.child(button("show-cleared-agents", format!("Show {cleared} cleared")).on_click(cx.listener(
+                    let id = if tab == PanelId::Processes { "show-cleared-processes" } else { "show-cleared-agents" };
+                    row.child(button(id, format!("Show {cleared} cleared")).on_click(cx.listener(
                         move |app, _, _, cx| {
-                            app.panel_ui.agent_cleared.remove(&session);
+                            if tab == PanelId::Processes {
+                                app.panel_ui.process_cleared.remove(&session);
+                            } else {
+                                app.panel_ui.agent_cleared.remove(&session);
+                            }
                             cx.notify();
                         },
                     )))
@@ -1987,7 +2518,7 @@ impl Desktop {
         events.refresh(&self.store);
         let owners: BTreeMap<_, _> = self
             .agents()
-            .map(|a| (a.id.as_str(), agent_chip(a)))
+            .map(|a| (a.id.as_str(), (a.name.as_str(), agent_chip(a))))
             .collect();
         let mut changes: Vec<_> = events.changes.values().collect();
         changes.sort_by_key(|event| event.seq);
@@ -1999,18 +2530,18 @@ impl Desktop {
                 ..
             } = &event.body
             {
-                let chip = if *main {
-                    "Main"
+                let (name, chip) = if *main {
+                    ("Main", "Main")
                 } else {
-                    owners.get(owner.as_str()).copied().unwrap_or("agent")
+                    owners.get(owner.as_str()).copied().unwrap_or(("Agent", "agent"))
                 };
                 for file in changes {
                     let entry = files.entry(file.path.clone()).or_default();
                     entry.add += file.add;
                     entry.rm += file.rm;
                     entry.seq = event.seq;
-                    if !entry.owners.iter().any(|(id, _)| id == owner) {
-                        entry.owners.push((owner.clone(), chip));
+                    if !entry.owners.iter().any(|(id, _, _)| id == owner) {
+                        entry.owners.push((owner.clone(), name.to_owned(), chip));
                     }
                 }
             }
@@ -2029,7 +2560,7 @@ impl Desktop {
                         rm: file.rm,
                         seq: 0,
                         last_touch: file.at,
-                        owners: vec![(agent.id.clone(), agent_chip(agent))],
+                        owners: vec![(agent.id.clone(), agent.name.clone(), agent_chip(agent))],
                     });
             }
         }
@@ -2060,6 +2591,10 @@ impl Desktop {
         let meta = self.text_scale.size(TypeRole::Meta);
         let caption = self.text_scale.size(TypeRole::Caption);
         let mut files = self.changed_files().into_iter().collect::<Vec<_>>();
+        let view_root = self.store.selected_view_root();
+        if let Some(root) = view_root {
+            files.retain(|(path, _)| std::path::Path::new(path).starts_with(root));
+        }
         files.sort_by(|(_, a), (_, b)| {
             b.seq
                 .cmp(&a.seq)
@@ -2069,7 +2604,7 @@ impl Desktop {
             .store
             .selected()
             .map_or("", |s| s.cwd.trim_end_matches('/'));
-        let root = files
+        let root = view_root.map(str::to_owned).unwrap_or_else(|| files
             .iter()
             .map(|(path, _)| std::path::Path::new(path))
             .find(|path| path.is_absolute())
@@ -2095,7 +2630,7 @@ impl Desktop {
             })
             .and_then(std::path::Path::to_str)
             .unwrap_or(cwd)
-            .to_owned();
+            .to_owned());
         let display = std::path::Path::new(&root)
             .strip_prefix(&self.store.home)
             .ok()
@@ -2117,7 +2652,37 @@ impl Desktop {
         let (adds, removals) = files.iter().fold((0., 0.), |(adds, removals), (_, file)| {
             (adds + file.add, removals + file.rm)
         });
-        div()
+        let owner_width = files.iter().fold(0_f32, |width, (_, file)| {
+            let Some((_, _, chip)) = file.owners.last() else {
+                return width;
+            };
+            let more = file.owners.len() - 1;
+            let digits = if more == 0 { 0 } else { more.ilog10() + 3 };
+            width.max(16. + (chip.chars().count() as f32 + digits as f32) * 8.)
+        });
+        let count_width = |count: fn(&ChangedFile) -> f64| {
+            let chars = files.iter().map(|(_, file)| count(file).to_string().len() + 1)
+                .max().unwrap_or(0);
+            meta * (chars as f32 * 0.64)
+        };
+        let add_width = count_width(|file| file.add);
+        let remove_width = count_width(|file| file.rm);
+        let full = self.panel_ui.expanded;
+        let picked = self.panel_ui.work_file_pick.as_ref()
+            .filter(|(session, _)| full && self.is_selected(session)).map(|(_, path)| path.as_str());
+        let motion = !self.lite_mode() && !cx.reduce_motion();
+        let mut focus = self.panel_ui.work_file_focus.borrow_mut();
+        if full {
+            let paths: std::collections::HashSet<_> = files.iter().map(|(path, _)| path.as_str()).collect();
+            focus.retain(|path, _| paths.contains(path.as_str()));
+            for (path, _) in &files {
+                focus.entry(path.clone()).or_insert_with(|| cx.focus_handle());
+            }
+        }
+        let list = div()
+            .id("work-files")
+            .when(full, |list| list.role(Role::ListBox).aria_label("Changed files").flex_1().min_h_0()
+                .track_scroll(&self.panel_ui.work_file_scroll).overflow_y_scroll())
             .p(px(6.))
             .flex()
             .flex_col()
@@ -2136,6 +2701,12 @@ impl Desktop {
                         } else {
                             root_label.to_owned()
                         }))
+                        .when(view_root.is_some(), |row| row.child(
+                            Button::new("work-root-files").ghost().xsmall()
+                                .icon(crate::dock::chrome_icon(IconName::Folder))
+                                .tooltip("Browse files").accessibility_label("Browse files")
+                                .on_click(cx.listener(|app, _, window, cx| app.open_file_tree(window, cx))),
+                        ))
                         .child(format!(
                             "{} file{}",
                             files.len(),
@@ -2151,7 +2722,7 @@ impl Desktop {
             .when(files.is_empty(), |list| {
                 list.child(div().pt(px(4.)).text_color(p.muted).child("Nothing changed yet."))
             })
-            .children(files.into_iter().map(|(path, file)| {
+            .children(files.iter().enumerate().map(|(index, (path, file))| {
                 let relative = std::path::Path::new(&path)
                     .strip_prefix(&root)
                     .ok()
@@ -2163,28 +2734,65 @@ impl Desktop {
                         (&relative[..dir.len() + 1], file)
                     });
                 let open_path = path.clone();
-                let owner = file.owners.last().map(|(_, chip)| {
+                let key_path = path.clone();
+                let prev = (index.saturating_sub(1), files[index.saturating_sub(1)].0.clone());
+                let next_index = (index + 1).min(files.len() - 1);
+                let next = (next_index, files[next_index].0.clone());
+                let selected = picked == Some(path.as_str());
+                let owner = file.owners.last().map(|(_, _, chip)| {
                     if file.owners.len() > 1 {
                         format!("{chip} +{}", file.owners.len() - 1)
                     } else {
                         (*chip).to_owned()
                     }
                 });
+                let owner_names = owner.as_ref().map(|_| file.owners.iter()
+                    .map(|(_, name, _)| name.as_str()).collect::<Vec<_>>().join(", "));
                 div()
                     .id(path.clone())
-                    .role(Role::Button)
+                    .role(if full { Role::ListBoxOption } else { Role::Button })
                     .aria_label(path.clone())
                     .focusable()
-                    .tab_stop(true)
+                    .tab_stop(!full || selected)
+                    .when(full, |row| row.track_focus(&focus[path]).aria_selected(selected))
+                    .when(selected, |row| row.bg(p.soft))
                     .cursor_pointer()
-                    .hover(|row| row.bg(p.hover))
+                    .rounded(px(8.))
+                    .hover(|row| row.bg(p.soft))
+                    .active(|row| {
+                        let row = row.bg(p.hover);
+                        if motion { row.mx(gpui::relative(0.005)).py(px(6.9)) } else { row }
+                    })
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        app.open_file_diff(&open_path, window, cx);
+                        if full {
+                            app.pick_work_file(&open_path, cx);
+                        } else {
+                            app.open_file_diff(&open_path, window, cx);
+                        }
                     }))
+                    .when(full, |row| row.on_key_down(cx.listener(move |app, event: &gpui::KeyDownEvent, window, cx| {
+                        let (index, path) = match event.keystroke.key.as_str() {
+                            "up" => &prev,
+                            "down" => &next,
+                            "enter" | "space" => {
+                                app.pick_work_file(&key_path, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
+                            _ => return,
+                        };
+                        if let Some(focus) = app.panel_ui.work_file_focus.borrow().get(path) {
+                            focus.focus(window, cx);
+                        }
+                        app.panel_ui.work_file_scroll.scroll_to_item(*index + 1);
+                        app.pick_work_file(path, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })))
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .h(px(34.))
+                    .py(px(7.))
                     .px(px(8.))
                     .child(
                         div()
@@ -2205,19 +2813,26 @@ impl Desktop {
                             .child(
                                 div()
                                     .flex_none()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .max_w_full()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::NORMAL)
                                     .child(filename.to_owned()),
                             ),
                     )
                     .child(
                         div()
-                            .max_w(px(120.))
+                            .w(px(owner_width.min(120.)))
                             .flex_none()
                             .flex()
-                            .justify_end()
+                            .justify_start()
                             .children(owner.map(|owner| {
                                 div()
+                                    .id("owner")
+                                    .when_some(owner_names, |chip, names| chip.tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(names.clone()).build(window, cx)
+                                    }))
                                     .px(px(8.))
+                                    .max_w_full()
                                     .truncate()
                                     .rounded_full()
                                     .bg(p.soft)
@@ -2235,12 +2850,29 @@ impl Desktop {
                             .gap(px(3.))
                             .child(
                                 div()
+                                    .w(add_width)
+                                    .text_right()
                                     .text_color(p.appearance.color("--green").unwrap_or(p.muted))
                                     .child(format!("+{}", file.add)),
                             )
-                            .child(div().text_color(p.red).child(format!("−{}", file.rm))),
+                            .child(div().w(remove_width).text_right().text_color(p.red).child(format!("−{}", file.rm))),
                     )
-            }))
-            .into_any_element()
+            })).into_any_element();
+        if !full || files.is_empty() {
+            return list;
+        }
+        let detail = if let Some(view) = self.panel_ui.work_diff_view.as_ref()
+            && self.panel_ui.work_diff.is_some()
+        {
+            view.clone().into_any_element()
+        } else if let Some(path) = picked {
+            let path = path.to_owned();
+            div().p(px(12.)).child(Button::new("open-work-file").ghost().small().label("Open file")
+                .on_click(cx.listener(move |app, _, window, cx| app.open_file_diff(&path, window, cx))))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+        WorkSplit { files: true, list, detail, border: p.soft }.into_any_element()
     }
 }

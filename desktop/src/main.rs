@@ -1,4 +1,5 @@
 mod blocks;
+mod call;
 mod composer;
 mod conversation;
 mod dock;
@@ -30,8 +31,6 @@ pub(crate) const EXIT_CANCELLED: i32 = 3;
 pub(crate) const EXIT_NO_WINDOW: i32 = 4;
 
 fn main() {
-    #[cfg(target_os = "linux")]
-    single::remember_executable();
     let stress = match shell::stress::Config::from_env() {
         Ok(config) => config,
         Err(error) => {

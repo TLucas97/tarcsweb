@@ -56,6 +56,14 @@ export function interruptNote(working: boolean, waiting: boolean, background: bo
   return parts.length ? parts.join(' ') : null;
 }
 
+// Over the cap, the least recently active tabs go; the rest keep their dock order.
+function capTabs(tabs: Tab[]): Tab[] {
+  if (tabs.length <= TABS_MAX) return tabs;
+  const cut = tabs.map((t) => t.lastActive).sort((a, b) => b - a)[TABS_MAX - 1]!;
+  let ties = tabs.filter((t) => t.lastActive > cut).length;
+  return tabs.filter((t) => t.lastActive > cut || (t.lastActive === cut && ties++ < TABS_MAX));
+}
+
 const str = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 4096;
 const strOrNull = (v: unknown) => (str(v) ? v : null);
 
@@ -116,7 +124,7 @@ export class Workspace {
         const c = closedOf(v);
         if (c) this.recent.set(c.id, c);
       }
-      const tabs = Array.isArray(raw.tabs) ? raw.tabs.slice(0, TABS_MAX).flatMap((t) => tabOf(t) ?? []) : [];
+      const tabs = Array.isArray(raw.tabs) ? capTabs(raw.tabs.flatMap((t) => tabOf(t) ?? [])) : [];
       this.last = this.json(tabs);
       return tabs;
     } catch (err) {
@@ -146,7 +154,7 @@ export class Workspace {
   }
 
   private json(tabs = this.snapshot()) {
-    return `"tabs":${JSON.stringify(tabs.slice(0, TABS_MAX))},"closed":${JSON.stringify([...this.recent.values()])}`;
+    return `"tabs":${JSON.stringify(capTabs(tabs))},"closed":${JSON.stringify([...this.recent.values()])}`;
   }
 
   // Temp file then rename, so a crash mid-write never leaves a torn manifest.

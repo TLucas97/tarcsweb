@@ -41,15 +41,16 @@ import { codexInstalled, probeCodex } from './appTools.ts';
 import { OWNED_ENV, terminal } from './terminal.ts';
 import { hooksView, previewHooks, setHooks } from './terminalInstall.ts';
 import { folderOpen } from './folderOpen.ts';
-import { folderMenuView, setFolderMenu } from './folderMenu.ts';
 import { openSurface, openTab } from './appWindow.ts';
 import { engineReady, onEngineOpened, switchEngine } from './engines.ts';
 import { IN_TAURI, serveShell, shellAuthorized, watchShellParent } from './shell.ts';
 import { findUserChrome } from './userChrome.ts';
-import { github } from './github/service.ts';
+import { emptyState, github } from './github/service.ts';
 import { repoDiff } from './github/diff.ts';
 import { isWslHost } from './machine.ts';
+import { folderMenuView, setFolderMenu } from './folderMenu.ts';
 import { runbar, validRun } from './runbar/index.ts';
+import { links } from './link/manager.ts';
 import { ASK_UPLOAD_MAX, BROWSER_CHOICES, CHECKLIST_MAX, CLAIM_CHECKERS_MAX, VISUAL_WHERE, PROTO_COMMENTS_MAX, PROTO_COMMENT_LEN, CODEX_EFFORTS, CODEX_MODEL, EFFORTS, MODEL_IDS, OPENCODE_MODEL, MODES, OPEN_MODES, PAGE_THEMES, PROTOCOL_VERSION, REPLY_STYLES, TAB_HTML_MAX, codexFast, providerOf, uploadProblem, type ClientMessage, type SeqEvent, type ServerMessage, type WatchTimelineMessage } from './protocol.ts';
 import { claudeModels } from './claudeModels.ts';
 import { DesktopInstall } from './desktopInstall.ts';
@@ -109,6 +110,7 @@ const http = createServer((req, res) => {
   serveTools(req, res)
     .then((handled) => handled || serveQuit(req, res))
     .then((handled) => handled || serveShell(req, res))
+    .then((handled) => handled || (process.platform === 'linux' && calls.helpers.serve(req, res)))
     .then((handled) => handled || terminal.serve(req, res))
     .then((handled) => handled || folderOpen.serve(req, res, manager))
     .then((handled) => handled || manager.voice.serve(req, res))
@@ -130,7 +132,7 @@ const wss = new WebSocketServer({ noServer: true, maxPayload: 40 << 20 });
 http.on('upgrade', (req, socket, head) => {
   const path = (req.url ?? '').split('?')[0];
   const origin = req.headers.origin;
-  if (IN_TAURI && path === '/ws/voice-helper') return calls.helpers.upgrade(req, socket, head);
+  if ((IN_TAURI || process.platform === 'linux') && path === '/ws/voice-helper') return calls.helpers.upgrade(req, socket, head);
   if ((path !== '/ws' && path !== '/ws/browser') || !origin || !ALLOWED_ORIGINS.has(origin) || !HOSTS.has(req.headers.host ?? '')) {
     socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     return;
@@ -231,6 +233,7 @@ function peekMessage(sessionId: string, e: SeqEvent) {
 const str = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
 const short = (v: unknown, max: number) => str(v) && v.length <= max;
 const GH_LISTS = ['prs', 'issues', 'branches', 'changes'];
+const VIEW_ROOT_ERROR = 'This folder is no longer available in this session.';
 const GIT_WORK = {
   turn: 'The agent is working. Try again when the turn ends.',
   agents: 'An agent is still running in this session.',
@@ -293,10 +296,11 @@ function validLink(l: unknown) {
   return !!k && typeof k === 'object' && [k.start, k.end, k.at].every((n) => Number.isInteger(n) && (n as number) >= 0);
 }
 
-function parse(raw: string): ClientMessage | null {
+function parse(raw: string, helperControls: boolean): ClientMessage | null {
   try {
     const m = JSON.parse(raw);
     if (!m || typeof m !== 'object' || typeof m.type !== 'string') return null;
+    if (m.viewRoot !== undefined && !short(m.viewRoot, 4096)) return null;
     if (m.type.startsWith('run-')) return validRun(m);
     switch (m.type) {
       case 'client-diag': {
@@ -318,7 +322,7 @@ function parse(raw: string): ClientMessage | null {
           })) ? m : null;
       }
       case 'hello':
-        return typeof m.afterSeq === 'number' && (m.sessionId === null || str(m.sessionId)) ? m : null;
+        return typeof m.afterSeq === 'number' && (m.sessionId === null || str(m.sessionId)) && (m.nativeCall === undefined || m.nativeCall === true) ? m : null;
       case 'peek':
         return Array.isArray(m.ids) && m.ids.length <= PEEK_MAX && m.ids.every(str) ? m : null;
       case 'ping':
@@ -362,6 +366,18 @@ function parse(raw: string): ClientMessage | null {
         return str(m.sessionId) ? m : null;
       case 'remote-control':
         return str(m.sessionId) && typeof m.on === 'boolean' ? m : null;
+      case 'link-invite':
+        return str(m.sessionId) ? m : null;
+      case 'link-close':
+        return short(m.sessionId, 100) ? m : null;
+      case 'link-join':
+        return str(m.sessionId) && short(m.code, 32) ? m : null;
+      case 'link-answer':
+        return str(m.sessionId) && typeof m.accept === 'boolean' ? m : null;
+      case 'link-note':
+        return str(m.sessionId) && short(m.text, 2000) && !!m.text.trim() ? m : null;
+      case 'link-forward':
+        return str(m.sessionId) && short(m.itemId, 100) ? m : null;
       case 'claims-verify':
         return str(m.sessionId) && (m.claimId === undefined || short(m.claimId, 100)) && Array.isArray(m.agents)
           && m.agents.length > 0 && m.agents.length <= CLAIM_CHECKERS_MAX && m.agents.every((a: unknown) => short(a, 180)) ? m : null;
@@ -417,6 +433,8 @@ function parse(raw: string): ClientMessage | null {
         return str(m.id) && (m.worktree === undefined || m.worktree === true) ? m : null;
       case 'branch':
         return str(m.sessionId) && short(m.item, 400) && (m.worktree === undefined || m.worktree === true) ? m : null;
+      case 'continue-in-worktree':
+        return str(m.sessionId) && short(m.viewRoot, 4096) && m.viewRoot ? m : null;
       case 'list-dirs':
         return short(m.path, 4096) ? m : null;
       case 'find-dirs':
@@ -576,11 +594,11 @@ function parse(raw: string): ClientMessage | null {
       case 'call-start':
         return str(m.sessionId) && short(m.callId, 100) && short(m.sdp, 64_000) && Number.isSafeInteger(m.offer) && m.offer > 0 ? m : null;
       case 'call-helper-start':
-        return IN_TAURI && str(m.sessionId) && short(m.callId, 100) ? m : null;
+        return helperControls && str(m.sessionId) && short(m.callId, 100) ? m : null;
       case 'call-mute':
-        return IN_TAURI && short(m.callId, 100) && typeof m.muted === 'boolean' && Number.isSafeInteger(m.seq) && m.seq > 0 ? m : null;
+        return helperControls && short(m.callId, 100) && typeof m.muted === 'boolean' && Number.isSafeInteger(m.seq) && m.seq > 0 ? m : null;
       case 'call-meter':
-        return IN_TAURI && short(m.callId, 100) && typeof m.on === 'boolean' ? m : null;
+        return helperControls && short(m.callId, 100) && typeof m.on === 'boolean' ? m : null;
       case 'call-stop':
       case 'call-report':
       case 'call-dismiss':
@@ -671,13 +689,16 @@ wss.on('connection', (ws, req) => {
     ws.on('close', off);
     ws.on('message', (data) => {
       if (data.toString().length > 128) return;
-      let type: string;
+      let type: ClientMessage['type'];
       try { type = JSON.parse(data.toString()).type; } catch { return; }
       if (IN_TAURI) {
-        if (type === 'desktop-install-status') void desktopInstall.shellInfo();
-        if (type === 'desktop-shell-rebuild') desktopInstall.shellRebuild();
+        if (type === 'desktop-install-status' || type === 'desktop-shell-status') void desktopInstall.shellInfo();
+        if (type === 'desktop-shell-rebuild') desktopInstall.shellAction('rebuild');
+        if (type === 'desktop-shell-check-update') desktopInstall.shellAction('check-update');
+        if (type === 'desktop-shell-install-update') desktopInstall.shellAction('install-update');
         return;
       }
+      if (type === 'desktop-shell-status') ws.send(JSON.stringify({ type: 'desktop-shell-unavailable' } satisfies ServerMessage));
       if (type === 'desktop-install-status') void desktopInstall.status();
       if (type === 'desktop-install-start') void desktopInstall.install();
       if (type === 'desktop-install-dismiss') void desktopInstall.dismiss();
@@ -692,6 +713,9 @@ wss.on('connection', (ws, req) => {
   if (!speaker) setSpeaker(ws);
   // Bumped per hello, so one that waited for a restored tab to load never subscribes over a newer one.
   let helloNo = 0;
+  // Browser WebSockets cannot set this header.
+  const nativeClient = process.platform === 'linux' && req.headers['x-tarcsweb-client'] === 'gpui';
+  let nativeCall = false;
   // Session widgets: the peeked sessions' unsubscribes, by session id.
   const peeks = new Map<string, () => void>();
   const stopPeeks = () => {
@@ -782,7 +806,7 @@ wss.on('connection', (ws, req) => {
   if (opencodeAccount.status) sendTo(ws, { type: 'opencode-status', status: opencodeAccount.status });
 
   const onMessage = async (data: RawData) => {
-    const msg = parse(data.toString());
+    const msg = parse(data.toString(), IN_TAURI || nativeCall);
     if (!msg) return;
     if (msg.type !== 'ping') seat?.touch();
     if (msg.type.startsWith('run-')) return runs.handle(msg as Parameters<typeof runs.handle>[0]);
@@ -815,6 +839,7 @@ wss.on('connection', (ws, req) => {
         setSpeaker(ws);
         return;
       case 'hello': {
+        nativeCall = nativeClient && msg.nativeCall === true;
         unsubscribe?.();
         unsubscribe = null;
         stopLog();
@@ -825,7 +850,8 @@ wss.on('connection', (ws, req) => {
           : undefined;
         if (gen !== helloNo) return;
         const reset = msg.serverId !== serverId;
-        sendTo(ws, { type: 'hello', serverId, reset, sessionId: msg.sessionId, found: !!s, defaults: tabDefaults(config.defaults), browserKey: browser.key, protocol: PROTOCOL_VERSION });
+        sendTo(ws, { type: 'hello', serverId, reset, sessionId: msg.sessionId, found: !!s, defaults: tabDefaults(config.defaults), browserKey: browser.key, protocol: PROTOCOL_VERSION, ...(nativeCall ? { nativeCall: true } : {}) });
+        for (const [sessionId, link] of links.all()) sendTo(ws, { type: 'link', sessionId, link });
         if (!s) return;
         const group = manager.groups.of(s.id);
         if (group?.main.id === s.id && group.revision > group.read) {
@@ -945,6 +971,26 @@ wss.on('connection', (ws, req) => {
         if (why) sendTo(ws, { type: 'notice', message: `Remote Control is off: ${why}` });
         return;
       }
+      case 'link-invite':
+      case 'link-join': {
+        const s = manager.get(msg.sessionId);
+        if (!s) return sendTo(ws, { type: 'notice', message: 'That session is not open.' });
+        const why = msg.type === 'link-join' ? await links.join(s.linkHost, msg.code, msg.relay) : await links.invite(s.linkHost);
+        if (why) sendTo(ws, { type: 'notice', message: why });
+        return;
+      }
+      case 'link-answer':
+        links.answer(msg.sessionId, msg.accept);
+        return;
+      case 'link-note':
+        links.note(msg.sessionId, msg.text);
+        return;
+      case 'link-forward':
+        links.forward(msg.sessionId, msg.itemId);
+        return;
+      case 'link-close':
+        links.close(msg.sessionId);
+        return;
       case 'set-mode':
       case 'set-speed':
       case 'set-codex-agent-speed':
@@ -1009,6 +1055,14 @@ wss.on('connection', (ws, req) => {
           sendTo(ws, { type: 'notice', message: `Can't branch: ${errText(err)}` });
         }
         return;
+      case 'continue-in-worktree':
+        try {
+          const s = await manager.continueInWorktree(msg.sessionId, msg.viewRoot);
+          sendTo(ws, { type: 'opened', sessionId: s.id });
+        } catch (err) {
+          sendTo(ws, { type: 'notice', message: `Can't continue in worktree: ${errText(err)}` });
+        }
+        return;
       case 'list-past':
         return sendPast(!!msg.fresh);
       case 'stop-task':
@@ -1069,29 +1123,39 @@ wss.on('connection', (ws, req) => {
       }
       case 'gh-load': {
         const s = manager.get(msg.sessionId);
-        if (s) sendTo(ws, { type: 'gh-state', sessionId: msg.sessionId, state: await github.state(s.cwd, !!(await gitBlocked(s)), msg.fresh === true) });
+        const cwd = await s?.workRoots.authorize(msg.viewRoot);
+        const state = s && cwd
+          ? await github.state(cwd, cwd !== s.cwd || !!(await gitBlocked(s)), msg.fresh === true)
+          : { ...emptyState('missing', Date.now(), VIEW_ROOT_ERROR), busy: true };
+        sendTo(ws, { type: 'gh-state', sessionId: msg.sessionId, viewRoot: msg.viewRoot, state });
         return;
       }
       case 'gh-list': {
         const s = manager.get(msg.sessionId);
-        const list = s ? await github.list(s.cwd, msg.kind) : { kind: msg.kind, error: 'This session is closed.' };
-        sendTo(ws, { type: 'gh-list', sessionId: msg.sessionId, ...list });
+        const cwd = await s?.workRoots.authorize(msg.viewRoot);
+        const list = cwd ? await github.list(cwd, msg.kind) : { kind: msg.kind, error: VIEW_ROOT_ERROR };
+        sendTo(ws, { type: 'gh-list', sessionId: msg.sessionId, viewRoot: msg.viewRoot, ...list });
         return;
       }
       case 'gh-diff': {
         const s = manager.get(msg.sessionId);
-        const r = s ? await repoDiff(s.cwd, msg.spec).catch((err) => (console.error('gh diff failed:', err), { diff: null, error: 'Could not read this diff.' })) : { diff: null, error: 'This session is closed.' };
-        sendTo(ws, { type: 'gh-diff', sessionId: msg.sessionId, key: msg.key, req: msg.req, ...r });
+        const cwd = await s?.workRoots.authorize(msg.viewRoot);
+        const r = cwd ? await repoDiff(cwd, msg.spec).catch((err) => (console.error('gh diff failed:', err), { diff: null, error: 'Could not read this diff.' })) : { diff: null, error: VIEW_ROOT_ERROR };
+        sendTo(ws, { type: 'gh-diff', sessionId: msg.sessionId, viewRoot: msg.viewRoot, key: msg.key, req: msg.req, ...r });
         return;
       }
       case 'gh-action': {
         const refused = (msg as { refused?: string }).refused;
-        if (refused) return sendTo(ws, { type: 'gh-done', sessionId: msg.sessionId, req: msg.req, error: refused });
+        const reply = { type: 'gh-done', sessionId: msg.sessionId, viewRoot: msg.viewRoot, req: msg.req } as const;
+        if (refused) return sendTo(ws, { ...reply, error: refused });
         const s = manager.get(msg.sessionId);
-        if (!s) return sendTo(ws, { type: 'gh-done', sessionId: msg.sessionId, req: msg.req, error: 'This session is closed.' });
+        if (!s) return sendTo(ws, { ...reply, error: 'This session is closed.' });
+        const cwd = await s.workRoots.authorize(msg.viewRoot);
+        if (!cwd) return sendTo(ws, { ...reply, error: VIEW_ROOT_ERROR });
+        if (cwd !== s.cwd) return sendTo(ws, { ...reply, error: 'This folder is open for viewing only.' });
         const r = await github.action(s.cwd, () => gitBlocked(s), msg.action, async (branch) => (await manager.openBranch(s.id, branch)).id);
         if (!r.error && ['checkout', 'checkout-pr', 'create-branch'].includes(msg.action.kind)) s.refreshBranch();
-        sendTo(ws, { type: 'gh-done', sessionId: msg.sessionId, req: msg.req, ...r });
+        sendTo(ws, { ...reply, ...r });
         // The asking client moves to the new tab, as after a branch.
         if (r.opened) sendTo(ws, { type: 'opened', sessionId: r.opened });
         return;
@@ -1167,16 +1231,18 @@ wss.on('connection', (ws, req) => {
       }
       case 'tree-list':
       case 'tree-read': {
-        const { sessionId, path } = msg;
+        const { sessionId, path, viewRoot } = msg;
         const s = manager.get(sessionId);
-        if (!s) return;
-        if (msg.type === 'tree-list') sendTo(ws, { type: 'tree', sessionId, path, ...(await listTree(s.cwd, path)) });
-        else sendTo(ws, { type: 'tree-file', sessionId, path, ...(await readTree(s.cwd, path)) });
+        const cwd = await s?.workRoots.authorize(viewRoot);
+        const error = { error: VIEW_ROOT_ERROR };
+        if (msg.type === 'tree-list') sendTo(ws, { type: 'tree', sessionId, path, viewRoot, ...(cwd ? await listTree(cwd, path) : error) });
+        else sendTo(ws, { type: 'tree-file', sessionId, path, viewRoot, ...(cwd ? await readTree(cwd, path) : { ...error, text: null, size: 0, binary: false, tooLarge: false }) });
         return;
       }
       case 'tree-find': {
         const s = manager.get(msg.sessionId);
-        if (s) sendTo(ws, { type: 'tree-found', sessionId: msg.sessionId, query: msg.query, ...(await findTree(s.cwd, msg.query)) });
+        const cwd = await s?.workRoots.authorize(msg.viewRoot);
+        sendTo(ws, { type: 'tree-found', sessionId: msg.sessionId, viewRoot: msg.viewRoot, query: msg.query, ...(cwd ? await findTree(cwd, msg.query) : { error: VIEW_ROOT_ERROR }) });
         return;
       }
       case 'mention-find':
@@ -1204,15 +1270,17 @@ wss.on('connection', (ws, req) => {
       case 'stt-cancel':
         return stt.cancel(ws, msg.take);
       case 'call-start':
-        if (IN_TAURI && calls.helperOwned(ws)) return;
+        if ((IN_TAURI || nativeCall) && calls.helperOwned(ws)) return;
         return calls.start(ws, msg.sessionId, msg.callId, msg.sdp, msg.offer, () =>
           manager.get(msg.sessionId) ?? manager.wake(msg.sessionId).catch((err) => void sendTo(ws, { type: 'notice', message: errText(err) })));
       case 'call-helper-start':
-        if (!IN_TAURI || process.platform !== 'linux') return;
-        return calls.startHelper(ws, msg.sessionId, msg.callId, () =>
+        if (process.platform !== 'linux') return;
+        return calls.startHelper(ws, msg.sessionId, msg.callId, nativeCall, () =>
           manager.get(msg.sessionId) ?? manager.wake(msg.sessionId).catch((err) => void sendTo(ws, { type: 'notice', message: errText(err) })));
-      case 'call-mute': if (IN_TAURI) return calls.mute(ws, msg.callId, msg.muted, msg.seq); return;
-      case 'call-meter': if (IN_TAURI) return calls.meter(ws, msg.callId, msg.on); return;
+      case 'call-mute':
+        return calls.mute(ws, msg.callId, msg.muted, msg.seq);
+      case 'call-meter':
+        return calls.meter(ws, msg.callId, msg.on);
       case 'call-stop':
         return calls.stop(ws, msg.callId);
       case 'call-report':
@@ -1220,10 +1288,10 @@ wss.on('connection', (ws, req) => {
       case 'call-dismiss':
         return calls.drop(ws, msg.callId);
       case 'call-pause':
-        if (IN_TAURI && calls.helperOwned(ws)) return;
+        if (IN_TAURI && !nativeCall && calls.helperOwned(ws)) return;
         return calls.pause(ws, msg.callId);
       case 'call-rt': // [DEBUG-calltime]
-        if (IN_TAURI && calls.helperOwned(ws)) return;
+        if ((IN_TAURI || nativeCall) && calls.helperOwned(ws)) return;
         return calls.rt(ws, msg.callId, msg.events);
       // Only a session already open: a hover never wakes one.
       case 'call-warm':
@@ -1361,7 +1429,12 @@ wss.on('connection', (ws, req) => {
         if (!error && msg.patch.keepAwake !== undefined) syncKeepAwake();
         // The same power switch as commander-power: off closes the commander.
         if (!error && msg.patch.commander !== undefined) manager.setCommanderPower(config.commander);
-        sendTo(ws, { type: 'settings', settings: settingsView(), reply: { id: msg.id, error } });
+        const settings = settingsView();
+        sendTo(ws, { type: 'settings', settings, reply: { id: msg.id, error } });
+        if (!error && msg.patch.linkRelay !== undefined) {
+          const update: ServerMessage = { type: 'settings', settings };
+          for (const c of wss.clients) if (c !== ws) sendTo(c, update);
+        }
         return;
       }
       case 'update-check':
@@ -1649,6 +1722,10 @@ browser.onSupport(() => manager.syncBrowserSupport());
 manager.onUnsent((n) => {
   for (const c of wss.clients) sendTo(c, n);
 });
+links.subscribe((sessionId, link) => {
+  const msg: ServerMessage = { type: 'link', sessionId, link };
+  for (const c of wss.clients) sendTo(c, msg);
+});
 
 // Every window follows the same profile.
 onPerfChange((profile, prev) => {
@@ -1662,7 +1739,7 @@ onPerfChange((profile, prev) => {
 });
 
 http.listen(PORT, HOST, () => {
-  if (IN_TAURI) {
+  if (IN_TAURI || process.platform === 'linux') {
     const address = http.address();
     if (address && typeof address !== 'string') calls.helpers.configure(address.port);
   }

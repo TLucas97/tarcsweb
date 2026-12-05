@@ -1,5 +1,5 @@
 // Live render_ui / ask_prototype pages: cards paint frames from the app's own headless Chrome and forward input.
-// One LivePage per canvas; the card and its full-screen dialog are two surfaces over that same page.
+// The card and Focus surface share one LivePage per canvas.
 mod chrome;
 mod doc;
 pub(crate) mod input;
@@ -10,16 +10,15 @@ pub(crate) fn stop() {
     chrome::stop();
 }
 
-use crate::theme::Appearance;
+use crate::theme::{Appearance, Palette, focus_overlay::{FocusMode, FocusOverlay, close_focus, focus_lite, open_focus}};
 use chrome::{Chrome, Slot};
 use gpui::{
     AnyView, App, AppContext, Bounds, Context, CursorStyle, ElementId, Entity, EventEmitter,
     FocusHandle, Global, InteractiveElement, IntoElement, Keystroke, MouseButton, ObjectFit,
     ParentElement, Pixels, Point, Render, RenderImage, RenderOnce, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Task, WeakEntity, Window, canvas, div, img,
-    prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, WeakEntity, Window, canvas, div, img,
+    prelude::FluentBuilder, px, size,
 };
-use gpui_component::WindowExt as _;
 use serde_json::{Map, Value, json};
 use std::{
     cell::Cell,
@@ -27,7 +26,7 @@ use std::{
     hash::{Hash, Hasher},
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 #[derive(Clone, PartialEq)]
@@ -69,35 +68,20 @@ pub(crate) enum Fit {
 
 pub(crate) enum PageEvent {
     Bridge(Value),
+    Ready,
 }
 
-// Measured page sizes by card key, so a card reserves its final size before it goes live again.
-static SIZES: Mutex<Option<HashMap<String, (f32, f32)>>> = Mutex::new(None);
-
-pub(crate) fn known_size(key: &str) -> Option<(f32, f32)> {
-    SIZES.lock().ok()?.as_ref()?.get(key).copied()
+pub(crate) fn known_size(_: &str) -> Option<(f32, f32)> {
+    // The surrounding card uses the declared canvas if no measured size is available.
+    None
 }
-
-fn remember_size(key: &str, size: (f32, f32)) {
-    if let Ok(mut sizes) = SIZES.lock() {
-        let sizes = sizes.get_or_insert_with(HashMap::new);
-        if sizes.len() >= 256 {
-            sizes.clear();
-        }
-        sizes.insert(key.to_owned(), size);
-    }
-}
-
-// Waits for fonts, images and two frames, then reads how far the content reaches; the base style clips past the canvas.
-const MEASURE: &str = "(async()=>{try{await document.fonts.ready}catch{}await Promise.all([...document.images].filter(i=>!i.complete).map(i=>new Promise(r=>{i.onload=i.onerror=r;setTimeout(r,2000)})));await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));const d=document.documentElement,b=document.body||d;let w=Math.max(d.scrollWidth,b.scrollWidth),h=Math.max(d.scrollHeight,b.scrollHeight);for(const e of b.querySelectorAll('*')){const r=e.getBoundingClientRect();if(r.width&&r.height&&getComputedStyle(e).position!=='fixed'){w=Math.max(w,r.right);h=Math.max(h,r.bottom)}}return [Math.ceil(w),Math.ceil(h)]})()";
 
 #[derive(Default)]
 struct Registry {
     pages: HashMap<SharedString, WeakEntity<LivePage>>,
-    // At most one render_ui card page is live at a time; prototypes keep theirs while their card is shown.
-    live_card: Option<WeakEntity<LivePage>>,
     // The main window is hidden: every page pauses its screencast, warmed replay neighbours included.
     hidden: bool,
+    focus_open: bool,
     visibility: Option<gpui::Subscription>,
 }
 
@@ -122,6 +106,17 @@ fn set_all_hidden(hidden: bool, cx: &mut App) {
     let pages: Vec<_> = registry.pages.values().filter_map(WeakEntity::upgrade).collect();
     for page in pages {
         page.update(cx, |page, cx| page.set_hidden(hidden, cx));
+    }
+}
+
+pub(crate) fn set_focus_open(open: bool, cx: &mut App) {
+    let registry = cx.default_global::<Registry>();
+    if std::mem::replace(&mut registry.focus_open, open) == open {
+        return;
+    }
+    let pages: Vec<_> = registry.pages.values().filter_map(WeakEntity::upgrade).collect();
+    for page in pages {
+        page.update(cx, |page, cx| page.update_cast(cx));
     }
 }
 
@@ -153,34 +148,24 @@ pub(crate) fn replay(key: &str, cx: &mut App) {
     }
 }
 
-// render_ui full screen: an in-app dialog over the card's own page, fit whole and zoomed up to 3x like the web's stage.
-pub(crate) fn open_full(spec: PageSpec, window: &mut Window, cx: &mut App) {
-    if window.has_active_dialog(cx) {
-        return;
-    }
+pub(crate) fn open_full(spec: PageSpec, palette: Palette, window: &mut Window, cx: &mut App) {
     let page = page_for(spec.clone(), cx);
+    let (width, height) = page.read(cx).page_size();
     let title: SharedString = if spec.title.is_empty() {
         "Visual".into()
     } else {
         spec.title.clone().into()
     };
-    window.open_dialog(cx, move |dialog, window, _| {
-        let (_, room_h) = full_room(window);
-        dialog
-            .centered()
-            .width(full_dialog_width(window))
-            .title(title.clone())
-            .child(
-                div()
-                    .id("live-frame-stage")
-                    .w_full()
-                    .h(px(room_h))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(surface(page.clone(), Mode::Full, Fit::Scale)),
-            )
+    let focus = FocusOverlay::new(title, palette, FocusMode::Fixed(size(px(width), px(height))), move |stage, _, _| {
+        div().size_full().flex().items_center().justify_center().child(
+            surface(page.clone(), Mode::Full, Fit::Scale).staged(Staged {
+                width: f32::from(stage.size.width),
+                height: f32::from(stage.size.height),
+                radius: 0.,
+            }).page_wheel(),
+        )
     });
+    open_focus(focus, window, cx);
 }
 
 // The render_ui card's surface; it owns the page while the card is on screen.
@@ -196,15 +181,14 @@ impl RenderOnce for CardSurface {
         self.0.origin = origin(&self.1, cx);
         let id = ElementId::Name(format!("live-card-{}", self.0.key).into());
         let spec = self.0.clone();
+        let lite = self.1.upgrade().is_some_and(|desktop| desktop.read(cx).lite_mode());
         let view = window.use_keyed_state(id, cx, |window, cx| {
             let page = page_for(spec, cx);
             SurfaceView::new(page, Mode::Card, Fit::Scale, window, cx)
         });
         let page = view.read(cx).page.clone();
-        page.update(cx, |page, cx| {
-            page.sync(self.0, cx);
-            page.measure(cx);
-        });
+        page.update(cx, |page, cx| page.sync(self.0, cx));
+        view.update(cx, |view, _| view.lite = lite);
         AnyView::from(view)
     }
 }
@@ -217,6 +201,7 @@ pub(crate) struct Surface {
     fit: Fit,
     inert: bool,
     staged: Option<Staged>,
+    page_wheel: bool,
 }
 
 // A frame at a size its parent decides, inside a parent that scrolls (the replay stage): the wheel stays with the parent.
@@ -228,7 +213,7 @@ pub(crate) struct Staged {
 }
 
 pub(crate) fn surface(page: Entity<LivePage>, mode: Mode, fit: Fit) -> Surface {
-    Surface { page, mode, fit, inert: false, staged: None }
+    Surface { page, mode, fit, inert: false, staged: None, page_wheel: false }
 }
 
 impl Surface {
@@ -240,6 +225,11 @@ impl Surface {
 
     pub(crate) fn staged(mut self, staged: Staged) -> Self {
         self.staged = Some(staged);
+        self
+    }
+
+    pub(crate) fn page_wheel(mut self) -> Self {
+        self.page_wheel = true;
         self
     }
 }
@@ -255,6 +245,7 @@ impl RenderOnce for Surface {
         view.update(cx, |view, _| {
             view.inert = inert;
             view.staged = staged;
+            view.page_wheel = self.page_wheel;
         });
         AnyView::from(view)
     }
@@ -276,10 +267,11 @@ impl Drop for Page {
 
 pub(crate) struct LivePage {
     spec: PageSpec,
+    title: SharedString,
     page: Option<Page>,
     // Frames can land before the page handle comes back, so the slot is kept from activation on.
     slot: Option<Arc<Slot>>,
-    frame: Option<Arc<RenderImage>>,
+    frame: Option<Frame>,
     failed: Option<String>,
     // The viewport in CSS px and the device scale it is emulated at.
     css: (f32, f32),
@@ -288,18 +280,28 @@ pub(crate) struct LivePage {
     launch_scale: f32,
     // A full-screen surface owns the viewport; the card shows its picture meanwhile.
     full: bool,
+    full_viewport: Option<(f32, f32)>,
+    visible: bool,
+    casting: Option<bool>,
+    reduced_motion: bool,
+    manual_play: bool,
     // A thumbnail: the tab closes once the page has settled, keeping its last picture.
     snap: bool,
-    // The whole page's size in CSS px once measured (render_ui only); None until then.
-    content: Option<(f32, f32)>,
-    _measure: Option<Task<()>>,
     cursor: CursorStyle,
     clicked: usize,
     // The window is hidden or minimized: the screencast stays stopped until it shows again.
     hidden: bool,
+    first_frame_deadline: Option<Task<()>>,
     _settle: Option<Task<()>>,
+    _activate: Option<Task<()>>,
     _open: Option<Task<()>>,
     _listen: Option<Task<()>>,
+}
+
+#[derive(Clone)]
+struct Frame {
+    image: Arc<RenderImage>,
+    css: (f32, f32),
 }
 
 impl EventEmitter<PageEvent> for LivePage {}
@@ -318,15 +320,15 @@ impl LivePage {
             }
             page.page.take();
             if let Some(frame) = page.frame.take() {
-                cx.drop_image(frame, None);
+                cx.drop_image(frame.image, None);
             }
         })
         .detach();
-        let fixed = spec.bridge || spec.composed;
-        let css = if fixed { (spec.width, spec.height) } else { known_size(&spec.key).unwrap_or((spec.width, spec.height)) };
-        let content = if fixed { None } else { known_size(&spec.key) };
+        let css = (spec.width, spec.height);
+        let title = page_title(&spec.title);
         Self {
             spec,
+            title,
             page: None,
             slot: None,
             frame: None,
@@ -335,13 +337,18 @@ impl LivePage {
             scale: 1.,
             launch_scale: 1.,
             full: false,
+            full_viewport: None,
+            visible: false,
+            casting: None,
+            reduced_motion: false,
+            manual_play: false,
             snap: false,
-            content,
-            _measure: None,
             cursor: CursorStyle::Arrow,
             clicked: 0,
             hidden: cx.try_global::<Registry>().is_some_and(|registry| registry.hidden),
+            first_frame_deadline: None,
             _settle: None,
+            _activate: None,
             _open: None,
             _listen: None,
         }
@@ -355,16 +362,24 @@ impl LivePage {
         self.frame.is_some()
     }
 
+    pub(crate) fn failure(&self) -> Option<&str> {
+        self.failed.as_deref()
+    }
+
+    pub(crate) fn full_frame_ready(&self) -> bool {
+        self.failed.is_some()
+            || self.frame.as_ref().is_some_and(|frame| Some(frame.css) == self.full_viewport)
+    }
+
     // A page shown by no surface yet (the replay viewer's next and previous): started at the size it will be shown at.
     pub(crate) fn warm(&mut self, css: (f32, f32), scale: f32, cx: &mut Context<Self>) {
-        if self.page.is_none() && self._open.is_none() {
-            self.launch_scale = scale;
-            self.css = (css.0.round().max(1.), css.1.round().max(1.));
-            self.scale = scale;
+        // Replay pages belong to Focus even before a surface can paint them.
+        self.full = true;
+        self.visible = true;
+        self.want(Mode::Full, css, scale, scale, cx);
+        self.update_cast(cx);
+        if self.failed.is_none() {
             self.activate(cx);
-        } else {
-            let launch = self.launch_scale;
-            self.want(Mode::Full, css, scale, launch, cx);
         }
     }
 
@@ -375,54 +390,29 @@ impl LivePage {
         }
         let theme = self.spec.theme.map(doc::theme_name);
         let html = doc::absolute_files(&self.spec.html, self.spec.origin.as_deref());
-        doc::compose(&html, &self.spec.title, self.spec.interactive, extra, theme)
+        let composed = doc::compose(&html, &self.spec.title, self.spec.interactive, extra, theme);
+        if self.spec.bridge {
+            composed
+        } else {
+            doc::visual_canvas(&composed, self.spec.width, self.spec.height)
+        }
     }
 
-    // A page whose size is given (prototypes, replay pages): never measured, never the shared live card.
-    fn fixed(&self) -> bool {
-        self.spec.bridge || self.spec.composed
+    fn visual(&self) -> bool {
+        !self.spec.bridge && !self.spec.composed
     }
 
     // Takes one picture of the page and closes its tab (the replay card's thumbnail); the picture stays.
     pub(crate) fn snapshot(&mut self, cx: &mut Context<Self>) {
         if !self.snap {
             self.snap = true;
+            self.visible = true;
             self.activate(cx);
         }
     }
 
-    // The canvas a Scale surface fits: the measured page, never less than the declared canvas.
     fn page_size(&self) -> (f32, f32) {
-        self.content.unwrap_or((self.spec.width, self.spec.height))
-    }
-
-    // Measures the page once without a screencast, so the card takes its final size before going live.
-    pub(crate) fn measure(&mut self, cx: &mut Context<Self>) {
-        if self.fixed() || self.content.is_some() || self.page.is_some() || self._open.is_some() || self._measure.is_some() || self.spec.html.is_empty() {
-            return;
-        }
-        let page_doc = self.document("");
-        let (css, renderer, launch) = ((self.spec.width, self.spec.height), cx.svg_renderer(), self.launch_scale);
-        let (notify, _) = async_channel::bounded(1);
-        let slot = Arc::new(Slot::new(notify));
-        let measuring = cx.background_spawn(async move {
-            open_page(&renderer, launch, page_doc, css, 1., Open::Measure, slot).map(|(_, size)| size)
-        });
-        self._measure = Some(cx.spawn(async move |this, cx| {
-            let size = measuring.await;
-            let _ = this.update(cx, |this, cx| {
-                if let Ok(Some(size)) = size {
-                    this.set_content(size);
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    fn set_content(&mut self, size: (f32, f32)) {
-        let size = (size.0.max(self.spec.width), size.1.max(self.spec.height));
-        remember_size(&self.spec.key, size);
-        self.content = Some(size);
+        (self.spec.width, self.spec.height)
     }
 
     pub(crate) fn sync(&mut self, spec: PageSpec, cx: &mut Context<Self>) {
@@ -431,6 +421,7 @@ impl LivePage {
         }
         // A thumbnail is a still picture; a new theme or page takes a new one.
         if self.snap && self.page.is_none() && self._open.is_none() {
+            self.title = page_title(&spec.title);
             self.spec = spec;
             self.activate(cx);
             return;
@@ -440,6 +431,9 @@ impl LivePage {
         {
             // The page's theme script listens for this, so a toggle never reloads it (web: fxTheme).
             self.eval(&format!("postMessage({{fxTheme:'{}'}},'*')", doc::theme_name(theme)));
+        }
+        if self.spec.title != spec.title {
+            self.title = page_title(&spec.title);
         }
         self.spec = spec;
         cx.notify();
@@ -480,6 +474,7 @@ impl LivePage {
     }
 
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
+        self.manual_play = true;
         match &self.page {
             // The file is written again first, so the reload comes up in the current theme and spec.
             Some(page) => {
@@ -494,62 +489,30 @@ impl LivePage {
         if self.page.is_some() || self._open.is_some() || self.spec.html.is_empty() {
             return;
         }
-        if !self.fixed() {
-            let me = cx.entity().downgrade();
-            let previous = cx.default_global::<Registry>().live_card.replace(me.clone());
-            if let Some(previous) = previous.and_then(|weak| weak.upgrade())
-                && previous.entity_id() != me.entity_id()
-            {
-                previous.update(cx, |page, cx| {
-                    if !page.full {
-                        page.deactivate(cx)
-                    }
-                });
-            }
-        }
         self.failed = None;
         let (notify, changes) = async_channel::bounded(1);
         let slot = Arc::new(Slot::new(notify));
         self.slot = Some(slot.clone());
         let page_doc = self.document(if self.spec.bridge { doc::PROTO_BRIDGE } else { "" });
         let (css, scale, launch_scale) = (self.css, self.scale, self.launch_scale);
-        let kind = if self.spec.bridge {
-            Open::Bridge
-        } else if self.content.is_some() || self.spec.composed {
-            Open::Cast
-        } else {
-            Open::MeasureAndCast
-        };
         let renderer = cx.svg_renderer();
+        let reduced_motion = self.reduced_motion;
         let opening = cx.background_spawn(async move {
-            open_page(&renderer, launch_scale, page_doc, css, scale, kind, slot)
+            open_page(&renderer, launch_scale, page_doc, css, scale, reduced_motion, slot)
         });
-        self._measure = None;
         self._open = Some(cx.spawn(async move |this, cx| {
             let result = opening.await;
             let _ = this.update(cx, |this, cx| {
+                this._open = None;
                 match result {
-                    Ok((page, size)) => {
-                        if let Some(size) = size {
-                            this.set_content(size);
-                            this.css = this.page_size();
-                        }
-                        // A surface asked for another size while the tab opened; frames only show once they match it.
-                        let applied = size.unwrap_or(css);
-                        if applied != this.css || (this.scale - scale).abs() >= 0.02 {
-                            metrics(&page.chrome, &page.session, this.css, this.scale);
-                            this.page = Some(page);
-                            this.settle(cx);
-                        } else {
-                            this.page = Some(page);
-                        }
-                        if this.hidden {
-                            this.pause_screencast();
-                        }
+                    Ok(page) => {
+                        this.page = Some(page);
+                        this.update_cast(cx);
                     }
-                    Err(error) => this.failed = Some(error),
+                    Err(error) => this.fail(error, cx),
                 }
                 this.pull(cx);
+                cx.notify();
             });
         }));
         self._listen = Some(cx.spawn(async move |this, cx| {
@@ -562,69 +525,119 @@ impl LivePage {
         cx.notify();
     }
 
+    fn activate_after_layout(&mut self, cx: &mut Context<Self>) {
+        if self._activate.is_some() || self._open.is_some() || self.live() {
+            return;
+        }
+        // Wayland can report a provisional scale before the first configure.
+        self._activate = Some(cx.spawn(async move |page, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+            let _ = page.update(cx, |page, cx| {
+                page._activate = None;
+                if page.should_cast(cx) {
+                    page.activate(cx);
+                }
+            });
+        }));
+    }
+
     fn set_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.hidden, hidden) == hidden {
             return;
         }
-        if hidden {
-            self.pause_screencast();
-        } else if let Some(page) = &self.page {
-            // Restarting the screencast sends a fresh frame; a static page may not, so settle takes a screenshot.
-            metrics(&page.chrome, &page.session, self.css, self.scale);
-            self.settle(cx);
-        }
+        self.update_cast(cx);
     }
 
-    fn pause_screencast(&self) {
+    fn should_cast(&self, cx: &App) -> bool {
+        let covered = !self.full && cx.try_global::<Registry>().is_some_and(|registry| registry.focus_open);
+        self.visible && !self.hidden && !covered
+    }
+
+    fn update_cast(&mut self, cx: &mut Context<Self>) {
+        let running = self.should_cast(cx);
+        if self.casting == Some(running) {
+            return;
+        }
         if let Some(page) = &self.page {
-            page.chrome.send("Page.stopScreencast", json!({}), Some(&page.session));
+            self.casting = Some(running);
+            if self.visual() {
+                page.chrome.send("Page.setWebLifecycleState", json!({
+                    "state": if running { "active" } else { "frozen" }
+                }), Some(&page.session));
+            }
+            if running {
+                set_motion(&page.chrome, &page.session, self.reduced_motion);
+                metrics(&page.chrome, &page.session, self.css, self.scale);
+                self.settle(cx);
+                if self.spec.composed && self.spec.interactive && self.frame.is_none() {
+                    self.first_frame_deadline = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+                        let _ = this.update(cx, |page, cx| page.fail("The page did not paint".into(), cx));
+                    }));
+                }
+            } else {
+                self.first_frame_deadline = None;
+                page.chrome.send("Page.stopScreencast", json!({}), Some(&page.session));
+            }
         }
     }
 
     fn deactivate(&mut self, cx: &mut Context<Self>) {
+        self.first_frame_deadline = None;
         self._open = None;
         self._listen = None;
         self._settle = None;
         self.page = None;
         self.slot = None;
+        self.casting = None;
         if let Some(frame) = self.frame.take() {
-            cx.drop_image(frame, None);
+            cx.drop_image(frame.image, None);
         }
         self.cursor = CursorStyle::Arrow;
         cx.notify();
+    }
+
+    fn fail(&mut self, error: String, cx: &mut Context<Self>) {
+        self.deactivate(cx);
+        self.failed = Some(error);
+        cx.emit(PageEvent::Ready);
     }
 
     fn pull(&mut self, cx: &mut Context<Self>) {
         let Some(slot) = self.slot.clone() else { return };
         // Chrome went away: back to the picture; Replay or the next hover starts a new Chrome.
         if slot.closed.load(std::sync::atomic::Ordering::Acquire) {
-            self.deactivate(cx);
-            self.failed = Some("Chrome stopped".into());
+            self.fail("Chrome stopped".into(), cx);
             return;
         }
-        if let Some((frame, shot)) = slot.frame.lock().ok().and_then(|mut frame| frame.take()) {
-            // Right after a density change the screencast still sends a frame or two at the old one; showing it
-            // would upscale a small bitmap, so it waits for a frame at the target density (asked for below).
-            // Only a frame at the requested width is painted, the first one included: one from before the
-            // viewport applied would show the page at another layout, scaled.
-            let want = (self.css.0 * self.scale).round();
-            let got = frame.size(0).width.0 as f32;
-            if (got - want).abs() <= (want * 0.03).max(2.) {
-                if let Some(old) = self.frame.replace(frame) {
-                    cx.drop_image(old, None);
+        let mut changed = false;
+        if let Some((image, shot)) = slot.frame.lock().ok().and_then(|mut frame| frame.take()) {
+            let got = image.size(0);
+            let matches = [
+                (got.width.0, self.css.0),
+                (got.height.0, self.css.1),
+            ].into_iter().all(|(pixels, css)| (pixels as f32 - css * self.scale).abs() <= 2.);
+            if self.casting == Some(true) && matches {
+                changed = true;
+                self.first_frame_deadline = None;
+                if let Some(old) = self.frame.replace(Frame { image, css: self.css }) {
+                    cx.drop_image(old.image, None);
+                } else {
+                    cx.emit(PageEvent::Ready);
                 }
                 if self.snap && self._settle.is_none() {
                     self.close_after_snapshot(cx);
                 }
             } else {
-                cx.drop_image(frame, None);
-                if !shot {
+                cx.drop_image(image, None);
+                if self.casting == Some(true) && !shot {
                     self.settle(cx);
                 }
             }
         }
         if let Some(cursor) = slot.cursor.lock().ok().and_then(|mut cursor| cursor.take()) {
-            self.cursor = css_cursor(&cursor);
+            let cursor = css_cursor(&cursor);
+            changed |= std::mem::replace(&mut self.cursor, cursor) != cursor;
         }
         // The bridge says hello while the page loads, before its handle is here to answer; those wait in the slot.
         let events = if self.page.is_some() {
@@ -635,7 +648,9 @@ impl LivePage {
         for event in events {
             cx.emit(PageEvent::Bridge(event));
         }
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     // Entrance animations get time to finish before the tab closes on the last picture.
@@ -648,6 +663,7 @@ impl LivePage {
                 this._listen = None;
                 this.page = None;
                 this.slot = None;
+                this.casting = None;
                 cx.notify();
             });
         }));
@@ -662,7 +678,7 @@ impl LivePage {
             cx.background_executor().timer(std::time::Duration::from_millis(60)).await;
             let _ = this.update(cx, |this, _| this._settle = None);
             let _ = this.update(cx, |this, _| {
-                if let (Some(page), Some(slot)) = (&this.page, &this.slot) {
+                if this.casting == Some(true) && let (Some(page), Some(slot)) = (&this.page, &this.slot) {
                     page.chrome.capture(&page.session, slot);
                 }
             });
@@ -678,13 +694,12 @@ impl LivePage {
             self.launch_scale = launch_scale;
         }
         let css = (css.0.round().max(1.), css.1.round().max(1.));
-        let same = css == self.css && (scale - self.scale).abs() < 0.02;
-        self.css = css;
-        self.scale = scale;
-        if same {
+        if css == self.css && (scale - self.scale).abs() * css.0.max(css.1) < 0.5 {
             return;
         }
-        if let Some(page) = self.page.as_ref().filter(|_| !self.hidden) {
+        self.css = css;
+        self.scale = scale;
+        if let Some(page) = self.page.as_ref().filter(|_| self.casting == Some(true)) {
             metrics(&page.chrome, &page.session, css, scale);
             self.settle(cx);
         }
@@ -692,14 +707,18 @@ impl LivePage {
 
     fn mouse(&self, kind: &str, point: (f64, f64), button: Option<MouseButton>, clicks: usize, mods: gpui::Modifiers, wheel: (f32, f32)) {
         let Some(page) = &self.page else { return };
-        let (w, h) = (f64::from(self.css.0), f64::from(self.css.1));
         let (button, mask) = match button {
             Some(MouseButton::Left) => ("left", 1),
             Some(MouseButton::Right) => ("right", 2),
             Some(MouseButton::Middle) => ("middle", 4),
             _ => ("none", 0),
         };
-        let (x, y) = (point.0.clamp(0., w), point.1.clamp(0., h));
+        let (x, y) = if mask == 0 {
+            point
+        } else {
+            // Chrome drops drags outside its viewport, including a captured pointer's release.
+            (point.0.clamp(0.5, f64::from(self.css.0 - 0.5)), point.1.clamp(0.5, f64::from(self.css.1 - 0.5)))
+        };
         let mut params = json!({
             "type": kind,
             "x": x,
@@ -717,7 +736,7 @@ impl LivePage {
         if kind == "mouseMoved"
             && let Some(slot) = &self.slot
         {
-            page.chrome.query_cursor(&page.session, slot, x, y);
+            page.chrome.query_cursor(&page.session, slot, x, y, self.visual());
         }
     }
 
@@ -773,6 +792,10 @@ fn css_cursor(css: &str) -> CursorStyle {
     }
 }
 
+fn page_title(title: &str) -> SharedString {
+    if title.is_empty() { "Visual".into() } else { SharedString::from(title.to_owned()) }
+}
+
 // The screencast renders at the emulated device scale, so the frames arrive at the pixels the card or dialog draws.
 fn metrics(chrome: &Chrome, session: &str, css: (f32, f32), scale: f32) {
     let (width, height) = css;
@@ -794,29 +817,22 @@ fn metrics(chrome: &Chrome, session: &str, css: (f32, f32), scale: f32) {
     );
 }
 
-// Runs off the UI thread: starts Chrome if needed, opens a tab on the page file and starts its screencast.
-#[derive(Clone, Copy, PartialEq)]
-enum Open {
-    // A prototype: bridge binding, screencast at the box it is given.
-    Bridge,
-    // A render_ui page whose size is known.
-    Cast,
-    // A render_ui page: measure first, then screencast at the whole page.
-    MeasureAndCast,
-    // Only the size; the tab closes right after.
-    Measure,
+fn set_motion(chrome: &Chrome, session: &str, reduced: bool) {
+    chrome.send("Emulation.setEmulatedMedia", json!({
+        "features": [{"name": "prefers-reduced-motion", "value": if reduced { "reduce" } else { "no-preference" }}]
+    }), Some(session));
 }
 
+// Runs off the UI thread while Chrome opens the page file.
 fn open_page(
     renderer: &gpui::SvgRenderer,
     launch_scale: f32,
     page_doc: String,
     css: (f32, f32),
     scale: f32,
-    kind: Open,
+    reduced_motion: bool,
     slot: Arc<Slot>,
-) -> Result<(Page, Option<(f32, f32)>), String> {
-    let bridge = kind == Open::Bridge;
+) -> Result<Page, String> {
     let chrome = Chrome::shared(renderer, launch_scale)?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     page_doc.hash(&mut hasher);
@@ -840,45 +856,25 @@ fn open_page(
     let session = page.session.clone();
     chrome.route(&session, slot);
     chrome.send("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), Some(&session));
-    if bridge {
-        chrome.call("Runtime.addBinding", json!({ "name": "__protoHost" }), Some(&session))?;
-        // Binding calls are only reported once Runtime is enabled.
-        chrome.call("Runtime.enable", json!({}), Some(&session))?;
-    }
+    chrome.call("Runtime.addBinding", json!({ "name": "__protoHost" }), Some(&session))?;
+    chrome.call("Runtime.enable", json!({}), Some(&session))?;
     chrome.call("Page.enable", json!({}), Some(&session))?;
+    set_motion(&chrome, &session, reduced_motion);
+    chrome.call("Emulation.setDeviceMetricsOverride", json!({
+        "width": css.0 as u32, "height": css.1 as u32, "deviceScaleFactor": scale, "mobile": false
+    }), Some(&session))?;
     let url = chrome::file_url(&file);
     // The web's sandbox="allow-scripts": the page never leaves its file, opens windows, submits forms or reads other files.
     chrome.guard(&session, &page.target, &url)?;
     let loaded = chrome.on_load(&session);
-    chrome.call("Page.navigate", json!({ "url": url }), Some(&session))?;
+    let navigation = chrome.call("Page.navigate", json!({ "url": url }), Some(&session))?;
+    if let Some(error) = navigation["errorText"].as_str() {
+        return Err(error.to_owned());
+    }
     loaded
         .recv_timeout(std::time::Duration::from_secs(10))
         .map_err(|_| "The page did not load".to_owned())?;
-    let mut size = None;
-    let mut css = css;
-    if matches!(kind, Open::Measure | Open::MeasureAndCast) {
-        chrome.call(
-            "Emulation.setDeviceMetricsOverride",
-            json!({ "width": css.0 as u32, "height": css.1 as u32, "deviceScaleFactor": 1, "mobile": false }),
-            Some(&session),
-        )?;
-        let measured = chrome.call(
-            "Runtime.evaluate",
-            json!({ "expression": MEASURE, "awaitPromise": true, "returnByValue": true }),
-            Some(&session),
-        )?;
-        if let Some([w, h]) = measured.pointer("/result/value").and_then(Value::as_array).map(|v| [v.first().and_then(Value::as_f64), v.get(1).and_then(Value::as_f64)])
-            && let (Some(w), Some(h)) = (w, h)
-        {
-            let measured = ((w as f32).clamp(1., 8000.), (h as f32).clamp(1., 8000.));
-            css = (css.0.max(measured.0), css.1.max(measured.1));
-            size = Some(css);
-        }
-    }
-    if kind != Open::Measure {
-        metrics(&chrome, &session, css, scale);
-    }
-    Ok((page, size))
+    Ok(page)
 }
 
 // Two pages of the same HTML (a card and a measure pass) get files of their own.
@@ -892,84 +888,115 @@ struct SurfaceView {
     fit: Fit,
     inert: bool,
     staged: Option<Staged>,
+    page_wheel: bool,
+    inline_frame: Option<Frame>,
+    lite: bool,
     focus: FocusHandle,
+    _keys: Subscription,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    layout: Rc<Cell<Option<SurfaceLayout>>>,
     // A press started on this surface: moves and the release go to the page even outside its bounds.
-    dragging: Rc<Cell<bool>>,
+    dragging: Rc<Cell<Option<MouseButton>>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SurfaceLayout {
+    css: (f32, f32),
+    scale: f32,
+    launch: f32,
+    visible: bool,
+    lite: bool,
+    reduced_motion: bool,
 }
 
 impl SurfaceView {
     fn new(page: Entity<LivePage>, mode: Mode, fit: Fit, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&page, |_, _, cx| cx.notify()).detach();
         observe_visibility(window, cx);
+        let focus = cx.focus_handle();
         if mode == Mode::Full {
-            let launch = window.scale_factor();
             page.update(cx, |page, cx| {
                 page.full = true;
-                page.launch_scale = if page.live() { page.launch_scale } else { launch };
-                page.activate(cx);
                 cx.notify();
             });
-            let owned = page.downgrade();
-            cx.on_release(move |_, cx| {
-                if let Some(page) = owned.upgrade() {
-                    page.update(cx, |page, cx| {
-                        page.full = false;
-                        cx.notify();
-                    });
+            cx.subscribe_in(&page, window, |view, _, event: &PageEvent, window, cx| {
+                if matches!(event, PageEvent::Bridge(message) if message == "escape")
+                    && view.active(cx) && view.focus.is_focused(window)
+                {
+                    close_focus(window, cx);
                 }
-            })
-            .detach();
+            }).detach();
         }
+        cx.on_release(|view, cx| {
+            view.page.update(cx, |page, cx| {
+                if view.mode == Mode::Full {
+                    page.full = false;
+                    page.full_viewport = None;
+                } else if page.full {
+                    return;
+                }
+                page.visible = false;
+                page.update_cast(cx);
+                cx.notify();
+            });
+        }).detach();
+        let weak = cx.entity().downgrade();
+        let key_focus = focus.clone();
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if !key_focus.is_focused(window) {
+                return;
+            }
+            let _ = weak.update(cx, |view, cx| {
+                let page = view.page.read(cx);
+                if view.active(cx) && page.live()
+                    && !(page.spec.composed && event.keystroke.key == "escape")
+                {
+                    view.page.update(cx, |page, cx| page.key(&event.keystroke, true, false, cx));
+                    cx.stop_propagation();
+                }
+            });
+        });
         Self {
             page,
             mode,
             fit,
             inert: false,
             staged: None,
-            focus: cx.focus_handle(),
+            page_wheel: false,
+            inline_frame: None,
+            lite: false,
+            focus,
+            _keys: keys,
             bounds: Rc::new(Cell::new(None)),
-            dragging: Rc::new(Cell::new(false)),
+            layout: Rc::new(Cell::new(None)),
+            dragging: Rc::new(Cell::new(None)),
         }
     }
 
-    // The CSS viewport and device scale this surface shows the page at.
-    fn viewport(&self, window: &Window, cx: &App) -> ((f32, f32), f32) {
-        let page = self.page.read(cx);
-        let spec = &page.spec;
-        let size = page.page_size();
-        let scale = window.scale_factor();
-        // A staged surface knows its size before layout; the first render must not ask for the declared canvas.
-        if let Some(staged) = self.staged {
-            return match self.fit {
-                Fit::Reflow => ((staged.width, staged.height), scale),
-                Fit::Scale => (size, (scale * staged.width / size.0).clamp(0.25, 8.)),
-            };
-        }
-        match (self.fit, self.bounds.get()) {
-            (Fit::Scale, Some(bounds)) => (
-                size,
-                (scale * f32::from(bounds.size.width) / size.0).clamp(0.25, 8.),
-            ),
-            (Fit::Scale, None) if self.mode == Mode::Full => (size, scale * full_zoom(size, window)),
-            (Fit::Reflow, Some(bounds)) => (
-                (f32::from(bounds.size.width), f32::from(bounds.size.height)),
-                scale,
-            ),
-            _ => ((spec.width, spec.height), scale),
-        }
-    }
-
-    fn page_point(&self, position: Point<Pixels>, cx: &App) -> Option<(f64, f64)> {
-        let bounds = self.bounds.get()?;
-        let css = self.page.read(cx).css;
-        let zoom = f32::from(bounds.size.width) / css.0;
-        if zoom <= 0. {
-            return None;
-        }
-        let x = f32::from(position.x - bounds.origin.x) / zoom;
-        let y = f32::from(position.y - bounds.origin.y) / zoom;
-        Some((f64::from(x), f64::from(y)))
+    fn apply_layout(&mut self, layout: SurfaceLayout, cx: &mut Context<Self>) {
+        let mode = self.mode;
+        self.page.update(cx, |page, cx| {
+            if mode == Mode::Card && page.full {
+                return;
+            }
+            let reduced = layout.reduced_motion || (layout.lite && !page.manual_play);
+            if std::mem::replace(&mut page.reduced_motion, reduced) != reduced
+                && let Some(handle) = &page.page
+            {
+                set_motion(&handle.chrome, &handle.session, reduced);
+            }
+            page.visible = layout.visible;
+            page.want(mode, layout.css, layout.scale, layout.launch, cx);
+            if mode == Mode::Full {
+                page.full_viewport = Some(page.css);
+            }
+            page.update_cast(cx);
+            if layout.visible && !page.hidden && page.failed.is_none()
+                && (mode == Mode::Full || !layout.lite || page.spec.still.is_none() || page.manual_play || page.spec.interactive)
+            {
+                page.activate_after_layout(cx);
+            }
+        });
     }
 
     // The card yields paint and input to the full-screen surface while it is open.
@@ -979,103 +1006,112 @@ impl SurfaceView {
 
     fn active(&self, cx: &App) -> bool {
         !self.inert && self.shows(cx)
+            && (self.page.read(cx).spec.interactive || self.mode == Mode::Full)
     }
 
     fn mouse(&self, kind: &str, position: Point<Pixels>, button: Option<MouseButton>, clicks: usize, mods: gpui::Modifiers, wheel: Point<Pixels>, cx: &mut App) {
         if !self.active(cx) {
             return;
         }
-        let Some(point) = self.page_point(position, cx) else { return };
-        let zoom = self
-            .bounds
-            .get()
-            .map_or(1., |b| f32::from(b.size.width) / self.page.read(cx).css.0)
-            .max(0.1);
-        let wheel = (-f32::from(wheel.x) / zoom, -f32::from(wheel.y) / zoom);
+        let Some(bounds) = self.bounds.get() else { return };
+        let page = self.page.read(cx);
+        let css = page.css;
+        let (zx, zy) = if self.fit == Fit::Scale && !page.visual() {
+            (f32::from(bounds.size.width) / css.0, f32::from(bounds.size.height) / css.1)
+        } else { (1., 1.) };
+        if zx <= 0. || zy <= 0. {
+            return;
+        }
+        let x = f32::from(position.x - bounds.origin.x) / zx;
+        let y = f32::from(position.y - bounds.origin.y) / zy;
+        let point = (f64::from(x), f64::from(y));
+        let wheel = (-f32::from(wheel.x) / zx, -f32::from(wheel.y) / zy);
         self.page.read(cx).mouse(kind, point, button, clicks, mods, wheel);
     }
 }
 
-// The full-screen dialog: centered with the kit's 16 px edge margin on every side, like the web's inset .focus (styles.css:1520).
-const DIALOG_MARGIN: f32 = 16.;
-// The dialog's own 16 px padding top and bottom, its 14 px title row and the 16 px gap under it (measured).
-const DIALOG_CHROME_H: f32 = 16. + 16. + 14. + 16.;
-
-pub(crate) fn full_dialog_width(window: &Window) -> Pixels {
-    window.viewport_size().width - px(2. * DIALOG_MARGIN)
-}
-
-// The stage under the dialog title, in which the page is contain-fit.
-fn full_room(window: &Window) -> (f32, f32) {
-    let viewport = window.viewport_size();
-    (
-        f32::from(viewport.width) - 2. * DIALOG_MARGIN - 32.,
-        (f32::from(viewport.height) - 2. * DIALOG_MARGIN - DIALOG_CHROME_H).max(100.),
-    )
-}
-
-// Contain-fit: the whole page, never cropped, zoomed up to 3x like the web's stage.
-fn full_zoom(size: (f32, f32), window: &Window) -> f32 {
-    let (room_w, room_h) = full_room(window);
-    (room_w / size.0).min(room_h / size.1).clamp(0.05, 3.)
-}
-
-// Room the prototype dialog leaves for the page between its tabs and its form.
-pub(crate) fn full_reflow_height(window: &Window) -> f32 {
-    (full_room(window).1 - 110.).max(200.)
-}
-
 impl Render for SurfaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (css, scale) = self.viewport(window, cx);
-        let (mode, launch) = (self.mode, window.scale_factor());
-        self.page.update(cx, |page, cx| page.want(mode, css, scale, launch, cx));
         let active = self.active(cx);
         let shows = self.shows(cx);
         let page = self.page.read(cx);
-        let spec = page.spec.clone();
         let (w, h) = page.page_size();
-        let frame = page.frame.clone().filter(|_| shows);
-        // Painted at one scale for both axes, anchored top left: a frame for an older height is cropped or
-        // short for a moment instead of stretched.
-        let box_w = self.staged.map(|s| s.width).or(self.bounds.get().map(|b| f32::from(b.size.width))).unwrap_or(page.css.0);
-        let frame_h = frame.as_ref().map(|f| {
-            let size = f.size(0);
-            box_w * size.height.0 as f32 / (size.width.0 as f32).max(1.)
-        });
-        let failed = page.failed.clone();
+        let visual = page.visual();
+        let frame = if shows {
+            if self.mode == Mode::Card && let Some(frame) = &page.frame {
+                self.inline_frame = Some(frame.clone());
+            }
+            page.frame.clone()
+        } else {
+            self.inline_frame.clone()
+        };
+        let still = (frame.is_none() && self.fit == Fit::Scale).then(|| page.spec.still.clone()).flatten();
+        let interactive = page.spec.interactive;
+        let label = page.title.clone();
         let cursor = if active { page.cursor } else { CursorStyle::Arrow };
         let bounds = self.bounds.clone();
+        let layout = self.layout.clone();
+        let fit = self.fit;
+        let radius = self.staged.map_or(px(0.), |staged| px(staged.radius));
+        let reduced_motion = cx.reduce_motion();
+        let lite = self.lite || focus_lite(cx);
         let (dragging, me) = (self.dragging.clone(), cx.entity().downgrade());
-        let io = canvas(move |b, _, _| bounds.set(Some(b)), move |_, _, window, _| {
-            // gpui sends a div's move and up only while it is hovered, so a drag listens window-wide until release.
-            if !dragging.get() {
+        let on_layout = me.clone();
+        let io = canvas(move |b, window, cx| {
+            bounds.set(Some(b));
+            let launch = window.scale_factor();
+            let (css, scale) = match fit {
+                Fit::Scale if !visual => ((w, h), (launch * f32::from(b.size.width) / w).clamp(0.05, 8.)),
+                _ => ((f32::from(b.size.width).round(), f32::from(b.size.height).round()), launch),
+            };
+            let next = SurfaceLayout {
+                css,
+                scale,
+                launch,
+                visible: shows && !b.intersect(&window.content_mask().bounds).is_empty(),
+                lite,
+                reduced_motion,
+            };
+            if layout.replace(Some(next)) != Some(next) {
+                window.defer(cx, move |_, cx| {
+                    let _ = on_layout.update(cx, |view, cx| view.apply_layout(next, cx));
+                });
+            }
+        }, move |b, _, window, _| {
+            if let Some(frame) = frame {
+                let image = match fit {
+                    Fit::Scale => b,
+                    Fit::Reflow => Bounds::new(b.origin, size(px(frame.css.0), px(frame.css.1))),
+                };
+                let _ = window.paint_image(b, image, gpui::Corners::all(radius), frame.image, 0, false);
+            }
+            if !active {
                 return;
             }
             let moved = me.clone();
+            let pressed = dragging.clone();
             window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
-                if phase == gpui::DispatchPhase::Capture {
+                if phase == gpui::DispatchPhase::Capture && let Some(button) = pressed.get() {
                     let _ = moved.update(cx, |view, cx| {
-                        view.mouse("mouseMoved", event.position, event.pressed_button, 0, event.modifiers, Point::default(), cx);
+                        view.mouse("mouseMoved", event.position, Some(button), 0, event.modifiers, Point::default(), cx);
                     });
                 }
             });
             let (released, dragging) = (me.clone(), dragging.clone());
             window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
-                if phase == gpui::DispatchPhase::Capture && dragging.replace(false) {
+                if phase == gpui::DispatchPhase::Capture && dragging.get() == Some(event.button) {
+                    dragging.set(None);
                     let _ = released.update(cx, |view, cx| {
                         let clicks = view.page.read(cx).clicked;
                         view.mouse("mouseReleased", event.position, Some(event.button), clicks, event.modifiers, Point::default(), cx);
-                        cx.notify();
                     });
+                    cx.stop_propagation();
                 }
             });
         })
             .absolute()
             .inset_0()
             .size_full();
-        let label = if spec.title.is_empty() { "Visual".to_owned() } else { spec.title.clone() };
-        let radius = self.staged.map_or(0., |staged| staged.radius);
         let mut stage = div()
             .id("live-frame")
             .role(gpui::Role::Document)
@@ -1096,52 +1132,29 @@ impl Render for SurfaceView {
                 }
                 // The web's .pro-box: the column's width up to the canvas, at the canvas height.
                 (None, Mode::Card, Fit::Reflow) => stage.w_full().max_w(px(w)).h(px(h)),
-                (None, Mode::Full, Fit::Scale) => {
-                    let zoom = full_zoom((w, h), window);
-                    stage.flex_none().w(px(w * zoom)).h(px(h * zoom))
-                }
-                (None, Mode::Full, Fit::Reflow) => stage.w_full().h(px(full_reflow_height(window))),
+                (None, Mode::Full, _) => stage.size_full(),
             })
-            .child(io)
-            .when_some(spec.still.clone().filter(|_| frame.is_none() && self.fit == Fit::Scale), |stage, still| {
+            .when_some(still, |stage, still| {
                 stage.child(img(still).absolute().inset_0().size_full().object_fit(ObjectFit::Contain))
             })
-            .when_some(frame.zip(frame_h), |stage, (frame, h)| {
-                stage.child(img(frame).absolute().top_0().left_0().w(px(box_w)).h(px(h)).object_fit(ObjectFit::Fill).rounded(px(radius)))
-            })
-            .when(self.mode == Mode::Card && self.fit == Fit::Scale && self.staged.is_none(), |stage| {
-                stage.on_hover(cx.listener(|view, hovered: &bool, _, cx| {
-                    if *hovered && view.active(cx) {
-                        view.page.update(cx, |page, cx| page.activate(cx));
-                    }
-                }))
-            })
-            .capture_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
-                // Esc stays with the full-screen dialog, which closes on it.
-                if view.mode == Mode::Full && event.keystroke.key == "escape" {
-                    return;
-                }
-                if view.active(cx) && view.page.read(cx).live() {
-                    view.page.update(cx, |page, cx| page.key(&event.keystroke, true, event.is_held, cx));
-                    cx.stop_propagation();
-                }
-            }))
+            .child(io)
             .on_key_up(cx.listener(|view, event: &gpui::KeyUpEvent, _, cx| {
                 if view.active(cx) && view.page.read(cx).live() {
                     view.page.update(cx, |page, cx| page.key(&event.keystroke, false, false, cx));
                     cx.stop_propagation();
                 }
             }))
+            .on_hover(cx.listener(|view, hovered: &bool, window, cx| {
+                if !hovered && view.dragging.get().is_none() {
+                    view.mouse("mouseMoved", window.mouse_position(), None, 0, Default::default(), Point::default(), cx);
+                }
+            }))
             .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
-                if view.dragging.get() {
-                    return;
+                if view.dragging.get().is_none() {
+                    view.mouse("mouseMoved", event.position, None, 0, event.modifiers, Point::default(), cx);
                 }
-                if view.active(cx) && !view.page.read(cx).live() && view.fit == Fit::Scale {
-                    view.page.update(cx, |page, cx| page.activate(cx));
-                }
-                view.mouse("mouseMoved", event.position, event.pressed_button, 0, event.modifiers, Point::default(), cx);
             }));
-        if (spec.interactive || self.mode == Mode::Full) && self.staged.is_none() {
+        if (interactive || self.mode == Mode::Full) && (self.staged.is_none() || self.page_wheel) {
             // A page that scrolls takes the wheel; a still one leaves it to the chat (web: pointer-events).
             stage = stage.on_scroll(cx.listener(|view, event: &gpui::ScrollEvent, _, cx| {
                 if view.active(cx) && view.page.read(cx).live() {
@@ -1155,51 +1168,19 @@ impl Render for SurfaceView {
                 .on_mouse_down(
                     button,
                     cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                        if !view.active(cx) {
+                        if !view.active(cx) || !view.page.read(cx).live() {
                             return;
                         }
                         view.focus.focus(window, cx);
-                        view.page.update(cx, |page, cx| {
-                            page.activate(cx);
+                        view.page.update(cx, |page, _| {
                             page.clicked = event.click_count;
                         });
                         view.mouse("mousePressed", event.position, Some(event.button), event.click_count, event.modifiers, Point::default(), cx);
-                        view.dragging.set(true);
-                        cx.notify();
+                        view.dragging.set(Some(event.button));
                         cx.stop_propagation();
-                    }),
-                )
-                .on_mouse_up(
-                    button,
-                    cx.listener(|view, event: &gpui::MouseUpEvent, _, cx| {
-                        if view.dragging.get() {
-                            return;
-                        }
-                        let clicks = view.page.read(cx).clicked;
-                        view.mouse("mouseReleased", event.position, Some(event.button), clicks, event.modifiers, Point::default(), cx);
                     }),
                 );
         }
-        // No Chrome: the picture stays, with a short note on why it is not live.
-        stage.when_some(failed, |stage, failed| {
-            use gpui_component::ActiveTheme as _;
-            stage.child(
-                div()
-                    .absolute()
-                    .left(px(8.))
-                    .bottom(px(8.))
-                    .max_w(px(w - 16.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(px(6.))
-                    .bg(cx.theme().background)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .text_color(cx.theme().muted_foreground)
-                    .text_size(px(12.))
-                    .truncate()
-                    .child(format!("Live view unavailable: {failed}")),
-            )
-        })
+        stage
     }
 }

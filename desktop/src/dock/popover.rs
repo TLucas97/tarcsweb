@@ -1,4 +1,4 @@
-use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
+use std::{cell::{Cell, RefCell}, rc::Rc, time::{Duration, Instant}};
 
 use gpui::{
     AnyElement, AppContext, Bounds, Context, ElementId, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
@@ -7,11 +7,11 @@ use gpui::{
 };
 use gpui_component::{
     Disableable as _, FocusableExt as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
 };
 use gpui_kit_assets::IconName;
 
-use super::{DockLayout, DraggedTab, basename, chrome_icon, folder_path};
+use super::{DockLayout, arrange::{ReorderDrag, ReorderPreview}, basename, chrome_icon, folder_path};
 use crate::{
     protocol::{ClientMessage, CommanderLogEntry, DockState, SearchHit, ServerMessage, SessionKind, SessionSummary},
     shell::Desktop,
@@ -24,6 +24,35 @@ pub(crate) enum ChromeMenu {
     Tab(String),
     Folders,
     Browser,
+    Remote,
+    Link,
+}
+
+#[derive(gpui::IntoElement)]
+struct AppMenuDot {
+    focus: FocusHandle,
+    hovered: bool,
+    lite: bool,
+    color: gpui::Hsla,
+}
+
+impl gpui::RenderOnce for AppMenuDot {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let shown = self.hovered || self.focus.is_focused(window) && window.last_input_was_keyboard();
+        let (opacity, scale) = if self.lite || !window.is_visible() {
+            (f32::from(shown), f32::from(shown))
+        } else {
+            let state = window.use_keyed_state("app-menu-dot", cx, |_, _| {
+                (crate::theme::HoverFade::default(), crate::theme::HoverFade::default())
+            });
+            state.update(cx, |(fade, scale), cx| {
+                (fade.opacity_over(shown, 0.12, window, cx), scale.opacity_over(shown, 0.16, window, cx))
+            })
+        };
+        div().size(px(6.)).flex_none().flex().items_center().justify_center().child(
+            div().size(px(6. * (0.4 + 0.6 * scale))).rounded_full().bg(self.color).opacity(opacity),
+        )
+    }
 }
 
 struct Menu {
@@ -34,12 +63,16 @@ struct Menu {
     // Rows show a focus ring only after arrow keys, like the web's :focus-visible.
     keyboard: bool,
     focus: FocusHandle,
+    app_rows: std::collections::HashMap<&'static str, FocusHandle>,
+    app_hover: Option<gpui::SharedString>,
     first_row: Option<FocusHandle>,
     last_row: Option<FocusHandle>,
     restore_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
     height: Rc<Cell<Pixels>>,
     folder_page: Option<String>,
+    folder_page_changed: Option<Instant>,
+    reorder: ReorderPreview,
     folder_color: Option<(String, Point<Pixels>)>,
     folder_color_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     folder_root_scroll: Point<Pixels>,
@@ -52,8 +85,14 @@ pub(crate) struct DockMotion {
     menu: Option<Menu>,
     app_trigger: Option<FocusHandle>,
     browser_trigger: Option<FocusHandle>,
+    remote_trigger: Option<FocusHandle>,
+    pub(super) remote_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    link_trigger: Option<FocusHandle>,
+    pub(super) link: super::link::LinkUi,
     pub(super) hover: Option<(Instant, f32, bool)>,
     pub(super) close_hover: Option<(String, Instant, bool)>,
+    pub(super) tab_close_armed: Option<String>,
+    pub(super) tab_close_timer: Option<gpui::Task<()>>,
     pub(crate) last_closed: Option<String>,
     pub(super) app_menu_anchor: std::rc::Rc<std::cell::Cell<Option<Point<Pixels>>>>,
     browser_menu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -63,10 +102,16 @@ pub(crate) struct DockMotion {
     pub(super) sidebar_hits: Option<Vec<SearchHit>>,
     pub(super) sidebar_indexing: bool,
     pub(super) sidebar_search_task: Option<gpui::Task<()>>,
+    pub(super) sidebar_recent_limit: Rc<Cell<usize>>,
+    pub(super) rail_marker: Rc<RefCell<super::appearance::RailMarker>>,
+    pub(super) rail_hover: Option<String>,
     commander_log: Option<Vec<CommanderLogEntry>>,
+    pub(crate) rename: Option<super::menu::InlineRename>,
+    // The tab-menu row waiting for its second click, as the web `useArm` key.
+    pub(super) menu_armed: Option<String>,
 }
 
-fn bezier(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+pub(super) fn bezier(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     if t <= 0. || t >= 1. {
         return t.clamp(0., 1.);
     }
@@ -102,7 +147,7 @@ pub(super) fn popover_progress(progress: f32) -> (f32, f32) {
     (css_ease((progress * 1.2).min(1.)), css_out(progress))
 }
 
-fn menu_bottom_fade(scroll: ScrollHandle, surface: gpui::Hsla, height: f32) -> impl IntoElement {
+pub(crate) fn menu_bottom_fade(scroll: ScrollHandle, surface: gpui::Hsla, height: f32) -> impl IntoElement {
     gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
         let max = f32::from(scroll.max_offset().y);
         if max > 0. {
@@ -135,6 +180,13 @@ fn menu_top_fade(scroll: ScrollHandle, surface: gpui::Hsla, height: f32) -> impl
 }
 
 impl DockMotion {
+    pub(super) fn tab_menu_id(&self) -> Option<&str> {
+        match self.menu.as_ref().filter(|menu| !menu.closing).map(|menu| &menu.kind) {
+            Some(ChromeMenu::Tab(id)) => Some(id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn measure_chrome_trigger(&self, kind: ChromeMenu, child: impl IntoElement) -> AnyElement {
         let bounds = match kind {
             ChromeMenu::Browser => self.browser_menu_bounds.clone(),
@@ -169,6 +221,8 @@ impl DockMotion {
         match kind {
             ChromeMenu::App => self.app_trigger.as_ref(),
             ChromeMenu::Browser => self.browser_trigger.as_ref(),
+            ChromeMenu::Remote => self.remote_trigger.as_ref(),
+            ChromeMenu::Link => self.link_trigger.as_ref(),
             _ => None,
         }
     }
@@ -254,6 +308,8 @@ impl Desktop {
             ChromeMenu::Tab(_) => "dock:tab-menu",
             ChromeMenu::Folders => "dock:folders",
             ChromeMenu::Browser => "header:globe",
+            ChromeMenu::Remote => "title:remote",
+            ChromeMenu::Link => "title:link",
         })
     }
     pub(super) fn chrome_chevron(
@@ -298,6 +354,8 @@ impl Desktop {
         window.defer(cx, move |window, cx| {
             let _ = desktop.update(cx, |app, cx| {
                 let anchor = match kind {
+                    // The chip anchors its own popover once it is laid out.
+                    ChromeMenu::Link => return app.capture_link_popover(false, window, cx),
                     ChromeMenu::Folders => {
                         let layout = app.dock_layout(window.viewport_size().width);
                         let Some(anchor) = app.dock_motion.folder_menu_anchor(layout) else { return };
@@ -310,6 +368,10 @@ impl Desktop {
                     ChromeMenu::Browser => {
                         let Some(anchor) = app.dock_motion.browser_menu_anchor() else { return };
                         anchor
+                    }
+                    ChromeMenu::Remote => {
+                        let Some(bounds) = app.dock_motion.remote_bounds.get() else { return; };
+                        point(bounds.center().x, bounds.bottom() + px(8.))
                     }
                     ChromeMenu::Tab(_) => std::env::var("TARCSWEB_GPUI_CAPTURE_POINTER")
                         .ok()
@@ -378,6 +440,8 @@ impl Desktop {
         let trigger = match kind {
             ChromeMenu::App => Some(&mut self.dock_motion.app_trigger),
             ChromeMenu::Browser => Some(&mut self.dock_motion.browser_trigger),
+            ChromeMenu::Remote => Some(&mut self.dock_motion.remote_trigger),
+            ChromeMenu::Link => Some(&mut self.dock_motion.link_trigger),
             _ => None,
         }.map(|slot| slot.get_or_insert_with(|| cx.focus_handle()).clone());
         let restore_focus = trigger.or_else(|| self
@@ -395,10 +459,18 @@ impl Desktop {
         let last_row = (kind == ChromeMenu::Folders).then(|| cx.focus_handle());
         first_row.as_ref().unwrap_or(&focus).focus(window, cx);
         self.dock_open = false;
+        self.dock_motion.menu_armed = None;
         if kind == ChromeMenu::Folders && self.store.connected() && self.store.past.is_empty() {
             self.request(ClientMessage::ListPast { fresh: None });
         }
         self.dock_motion.menu = Some(Menu {
+            app_rows: if kind == ChromeMenu::App {
+                ["Back to Start", "Commander log", "Settings", "Bubble mode", "Quit tarcsweb…"]
+                    .into_iter().map(|label| (label, cx.focus_handle())).collect()
+            } else {
+                Default::default()
+            },
+            app_hover: None,
             kind,
             anchor,
             changed: Instant::now(),
@@ -411,6 +483,8 @@ impl Desktop {
             scroll: ScrollHandle::new(),
             height: Rc::default(),
             folder_page: None,
+            folder_page_changed: None,
+            reorder: ReorderPreview::default(),
             folder_color: None,
             folder_color_bounds: Rc::default(),
             folder_root_scroll: point(px(0.), px(0.)),
@@ -433,6 +507,7 @@ impl Desktop {
             menu.folder_root_focus = Some((path.clone(), cx.focus_handle()));
         }
         menu.folder_page = path;
+        menu.folder_page_changed = Some(Instant::now());
         menu.folder_color = None;
         let root = menu.folder_page.is_none();
         let offset = if root { menu.folder_root_scroll } else { point(px(0.), px(0.)) };
@@ -484,6 +559,8 @@ impl Desktop {
             ChromeMenu::Tab(_) => 272.,
             ChromeMenu::Folders => 400.,
             ChromeMenu::Browser => 360.,
+            ChromeMenu::Remote => 320.,
+            ChromeMenu::Link => super::link::POPOVER_WIDTH,
         })
         .min(window.viewport_size().width - px(24.));
         let animate = !cx.reduce_motion();
@@ -539,27 +616,63 @@ impl Desktop {
                     }
                 }),
             ChromeMenu::Tab(_) => (menu.anchor.x, menu.anchor.y),
+            ChromeMenu::Remote => self.dock_motion.remote_bounds.get()
+                .map_or((menu.anchor.x - width / 2., menu.anchor.y), |trigger| {
+                    (trigger.center().x - width / 2., below(trigger, px(8.)))
+                }),
+            // Web `place()`: centred under the chip, 8px below it; the ring sits 1px outside the web box.
+            ChromeMenu::Link => {
+                let chip = self.dock_motion.link.anchor.get()?;
+                (chip.center().x - width / 2., chip.bottom() + px(7.))
+            }
         };
-        let left = left.clamp(edge, (viewport.width - width - edge).max(edge));
-        let top = top.clamp(edge, (viewport.height - height_px - edge).max(edge));
+        let link = menu.kind == ChromeMenu::Link;
+        let reorder = (folder && menu.folder_page.is_none()).then(|| {
+            menu.reorder.clear_if_idle(cx);
+            menu.reorder.retain_rows(|id| self.store.tab_order.iter().any(|tab| tab == id)
+                && !self.panel_ui.pinned.iter().any(|pin| pin == id));
+            menu.reorder.clone()
+        });
+        let edge_x = if link { edge - px(1.) } else { edge };
+        let left = left.clamp(edge_x, (viewport.width - width - edge_x).max(edge_x));
+        // The link popover keeps its place and caps its height instead, as the web's maxHeight does.
+        let top = if link { top } else { top.clamp(edge, (viewport.height - height_px - edge).max(edge)) };
+        let max_height = if link {
+            (viewport.height - top - px(11.)).max(px(162.))
+        } else {
+            viewport.height - px(if folder { 90. } else { 24. })
+        };
         let shrink = width * (0.02 * shift);
         let height = menu.height.clone();
         let navigate = matches!(menu.kind, ChromeMenu::App | ChromeMenu::Tab(_) | ChromeMenu::Folders);
-        let content = match &menu.kind {
-            ChromeMenu::App => self.app_menu(cx),
-            ChromeMenu::Tab(id) => self.tab_menu(id, cx),
+        let (content, folder_footer) = match &menu.kind {
+            ChromeMenu::App => (self.app_menu(cx), None),
+            ChromeMenu::Tab(id) => (self.tab_menu(id, cx), None),
             ChromeMenu::Folders => match &menu.folder_page {
-                Some(path) => self.folder_menu_page(path, cx),
-                None => self.folder_menu(cx),
+                Some(path) => self.folder_menu_page(path, window, cx),
+                None => (self.folder_menu(window, cx), None),
             },
-            ChromeMenu::Browser => self.render_header_browser_menu(cx),
+            ChromeMenu::Browser => (self.render_header_browser_menu(cx), None),
+            ChromeMenu::Remote => (self.render_remote_menu(cx)?, None),
+            ChromeMenu::Link => (self.render_link_popover(window, cx), None),
         };
         let content = if folder {
+            let page_progress = menu.folder_page_changed
+                .filter(|_| !self.lite_mode() && !cx.reduce_motion() && window.is_visible())
+                .map(|at| (at.elapsed().as_secs_f32() / 0.20).min(1.))
+                .unwrap_or(1.);
+            if page_progress < 1. {
+                window.request_animation_frame();
+            }
+            let eased = css_out(page_progress);
+            let travel = if menu.folder_page.is_some() { 28. } else { -28. };
             div().relative().flex_1().min_h_0()
                 .child(div().id("folder-menu-scroll").size_full()
-                    .track_scroll(&menu.scroll).overflow_y_scroll().child(content))
+                    .track_scroll(&menu.scroll).overflow_y_scroll().child(
+                        div().relative().left(px(travel * (1. - eased))).opacity(eased).child(content)
+                    ))
                 .child(menu_top_fade(menu.scroll.clone(), p.surface, 24.))
-                .child(Self::overlay_list_fade(menu.scroll.clone(), p.surface, 32.))
+                .child(Self::overlay_list_fade(menu.scroll.clone(), p.surface, if folder_footer.is_some() { 28. } else { 32. }))
                 .into_any_element()
         } else {
             content
@@ -567,7 +680,7 @@ impl Desktop {
         Some(
             div()
                 .id("chrome-menu")
-                .role(Role::Menu)
+                .role(if link { Role::Dialog } else { Role::Menu })
                 .aria_label(match &menu.kind {
                     ChromeMenu::App => "Session tools".to_owned(),
                     ChromeMenu::Tab(_) => "Session".to_owned(),
@@ -576,6 +689,8 @@ impl Desktop {
                         |path| format!("Sessions in {}", basename(path)),
                     ),
                     ChromeMenu::Browser => "Open in Chrome".to_owned(),
+                    ChromeMenu::Remote => "Remote Control".to_owned(),
+                    ChromeMenu::Link => "Session link".to_owned(),
                 })
                 .track_focus(&menu.focus)
                 .tab_group()
@@ -592,15 +707,15 @@ impl Desktop {
                 )
                 .left(left + match menu.kind {
                     ChromeMenu::Folders if rail => px(-4. * shift),
-                    ChromeMenu::App => shrink / 2.,
+                    ChromeMenu::App | ChromeMenu::Link | ChromeMenu::Remote => shrink / 2.,
                     ChromeMenu::Browser | ChromeMenu::Tab(_) => shrink,
                     _ => px(0.),
                 })
                 .w(width - shrink)
-                .max_h(window.viewport_size().height - px(if folder { 90. } else { 24. }))
-                .when(folder, |popup| popup.flex().flex_col().overflow_hidden())
-                .when(!folder, |popup| popup.track_scroll(&menu.scroll).overflow_y_scroll())
-                .p(px(6.))
+                .max_h(max_height)
+                .when(folder || link, |popup| popup.flex().flex_col().overflow_hidden())
+                .when(!folder && !link, |popup| popup.track_scroll(&menu.scroll).overflow_y_scroll())
+                .p(px(if menu.kind == ChromeMenu::Remote { 12. } else if link { 10. } else { 6. }))
                 .rounded(px(12.))
                 .border_1()
                 .border_color(p.line)
@@ -616,7 +731,32 @@ impl Desktop {
                 .text_size(self.text_scale.size(TypeRole::Ui))
                 .opacity(opacity)
                 .occlude()
+                .when_some(reorder, |popup, reorder| {
+                    popup.child({
+                        let measure = reorder.clone();
+                        gpui::canvas(move |bounds, _, _| measure.measure(bounds), |_, _, _, _| {}).absolute().inset_0()
+                    })
+                    .on_drag_move(cx.listener({
+                        let reorder = reorder.clone();
+                        move |_, event: &gpui::DragMoveEvent<ReorderDrag>, _, cx| {
+                            if reorder.update(event.drag(cx), event.event.position) {
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .on_drop(cx.listener(move |app, drag: &ReorderDrag, window, cx| {
+                        if let Some((id, after)) = reorder.target(drag, window.mouse_position()) {
+                            app.place_tab(&drag.id, &id, Some(after));
+                            cx.notify();
+                        }
+                    }))
+                })
                 .on_scroll(|_, _, cx| cx.stop_propagation())
+                .when(link, |popup| {
+                    popup.capture_action(cx.listener(|app, _: &gpui_component::input::Paste, window, cx| {
+                        app.paste_link_invite(window, cx);
+                    }))
+                })
                 .when(menu.kind == ChromeMenu::App, |popup| {
                     // Ctrl+F leaves the open app menu alone and does not open Find, as on the web.
                     popup.capture_action(cx.listener(|_, _: &crate::shell::FindInConversation, _, cx| {
@@ -681,6 +821,7 @@ impl Desktop {
                         }))
                 })
                 .child(content)
+                .children(folder_footer)
                 .child(gpui::canvas(move |bounds, window, _| {
                     let outer_height = bounds.size.height + px(2.);
                     if height.replace(outer_height) != outer_height {
@@ -723,25 +864,67 @@ impl Desktop {
         cx: &Context<Self>,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Button {
-        let p = self.palette;
         let label = label.into();
+        self.chrome_menu_item(label.clone(), label, icon, detail, side, enabled, None, cx)
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.close_chrome_menu(window, cx);
+                action(app, window, cx);
+            }))
+    }
+
+    /// A menu row without its click handler. `id` stays put while the label changes, so focus survives;
+    /// `danger` is the web `.ctx .mi.danger` pair (tint, text).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn chrome_menu_item(
+        &self,
+        id: gpui::SharedString,
+        label: gpui::SharedString,
+        icon: IconName,
+        detail: Option<&'static str>,
+        side: Option<&'static str>,
+        enabled: bool,
+        danger: Option<(gpui::Hsla, gpui::Hsla)>,
+        cx: &Context<Self>,
+    ) -> Button {
+        let p = self.palette;
+        let tone = danger.map(|(_, text)| text);
         let first_row = self.dock_motion.menu.as_ref().and_then(|menu| {
-            (matches!(menu.kind, ChromeMenu::Tab(_)) && label.as_ref() == "Close")
+            (matches!(menu.kind, ChromeMenu::Tab(_)) && id.as_ref() == "Close")
                 .then(|| menu.first_row.as_ref()).flatten()
         });
         let glyph = match label.as_ref() {
             "Bubble mode" => super::path_icon(14, "M7.6 2.5H3a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h4.6M12.2 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0z"),
             "Regenerate title" => super::path_icon(12, "M1.6 3.4h5M1.6 6h3.4M1.6 8.6h2.6M8.8 5.2l.5 1.4 1.4.5-1.4.5-.5 1.4-.5-1.4-1.4-.5 1.4-.5z"),
             "Pin" | "Unpin" => super::path_icon(12, "M4.4 1.2h3.2M5 1.2v3.4L3 6.8h6L7 4.6V1.2M6 6.8v4"),
-            "Open as widget" => super::path_icon(12, "M3.2 1.8h5.6a2 2 0 0 1 2 2v4.4a2 2 0 0 1-2 2H3.2a2 2 0 0 1-2-2V3.8a2 2 0 0 1 2-2zM3.6 4.4h4.8M3.6 6.4h2.8"),
+            "Widgets in web" => super::path_icon(12, "M3.2 1.8h5.6a2 2 0 0 1 2 2v4.4a2 2 0 0 1-2 2H3.2a2 2 0 0 1-2-2V3.8a2 2 0 0 1 2-2zM3.6 4.4h4.8M3.6 6.4h2.8"),
             "Hand off now" | "Take to a new session…" => super::path_icon(12, "M2.8 1.2h3.9l2.5 2.4v7.2H2.8zM6.6 1.2v2.4h2.6M4.4 6.2h3M4.4 8.2h3"),
+            "Link with someone" => super::link::link_menu_icon(),
             _ => chrome_icon(icon),
         };
         let keyboard = self.dock_motion.menu.as_ref().is_some_and(|menu| menu.keyboard);
-        Button::new(label.clone()).cursor_pointer()
+        let app_row = self.dock_motion.menu.as_ref().and_then(|menu| {
+            menu.app_rows.get(id.as_ref()).map(|focus| (focus.clone(), menu.app_hover.as_ref() == Some(&id)))
+        });
+        let hover_id = id.clone();
+        Button::new(id).cursor_pointer()
             .when_some(first_row, |button, focus| button.track_focus(focus))
+            .when_some(app_row.as_ref(), |button, (focus, _)| {
+                button.track_focus(focus).on_hover(cx.listener(move |app, hovered, _, cx| {
+                    if let Some(menu) = app.dock_motion.menu.as_mut() {
+                        if *hovered {
+                            menu.app_hover = Some(hover_id.clone());
+                        } else if menu.app_hover.as_ref() == Some(&hover_id) {
+                            menu.app_hover = None;
+                        }
+                        cx.notify();
+                    }
+                }))
+            })
             .focus_ring(keyboard)
             .ghost()
+            .when_some(danger, |button, (tint, text)| {
+                button.custom(ButtonCustomVariant::new(cx).color(tint).hover(tint).active(tint).foreground(text))
+            })
             .w_full()
             .min_h(px(if detail.is_some() { 53. } else { 36. }))
             .h_auto().py(px(7.))
@@ -762,8 +945,13 @@ impl Desktop {
                             .gap(px(8.))
                             .text_size(px(15.))
                             .line_height(px(22.5))
-                            .child(glyph.size(px(14.)).text_color(p.muted))
+                            .when_some(tone, |row, text| row.text_color(text).font_weight(gpui::FontWeight::BOLD))
+                            .child(glyph.size(px(14.)).text_color(tone.unwrap_or(p.muted)))
                             .child(div().flex_1().truncate().child(label))
+                            .children(app_row.map(|(focus, hovered)| AppMenuDot {
+                                focus, hovered, lite: self.lite_mode(),
+                                color: p.appearance.color("--accent-solid").unwrap_or(p.accent),
+                            }))
                             .children(side.map(|side| {
                                 div()
                                     .when(side != "✓", |hint| hint.rounded(px(4.)).border_1().border_color(p.line))
@@ -780,14 +968,10 @@ impl Desktop {
                             .whitespace_normal()
                             .text_size(px(13.))
                             .line_height(px(17.))
-                            .text_color(p.muted)
+                            .text_color(tone.unwrap_or(p.muted))
                             .child(detail)
                     })),
             )
-            .on_click(cx.listener(move |app, _, window, cx| {
-                app.close_chrome_menu(window, cx);
-                action(app, window, cx);
-            }))
     }
 
     pub(super) fn menu_separator(&self) -> gpui::Div {
@@ -870,7 +1054,7 @@ impl Desktop {
         });
     }
 
-    fn folder_menu(&self, cx: &Context<Self>) -> AnyElement {
+    fn folder_menu(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let p = self.palette;
         let keyboard = self.dock_motion.menu.as_ref().is_some_and(|menu| menu.keyboard);
         let selected = self.store.current.as_deref();
@@ -1061,7 +1245,7 @@ impl Desktop {
                         app.close_chrome_menu(window, cx);
                         app.open_session(id.clone(), window, cx);
                     }));
-                self.folder_session_interactions(row, session, true, cx)
+                self.folder_session_interactions(row, session, true, window, cx)
             }))
             .when(!folders.is_empty(), |menu| menu.child(heading("Folders")))
             .children(folders.into_iter().map(|(folder, rows)| {
@@ -1082,7 +1266,7 @@ impl Desktop {
             .into_any_element()
     }
 
-    fn folder_menu_page(&self, path: &str, cx: &Context<Self>) -> AnyElement {
+    fn folder_menu_page(&self, path: &str, window: &Window, cx: &Context<Self>) -> (AnyElement, Option<AnyElement>) {
         let p = self.palette;
         let sessions = self.numbered_tabs();
         let open = sessions.iter().copied().filter(|session| folder_path(session) == path);
@@ -1094,7 +1278,7 @@ impl Desktop {
         let folder = path.to_owned();
         let first = self.dock_motion.menu.as_ref().and_then(|menu| menu.first_row.as_ref());
         let last = self.dock_motion.menu.as_ref().and_then(|menu| menu.last_row.as_ref());
-        div().flex().flex_col().gap(px(2.))
+        let content = div().flex().flex_col().gap(px(2.))
             .child(Button::new("folder-menu-back").cursor_pointer().ghost().w_full().h(px(36.)).justify_start()
                 .when_some(first, |button, focus| button.track_focus(focus))
                 .icon(chrome_icon(IconName::ChevronLeft))
@@ -1112,7 +1296,7 @@ impl Desktop {
                         app.close_chrome_menu(window, cx);
                         app.open_session(id.clone(), window, cx);
                     }));
-                self.folder_session_interactions(row, session, false, cx)
+                self.folder_session_interactions(row, session, false, window, cx)
             }))
             .when(!recent.is_empty(), |menu| menu.child(heading("Recent sessions")))
             .children(recent.iter().take(5).map(|session| {
@@ -1130,13 +1314,16 @@ impl Desktop {
             .child(self.chrome_menu_row("New session here", IconName::Plus, None, None, self.can_write(), cx,
                 move |app, _, cx| { app.open_folder(folder.clone()); cx.notify(); })
                 .when_some(last.filter(|_| recent.len() <= 5), |button, focus| button.track_focus(focus)))
-            .when(recent.len() > 5, |menu| {
-                let path = path.to_owned();
-                menu.child(self.chrome_menu_row(format!("All {} sessions…", recent.len()), IconName::Menu, None, None,
+            .into_any_element();
+        let footer = (recent.len() > 5).then(|| {
+            let path = path.to_owned();
+            div().flex_none().border_t_1().border_color(p.line).pt(px(4.))
+                .child(self.chrome_menu_row(format!("All {} sessions…", recent.len()), IconName::Menu, None, None,
                     true, cx, move |app, window, cx| app.open_folder_switcher(path.clone(), window, cx))
                     .when_some(last, |button, focus| button.track_focus(focus)))
-            })
-            .into_any_element()
+                .into_any_element()
+        });
+        (content, footer)
     }
 
     fn folder_session_interactions(
@@ -1144,6 +1331,7 @@ impl Desktop {
         row: Button,
         session: &SessionSummary,
         reorder: bool,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let id = session.id.clone();
@@ -1166,25 +1354,21 @@ impl Desktop {
                     _ => {}
                 }
             }))
-            .when(reorder && !pinned && self.stress.is_none(), |row| {
-                let drag = DraggedTab { id: id.clone(), title: session.name.clone().into() };
-                let accent = self.palette.accent;
+            .when_some(self.dock_motion.menu.as_ref().filter(|_| reorder && !pinned && self.stress.is_none()), |row, menu| {
+                let preview = menu.reorder.clone();
                 let working = !session.needs_you && session.state != DockState::Waiting
                     && (session.state == DockState::Working || session.background);
-                row.on_drag(drag, |tab, _, _, cx| cx.new(|_| tab.clone()))
-                    .drag_over::<DraggedTab>(move |row, _, _, _| row.border_1().border_color(accent))
-                    .on_drop(cx.listener(move |app, drag: &DraggedTab, _, cx| {
-                        let same_group = app.store.roster.iter().find(|session| session.id == drag.id)
-                            .is_some_and(|session| {
-                                let active = !session.needs_you && session.state != DockState::Waiting
-                                    && (session.state == DockState::Working || session.background);
-                                active == working
-                            });
-                        if same_group {
-                            app.move_tab(&drag.id, &id);
-                            cx.notify();
-                        }
-                    }))
+                let motion = !self.lite_mode() && !cx.reduce_motion() && window.is_visible();
+                let shift = preview.shift(&id, working, motion, window);
+                let drag = preview.drag(id.clone(), session.name.clone().into(), self.palette);
+                row.relative().top(shift).cursor_grab()
+                    .when(preview.is_source(&id), |row| row.opacity(0.))
+                    .child(gpui::canvas(move |bounds, _, _| preview.row_bounds(&id, working, bounds, shift),
+                        |_, _, _, _| {}).absolute().inset_0())
+                    .on_drag(drag, |drag, _, window, cx| {
+                        drag.preview.update(drag, window.mouse_position());
+                        cx.new(|_| drag.clone())
+                    })
             })
             .into_any_element()
     }

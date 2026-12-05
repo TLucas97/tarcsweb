@@ -2,9 +2,10 @@ mod clips;
 
 use super::Desktop;
 use crate::{
+    conversation::ReplyListen,
     protocol::{
-        AgentRowKind, AgentState, ClientMessage, DockState, Panel, ProcState, ServerEvent,
-        ServerMessage, SessionSummary, TerminalSession, ToolDetail,
+        AgentRowKind, AgentState, ClientMessage, ClientMessageVoiceCancelKind, DockState, Panel,
+        ProcState, ServerEvent, ServerMessage, SessionSummary, TerminalSession, ToolDetail, VoiceState,
     },
     state::ConnectionState,
 };
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     io::Cursor,
+    process::Command,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -25,6 +27,23 @@ const GATHER: Duration = Duration::from_millis(1500);
 const LINE_GAP: Duration = Duration::from_secs(8);
 const NAME_WAIT: Duration = Duration::from_secs(4);
 const NAME_GAP: Duration = Duration::from_millis(150);
+const RECAP_ACK_WAIT: Duration = Duration::from_secs(5);
+const RECAP_MAX_BYTES: usize = 18 << 20;
+
+fn read_reply_recap(port: u16, path: &str) -> Option<Vec<u8>> {
+    let id = path.strip_prefix("/files/voice/")?.strip_suffix(".wav")?;
+    if id.len() != 36 || !id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-') {
+        return None;
+    }
+    let output = Command::new("curl")
+        .args(["-q", "--silent", "--fail", "--noproxy", "*", "--connect-timeout", "2",
+            "--max-time", "10", "--max-filesize"])
+        .arg(RECAP_MAX_BYTES.to_string())
+        .arg(format!("http://127.0.0.1:{port}{path}"))
+        .output()
+        .ok()?;
+    (output.status.success() && output.stdout.len() <= RECAP_MAX_BYTES).then_some(output.stdout)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SoundBus {
@@ -136,6 +155,10 @@ impl Options {
         };
         1.6 * (f32::from(percent.min(100)) / 100.).powi(2)
     }
+
+    fn recap_gain(self) -> f32 {
+        (self.gain(SoundBus::Voice) / (1.6 * 0.6_f32.powi(2))).min(1.)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -172,6 +195,7 @@ struct Playback {
     bed: Option<Sink>,
     voice: Option<Sink>,
     name: Option<Sink>,
+    recap: Option<Sink>,
     effects: Vec<Sink>,
     preview: Option<(SoundBus, Sink)>,
     /// When the last one-shot sound should end.
@@ -190,7 +214,7 @@ impl Playback {
         if self.stream.is_none() || self.bed.is_some() {
             return None;
         }
-        let playing = [&self.hum, &self.voice, &self.name]
+        let playing = [&self.hum, &self.voice, &self.name, &self.recap]
             .into_iter()
             .flatten()
             .chain(&self.effects)
@@ -271,8 +295,29 @@ impl Playback {
         if let Some((bus, sink)) = &self.preview {
             sink.set_volume(options.gain(*bus));
         }
+        if let Some(sink) = &self.recap {
+            sink.set_volume(options.recap_gain());
+        }
     }
 }
+
+struct ReplyRecap {
+    session: String,
+    reply: String,
+    source: String,
+    id: Option<String>,
+    phase: RecapPhase,
+}
+
+enum RecapPhase {
+    Requested(Instant),
+    Preparing,
+    Downloading,
+    CapturePreparing(Instant),
+    Ready { clip: Arc<[u8]>, end: Option<Instant> },
+}
+
+const CAPTURE_RECAP_LENGTH: Duration = Duration::from_millis(1800);
 
 #[derive(Default)]
 pub(super) struct Audio {
@@ -298,6 +343,7 @@ pub(super) struct Audio {
     preview_work: Option<WorkSound>,
     call_preview_usable: bool,
     call_preview: Option<(String, Option<String>)>,
+    recap: Option<ReplyRecap>,
 }
 
 impl Audio {
@@ -352,6 +398,7 @@ impl Audio {
         self.call_preview_usable = false;
         self.call_preview = None;
         self.stop_preview();
+        self.clear_recap();
         self.silence_voice();
         self.names.clear();
         self.asks.clear();
@@ -728,7 +775,53 @@ impl Audio {
         self.player.preview = None;
     }
 
+    fn clear_recap(&mut self) -> Option<ReplyRecap> {
+        if self.player.recap.take().is_some() {
+            self.player.until = None;
+        }
+        self.recap.take()
+    }
+
+    fn play_recap(&mut self, clip: Arc<[u8]>) -> bool {
+        let Some(recap) = self.recap.as_mut() else { return false };
+        let Some((duration, sink)) = self.player.play(clip.clone(), "reply-recap", self.options.recap_gain(), 1., 1.)
+        else { return false };
+        self.player.hum = None;
+        self.player.recap = sink;
+        recap.phase = RecapPhase::Ready { clip, end: Some(Instant::now() + duration) };
+        true
+    }
+
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
+        let mut recap_due = None;
+        match self.recap.as_mut().map(|recap| &mut recap.phase) {
+            Some(RecapPhase::Requested(deadline)) if *deadline <= now => {
+                self.clear_recap();
+            }
+            Some(RecapPhase::Requested(deadline)) => recap_due = Some(*deadline),
+            Some(phase @ RecapPhase::CapturePreparing(_))
+                if matches!(&*phase, RecapPhase::CapturePreparing(ready) if *ready <= now) =>
+            {
+                let end = now + CAPTURE_RECAP_LENGTH;
+                *phase = RecapPhase::Ready { clip: Arc::from([]), end: Some(end) };
+                recap_due = Some(end);
+            }
+            Some(RecapPhase::CapturePreparing(ready)) => recap_due = Some(*ready),
+            Some(RecapPhase::Ready { end, .. }) if end.is_some_and(|until| until <= now) => {
+                if self.player.recap.as_ref().is_none_or(Sink::empty) {
+                    self.player.recap = None;
+                    *end = None;
+                } else {
+                    recap_due = Some(now + Duration::from_millis(100));
+                }
+            }
+            Some(RecapPhase::Ready { end, .. }) => recap_due = *end,
+            _ => {}
+        }
+        let recap_playing = matches!(
+            self.recap.as_ref().map(|recap| &recap.phase),
+            Some(RecapPhase::Ready { end: Some(_), .. }),
+        );
         if self.preview.is_some_and(|(_, end)| end <= now) {
             self.stop_preview();
             self.call_preview = None;
@@ -765,6 +858,7 @@ impl Audio {
         if self.next_hum.is_some_and(|at| at <= now) {
             self.next_hum = Some(now + HUM_EVERY);
             if self.preview.is_none()
+                && !recap_playing
                 && self.speaking_until.is_none_or(|until| until <= now)
                 && self.player.voice.as_ref().is_none_or(Sink::empty)
                 && self.player.name.as_ref().is_none_or(Sink::empty)
@@ -802,7 +896,7 @@ impl Audio {
         if let Some(bed) = &self.player.bed {
             let level = if self.preview.is_some() {
                 0.
-            } else if self.speaking_until.is_some_and(|until| until > now) {
+            } else if recap_playing || self.speaking_until.is_some_and(|until| until > now) {
                 0.2
             } else {
                 1.
@@ -810,6 +904,7 @@ impl Audio {
             bed.set_volume(self.options.gain(SoundBus::Work) * level);
         }
         [
+            recap_due,
             self.next_hum,
             self.gather_due,
             next_name,
@@ -827,6 +922,100 @@ impl Audio {
 }
 
 impl Desktop {
+    pub(crate) fn reply_listen(&self, session: &str, reply: &str) -> ReplyListen {
+        let Some(recap) = self.audio.recap.as_ref()
+            .filter(|recap| recap.session == session && recap.reply == reply)
+        else { return ReplyListen::Listen };
+        match recap.phase {
+            RecapPhase::Ready { end: Some(_), .. } => ReplyListen::Stop,
+            RecapPhase::Ready { end: None, .. } => ReplyListen::Replay,
+            _ => ReplyListen::Preparing,
+        }
+    }
+
+    pub(crate) fn toggle_reply_recap(
+        &mut self,
+        session: String,
+        reply: String,
+        prompt: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_selected(&session) || self.lite_mode() || !self.store.voice_on || text.is_empty()
+        {
+            return;
+        }
+        if self.capture_has_session() {
+            let now = Instant::now();
+            match self.reply_listen(&session, &reply) {
+                ReplyListen::Stop => { self.audio.clear_recap(); }
+                ReplyListen::Preparing => return,
+                ReplyListen::Replay => {
+                    if let Some(ReplyRecap { phase: RecapPhase::Ready { end, .. }, .. }) =
+                        self.audio.recap.as_mut()
+                    {
+                        *end = Some(now + CAPTURE_RECAP_LENGTH);
+                    }
+                }
+                ReplyListen::Listen => {
+                    self.audio.recap = Some(ReplyRecap {
+                        session, reply, source: text, id: None,
+                        phase: RecapPhase::CapturePreparing(now + Duration::from_millis(1100)),
+                    });
+                }
+            }
+            self.sync_audio(cx);
+            cx.notify();
+            return;
+        }
+        if !self.can_write() {
+            return;
+        }
+        match self.reply_listen(&session, &reply) {
+            ReplyListen::Stop => { self.audio.clear_recap(); }
+            ReplyListen::Preparing => return,
+            state => {
+                if !self.request(ClientMessage::Seen) {
+                    return;
+                }
+                let cached = self.audio.recap.as_ref().and_then(|recap| match &recap.phase {
+                    RecapPhase::Ready { clip, .. }
+                        if state == ReplyListen::Replay && recap.source == text => Some(clip.clone()),
+                    _ => None,
+                });
+                if let Some(clip) = cached {
+                    if !self.audio.play_recap(clip) {
+                        self.fail_reply_recap();
+                    }
+                } else {
+                    if let Some(previous) = self.audio.clear_recap()
+                        && matches!(previous.phase, RecapPhase::Preparing)
+                        && let Some(id) = previous.id
+                    {
+                        self.request(ClientMessage::VoiceCancel {
+                            session_id: previous.session, id, kind: ClientMessageVoiceCancelKind::Recap,
+                        });
+                    }
+                    if self.request(ClientMessage::VoiceRecap {
+                        session_id: session.clone(), reply: reply.clone(), prompt, text: text.clone(),
+                    }) {
+                        self.audio.recap = Some(ReplyRecap {
+                            session, reply, source: text, id: None,
+                            phase: RecapPhase::Requested(Instant::now() + RECAP_ACK_WAIT),
+                        });
+                    }
+                }
+            }
+        }
+        self.sync_audio(cx);
+        cx.notify();
+    }
+
+    fn fail_reply_recap(&mut self) {
+        self.audio.clear_recap();
+        self.store.notice = Some("The voice recap failed.".into());
+    }
+
     pub(crate) fn call_preview_available(&self) -> bool {
         self.audio.call_preview_usable && !self.lite_mode() && self.can_write()
     }
@@ -904,7 +1093,7 @@ impl Desktop {
         choice: Option<WorkSound>,
         cx: &mut Context<Self>,
     ) {
-        if self.stress.is_none() && self.window_visible && !self.lite_mode() {
+        if !self.offline_replay && self.stress.is_none() && self.window_visible && !self.lite_mode() {
             self.audio
                 .configure(self.audio_options(), true, Instant::now());
             if !self.audio.toggle_preview(bus, choice, Instant::now()) {
@@ -919,7 +1108,12 @@ impl Desktop {
         let now = Instant::now();
         let options = self.audio_options();
         let active = self.window_visible && self.stress.is_none() && !self.lite_mode();
-        self.audio.configure(options, active, now);
+        if self.audio.recap.as_ref().is_some_and(|recap| {
+            !active || !self.store.voice_on || !self.is_selected(&recap.session)
+        }) {
+            self.audio.clear_recap();
+        }
+        self.audio.configure(options, active && !self.offline_replay, now);
         for name in std::mem::take(&mut self.audio.requests) {
             if !self.request(ClientMessage::VoiceLine {
                 text: name.text.clone(),
@@ -955,6 +1149,53 @@ impl Desktop {
     ) {
         let now = Instant::now();
         match message {
+            ServerMessage::Voice { session_id, id, reply, state, url, .. }
+                if let Some(recap) = self.audio.recap.as_mut()
+                    && recap.session == *session_id && recap.reply == *reply =>
+            {
+                let asked = matches!(recap.phase, RecapPhase::Requested(_));
+                let same = recap.id.as_ref() == Some(id);
+                match state {
+                    VoiceState::Dropped if same => { self.audio.clear_recap(); }
+                    VoiceState::Preparing if asked && self.audio.speaker => {
+                        recap.id = Some(id.clone());
+                        recap.phase = RecapPhase::Preparing;
+                    }
+                    VoiceState::Ready
+                        if self.audio.speaker && (asked || same && matches!(recap.phase, RecapPhase::Preparing)) =>
+                    {
+                        if let (ConnectionState::Connected { web_port, .. }, Some(path)) =
+                            (self.store.connection, url.clone())
+                        {
+                            recap.id = Some(id.clone());
+                            recap.phase = RecapPhase::Downloading;
+                            let id = id.clone();
+                            let fetch = cx.background_executor().spawn(async move {
+                                read_reply_recap(web_port, &path)
+                            });
+                            cx.spawn(async move |weak, cx| {
+                                let bytes = fetch.await;
+                                let _ = weak.update(cx, |app, cx| {
+                                    app.sync_audio(cx);
+                                    if !app.audio.recap.as_ref().is_some_and(|recap| {
+                                        recap.id.as_ref() == Some(&id) && matches!(recap.phase, RecapPhase::Downloading)
+                                    }) {
+                                        return;
+                                    }
+                                    if !bytes.is_some_and(|bytes| app.audio.play_recap(bytes.into())) {
+                                        app.fail_reply_recap();
+                                    }
+                                    app.sync_audio(cx);
+                                    cx.notify();
+                                });
+                            }).detach();
+                        } else {
+                            self.fail_reply_recap();
+                        }
+                    }
+                    _ => return,
+                }
+            }
             ServerMessage::VoicePreviewStatus { usable } => {
                 self.audio.call_preview_usable = *usable;
                 if !usable { self.cancel_call_voice_preview(cx); }
@@ -997,8 +1238,20 @@ impl Desktop {
                     _ => {}
                 }
             }
-            ServerMessage::Speaker { on } => self.audio.speaker = *on,
-            ServerMessage::VoiceOn { kokoro, .. } => self.audio.kokoro = kokoro.unwrap_or(false),
+            ServerMessage::Speaker { on } => {
+                self.audio.speaker = *on;
+                if !on && self.audio.recap.as_ref().is_some_and(|recap| {
+                    matches!(recap.phase, RecapPhase::Preparing | RecapPhase::Downloading)
+                }) {
+                    self.audio.clear_recap();
+                }
+            }
+            ServerMessage::VoiceOn { on, kokoro, .. } => {
+                self.audio.kokoro = kokoro.unwrap_or(false);
+                if !on.unwrap_or(false) {
+                    self.audio.clear_recap();
+                }
+            }
             ServerMessage::Sessions { open, .. } => {
                 self.audio.roster(
                     &self.store.roster,

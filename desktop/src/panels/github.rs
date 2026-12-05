@@ -10,19 +10,22 @@ use crate::{
         },
     },
     shell::Desktop,
-    theme::{Appearance, CODE_FONT, Palette, TypeRole},
+    theme::{Appearance, CODE_FONT, Palette, TypeRole, dialog as kit},
 };
 use gpui::{
-    Anchor, AnyElement, AppContext as _, BoxShadow, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Role, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    Anchor, AnyElement, AppContext as _, BoxShadow, Context, Entity, FocusHandle, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Role, ScrollHandle,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{
     Disableable as _, Sizable as _, WindowExt as _,
-    button::{ButtonVariant, ButtonVariants as _},
+    button::ButtonVariants as _,
     diff::{DiffInlineUnit, DiffMode, DiffSide, DiffState},
+    dialog::{Cancel, Confirm as ConfirmAction},
     menu::{DropdownMenu as _, PopupMenuItem},
 };
 use std::{
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
@@ -88,8 +91,10 @@ pub(crate) struct GithubPane {
     pub(super) kind: GhKind,
     pub(super) mode: Mode,
     pub(super) toggled: HashSet<String>,
+    pub(super) tree_motion: Option<(String, std::time::Instant)>,
     pub(super) picked: Option<(String, Picked)>,
     pub(super) pr_open: Option<bool>,
+    pr_motion: Option<std::time::Instant>,
     pr_seen: usize,
     pr_number: u64,
     loaded: Option<(String, u64)>,
@@ -101,6 +106,8 @@ pub(crate) struct GithubPane {
     fixture: Vec<GhServerMessage>,
     confirm: Option<ConfirmOpen>,
     pub(super) picker: Option<BranchPicker>,
+    tabs_focus: RefCell<HashMap<GhKind, FocusHandle>>,
+    tabs_width: Cell<Pixels>,
 }
 
 #[derive(Clone)]
@@ -116,12 +123,38 @@ struct ConfirmOpen {
 pub(super) struct BranchPicker {
     pub input: Entity<gpui_component::input::InputState>,
     _changes: gpui::Subscription,
+    rows_focus: RefCell<HashMap<String, FocusHandle>>,
+    scroll: ScrollHandle,
 }
 
+#[derive(IntoElement)]
+struct BranchList {
+    rows: Vec<AnyElement>,
+    scroll: ScrollHandle,
+}
+
+#[derive(IntoElement)]
+struct GithubLayout(gpui::WeakEntity<Desktop>);
+
+impl gpui::RenderOnce for GithubLayout {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let wide = window.viewport_size().width >= super::WORK_NARROW;
+        self.0.update(cx, |app, cx| app.render_github_layout(wide, cx))
+            .unwrap_or_else(|_| gpui::Empty.into_any_element())
+    }
+}
+
+impl gpui::RenderOnce for BranchList {
+    fn render(self, window: &mut Window, _: &mut gpui::App) -> impl IntoElement {
+        div().id("gh-blist").role(Role::Menu).aria_label("Branches")
+            .max_h(px(320.).min(window.viewport_size().height * 0.5))
+            .overflow_y_scroll().track_scroll(&self.scroll).children(self.rows)
+    }
+}
 /// Capture-only: `TARCSWEB_GPUI_GH_FIXTURE` names a JSON file `{state, lists: {kind: items | {error}}, diffs: {path: FileDiff}}`
 /// that answers gh-* requests locally, so shots never reach git, gh or GitHub. Once the variable is set nothing
 /// gh-* reaches the server: a missing or broken file answers every request with its error.
-fn fixture_answer(message: &GhClientMessage) -> Option<GhServerMessage> {
+fn fixture_answer(message: &GhClientMessage, view_root: Option<&str>) -> Option<GhServerMessage> {
     static FIXTURE: std::sync::OnceLock<Option<Result<serde_json::Value, String>>> = std::sync::OnceLock::new();
     let fixture = FIXTURE
         .get_or_init(|| {
@@ -135,6 +168,10 @@ fn fixture_answer(message: &GhClientMessage) -> Option<GhServerMessage> {
         })
         .as_ref()?;
     let parsed = fixture.as_ref().ok().and_then(|fixture| {
+        let fixture = match view_root {
+            Some(path) => fixture.get("views")?.get(path)?,
+            None => fixture,
+        };
         let body = match message {
             GhClientMessage::Load { session_id, .. } => serde_json::json!({ "type": "gh-state", "sessionId": session_id, "state": fixture["state"] }),
             GhClientMessage::List { session_id, kind } => {
@@ -199,8 +236,10 @@ impl Default for GithubPane {
             kind: std::env::var("TARCSWEB_GPUI_GH_LIST").ok().and_then(|k| serde_json::from_value(serde_json::Value::String(k)).ok()).unwrap_or(GhKind::Changes),
             mode: Mode::Tree,
             toggled: HashSet::new(),
+            tree_motion: None,
             picked: None,
             pr_open: None,
+            pr_motion: None,
             pr_seen: 0,
             pr_number: 0,
             loaded: None,
@@ -212,6 +251,8 @@ impl Default for GithubPane {
             fixture: Vec::new(),
             confirm: None,
             picker: None,
+            tabs_focus: RefCell::default(),
+            tabs_width: Cell::new(px(440.)),
         }
     }
 }
@@ -226,6 +267,9 @@ impl GithubPane {
         let failing = state.pr.as_ref().map_or(0, |pr| pr.checks.iter().filter(|c| c.state == "fail").count());
         let number = state.pr.as_ref().map_or(0, |pr| pr.number);
         if failing > self.pr_seen || number != self.pr_number {
+            if self.pr_open.unwrap_or(self.pr_seen > 0) != (failing > 0) {
+                self.pr_motion = Some(std::time::Instant::now());
+            }
             self.pr_open = None;
         }
         (self.pr_seen, self.pr_number) = (failing, number);
@@ -572,6 +616,19 @@ pub(super) fn chevron(size: f32, right: bool) -> gpui_component::Icon {
     let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="{d}" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#);
     gpui_component::Icon::empty().data(svg.as_bytes()).size(px(size))
 }
+
+pub(super) fn disclosure_turn(open: bool, elapsed: f32) -> f32 {
+    let amount = crate::dock::css_out((elapsed / 160.).min(1.));
+    if open { amount } else { 1. - amount }
+}
+
+pub(super) fn disclosure_frame() -> impl IntoElement {
+    gpui::canvas(|_, _, _| (), |bounds, _, window, _| {
+        if window.is_visible() && bounds.intersects(&window.content_mask().bounds) {
+            window.request_animation_frame();
+        }
+    }).absolute().inset_0()
+}
 /// main's bits.tsx GitHubIcon (drawn at 16 px by `.sc-ri>svg`).
 pub(crate) fn github_icon(size: f32) -> gpui_component::Icon {
     let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="currentColor" d="M8 .7a7.3 7.3 0 0 0-2.3 14.2c.4.1.5-.2.5-.4v-1.3c-2 .4-2.5-.9-2.5-.9-.3-.8-.8-1.1-.8-1.1-.7-.5 0-.5 0-.5.7.1 1.1.8 1.1.8.7 1.1 1.7.8 2.1.6.1-.5.3-.8.5-1-1.6-.2-3.3-.8-3.3-3.6 0-.8.3-1.5.8-2-.1-.2-.4-1 .1-2 0 0 .6-.2 2 .8a7 7 0 0 1 3.7 0c1.4-1 2-.8 2-.8.4 1 .2 1.8.1 2 .5.5.8 1.2.8 2 0 2.8-1.7 3.4-3.3 3.6.3.2.5.7.5 1.4v2c0 .2.1.5.5.4A7.3 7.3 0 0 0 8 .7z"/></svg>"#;
@@ -619,12 +676,31 @@ impl Desktop {
     }
 
     fn gh_live(&self) -> bool {
-        self.panel == PanelId::Github && !self.panel_ui.hidden && self.store.connected() && self.stress.is_none()
+        self.panel == PanelId::Github && !self.panel_ui.hidden && self.stress.is_none()
+            && (self.store.connected() || (self.offline_replay && std::env::var_os("TARCSWEB_GPUI_GH_FIXTURE").is_some()))
+    }
+
+    pub(crate) fn github_root_changed(&mut self, session: &str, cx: &mut Context<Self>) {
+        self.github.by.remove(session);
+        self.github.asked.retain(|(id, _)| id != session);
+        if !self.is_selected(session) {
+            return;
+        }
+        self.github.loaded = None;
+        self.github.poll = None;
+        self.github.picked = None;
+        self.github.picker = None;
+        self.github.confirm = None;
+        self.github.diff = None;
+        self.github.kind = GhKind::Changes;
+        self.github_sync(cx);
     }
 
     /// Reads gh-* answers off the socket and keeps the pane's requests in step.
     pub(crate) fn github_observe(&mut self, message: &crate::protocol::ServerMessage, cx: &mut Context<Self>) {
         if let crate::protocol::ServerMessage::Unknown(raw) = message
+            && let Some(session) = raw["sessionId"].as_str()
+            && raw["viewRoot"].as_str() == self.store.view_root(session)
             && let Some(gh) = GhServerMessage::parse(raw)
         {
             self.github.apply(gh);
@@ -663,11 +739,12 @@ impl Desktop {
     }
 
     fn gh_send(&mut self, message: GhClientMessage) -> bool {
-        if let Some(answer) = fixture_answer(&message) {
+        let root = self.store.view_root(message.session_id());
+        if let Some(answer) = fixture_answer(&message, root) {
             self.github.fixture.push(answer);
             return true;
         }
-        self.request(message.wire())
+        self.request(message.wire(root))
     }
 
     /// Applies answers a capture fixture queued, then lets the pane ask for what they unlocked.
@@ -726,7 +803,7 @@ impl Desktop {
         }
         let pending = state.as_ref().and_then(|s| s.pr.as_ref()).is_some_and(|pr| pr.checks.iter().any(|c| c.state == "pending"));
         let lite = self.lite_mode();
-        if pending || shown == GhKind::Changes {
+        if !self.offline_replay && (pending || shown == GhKind::Changes) {
             if !self.github.poll.as_ref().is_some_and(|(id, l, _)| id == &session && *l == lite) {
                 let every = if lite { POLL_LITE } else { POLL };
                 let task = cx.spawn(async move |this, cx| loop {
@@ -887,20 +964,39 @@ impl Desktop {
         };
         self.github.confirm = Some(open.clone());
         let this = cx.entity().downgrade();
+        let palette = self.palette;
+        let cancel_focus = cx.focus_handle();
+        let confirm_focus = cx.focus_handle();
         let closing = std::rc::Rc::new(std::cell::Cell::new(false));
-        window.open_alert_dialog(cx, move |dialog, window, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let (this, src, action, open) = (this.clone(), src.clone(), action.clone(), open.clone());
             let valid = this.upgrade().is_some_and(|app| app.read(cx).gh_confirm_valid(&open));
-            if !valid && !closing.replace(true) {
-                window.defer(cx, |window, cx| window.close_dialog(cx));
-            }
             let (close_this, close_id) = (this.clone(), open.id);
-            dialog
-                .title(c.title.clone())
-                .description(c.body.clone())
-                .confirm()
-                .ok_text(c.action.clone())
-                .when(c.danger, |d| d.ok_variant(ButtonVariant::Danger))
+            let closed = closing.clone();
+            let clear = move |cx: &mut gpui::App| {
+                closed.set(true);
+                let _ = close_this.update(cx, |app, _| {
+                    if app.github.confirm.as_ref().is_some_and(|c| c.id == close_id) {
+                        app.github.confirm = None;
+                    }
+                });
+            };
+            if !valid && !closing.replace(true) {
+                let clear = clear.clone();
+                window.defer(cx, move |window, cx| {
+                    clear(cx);
+                    window.close_dialog(cx);
+                });
+            }
+            let cancel = cancel_focus.clone();
+            let accept = confirm_focus.clone();
+            let confirm = if c.danger {
+                kit::danger_button("confirm-ok", c.action.clone(), palette, cx)
+            } else {
+                kit::primary_button("confirm-ok", c.action.clone(), palette, cx)
+            };
+            kit::compact_frame(dialog, 460., palette, window)
+                .overlay_closable(false)
                 .on_ok(move |_, _, cx| {
                     let _ = this.update(cx, |app, cx| {
                         if app.gh_confirm_valid(&open) {
@@ -909,13 +1005,20 @@ impl Desktop {
                     });
                     true
                 })
-                .on_close(move |_, _, cx| {
-                    let _ = close_this.update(cx, |app, _| {
-                        if app.github.confirm.as_ref().is_some_and(|c| c.id == close_id) {
-                            app.github.confirm = None;
-                        }
-                    });
-                })
+                .on_close(move |_, _, cx| clear(cx))
+                .child(
+                    kit::compact_body(c.title.clone(), Some(c.body.clone().into()), palette).child(
+                        kit::actions()
+                            .child(
+                                kit::secondary_button("confirm-cancel", "Cancel", palette)
+                                    .track_focus(&cancel_focus)
+                                    .on_click(move |_, window, cx| cancel.dispatch_action(&Cancel, window, cx)),
+                            )
+                            .child(confirm.track_focus(&confirm_focus).on_click(move |_, window, cx| {
+                                accept.dispatch_action(&ConfirmAction { secondary: false }, window, cx);
+                            })),
+                    ),
+                )
         });
     }
 
@@ -935,6 +1038,9 @@ impl Desktop {
     }
 
     fn gh_act_in(&mut self, session: &str, src: String, action: GhAction, cx: &mut Context<Self>) {
+        if self.store.view_root(session).is_some() {
+            return;
+        }
         let session = session.to_owned();
         if self.github.view(&session).and_then(|v| v.act.as_ref()).is_some_and(|a| !a.done) {
             return;
@@ -993,7 +1099,9 @@ impl Desktop {
             _ => {}
         });
         input.update(cx, |state, cx| state.focus(window, cx));
-        self.github.picker = Some(BranchPicker { input, _changes: changes });
+        self.github.picker = Some(BranchPicker {
+            input, _changes: changes, rows_focus: RefCell::default(), scroll: ScrollHandle::new(),
+        });
         if let Some(id) = self.gh_session().map(str::to_owned) {
             self.gh_need(&id, GhKind::Branches);
         }
@@ -1047,6 +1155,9 @@ impl Desktop {
         let shown: Vec<&GhBranchItem> = items.iter().filter(|b| b.name.to_lowercase().contains(&query.to_lowercase())).take(100).collect();
         let exact = items.iter().any(|b| b.name == query);
         let invalid = (!query.is_empty()).then(|| bad_branch(&query)).flatten();
+        let mut enabled = Vec::new();
+        let mut handles = picker.rows_focus.borrow_mut();
+        handles.retain(|name, _| name.is_empty() || shown.iter().any(|branch| &branch.name == name));
         let dim = |t: String| div().px(px(10.)).py(px(6.)).text_size(meta).line_height(gpui::relative(1.45)).text_color(p.muted).child(t);
         // .mi: padding 7px 10px, radius 8; disabled at half opacity (styles.css:307, 453)
         let row = |id: gpui::SharedString, off: bool| {
@@ -1075,14 +1186,11 @@ impl Desktop {
                 .text_size(self.text_scale.size(TypeRole::Caption))
                 .child(t)
         };
-        let body = match list {
-            None => self.gh_wait("Loading branches…").px(px(10.)).into_any_element(),
-            Some(Err(error)) => dim(error.to_owned()).into_any_element(),
-            Some(Ok(_)) if shown.is_empty() && query.is_empty() => dim("No local branches.".into()).into_any_element(),
-            Some(Ok(_)) => div()
-                .flex()
-                .flex_col()
-                .children(shown.iter().map(|b| {
+        let mut rows = match list {
+            None => vec![self.gh_wait("Loading branches…").px(px(10.)).into_any_element()],
+            Some(Err(error)) => vec![dim(error.to_owned()).into_any_element()],
+            Some(Ok(_)) if shown.is_empty() && query.is_empty() => vec![dim("No local branches.".into()).into_any_element()],
+            Some(Ok(_)) => shown.iter().enumerate().map(|(index, b)| {
                     let off = blocked || b.worktree.is_some();
                     let tip = match &b.worktree {
                         Some(tree) => format!("Checked out in {tree}"),
@@ -1091,6 +1199,8 @@ impl Desktop {
                     };
                     let (name, current) = (b.name.clone(), b.current);
                     row(format!("gh-pick-{}", b.name).into(), off)
+                        .role(Role::MenuItem)
+                        .aria_label(b.name.clone())
                         .when(current, |d| d.bg(p.soft))
                         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                         .child(
@@ -1105,16 +1215,18 @@ impl Desktop {
                                 .when(b.worktree.is_some(), |d| d.child(tag("worktree"))),
                         )
                         .when(!off, |d| {
-                            d.on_click(cx.listener(move |app, _, window, cx| {
+                            let focus = handles.entry(name.clone()).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone();
+                            enabled.push((index, focus.clone()));
+                            d.track_focus(&focus).focus_visible(|d| d.bg(p.hover))
+                            .on_click(cx.listener(move |app, _, window, cx| {
                                 app.github.picker = None;
                                 if !current {
                                     app.gh_run("picker".into(), GhAction::Checkout { branch: name.clone() }, None, window, cx);
                                 }
                                 cx.notify();
                             }))
-                        })
-                }))
-                .into_any_element(),
+                        }).into_any_element()
+                }).collect(),
         };
         let create = (!query.is_empty() && !exact).then(|| {
             let off = blocked || invalid.is_some();
@@ -1133,13 +1245,18 @@ impl Desktop {
                 )
                 .child(div().text_size(meta).line_height(gpui::relative(1.3)).text_color(p.muted).child(sub))
                 .when(!off, |d| {
-                    d.on_click(cx.listener(move |app, _, window, cx| {
+                    let focus = handles.entry(String::new()).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone();
+                    enabled.push((rows.len(), focus.clone()));
+                    d.track_focus(&focus).focus_visible(|d| d.bg(p.hover))
+                    .on_click(cx.listener(move |app, _, window, cx| {
                         app.github.picker = None;
                         app.gh_run("picker".into(), GhAction::CreateBranch { branch: branch.clone() }, None, window, cx);
                         cx.notify();
                     }))
-                })
+                }).into_any_element()
         });
+        rows.extend(create);
+        let scroll = picker.scroll.clone();
         // .pop.ghp-bpick: 320px, padding 6, radius 12, ring line + soft drop shadow, 4px under the trigger (styles.css:292, 917)
         let panel = div()
             .id("gh-branch-picker")
@@ -1156,17 +1273,30 @@ impl Desktop {
                 app.github.picker = None;
                 cx.notify();
             }))
-            .capture_key_down(cx.listener(|app, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    app.github.picker = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                }
+            .capture_key_down(cx.listener(move |app, event: &gpui::KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        app.github.picker = None;
+                        cx.notify();
+                    }
+                    key @ ("up" | "down") if !enabled.is_empty() && !event.keystroke.modifiers.modified() => {
+                        let at = enabled.iter().position(|(_, focus)| focus.is_focused(window));
+                        let len = enabled.len();
+                        let next = if key == "down" { at.map_or(0, |i| (i + 1) % len) }
+                            else { at.map_or(len - 1, |i| (i + len - 1) % len) };
+                        let (index, focus) = &enabled[next];
+                        focus.focus(window, cx);
+                        scroll.scroll_to_item(*index);
+                    }
+                    _ => return,
+                };
+                window.prevent_default();
+                cx.stop_propagation();
             }))
             .child(div().mb(px(4.)).child(gpui_component::input::Input::new(&picker.input).appearance(false).bg(p.soft).rounded(px(8.)).px(px(10.)).py(px(7.))))
             .when(state.busy, |d| d.child(dim("The agent is working. Switch branches once it finishes.".into())))
             .when(state.dirty > 0 && !state.busy, |d| d.child(dim(format!("{}. Commit or stash them before switching.", plural(state.dirty, "changed file")))))
-            .child(div().id("gh-blist").max_h(px(320.)).overflow_y_scroll().child(body).children(create));
+            .child(BranchList { rows, scroll: picker.scroll.clone() });
         div()
             .absolute()
             .top(px(40.))
@@ -1178,8 +1308,12 @@ impl Desktop {
     // ---- render ----
 
     pub(super) fn render_github(&self, cx: &Context<Self>) -> AnyElement {
+        GithubLayout(cx.weak_entity()).into_any_element()
+    }
+
+    fn render_github_layout(&self, wide_window: bool, cx: &Context<Self>) -> AnyElement {
         let p = self.palette;
-        let wide = self.panel_ui.expanded;
+        let wide = self.panel_ui.expanded && wide_window;
         let root = div()
             .id("sc-github")
             .role(Role::TabPanel)
@@ -1278,6 +1412,7 @@ impl Desktop {
         let act = view.and_then(|v| v.act.clone());
         let running = act.as_ref().is_some_and(|a| !a.done);
         let remote_ok = state.gh == "ok" && state.repo.is_some();
+        let read_only = self.store.selected_view_root().is_some();
 
         // Repo row: owner/name and the sync counts (.ghp-repo, .ghp-sync: styles.css:880-888).
         let repo = div()
@@ -1343,22 +1478,20 @@ impl Desktop {
             .child(outline(p.line2, 9.))
             .text_color(p.ink)
             .text_size(meta)
-            .cursor_pointer()
-            .hover(|d| d.bg(p.soft))
             .child(stroke_icon(BRANCH_ICON, 14.).text_color(p.muted))
             .child(div().flex_1().min_w_0().truncate().font_family(CODE_FONT).child(branch_label.clone()))
-            .child(chevron(10., false).text_color(p.muted))
-            .tooltip({
+            .when(!read_only, |d| d.cursor_pointer().hover(|d| d.bg(p.soft))
+                .child(chevron(10., false).text_color(p.muted)).tooltip({
                 let tip = state.branch.as_ref().map_or("Detached HEAD. Switch or create a branch".to_owned(), |b| format!("On {b}. Switch or create a branch"));
                 move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-            });
+            }));
         let branch_picker = div()
             .relative()
             .w_full()
-            .child(branch_btn.on_click(cx.listener(|app, _, window, cx| app.gh_toggle_picker(window, cx))))
+            .child(branch_btn.when(!read_only, |d| d.on_click(cx.listener(|app, _, window, cx| app.gh_toggle_picker(window, cx)))))
             .when(self.github.picker.is_some(), |d| d.child(self.gh_branch_popover(state, blocked, cx)));
 
-        let actions = primary(state).map(|prim| {
+        let actions = primary(state).filter(|_| !read_only).map(|prim| {
             let label = if running {
                 format!("{}…", running_label(act.as_ref().map_or("", |a| a.kind)))
             } else {
@@ -1696,6 +1829,10 @@ impl Desktop {
         };
         let failing = pr.checks.iter().filter(|c| c.state == "fail").count();
         let shown = full || self.github.pr_open.unwrap_or(failing > 0);
+        let elapsed = self.github.pr_motion
+            .filter(|_| !full && !self.lite_mode() && !cx.reduce_motion())
+            .map_or(f32::INFINITY, |at| at.elapsed().as_secs_f32() * 1000.);
+        let turn = disclosure_turn(shown, elapsed);
         let (status, tone) = pr_status(pr);
         let title = if full {
             let url = pr.url.clone();
@@ -1728,6 +1865,10 @@ impl Desktop {
         } else {
             div()
                 .id("gh-pr-line")
+                .role(Role::Button)
+                .aria_expanded(shown)
+                .focusable()
+                .tab_stop(true)
                 .flex()
                 .when(shown, |d| d.items_start())
                 .when(!shown, |d| d.items_center())
@@ -1744,6 +1885,7 @@ impl Desktop {
                 .hover(|d| d.bg(p.soft))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.github.pr_open = Some(!shown);
+                    app.github.pr_motion = Some(std::time::Instant::now());
                     cx.notify();
                 }))
                 .child(stroke_icon(PR_ICON, 14.).text_color(p.muted).when(shown, |i| i.mt(px(1.))))
@@ -1756,7 +1898,8 @@ impl Desktop {
                         .child(format!("#{} {}", pr.number, pr.title)),
                 )
                 .child(self.gh_chip(status, tone))
-                .child(chevron(10., false).text_color(p.muted).when(shown, |i| i.rotate(gpui::percentage(0.5))))
+                .child(chevron(10., false).text_color(p.muted).rotate(gpui::percentage(turn * 0.5)))
+                .children((elapsed < 160.).then(disclosure_frame))
                 .into_any_element()
         };
         let fail: Vec<_> = pr.checks.iter().filter(|c| c.state == "fail").cloned().collect();
@@ -1794,6 +1937,10 @@ impl Desktop {
                 .flex_col()
                 .gap(px(8.))
                 .when(!full, |d| d.pt(px(2.)).pr(px(12.)).pb(px(10.)).pl(px(34.)))
+                .when(elapsed < 180., |d| {
+                    let amount = crate::dock::css_out(elapsed / 180.);
+                    d.relative().top(px(-4. * (1. - amount))).opacity(amount).child(disclosure_frame())
+                })
                 .child(
                     div()
                         .flex()
@@ -1864,20 +2011,44 @@ impl Desktop {
             Some((GhList::Changes(ch), _)) => Some(ch),
             _ => None,
         };
+        let kinds = Self::gh_kinds(state);
+        let tabs_focus: Vec<_> = kinds.iter().map(|&kind| {
+            self.github.tabs_focus.borrow_mut().entry(kind)
+                .or_insert_with(|| cx.focus_handle()).clone().tab_stop(kind == shown)
+        }).collect();
+        let width = self.github.tabs_width.get();
+        let narrow = width <= px(440.);
+        let compact = width <= px(330.);
+        let desktop = cx.weak_entity();
         // .ghp-tabs: 40px, padding 0 8px, gap 2, border-bottom (styles.css:968-975)
         let tabs = div()
             .id("gh-tabs")
             .role(Role::TabList)
             .aria_label("Lists")
+            .relative()
             .flex_none()
             .flex()
-            .gap(px(2.))
+            .gap(px(if compact { 0. } else { 2. }))
             .h(px(40.))
             .px(px(8.))
             .border_b_1()
             .border_color(p.line)
             .overflow_hidden()
-            .children(Self::gh_kinds(state).into_iter().map(|k| {
+            .child(gpui::canvas(
+                move |bounds, window, cx| {
+                    if bounds.size.width != width {
+                        let desktop = desktop.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = desktop.update(cx, |app, cx| {
+                                app.github.tabs_width.set(bounds.size.width);
+                                cx.notify();
+                            });
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            ).absolute().inset_0())
+            .children(kinds.iter().enumerate().map(|(index, &k)| {
                 let n = match k {
                     GhKind::Changes => changes.map_or(state.dirty, |c| c.files.len() as u64 + c.more_files),
                     GhKind::Prs => state.counts.prs,
@@ -1886,10 +2057,18 @@ impl Desktop {
                 };
                 let up = if k == GhKind::Changes { changes.map_or(state.ahead, |c| c.commits.len() as u64 + c.more_commits) } else { 0 };
                 let selected = k == shown;
+                let key_order = kinds.clone();
+                let key_focus = tabs_focus.clone();
+                let click_focus = tabs_focus[index].clone();
                 div()
                     .id(gpui::SharedString::from(format!("gh-tab-{}", list_name(k))))
                     .role(Role::Tab)
                     .aria_selected(selected)
+                    .aria_label(format!("{}, {n}{}", list_name(k), if up > 0 {
+                        format!(", {} to push", plural(up, "commit"))
+                    } else { String::new() }))
+                    .track_focus(&tabs_focus[index])
+                    .focus_visible(|tab| tab.rounded(px(8.)).bg(p.soft))
                     .relative()
                     .flex_none()
                     .flex()
@@ -1899,19 +2078,37 @@ impl Desktop {
                     .cursor_pointer()
                     .text_color(if selected { p.ink } else { p.muted })
                     .hover(|d| d.text_color(p.ink))
-                    .child(list_name(k))
-                    .child(
+                    .child(if narrow && k == GhKind::Prs { "PRs" } else { list_name(k) })
+                    .when(!compact || selected || index == 0, |tab| tab.child(
                         div()
                             .flex()
                             .text_size(meta)
                             .text_color(p.faint)
                             .child(num(n))
                             .when(up > 0, |d| d.child(div().text_color(p.muted).child(format!(" ↑{up}")))),
-                    )
+                    ))
                     .when(selected, |d| {
                         d.child(div().absolute().left(px(8.)).right(px(8.)).bottom(px(-1.)).h(px(2.)).rounded_t(px(2.)).bg(p.ink))
                     })
-                    .on_click(cx.listener(move |app, _, _, cx| app.gh_select_list(k, cx)))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        click_focus.focus(window, cx);
+                        app.gh_select_list(k, cx);
+                    }))
+                    .on_key_down(cx.listener(move |app, event: &gpui::KeyDownEvent, window, cx| {
+                        if event.keystroke.modifiers.modified() { return; }
+                        let len = key_order.len();
+                        let next = match event.keystroke.key.as_str() {
+                            "left" => (index + len - 1) % len,
+                            "right" => (index + 1) % len,
+                            "home" => 0,
+                            "end" => len - 1,
+                            _ => return,
+                        };
+                        app.gh_select_list(key_order[next], cx);
+                        key_focus[next].focus(window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }))
             }));
         let body = if shown == GhKind::Changes {
             self.gh_changes_view(state, wide, cx)
@@ -1932,6 +2129,7 @@ impl Desktop {
     }
 
     fn gh_list_body(&self, view: Option<&GhView>, kind: GhKind, busy: bool, cx: &Context<Self>) -> AnyElement {
+        let read_only = self.store.selected_view_root().is_some();
         let p = self.palette;
         let meta = self.text_scale.size(TypeRole::Meta);
         let Some((list, _)) = view.and_then(|v| v.lists.get(&kind)) else {
@@ -2017,6 +2215,8 @@ impl Desktop {
                     let branch = pr.branch.clone();
                     let tail = if pr.current {
                         self.gh_tag("this branch", false, None)
+                    } else if read_only {
+                        div().into_any_element()
                     } else {
                         self.gh_row_acts(
                             &src,
@@ -2070,6 +2270,8 @@ impl Desktop {
                         let home = &self.store.home;
                         let tree = if !home.is_empty() && tree.starts_with(home.as_str()) { format!("~{}", &tree[home.len()..]) } else { tree.clone() };
                         self.gh_tag("in worktree", true, Some(format!("Open in {tree}. Checked out there, so it cannot be switched to, opened in a new session or deleted here")))
+                    } else if read_only {
+                        div().into_any_element()
                     } else {
                         self.gh_row_acts(
                             &src,

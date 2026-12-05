@@ -6,7 +6,8 @@ pub(crate) static VIEWER_DECODED: std::sync::atomic::AtomicU64 = std::sync::atom
 pub(crate) static FRAME_PROBE: std::sync::Mutex<Option<Vec<serde_json::Value>>> = std::sync::Mutex::new(None);
 pub(crate) use attachments::{image_format, prepare_upload_image};
 mod drafts;
-mod outbox;
+mod focus;
+pub(crate) mod outbox;
 mod pickers;
 mod queue;
 mod settings;
@@ -17,6 +18,7 @@ mod widgets;
 use crate::{
     protocol::{ActiveSkill, ClientMessage, HandoffPhase, ServerMessage, Status},
     shell::{Desktop, Interrupt},
+    theme::TypeRole,
 };
 use gpui::{
     AppContext as _, Context, Entity, EntityInputHandler as _, ExternalPaths, Focusable as _,
@@ -25,14 +27,13 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    Disableable as _, Sizable as _,
+    Disableable as _, FocusTrapElement as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{
         Backspace, Enter, Escape, IndentInline, InputEditsEvent, InputEvent, MoveDown, MoveUp,
         OutdentInline, Rope, RopeExt as _, Textarea, TextareaState,
     },
 };
-use gpui_kit_assets::IconName;
 use serde::{Deserialize, Serialize};
 use gpui::Bounds;
 use std::{
@@ -52,8 +53,11 @@ use typing::{Dictation, DictationPhase, Typing};
 use widgets::Widgets;
 
 pub(crate) struct ComposerTriggers {
+    frame: FocusHandle,
+    focus_panel: FocusHandle,
     add: FocusHandle,
     model: FocusHandle,
+    effort: FocusHandle,
     mode: FocusHandle,
     usage: FocusHandle,
     skills: FocusHandle,
@@ -65,6 +69,10 @@ pub(crate) struct ComposerTriggers {
 #[derive(Default)]
 struct Anchors {
     composer: Cell<Option<Bounds<Pixels>>>,
+    painted_height: Cell<Option<Pixels>>,
+    painted_prompt: Cell<Option<gpui::Point<Pixels>>>,
+    text_height: Cell<Option<Pixels>>,
+    compact_text_inset: Cell<Option<(bool, Pixels)>>,
     add: Cell<Option<Bounds<Pixels>>>,
     model: Cell<Option<Bounds<Pixels>>>,
     mode: Cell<Option<Bounds<Pixels>>>,
@@ -103,8 +111,11 @@ impl ComposerTriggers {
 
     pub(crate) fn new(cx: &Context<Desktop>) -> Self {
         Self {
+            frame: cx.focus_handle(),
+            focus_panel: cx.focus_handle(),
             add: cx.focus_handle(),
             model: cx.focus_handle(),
+            effort: cx.focus_handle(),
             mode: cx.focus_handle(),
             usage: cx.focus_handle(),
             skills: cx.focus_handle(),
@@ -149,6 +160,7 @@ pub(crate) struct ComposerState {
     owner: Option<String>,
     draft: Draft,
     edit_text: Rope,
+    mentions: Rc<[Range<usize>]>,
     pub(crate) interrupt_count: u64,
     // Closed and inactive tabs share the same 40-draft limit as the web client.
     parked: VecDeque<(String, Draft)>,
@@ -156,6 +168,7 @@ pub(crate) struct ComposerState {
     restore_trigger: Option<FocusHandle>,
     settings: SettingsPicker,
     typing: Typing,
+    focus: focus::FocusMode,
     dictation: Dictation,
     persistence: DraftPersistence,
     outbox: Outbox,
@@ -165,9 +178,12 @@ pub(crate) struct ComposerState {
     composition_ended: Option<Instant>,
     placeholder: Option<&'static str>,
     compact: bool,
+    shape_motion: Option<ShapeMotion>,
+    plus_rotation: Option<(bool, Instant, f32)>,
     text_rows: usize,
     fixed_draft_layout: bool,
     handoff: Option<HandoffPhase>,
+    send_press: ButtonPress,
     active_skills: Vec<ActiveSkill>,
     selection: Range<usize>,
     selection_pending: Option<gpui::Task<()>>,
@@ -176,6 +192,50 @@ pub(crate) struct ComposerState {
     link_clicked: Option<Range<usize>>,
     external_file_drag: bool,
 }
+
+#[derive(Clone, Copy)]
+struct ShapeMotion {
+    started: Instant,
+    radius: f32,
+    height: Pixels,
+    prompt: Option<gpui::Point<Pixels>>,
+}
+
+pub(crate) struct ButtonPress {
+    down: bool,
+    from: f32,
+    changed: Instant,
+}
+
+impl Default for ButtonPress {
+    fn default() -> Self {
+        Self { down: false, from: 1., changed: Instant::now() }
+    }
+}
+
+impl ButtonPress {
+    pub(crate) fn set(&mut self, down: bool, seconds: f32, ease: [f32; 4]) -> bool {
+        if self.down == down {
+            return false;
+        }
+        self.from = self.sample(seconds, ease, true).0;
+        self.changed = Instant::now();
+        self.down = down;
+        true
+    }
+
+    pub(crate) fn sample(&self, seconds: f32, ease: [f32; 4], motion: bool) -> (f32, bool) {
+        let target = if self.down { 0.97 } else { 1. };
+        if !motion {
+            return (1., false);
+        }
+        let progress = (self.changed.elapsed().as_secs_f32() / seconds).min(1.);
+        let scale = self.from + (target - self.from) * crate::theme::bezier(ease, progress);
+        (scale, progress < 1. && self.from != target)
+    }
+}
+
+const SEND_EASE: [f32; 4] = [0., 0., 0.58, 1.];
 
 impl ComposerState {
     fn draft_mut(&mut self, session: &str) -> &mut Draft {
@@ -249,7 +309,9 @@ impl Desktop {
         .detach();
         let editor_focus = editor.read(cx).focus_handle(cx);
         cx.on_blur(&editor_focus, window, |app, _, cx| {
-            app.end_dictation_hold(false, cx);
+            if !app.pointer_dictation() {
+                app.end_dictation_hold(false, cx);
+            }
             cx.notify();
         })
         .detach();
@@ -303,6 +365,11 @@ impl Desktop {
                 }
                 app.save_composer_draft(window, cx);
                 let editor = app.composer.read(cx);
+                let mentions = attachments::composer_mention_marks(editor.text());
+                let mention_marks_changed = app.composer_ui.mentions.as_ref() != mentions.as_slice();
+                if mention_marks_changed {
+                    app.composer_ui.mentions = mentions.into();
+                }
                 let fixed = (editor.text().len() > 4096 || editor.text().lines_len() > 1)
                     && !app.composer_empty(cx)
                     && editor.text().byte(0) != b'/';
@@ -311,6 +378,7 @@ impl Desktop {
                     && picker_closed
                     && app.composer_ui.picker.is_closed()
                     && !had_link
+                    && !mention_marks_changed
                     && app.composer_ui.draft.tray.is_empty();
                 app.composer_ui.fixed_draft_layout = fixed;
                 if !editor_only {
@@ -401,7 +469,9 @@ impl Desktop {
         }
         self.composer_ui.draft.tray.clear_notice();
         self.composer_ui.picker.close();
+        self.composer_ui.send_press = ButtonPress::default();
         self.composer_ui.fixed_draft_layout = false;
+        self.composer_ui.focus = focus::FocusMode::default();
         self.end_dictation_hold(false, cx);
         self.composer_ui.link_clicked = None;
         self.composer_ui.selection_pending = None;
@@ -428,7 +498,7 @@ impl Desktop {
 
     pub(crate) fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
         // The replay viewer is modal: focus stays in it, so Enter there can never send the draft.
-        if crate::blocks::replay_open(cx) {
+        if crate::blocks::replay_open(cx) || crate::theme::focus_overlay::focus_open(cx) {
             return;
         }
         self.composer
@@ -494,7 +564,10 @@ impl Desktop {
     }
 
     fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.composer_ui.dictation.phase().is_some() || crate::blocks::replay_open(cx) {
+        if self.composer_ui.dictation.phase().is_some()
+            || crate::blocks::replay_open(cx)
+            || crate::theme::focus_overlay::focus_open(cx)
+        {
             return;
         }
         if self.composer_empty(cx)
@@ -557,8 +630,6 @@ impl Desktop {
             if let Some((_, ids)) = stretch {
                 self.mark_stretches_reported(ids);
             }
-            self.clear_conversation_send_notices();
-            self.jump_to_latest();
             self.composer_ui.draft = Draft::default();
             self.reset_prompt_recall();
             self.composer_ui.picker.close();
@@ -621,8 +692,6 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.submit_composer_outbox(message, window, cx) {
-            self.clear_conversation_send_notices();
-            self.jump_to_latest();
             cx.notify();
             true
         } else {
@@ -660,7 +729,8 @@ impl Desktop {
         if self.observe_explain(message, window, cx) || self.observe_dictation(message, window, cx) {
             return true;
         }
-        self.composer_ui.settings.observe(message);
+        self.observe_composer_settings(message);
+        self.observe_conversation_turn_start(message);
         if self.observe_composer_outbox(message, window, cx) {
             return true;
         }
@@ -686,6 +756,9 @@ impl Desktop {
             .picker
             .observe(message, self.store.current.as_deref())
         {
+            if matches!(message, ServerMessage::Mentions { .. }) {
+                self.sync_reference_path(window, cx);
+            }
             self.refresh_typed_picker(window, cx);
         }
         false
@@ -702,6 +775,7 @@ impl Desktop {
 
     pub(crate) fn sync_composer_edit_text(&mut self, cx: &gpui::App) {
         self.composer_ui.edit_text = self.composer.read(cx).text().clone();
+        self.composer_ui.mentions = attachments::composer_mention_marks(&self.composer_ui.edit_text).into();
     }
 
     // Web PluginBand.tsx appendComposer: after the draft, multi-line text as a new paragraph.
@@ -732,7 +806,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let focus = !crate::blocks::replay_open(cx);
+        let focus = !crate::blocks::replay_open(cx) && !crate::theme::focus_overlay::focus_open(cx);
         self.composer.update(cx, |editor, cx| {
             editor.set_selected_range(range, cx);
             editor.replace(text, window, cx);
@@ -767,7 +841,7 @@ impl Desktop {
             && !self.composer_ui.composing
     }
 
-    fn handoff_label(&self) -> Option<&'static str> {
+    pub(crate) fn handoff_label(&self) -> Option<&'static str> {
         match self.composer_ui.handoff {
             Some(HandoffPhase::Writing) => {
                 Some("Writing the handoff… your message will send after")
@@ -809,6 +883,14 @@ impl Desktop {
         let empty = self.composer_empty(cx);
         let dictating = self.composer_ui.dictation.phase();
         let narrow = width <= px(400.);
+        let rows = editor.display_map().wrap_row_count().max(1);
+        let compact_inset = self
+            .composer_triggers
+            .anchors
+            .compact_text_inset
+            .get()
+            .filter(|(was_narrow, _)| *was_narrow == narrow)
+            .map(|(_, inset)| inset);
         let compact = !draft.tray.has_pending()
             && draft.skills.is_empty()
             && !self.composer_ui.picker.expands()
@@ -823,13 +905,14 @@ impl Desktop {
                 } else {
                     306.
                 };
-                let room = width - px(gap);
+                let room = width - compact_inset.unwrap_or(px(gap)).max(px(gap));
                 let slack = if self.composer_ui.compact {
                     px(0.)
                 } else {
                     px(32.)
                 };
                 room >= px(96.)
+                    && (!self.composer_ui.compact || rows == 1)
                     && !value.contains('\t')
                     && window
                         .text_system()
@@ -850,19 +933,62 @@ impl Desktop {
                         + slack
                         <= room
             });
+        let line_height = (24. * self.text_scale.multiplier()).round();
+        let natural_text_height = rows.max(2) as f32 * line_height;
+        let motion = self.window_visible && !cx.reduce_motion() && !self.lite_mode();
+        let shape_progress = |started: Instant| {
+            crate::dock::css_out((started.elapsed().as_secs_f32() / 0.26).min(1.))
+        };
+        let anchors = &self.composer_triggers.anchors;
+        if !motion {
+            self.composer_ui.shape_motion = None;
+        } else if compact != self.composer_ui.compact && let Some(height) = anchors.painted_height.get() {
+            let previous = if self.composer_ui.compact { 26. } else { 16. };
+            let radius = self.composer_ui.shape_motion.map_or(previous, |motion| {
+                motion.radius + (previous - motion.radius) * shape_progress(motion.started)
+            });
+            self.composer_ui.shape_motion = Some(ShapeMotion {
+                started: Instant::now(),
+                radius,
+                height,
+                prompt: anchors.painted_prompt.get(),
+            });
+        }
+        self.fit_composer_focus(compact, natural_text_height, window, cx);
         self.composer_ui.compact = compact;
+        let expanded = self.composer_focus_open();
+        let layered = self.composer_focus_layered();
+        let target_radius = if compact { 26. } else { 16. };
+        let shape = match self.composer_ui.shape_motion {
+            Some(motion) if !layered && motion.started.elapsed() < Duration::from_millis(260) => {
+                window.request_animation_frame();
+                Some((motion, shape_progress(motion.started)))
+            }
+            _ => {
+                self.composer_ui.shape_motion = None;
+                None
+            }
+        };
+        let radius = px(shape.map_or(target_radius, |(motion, progress)| {
+            motion.radius + (target_radius - motion.radius) * progress
+        }));
+        let show_toggle = self.composer_ui.focus.show_toggle();
+        let compact_text_height = natural_text_height.min(focus::COMPACT_TEXT_MAX);
+        let panel_height = self.composer_focus_height(compact, compact_text_height, window);
+        if layered && self.composer_ui.focus.is_moving() {
+            window.request_animation_frame();
+        }
+        let draft = &self.composer_ui.draft;
         let stop = working && empty && hold.is_none();
-        let focused = editor.focus_handle(cx).is_focused(window);
+        let focused = self.composer_triggers.frame.contains_focused(window, cx);
         let palette = self.palette;
         let weak = cx.weak_entity();
         let session = self.store.current.clone();
         // styles.css `.input textarea`: line 24px and min 48px scaled, max 208px, no padding.
-        let line_height = (24. * self.text_scale.multiplier()).round();
-        let rows = self.composer.read(cx).display_map().wrap_row_count().max(1);
         let text_height = if compact {
             line_height
         } else {
-            (rows.max(2) as f32 * line_height).min(208.)
+            compact_text_height
         };
         let text = Textarea::new(&self.composer)
             .aria_label("Message")
@@ -872,6 +998,7 @@ impl Desktop {
             .text_size(px(16. * self.text_scale.multiplier()))
             .line_height(px(line_height))
             .h(px(text_height))
+            .when(expanded, |text| text.h(gpui::relative(1.)))
             .w_full()
             .on_paste(move |item, window, cx| {
                 Self::handle_composer_paste(&weak, session.as_deref(), item, window, cx)
@@ -879,10 +1006,11 @@ impl Desktop {
         let text = div()
             .flex_1()
             .min_w_0()
+            .when(expanded, |text| text.size_full().overflow_hidden())
             .when(compact, |text| text.ml(px(-1.)))
             .capture_key_down(cx.listener(Self::dictation_key_down))
             .capture_key_up(cx.listener(|app, event: &gpui::KeyUpEvent, _, cx| {
-                if event.keystroke.key == "space" {
+                if event.keystroke.key == "space" && !app.pointer_dictation() {
                     app.end_dictation_hold(false, cx);
                 }
             }))
@@ -934,6 +1062,7 @@ impl Desktop {
                     || app.end_dictation_hold(true, cx)
                     || app.dismiss_attachment_tools(cx)
                     || app.close_composer_picker(cx)
+                    || app.escape_composer_focus(window, cx)
                 {
                     cx.stop_propagation();
                 }
@@ -967,20 +1096,41 @@ impl Desktop {
             }))
             .child(text)
             .children(self.render_composer_link_marks());
+        let text = focus::MovingPrompt {
+            child: text.into_any_element(),
+            anchors: self.composer_triggers.anchors.clone(),
+            motion: shape.and_then(|(motion, progress)| Some((motion.prompt?, progress))),
+        };
+        let plus_open = self.composer_ui.picker.expands();
+        let plus_angle = |open| if open { std::f32::consts::FRAC_PI_4 } else { 0. };
+        let angle_at = |open, from, started: Instant| {
+            let progress = (started.elapsed().as_secs_f32() / 0.2).min(1.);
+            from + (plus_angle(open) - from) * crate::theme::bezier(crate::theme::OUT, progress)
+        };
+        let (open, started, from) = self.composer_ui.plus_rotation
+            .unwrap_or((plus_open, Instant::now(), plus_angle(plus_open)));
+        if open != plus_open {
+            self.composer_ui.plus_rotation = Some((plus_open, Instant::now(), angle_at(open, from, started)));
+        } else if self.composer_ui.plus_rotation.is_none() {
+            self.composer_ui.plus_rotation = Some((open, started, from));
+        }
+        let (open, started, from) = self.composer_ui.plus_rotation.unwrap();
+        let angle = if motion && started.elapsed() < Duration::from_millis(200) && from != plus_angle(open) {
+            window.request_animation_frame();
+            angle_at(open, from, started)
+        } else {
+            plus_angle(open)
+        };
         let add = Button::new("composer-add").cursor_pointer()
             .track_focus(&self.composer_triggers.add)
             .accessibility_label("Attach and more")
-            .tooltip("Attach, skills and more")
+            .tooltip("Attach, voice, skills and more")
             .group("composer-attach")
             // Open, the web + turns 45° into an × on a soft disc.
             .child(div().id("attach-icon").group_hover("composer-attach", |icon| icon.text_color(palette.ink))
-                .when(self.composer_ui.picker.expands(), |icon| icon.text_color(palette.ink))
+                .when(plus_open, |icon| icon.text_color(palette.ink))
                 .child(crate::dock::path_icon(12, "M6 1v10M1 6h10").size(px(12.)).transform(
-                    gpui::Transformation::rotate(gpui::radians(if self.composer_ui.picker.expands() {
-                        std::f32::consts::FRAC_PI_4
-                    } else {
-                        0.
-                    })),
+                    gpui::Transformation::rotate(gpui::radians(angle)),
                 )))
             .small()
             .custom(
@@ -989,15 +1139,17 @@ impl Desktop {
                     .hover(palette.soft)
                     .active(palette.soft),
             )
-            .when(self.composer_ui.picker.expands(), |button| button.bg(palette.soft))
-            .size(px(30.))
-            .rounded(px(14.))
+            .when(plus_open, |button| button.bg(palette.soft))
+            .size(px(28.))
+            .rounded_full()
             .disabled(!writable)
             .on_click(cx.listener(|app, _, window, cx| {
                 app.toggle_composer_trigger(Picker::Add, window, cx)
             }));
         let send_label = if stop {
             "Stop"
+        } else if draft.tray.is_reading() {
+            "Reading attachments…"
         } else if hold.is_some() {
             "Send after the handoff"
         } else if working {
@@ -1005,8 +1157,39 @@ impl Desktop {
         } else {
             "Send"
         };
-        let send_disabled =
-            self.stress.is_some() || stop && !writable || !stop && draft.tray.is_reading();
+        let send_disabled = self.stress.is_some()
+            || stop && !writable
+            || !stop && (draft.tray.is_reading() || dictating.is_some());
+        let mic_pressed = self.pointer_dictation();
+        let mic_enabled = self.mic_enabled();
+        let mic_title = self.mic_title();
+        let mic = (self.show_mic() && !(compact && width <= px(340.))).then(|| {
+            div().id("composer-mic").role(gpui::Role::Button)
+                .aria_label(if mic_pressed { "Stop dictating" } else { "Dictate" })
+                .aria_toggled(if mic_pressed { gpui::accesskit::Toggled::True } else { gpui::accesskit::Toggled::False })
+                .size(px(30.)).flex().items_center().justify_center().rounded(px(8.))
+                .text_color(if mic_pressed { palette.accent_text } else { palette.muted })
+                .when(mic_pressed, |el| el.bg(palette.appearance.color("--coral-wash").unwrap_or(palette.selection)))
+                .when(mic_enabled, |el| el.cursor_pointer().hover(|style| style.bg(palette.soft)))
+                .when(!mic_enabled, |el| el.opacity(0.35))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(mic_title.clone()).build(window, cx))
+                .child(Self::mic_icon().size(px(15.)))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(cx.listener(|app, _, window, cx| app.toggle_dictation(window, cx)))
+        });
+        let (send_scale, send_animating) = self.composer_ui.send_press.sample(
+            0.16, SEND_EASE, !send_disabled && self.window_visible && !cx.reduce_motion() && !self.lite_mode(),
+        );
+        if send_animating {
+            window.request_animation_frame();
+        }
+        let glyph = if stop {
+            div().size(px(7. * send_scale)).rounded(px(1.6 * send_scale)).bg(palette.on_fill).into_any_element()
+        } else {
+            settings::menu_icon(14, "M7 12V2M3 6l4-4 4 4", 1.6)
+                .size(px(14. * send_scale)).text_color(palette.on_fill).into_any_element()
+        };
+        let send_fill = if hold.is_some() { palette.muted } else { palette.fill };
         let controls = div()
             .flex()
             .items_center()
@@ -1017,26 +1200,39 @@ impl Desktop {
                     .child(self.composer_usage_button(cx))
                     .child(anchor_probe(&self.composer_triggers.anchors, |a| &a.usage)),
             )
-            .child(
+            .children(mic)
+            .child(div().id("composer-send-control")
+                .capture_any_mouse_down(cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
+                    if !send_disabled && event.button == MouseButton::Left && app.composer_ui.send_press.set(true, 0.16, SEND_EASE) {
+                        cx.notify();
+                    }
+                }))
+                .capture_any_mouse_up(cx.listener(|app, event: &gpui::MouseUpEvent, _, cx| {
+                    if event.button == MouseButton::Left && app.composer_ui.send_press.set(false, 0.16, SEND_EASE) {
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(|app, _, _, cx| {
+                    if app.composer_ui.send_press.set(false, 0.16, SEND_EASE) {
+                        cx.notify();
+                    }
+                }))
+                .child(
                 Button::new("composer-submit")
-                    // styles.css:278 `.send:disabled` keeps the arrow.
-                    .when(!(send_disabled || (dictating.is_some() && !stop)), |b| b.cursor_pointer())
+                    .when(!send_disabled, |b| b.cursor_pointer())
                     .ml(px(4.))
                     .accessibility_label(send_label)
                     .tooltip(if stop { "Stop (Esc)" } else { send_label })
-                    .icon(if stop {
-                        IconName::Square
-                    } else {
-                        IconName::ArrowUp
-                    })
-                    .primary()
-                    .when(!send_disabled, |button| {
-                        button.bg(palette.fill).text_color(palette.on_fill)
-                    })
+                    .ghost()
+                    .p_0()
+                    .child(div().size(px(32. * send_scale)).rounded_full().bg(send_fill)
+                        .flex().items_center().justify_center()
+                        .when(send_disabled, |disc| disc.opacity(0.35))
+                        .child(glyph))
                     .rounded(px(16.))
                     .w(px(32.))
                     .h(px(32.))
-                    .disabled(send_disabled || (dictating.is_some() && !stop))
+                    .disabled(send_disabled)
                     .on_click(cx.listener(|app, _, window, cx| {
                         if app.store.active.transcript.status == Status::Working
                             && app.composer_empty(cx)
@@ -1047,7 +1243,7 @@ impl Desktop {
                             app.send_prompt(window, cx);
                         }
                         cx.notify();
-                    })),
+                    }))),
             );
         let add = div()
             .relative()
@@ -1062,58 +1258,111 @@ impl Desktop {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .children(self.render_attachment_tray(cx))
-                .child(div().pt(px(9.)).pb(px(5.)).pl(px(1.)).pr(px(2.)).child(text))
+                .when(layered, |layout| layout.flex_1().min_h_0())
+                // The toggle floats in the top-right corner; content keeps clear of it instead of getting a row of its own.
+                .children(self.render_attachment_tray(expanded.then_some(window.viewport_size().height), cx)
+                    .map(|tray| div().when(show_toggle, |tray| tray.pr(px(focus::TOGGLE_CLEAR)))
+                        .when_some(shape, |tray, (_, progress)| tray.opacity(progress)).child(tray)))
+                .children(self.render_attachment_status(cx)
+                    .map(|note| div().when(show_toggle, |note| note.pr(px(focus::TOGGLE_CLEAR)))
+                        .when_some(shape, |note, (_, progress)| note.opacity(progress)).child(note)))
                 .child(
-                    footer
+                    div().relative().pt(px(9.)).pb(px(5.)).pl(px(1.)).pr(px(2.))
+                        .when(layered, |text| text.flex_1().min_h_0().overflow_hidden())
+                        .when(show_toggle, |text| text.pl_0().pr(px(focus::TOGGLE_CLEAR)))
+                        .child(text),
+                )
+                .child(
+                    footer.flex_none()
                         .children(hold.map(|label| {
                             div()
-                                .text_size(px(12.))
-                                .text_color(palette.muted)
-                                .child(label)
+                                .id("composer-handoff")
+                                .role(gpui::Role::Status)
+                                .flex_1().min_w_0().flex().items_center().gap(px(7.)).pl(px(4.))
+                                .text_size(self.text_scale.reading_size(TypeRole::Meta))
+                                .text_color(palette.accent_text)
+                                .child(crate::dock::led::Led::new(
+                                    "composer-handoff-led", crate::dock::led::LedPattern::Calm,
+                                    palette.accent, palette.line, !self.lite_mode() && self.window_visible,
+                                ).in_slot(10.))
+                                .child(div().min_w_0().truncate().child(label))
                         }))
                         .children(self.composer_argument_hint(cx))
-                        .children(self.render_dictation_tag(width < px(720.)))
-                        .child(div().flex_1())
+                        .children(self.render_dictation_tag(width < px(720.), window, cx))
+                        .children(hold.is_none().then(|| div().flex_1()))
                         .children(self.composer_active_skills(cx))
                         .child(controls),
                 )
         };
-        let composer = div()
+        let shadows = {
+            let shadow = match palette.appearance {
+                crate::theme::Appearance::Light => gpui::Hsla::from(gpui::rgb(0x3c321e)).opacity(0.25),
+                crate::theme::Appearance::Dark => gpui::black().opacity(0.40),
+                crate::theme::Appearance::Carbon => gpui::black().opacity(0.50),
+            };
+            let base = gpui::BoxShadow::new(px(0.), px(8.), shadow)
+                .blur_radius(px(12.))
+                .spread_radius(px(-16.));
+            let listening = dictating == Some(DictationPhase::Listening);
+            let mut shadows = vec![gpui::BoxShadow::new(
+                px(0.), px(0.), if external_file_drag || listening { palette.accent } else { palette.line2 },
+            ).spread_radius(px(if external_file_drag { 2. } else if listening { 1.5 } else { 1. }))];
+            if !external_file_drag && listening {
+                shadows.push(gpui::BoxShadow::new(px(0.), px(0.), palette.accent.opacity(0.14))
+                    .spread_radius(px(5.)));
+            } else if !external_file_drag && focused {
+                shadows.push(gpui::BoxShadow::new(px(0.), px(0.), palette.accent.opacity(0.10))
+                    .spread_radius(px(4.)));
+            }
+            shadows.push(base);
+            shadows
+        };
+        let mut composer = div()
             .id("composer")
-            .role(gpui::Role::Group)
-            .aria_label("Composer")
+            .track_focus(&self.composer_triggers.frame)
+            .role(if expanded { gpui::Role::Dialog } else { gpui::Role::Group })
+            .aria_label(if expanded { "Composer focus mode" } else { "Composer" })
             .relative()
             .w_full()
             .min_h(px(52.))
             .flex()
             .flex_col()
             .justify_center()
+            .when(layered, |composer| composer.occlude())
+            .when_some(panel_height, |composer, height| composer.h(height))
             .pl(px(11.))
             .pr(px(10.))
             .pt(px(if compact { 9. } else { 5. }))
-            .pb(px(9.))
-            .rounded(px(if compact { 26. } else { 16. }))
-            .bg(palette.surface)
-            .shadow({
-                let base = gpui::BoxShadow::new(px(0.), px(8.), palette.ink.opacity(0.25))
-                    .blur_radius(px(24.))
-                    .spread_radius(px(-16.));
-                let listening = dictating == Some(DictationPhase::Listening);
-                let mut shadows = vec![gpui::BoxShadow::new(
-                    px(0.), px(0.), if external_file_drag || listening { palette.accent } else { palette.line2 },
-                ).spread_radius(px(if external_file_drag { 2. } else if listening { 1.5 } else { 1. }))];
-                if external_file_drag {
-                    shadows.push(base);
-                } else if listening {
-                    shadows.push(gpui::BoxShadow::new(px(0.), px(0.), palette.accent.opacity(0.14))
-                        .spread_radius(px(5.)));
-                } else if focused {
-                    shadows.push(gpui::BoxShadow::new(px(0.), px(0.), palette.accent.opacity(0.10))
-                        .spread_radius(px(4.)));
+            .pb(px(9.));
+        if let Some((motion, progress)) = shape {
+            let anchors = self.composer_triggers.anchors.clone();
+            composer = composer.child(gpui::canvas(
+                move |bounds, _, _| {
+                    let height = motion.height + (bounds.size.height - motion.height) * progress;
+                    anchors.painted_height.set(Some(height));
+                    Bounds::new(
+                        gpui::point(bounds.left(), bounds.bottom() - height),
+                        gpui::size(bounds.size.width, height),
+                    )
+                },
+                move |_, bounds, window, _| {
+                    window.paint_drop_shadows(bounds, gpui::Corners::all(radius), &shadows);
+                    window.paint_quad(gpui::quad(
+                        bounds, radius, palette.surface, px(0.),
+                        palette.line, gpui::BorderStyle::Solid,
+                    ));
+                },
+            ).absolute().inset_0());
+        } else {
+            composer = composer.rounded(radius).bg(palette.surface).shadow(shadows);
+        }
+        let composer = composer
+            .on_mouse_down(MouseButton::Left, cx.listener(|app, _, window, cx| {
+                if !window.default_prevented() {
+                    app.focus_composer(window, cx);
+                    window.prevent_default();
                 }
-                shadows
-            })
+            }))
             .on_drag_move(cx.listener(|app, _: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
                 if !app.composer_ui.external_file_drag {
                     app.composer_ui.external_file_drag = true;
@@ -1134,22 +1383,50 @@ impl Desktop {
                         app.focus_composer(window, cx);
                     }
                     cx.stop_propagation();
+                } else if app.escape_composer_focus(window, cx) {
+                    cx.stop_propagation();
                 }
             }))
+            .when(show_toggle, |composer| {
+                composer.child(
+                    div().absolute().top(px(5.)).right(px(8.))
+                        .when_some(shape, |toggle, (_, progress)| toggle.opacity(progress))
+                        .child(self.render_composer_focus_toggle(cx)),
+                )
+            })
             .child(layout)
             .child({
                 let anchors = self.composer_triggers.anchors.clone();
                 let editor = self.composer.clone();
                 gpui::canvas(move |bounds, window, cx| {
+                    let editor = editor.read(cx);
+                    if shape.is_none() {
+                        anchors.painted_height.set(Some(bounds.size.height));
+                    }
+                    anchors.text_height.set(Some(px(text_height)));
+                    if compact {
+                        let text_width = editor.input_bounds().size.width;
+                        if text_width > px(0.) {
+                            // GPUI wraps 10px before the end of the text viewport.
+                            let inset = bounds.size.width - text_width + px(10.);
+                            anchors.compact_text_inset.set(Some((narrow, inset)));
+                        }
+                    }
                     let previous = anchors.composer.replace(Some(bounds));
                     if previous != Some(bounds) {
                         window.request_animation_frame();
                     }
                     if let Some(frames) = FRAME_PROBE.lock().ok().as_mut().and_then(|p| p.as_mut()) {
-                        frames.push(probe_frame(bounds, editor.read(cx)));
+                        let height = anchors.painted_height.get().unwrap_or(bounds.size.height);
+                        let painted = Bounds::new(
+                            gpui::point(bounds.left(), bounds.bottom() - height),
+                            gpui::size(bounds.size.width, height),
+                        );
+                        frames.push(probe_frame(painted, editor));
                     }
                 }, |_, _, _, _| {}).absolute().inset_0()
             })
+            .children(self.render_composer_add_handoff(window, cx))
             .children(self.render_composer_popup(width, window, cx))
             .children(
                 writable
@@ -1161,8 +1438,16 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .children(self.render_composer_outbox(cx))
-            .child(composer)
+            .children(self.render_composer_focus_scrim(window, cx))
+            .child(if expanded {
+                gpui::deferred(composer.focus_trap("composer", &self.composer_triggers.focus_panel))
+                    .with_priority(focus::PANEL_LAYER)
+                    .into_any_element()
+            } else if layered {
+                gpui::deferred(composer).with_priority(focus::PANEL_LAYER).into_any_element()
+            } else {
+                composer.into_any_element()
+            })
             .children(self.render_transcript_overlays(window, cx))
     }
 }

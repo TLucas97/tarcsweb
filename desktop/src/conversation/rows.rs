@@ -105,6 +105,7 @@ pub struct Row {
     pub(super) wake_subject: Option<std::ops::Range<usize>>,
     pub(super) open: HashSet<SharedString>,
     pub(super) activity_changed_at: Option<std::time::Instant>,
+    pub(super) delivered_at: Option<std::time::Instant>,
     pub(super) stretch_opened: Option<(usize, std::time::Instant)>,
 }
 
@@ -121,6 +122,51 @@ pub struct Transcript {
 }
 
 impl Row {
+    pub(crate) fn outgoing(message: &crate::protocol::ClientMessage) -> Self {
+        let crate::protocol::ClientMessage::Send { id: Some(id), text, files, thumbs, pastes, links, .. } = message else {
+            unreachable!("outbox stores identified sends");
+        };
+        let mut row = Self::new(Kind::User, id.clone().into());
+        row.text.clone_from(text);
+        row.user = Some(Box::new(UserDetails {
+            files: files.iter().flatten().enumerate().map(|(index, file)| Attachment {
+                name: file.name.clone(),
+                kind: file.kind.clone(),
+                thumb: thumbs.as_ref().and_then(|thumbs| thumbs.get(index)).cloned().flatten(),
+                src: None,
+            }).collect(),
+            pastes: pastes.clone().unwrap_or_default(),
+            links: links.clone().unwrap_or_default(),
+            ..Default::default()
+        }));
+        row
+    }
+
+    fn new(kind: Kind, id: SharedString) -> Self {
+        Self {
+            id,
+            kind,
+            text: String::new(),
+            summary: "".into(),
+            tool_status: None,
+            permission: None,
+            first_seq: None,
+            user: None,
+            activities: Vec::new(),
+            changes: Vec::new(),
+            advisor: None,
+            relay: None,
+            tldr: None,
+            at: None,
+            wake: false,
+            wake_subject: None,
+            open: HashSet::new(),
+            activity_changed_at: None,
+            delivered_at: None,
+            stretch_opened: None,
+        }
+    }
+
     fn plain_tool_group(&self) -> bool {
         self.kind == Kind::Tool && self.activities.iter().all(|item| match item {
             Activity::Thought { .. } => true,
@@ -285,7 +331,9 @@ impl Transcript {
                     parent: parent.clone().map(Into::into),
                     replaced: false,
                 };
-                self.rows[index].summary = tool.summary.clone();
+                let row = &mut self.rows[index];
+                row.at = row.at.or(at);
+                row.summary = tool.summary.clone();
                 if let Some(old) = self.tool_mut(index, &id) {
                     let result = old.result.take();
                     let note = old.note.take();
@@ -427,6 +475,12 @@ impl Transcript {
             ServerEvent::ProviderSwitch { id, from, to } => {
                 let index = self.notice(id, format!("{} → {}", from.model, to.model), at)?;
                 self.rows[index].summary = "provider-switch".into();
+                Some(index)
+            }
+            // Its time arrives as the SeqEvent's `at`.
+            ServerEvent::LinkMark { id, text } => {
+                let index = self.notice(id, text.clone(), at)?;
+                self.rows[index].summary = "link-mark".into();
                 Some(index)
             }
             ServerEvent::Advisor {
@@ -605,7 +659,12 @@ impl Transcript {
             }
             ServerEvent::Delivered { id } => {
                 let index = self.lookup(Kind::User, id)?;
-                self.rows[index].user.as_mut()?.state = None;
+                let row = &mut self.rows[index];
+                let user = row.user.as_mut()?;
+                if user.state == Some("Queued") {
+                    user.state = None;
+                    row.delivered_at = Some(std::time::Instant::now());
+                }
                 Some(index)
             }
             ServerEvent::Unqueued {
@@ -717,30 +776,7 @@ impl Transcript {
             _ => self.rows.len(),
         };
         self.index.insert((kind, id.clone()), index);
-        self.rows.insert(
-            index,
-            Row {
-                id,
-                kind,
-                text: String::new(),
-                summary: "".into(),
-                tool_status: None,
-                permission: None,
-                first_seq: None,
-                user: None,
-                activities: Vec::new(),
-                changes: Vec::new(),
-                advisor: None,
-                relay: None,
-                tldr: None,
-                at: None,
-                wake: false,
-                wake_subject: None,
-                open: HashSet::new(),
-                activity_changed_at: None,
-                stretch_opened: None,
-            },
-        );
+        self.rows.insert(index, Row::new(kind, id));
         (index, &mut self.rows[index])
     }
 

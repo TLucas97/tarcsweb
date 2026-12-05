@@ -1,8 +1,12 @@
 use super::*;
+use crate::theme::block_motion::duration::{CHART_AXIS, CHART_BAR, CHART_LINE, DONUT_LEGEND, DONUT_SWEEP};
 use gpui::{
     Bounds, FontWeight, PathBuilder, Pixels, Point, Size, Window, canvas, fill, point, rgb, size,
 };
-use gpui_component::chart::{AreaChart, LineChart, PieChart};
+use gpui_component::chart::{AreaChart, LineChart};
+use std::{f32::consts::{FRAC_PI_2, TAU}, time::Instant};
+
+const Y_AXIS_LABEL_WIDTH: Pixels = px(34.);
 
 fn colors(p: Palette) -> [Hsla; 6] {
     ["--c1", "--c2", "--c3", "--c4", "--c5", "--c6"]
@@ -54,7 +58,7 @@ struct Series {
     tint: Hsla,
 }
 
-pub(super) fn chart(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
+pub(super) fn chart(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElement> {
     let raw = data.get("kind")?.as_str()?;
     if raw == "stat" && data.get("legacySpec").is_some() {
         let p = ctx.palette;
@@ -159,6 +163,8 @@ pub(super) fn chart(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> 
         .collect();
     let horizontal = kind == "bar";
     let bars = horizontal || kind == "column";
+    let zoom = ctx.stage.map_or(1., |stage| stage.scale);
+    let motion = ctx.motion.as_ref().map(|motion| motion.progress.clone()).unwrap_or_default();
     let height = if horizontal {
         let row_height = if !stacked && series.len() > 1 {
             series.len() as f32 * 12. + 12.
@@ -180,12 +186,18 @@ pub(super) fn chart(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> 
         .items_center()
         .flex_wrap()
         .gap(px(8.))
+        .when(ctx.stage.is_some(), |el| el.px(px(16.)).pt(px(8.)))
         .when(!single, |el| el.child(legend))
         .when(
             !unit.is_empty()
                 && !matches!(unit.as_str(), "%" | "$" | "€" | "£")
                 && !(legacy && single && kind == "line"),
-            |el| el.child(muted(p, unit.clone())),
+            |el| el.child(
+                muted(p, unit.clone())
+                    .when(ctx.stage.is_some() && single && !horizontal && (bars || legacy), |unit| {
+                        unit.w(Y_AXIS_LABEL_WIDTH).text_right()
+                    }),
+            ),
         )
         .children((legacy && single && kind == "line").then(|| {
             muted(
@@ -206,7 +218,7 @@ pub(super) fn chart(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> 
             .collect();
         let name = s.name.clone();
         let tint = s.tint;
-        match kind {
+        let plot = match kind {
             "area" => AreaChart::new(set)
                 .x(|(name, _)| name.clone())
                 .y(|(_, n)| *n)
@@ -225,14 +237,16 @@ pub(super) fn chart(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> 
                 .appear(false)
                 .dot()
                 .into_any_element(),
-        }
+        };
+        MotionFade { body: div().size_full().child(plot), motion, cue: Cue::new(60., CHART_LINE) }
+            .into_any_element()
     } else {
         let marks = if kind == "bar" {
             labels.iter().map(|label| found_text(ctx, label.replace(['\r', '\n'], " "))).collect()
         } else {
             Vec::new()
         };
-        multi_plot(kind, labels, marks, series, stacked && bars, &unit, legacy, p)
+        multi_plot(kind, labels, marks, series, stacked && bars, &unit, legacy, p, motion)
     };
     Some(card_with_header(
         data,
@@ -251,7 +265,7 @@ pub(super) fn chart(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> 
             columns: heading,
             records,
             p,
-            body: labeled_plot(summary, div().relative().h(px(height)).w_full().child(plot))
+            body: labeled_plot(summary, div().relative().h(px(height * zoom)).w_full().child(plot))
                 .when(horizontal, |el| el.px(px(16.)))
                 .into_any_element(),
         }),
@@ -269,6 +283,7 @@ fn multi_plot(
     unit: &str,
     legacy: bool,
     p: Palette,
+    motion: MotionProgress,
 ) -> AnyElement {
     let horizontal = kind == "bar";
     let bars = horizontal || kind == "column";
@@ -448,7 +463,8 @@ fn multi_plot(
             if !horizontal {
                 for line in 0..=intervals {
                     let value = lo + span * f64::from(line) / f64::from(intervals);
-                    window.paint_quad(fill(rect(px(0.), y(value), w, px(1.)), p.line));
+                    window.paint_quad(fill(rect(px(0.), y(value), w, px(1.)),
+                        p.line.opacity(motion.at(Cue::new(0., CHART_AXIS)))));
                 }
             }
             if bars {
@@ -460,6 +476,12 @@ fn multi_plot(
                 };
                 for (i, row) in ranges.iter().enumerate() {
                     for &(j, start, end) in row {
+                        let step = (320. / count.max(1) as f32).min(60.);
+                        let delay = i as f32 * step + if stacked { 0. } else { j as f32 * 40. };
+                        let progress = motion.at(Cue::new(delay, CHART_BAR));
+                        let value = end - start;
+                        let base = if stacked { start * f64::from(progress) } else { start };
+                        let end = base + value * f64::from(progress);
                         let row_padding = if horizontal {
                             (slot - width * if stacked { 1. } else { series.len() as f32 } + px(2.)) / 2.
                         } else {
@@ -469,20 +491,20 @@ fn multi_plot(
                             + if stacked { px(0.) } else { width * j as f32 };
                         let square = if horizontal {
                             rect(
-                                x(start).min(x(end)),
+                                x(base).min(x(end)),
                                 cross,
-                                (x(end) - x(start)).abs(),
+                                (x(end) - x(base)).abs(),
                                 (width - px(2.)).max(px(1.)),
                             )
                         } else {
                             rect(
                                 cross,
-                                y(start).min(y(end)),
+                                y(base).min(y(end)),
                                 (width - px(2.)).max(px(1.)),
-                                (y(end) - y(start)).abs(),
+                                (y(end) - y(base)).abs(),
                             )
                         };
-                        let highlight = strongest.is_none_or(|best| end >= best);
+                        let highlight = strongest.is_none_or(|best| start + value >= best);
                         let ink = if horizontal && strongest.is_some() {
                             if highlight { p.ink } else { p.muted.opacity(0.55) }
                         } else {
@@ -496,12 +518,16 @@ fn multi_plot(
                         });
                         let label_room = if horizontal { px(10.) } else { px(18.) };
                         if !stacked && (series.len() == 1 || width >= label_room) {
-                            let label: SharedString = format!("{}{value_unit}", end - start).into();
+                            let label_opacity = motion.at(Cue::new(delay + 270., 250.));
+                            if label_opacity <= 0. {
+                                continue;
+                            }
+                            let label: SharedString = format!("{value}{value_unit}").into();
                             let style = window.text_style();
                             let run = gpui::TextRun {
                                 len: label.len(),
                                 font: style.font(),
-                                color: p.ink,
+                                color: p.ink.opacity(label_opacity),
                                 background_color: None,
                                 underline: None,
                                 strikethrough: None,
@@ -512,13 +538,13 @@ fn multi_plot(
                                     .shape_line(label, px(11.), &[run], None);
                             let position = if horizontal {
                                 point(
-                                    x(start).max(x(end)) + px(5.),
+                                    x(base).max(x(end)) + px(5.),
                                     cross + (width - px(14.)) / 2.,
                                 )
                             } else {
                                 point(
                                     cross + (width - text.width) / 2.,
-                                    y(start).min(y(end)) - px(16.),
+                                    y(base).min(y(end)) - px(16.),
                                 )
                             };
                             let _ = text.paint(
@@ -534,7 +560,9 @@ fn multi_plot(
                 }
             } else {
                 let spacing = w / count.saturating_sub(1).max(1) as f32;
-                for s in &series {
+                for (j, s) in series.iter().enumerate() {
+                    let progress = motion.at(Cue::new(60. + j as f32 * 70., CHART_LINE).draw());
+                    let last_x = origin.x + spacing * s.values.len().saturating_sub(1) as f32 * progress;
                     let mut points = s
                         .values
                         .iter()
@@ -549,6 +577,14 @@ fn multi_plot(
                     shape.line_to(first);
                     let mut last = first;
                     for p in points {
+                        if p.x > last_x {
+                            let t = (last_x - last.x) / (p.x - last.x);
+                            let point = last + (p - last) * t;
+                            stroke.line_to(point);
+                            shape.line_to(point);
+                            last = point;
+                            break;
+                        }
                         stroke.line_to(p);
                         shape.line_to(p);
                         last = p;
@@ -566,6 +602,9 @@ fn multi_plot(
                     for (i, value) in s.values.iter().enumerate().filter(|(i, _)| {
                         (!area && count <= 24) || (legacy && i + 1 == s.values.len())
                     }) {
+                        if origin.x + spacing * i as f32 > last_x {
+                            continue;
+                        }
                         let last = i + 1 == s.values.len();
                         let radius = px(if last { 3. } else { 2. });
                         window.paint_quad(fill(
@@ -633,7 +672,7 @@ fn multi_plot(
             .child(
                 div()
                     .flex_none()
-                    .w(px(34.))
+                    .w(Y_AXIS_LABEL_WIDTH)
                     .pb(px(18.))
                     .flex()
                     .flex_col()
@@ -959,7 +998,7 @@ impl RenderOnce for PlotTips {
     }
 }
 
-pub(super) fn stats(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
+pub(super) fn stats(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElement> {
     let p = ctx.palette;
     let items = list(data, &["items", "metrics"], 1, 6)?;
     let columns = if items.len() > 4 { 3 } else { items.len() };
@@ -1004,7 +1043,7 @@ pub(super) fn stats(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> 
                         )
                         .children(delta.map(|value| tag(p, value, style))),
                 )
-                .child(muted(p, label).min_w_0().text_size(ctx.text_scale.size(crate::theme::TypeRole::Meta)))
+                .child(muted(p, label).min_w_0().text_size(ctx.text_scale.reading_size(crate::theme::TypeRole::Meta)))
                 .children(hint.map(|s| muted(p, s).text_size(px(12.))))
                 .children(trend.map(|series| {
                     let summary = format!("Trend: {series:?}");
@@ -1076,7 +1115,7 @@ impl gpui::RenderOnce for StatsGrid {
     }
 }
 
-pub(super) fn donut(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
+pub(super) fn donut(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElement> {
     let p = ctx.palette;
     let unit = optional(data.get("unit"), strict_string)?.unwrap_or_default();
     let suffix = if unit.is_empty() {
@@ -1104,101 +1143,215 @@ pub(super) fn donut(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> 
         .map(|(name, value, _)| format!("{name} {value}{suffix}, {:.0}%", value / total * 100.))
         .collect();
     let summary = format!("Total {total}{suffix}; {}", parts.join("; "));
-    let value_width = items
-        .iter()
-        .map(|(_, n, _)| n.to_string().len())
-        .max()
-        .unwrap_or(1);
-    let labels = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .children(items.iter().enumerate().map(|(i, (label, value, tint))| {
-            div()
-                .id(("donut-legend", i))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .px(px(6.))
-                .py(px(4.))
-                .rounded(px(6.))
-                .hover(|el| el.bg(p.hover))
-                .child(
-                    div()
-                        .size(px(10.))
-                        .flex_shrink_0()
-                        .rounded(px(3.))
-                        .bg(*tint),
-                )
-                .child(div().flex_1().min_w_0().truncate().child(found_text(ctx, label.clone())))
-                .child(
-                    div()
-                        .w(px(value_width as f32 * 8.))
-                        .text_right()
-                        .child(format!("{value}")),
-                )
-                .child(
-                    muted(p, {
-                        let percent = value / total * 100.;
-                        if percent >= 10. {
-                            format!("{}%", percent.round())
-                        } else {
-                            format!("{percent:.1}%")
-                        }
-                    })
-                    .w(px(44.))
-                    .text_right(),
-                )
-        }));
-    let ring = PieChart::new(items)
-        .value(move |(_, n, _)| (n / total) as f32)
-        .outer_radius(74.)
-        .inner_radius(52.)
-        .pad_angle(0.02)
-        .color(|(_, _, tint)| *tint)
-        .tooltip_name(|(name, _, _)| name.clone().into())
-        .tooltip_value(move |(_, n, _), _, _| format!("{n}{suffix}").into())
-        .appear(false);
-    let plot = div()
-        .relative()
-        .size(px(148.))
-        .flex_shrink_0()
-        .child(ring)
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_size(px(22.))
-                        .font_weight(FontWeight::BOLD)
-                        .child(title.unwrap_or_else(|| format!("{total}"))),
-                )
-                .child(muted(p, center)),
-        );
+    let labels = items.iter().map(|(label, _, _)| found_text(ctx, label.clone())).collect();
     Some(card_with_header(
         data,
         ctx,
-        "Breakdown",
+        "Share",
         500.,
-        labeled_plot(
-            summary,
-            div()
-                .flex()
-                .items_center()
-                .gap(px(48.))
-                .px(px(18.))
-                .py(px(16.))
-                .child(plot)
-                .child(labels),
-        ),
+        DonutPlot {
+            items, labels, total, suffix, center, summary, p,
+            title: title.unwrap_or_else(|| total.to_string()),
+            zoom: ctx.stage.map_or(1., |stage| stage.scale),
+            lite: ctx.motion.as_ref().is_some_and(|motion| motion.lite),
+            motion: ctx.motion.as_ref().map(|motion| motion.progress.clone()).unwrap_or_default(),
+        },
         (!unit.is_empty()).then(|| muted(p, unit).into_any_element()),
     ))
+}
+
+#[derive(IntoElement)]
+struct DonutPlot {
+    items: Vec<(String, f64, Hsla)>,
+    labels: Vec<AnyElement>,
+    total: f64,
+    suffix: String,
+    center: String,
+    summary: String,
+    title: String,
+    p: Palette,
+    zoom: f32,
+    lite: bool,
+    motion: MotionProgress,
+}
+
+#[derive(Default)]
+struct DonutHover {
+    index: Option<usize>,
+    from: [f32; 6],
+    started: Option<Instant>,
+}
+
+impl DonutHover {
+    fn shade(&self, i: usize) -> f32 {
+        let target = f32::from(self.index.is_some_and(|on| on != i));
+        self.started.map_or(target, |at| {
+            let t = crate::theme::bezier([0.25, 0.1, 0.25, 1.], (at.elapsed().as_secs_f32() / 0.15).min(1.));
+            self.from[i] + (target - self.from[i]) * t
+        })
+    }
+
+    fn select(&mut self, index: Option<usize>, animated: bool) {
+        if self.index != index {
+            self.from = std::array::from_fn(|i| self.shade(i));
+            self.index = index;
+            self.started = animated.then(Instant::now);
+        }
+    }
+}
+
+impl RenderOnce for DonutPlot {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = self.p;
+        let state = window.use_keyed_state("donut-hover", cx, |_, _| DonutHover::default());
+        let narrow = window.use_keyed_state("donut-width", cx, |window, _| window.viewport_size().width < px(400.));
+        let stacked = *narrow.read(cx);
+        let hover = state.read(cx);
+        let active = hover.index;
+        let animate = !self.lite && !cx.reduce_motion();
+        let redraw = animate && hover.started.is_some_and(|at| at.elapsed().as_millis() < 150);
+        let shade = std::array::from_fn::<_, 6, _>(|i| if animate {
+            hover.shade(i)
+        } else {
+            f32::from(active.is_some_and(|on| on != i))
+        });
+        let radius = 63. * self.zoom;
+        let sweep = self.motion.at(Cue::new(0., DONUT_SWEEP).draw()) * TAU;
+        let gap = if self.items.iter().filter(|(_, n, _)| *n > 0.).count() > 1 {
+            2. * self.zoom / radius
+        } else {
+            0.
+        };
+        let mut arcs = [(0., 0., p.ink); 6];
+        let mut start = 0.;
+        for (i, (_, value, tint)) in self.items.iter().enumerate() {
+            let end = start + (*value / self.total) as f32 * TAU;
+            let middle = (start + end) / 2.;
+            arcs[i] = ((start + gap / 2.).min(middle), (end - gap / 2.).max(middle), *tint);
+            start = end;
+        }
+        let ring_bounds = Rc::new(Cell::new(gpui::Bounds::default()));
+        let painted = ring_bounds.clone();
+        let stroke = 22. * self.zoom;
+        let ring = canvas(move |bounds, _, _| painted.set(bounds), move |bounds, _, window, _| {
+            let center = bounds.center();
+            let at = |angle: f32| {
+                let (sin, cos) = (angle - FRAC_PI_2).sin_cos();
+                center + point(px(radius * cos), px(radius * sin))
+            };
+            for (i, (start, end, tint)) in arcs.into_iter().enumerate() {
+                let end = end.min(sweep);
+                if end - start < 0.0001 {
+                    continue;
+                }
+                let mut path = PathBuilder::stroke(px(stroke));
+                let mid = (start + end) / 2.;
+                path.move_to(at(start));
+                for angle in [mid, end] {
+                    path.arc_to(point(px(radius), px(radius)), px(0.), false, true, at(angle));
+                }
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, tint.opacity(1. - 0.72 * shade[i]));
+                }
+            }
+        }).absolute().size_full();
+        let (main, caption) = active.and_then(|i| self.items.get(i)).map_or_else(
+            || (self.title, self.center),
+            |(label, value, _)| (format!("{value}{}", self.suffix), format!("{} · {label}", donut_percent(*value, self.total))),
+        );
+        let width = self.items.iter().map(|(_, n, _)| n.to_string().len()).max().unwrap_or(1);
+        let ring_state = state.clone();
+        let leave = state.clone();
+        let keyboard = state.clone();
+        let count = self.items.len();
+        div()
+            .id("donut-plot")
+            .role(Role::Group)
+            .aria_label(self.summary)
+            .focusable()
+            .tab_stop(true)
+            .flex()
+            .relative()
+            .when(stacked, |el| el.flex_col())
+            .when(!stacked, |el| el.items_center())
+            .w_full()
+            .gap(px(22. * self.zoom))
+            .px(px(18.))
+            .py(px(16.))
+            .on_hover(move |inside, window, cx| {
+                if !inside {
+                    leave.update(cx, |hover, _| hover.select(None, animate));
+                    window.refresh();
+                }
+            })
+            .on_key_down(move |event, window, cx| {
+                let index = keyboard.read(cx).index;
+                let next = match event.keystroke.key.as_str() {
+                    "right" | "down" => Some(index.map_or(0, |i| (i + 1) % count)),
+                    "left" | "up" => Some(index.map_or(count - 1, |i| (i + count - 1) % count)),
+                    "home" => Some(0),
+                    "end" => Some(count - 1),
+                    _ => return,
+                };
+                keyboard.update(cx, |hover, _| hover.select(next, animate));
+                cx.stop_propagation();
+                window.refresh();
+            })
+            .child(div().id("donut-ring").relative().flex_none().self_center().size(px(148. * self.zoom))
+                .on_mouse_move(move |event, window, cx| {
+                    let local = event.position - ring_bounds.get().center();
+                    let (x, y) = (f32::from(local.x), f32::from(local.y));
+                    if (x.hypot(y) - radius).abs() > stroke / 2. {
+                        return;
+                    }
+                    let angle = (y.atan2(x) + FRAC_PI_2).rem_euclid(TAU);
+                    let next = arcs.iter().position(|(start, end, _)| angle >= *start && angle < *end);
+                    if next.is_some() && next != ring_state.read(cx).index {
+                        ring_state.update(cx, |hover, _| hover.select(next, animate));
+                        window.refresh();
+                    }
+                })
+                .child(ring)
+                .child(div().absolute().inset_0().flex().flex_col().items_center().justify_center()
+                    .child(div().max_w_full().truncate().text_size(px(22. * self.zoom)).font_weight(FontWeight::BOLD).child(main))
+                    .child(muted(p, caption).max_w(px(92. * self.zoom)).text_size(px(12. * self.zoom)).truncate())))
+            .child(div().flex_1().min_w_0().flex().flex_col()
+                .children(self.items.into_iter().zip(self.labels).enumerate().map(|(i, ((_, value, tint), label))| {
+                    let state = state.clone();
+                    let entrance = self.motion.at(Cue::new(arcs[i].0 / TAU * DONUT_SWEEP, DONUT_LEGEND));
+                    div().id(("donut-legend", i)).flex().items_center().gap(px(10.))
+                        .px(px(6.)).py(px(4.)).rounded(px(6.)).opacity(entrance * (1. - 0.55 * shade[i]))
+                        .when(active == Some(i), |el| el.bg(color(p, "--surface2", p.soft)))
+                        .on_hover(move |entered, window, cx| {
+                            if *entered && state.read(cx).index != Some(i) {
+                                state.update(cx, |hover, _| hover.select(Some(i), animate));
+                                window.refresh();
+                            }
+                        })
+                        .child(div().size(px(10.)).flex_none().rounded(px(3.)).bg(tint))
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        .child(div().w(px(width as f32 * 8.)).text_right().child(value.to_string()))
+                        .child(muted(p, donut_percent(value, self.total)).w(px(44.)).text_right())
+                })))
+            .child(canvas(move |bounds, window, cx| {
+                if redraw && window.is_visible() && bounds.intersects(&window.content_mask().bounds) {
+                    window.request_animation_frame();
+                }
+                let stacked = bounds.size.width <= px(400. * self.zoom);
+                if stacked != *narrow.read(cx) {
+                    let narrow = narrow.clone();
+                    window.defer(cx, move |window, cx| {
+                        narrow.update(cx, |value, _| *value = stacked);
+                        window.refresh();
+                    });
+                }
+            }, |_, _, _, _| {}).absolute().inset_0().size_full())
+    }
+}
+
+fn donut_percent(value: f64, total: f64) -> String {
+    let p = value / total * 100.;
+    if p >= 10. || p == 0. { format!("{p:.0}%") } else { format!("{p:.1}%") }
 }
 
 struct Progress {
@@ -1211,7 +1364,7 @@ struct Progress {
     tint: Hsla,
 }
 
-pub(super) fn progress(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
+pub(super) fn progress(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElement> {
     let p = ctx.palette;
     let positive = |v: &Value| v.as_f64().filter(|n| *n > 0.);
     let maximum = optional(data.get("max"), positive)?.unwrap_or(100.);
@@ -1440,7 +1593,7 @@ impl Progress {
     }
 }
 
-pub(super) fn heatmap(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
+pub(super) fn heatmap(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElement> {
     let rows = list(data, &["rows"], 1, 24)?
         .iter()
         .map(text)
@@ -1484,6 +1637,9 @@ pub(super) fn heatmap(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement
     let cell_height = if cols.len() <= 10 { 27. } else { 18. };
     let show_values = cell > 12. && rows.len() * cols.len() <= 60;
     let grid_width = (cols.len() as f32) * (cell + 2.);
+    let missing = (0..rows.len()).any(|row| {
+        grid.get(row).is_none_or(|values| values.len() < cols.len() || values.iter().take(cols.len()).any(Option::is_none))
+    });
     let records = rows
         .iter()
         .enumerate()
@@ -1510,6 +1666,7 @@ pub(super) fn heatmap(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement
                 .w(px(cell))
                 .truncate()
         }));
+    let unit_label = unit.as_str();
     let body = div()
         .id("heat-grid")
         .overflow_x_scroll()
@@ -1540,8 +1697,8 @@ pub(super) fn heatmap(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement
                             });
                             let shade = index.map_or(p.soft, |i| ramp[i]);
                             let label = format!(
-                                "{name}, {col}: {}",
-                                value.map_or_else(|| "no data".into(), |n| n.to_string())
+                                "{name} · {col}: {}",
+                                value.map_or_else(|| "No data".into(), |n| format!("{n}{unit_label}"))
                             );
                             div()
                                 .id(format!("heat-{r}-{c}"))
@@ -1554,6 +1711,9 @@ pub(super) fn heatmap(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement
                                 .w(px(cell))
                                 .h(px(cell_height))
                                 .rounded(px(3.))
+                                .border_2()
+                                .border_color(gpui::transparent_black())
+                                .hover(|style| style.border_color(p.ink))
                                 .bg(shade)
                                 .when_some(value.filter(|_| show_values), |el, n| {
                                     el.text_size(px(10.))
@@ -1574,13 +1734,21 @@ pub(super) fn heatmap(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement
                 .items_center()
                 .gap(px(6.))
                 .pt(px(8.))
+                .pl(px(74.))
                 .child(muted(p, format!("{lo}{unit}")))
                 .child(
                     div()
                         .flex()
-                        .children(ramp.map(|shade| div().size(px(10.)).bg(shade))),
+                        .w(px(96.))
+                        .h(px(8.))
+                        .rounded(px(2.))
+                        .overflow_hidden()
+                        .children(ramp.map(|shade| div().flex_1().bg(shade))),
                 )
-                .child(muted(p, format!("{hi}{unit}"))),
+                .child(muted(p, format!("{hi}{unit}")))
+                .when(missing, |key| key
+                    .child(div().ml(px(10.)).size(px(10.)).rounded(px(2.)).bg(p.soft))
+                    .child(muted(p, "No data"))),
         );
     Some(card(
         data,

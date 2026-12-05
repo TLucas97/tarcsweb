@@ -1,20 +1,28 @@
 // ask_prototype: live pages the user tunes, comments on and picks from, then sends (web Prototype.tsx).
 use super::*;
-use crate::live_frame::{self, Fit, LivePage, Mode as SurfaceMode, PageEvent, PageSpec};
+use crate::live_frame::{self, Fit, LivePage, Mode as SurfaceMode, PageEvent, PageSpec, Staged};
 use crate::protocol::{ProtoAnswer, ProtoComment};
 use crate::theme::Appearance;
+use crate::theme::focus_overlay::{FocusMode, FocusOverlay, open_focus};
 use gpui::{AppContext as _, Context, Entity, Render, RenderOnce, Subscription, Task, Window};
 use gpui_component::{
-    Disableable as _, Selectable as _, WindowExt as _,
+    Disableable as _, Selectable as _,
     input::{Input, InputState},
 };
 use serde_json::{Map, Value, json};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::rc::Rc;
 
 // Web PROTO_COMMENTS_MAX and the draft cap (Prototype.tsx DRAFTS_MAX).
 const COMMENTS_MAX: usize = 20;
 const DRAFTS_MAX: usize = 40;
+const FOCUS_WIDTHS: [(Option<f32>, &str, &str); 3] = [
+    (Some(390.), "Phone", "Phone width, 390px"),
+    (Some(768.), "Tablet", "Tablet width, 768px"),
+    (None, "Fit", "Full width"),
+];
 
 #[derive(Clone)]
 pub(super) struct ProtoArgs {
@@ -117,6 +125,8 @@ pub(super) struct ProtoCard {
     // The answer sent from this card, shown until the server's result replaces it (web pickChoiceLocal).
     sent: Option<ProtoAnswer>,
     full_open: bool,
+    focus_width: Option<f32>,
+    inline_height: Rc<Cell<gpui::Pixels>>,
     // The note form's focus, where Ctrl/Cmd+Enter sends (see key_zone).
     zone: gpui::FocusHandle,
     _subs: Vec<Subscription>,
@@ -160,6 +170,8 @@ impl ProtoCard {
             busy: false,
             sent: None,
             full_open: false,
+            focus_width: None,
+            inline_height: Rc::default(),
             zone: cx.focus_handle(),
             _subs: subs,
             _send: None,
@@ -221,10 +233,10 @@ impl ProtoCard {
         }
         let page = live_frame::page_for(self.spec(i), cx);
         self._subs.push(cx.subscribe_in(&page, window, move |card, _, event: &PageEvent, window, cx| {
-            let PageEvent::Bridge(message) = event;
-            card.bridge(i, message, window, cx);
+            if let PageEvent::Bridge(message) = event {
+                card.bridge(i, message, window, cx);
+            }
         }));
-        page.update(cx, |page, cx| page.activate(cx));
         self.pages[i] = Some(page.clone());
         page
     }
@@ -412,6 +424,7 @@ impl ProtoCard {
             }
             let _ = card.update(cx, |card, cx| {
                 card.busy = false;
+                cx.notify();
                 let saved = draft(&card.args.id, cx);
                 let mut values = BTreeMap::new();
                 for (i, page) in got.into_iter().enumerate() {
@@ -434,16 +447,24 @@ impl ProtoCard {
         comments: Vec<ProtoComment>,
         cx: &mut Context<Self>,
     ) {
-        let message = (values.clone(), note.clone(), variant.clone(), comments.clone());
-        let sent = self.args.target.send(cx, move |session_id, id| {
-            let (values, note, variant, comments) = message;
+        let answer = ProtoAnswer {
+            values,
+            note,
+            dropped: None,
+            variant,
+            comments: (!comments.is_empty()).then_some(comments),
+        };
+        let captured = self.args.target.desktop.upgrade().is_some_and(|desktop| {
+            desktop.read(cx).capture_proto_answer(&self.args.target.session, &answer)
+        });
+        let sent = captured || self.args.target.send(cx, |session_id, id| {
             ClientMessage::ProtoAnswer {
                 session_id,
                 id,
-                values,
-                note,
-                variant: Some(variant),
-                comments: Some(comments),
+                values: answer.values.clone(),
+                note: answer.note.clone(),
+                variant: Some(answer.variant.clone()),
+                comments: Some(answer.comments.clone().unwrap_or_default()),
             }
         });
         if !sent {
@@ -453,55 +474,105 @@ impl ProtoCard {
         self.post_all(cx, |_| json!({ "proto": 1, "op": "pick", "on": false }));
         self.picking = false;
         self.pending = None;
-        self.sent = Some(ProtoAnswer {
-            values,
-            note,
-            dropped: None,
-            variant,
-            comments: (!comments.is_empty()).then_some(comments),
-        });
+        self.sent = Some(answer);
         cx.notify();
     }
 
     fn open_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) || self.pages.iter().all(Option::is_none) {
+        if self.full_open || self.pages.iter().all(Option::is_none) {
             return;
         }
         self.full_open = true;
         let card = cx.entity();
-        let title: SharedString = self.args.title.clone().into();
-        window.open_dialog(cx, move |dialog, window, cx| {
-            // The page follows the tab picked in the dialog, so a switch shows and edits that variant.
-            let body = card.update(cx, |card, cx| {
+        let chrome = card.clone();
+        let footer = card.clone();
+        let reveal = card.clone();
+        let closed = card.downgrade();
+        let redraw = window.observe(&card, cx, |_, window, _| window.refresh());
+        let overlay = FocusOverlay::new(self.args.title.clone(), self.args.p, FocusMode::Fill, move |stage, window, cx| {
+            card.update(cx, |card, cx| {
                 let page = card.page(card.tab.min(card.pages.len() - 1), window, cx);
-                card.full_body(page, window, cx)
+                let available = f32::from(stage.size.width);
+                // The Focus frame already supplies 13 px of the web's 24 px inset.
+                let width = card.focus_width.map_or_else(
+                    || (available - 22.).max(1.),
+                    |width| width.min(available),
+                );
+                div().size_full().flex().justify_center().child(
+                    live_frame::surface(page, SurfaceMode::Full, Fit::Reflow)
+                        .staged(Staged { width, height: f32::from(stage.size.height), radius: 0. })
+                        .page_wheel()
+                        .inert(card.frozen()),
+                )
+            })
+        })
+        .reveal_when(move |cx| {
+            let card = reveal.read(cx);
+            card.pages[card.tab].as_ref().is_some_and(|page| page.read(cx).full_frame_ready())
+        })
+        .actions(move |window, cx| {
+            chrome.update(cx, |card, cx| {
+                div().flex().flex_wrap().items_center().gap(px(6.))
+                    .children(card.tabs(true, window, cx))
+                    .child(card.width_controls(cx))
+            })
+        })
+        .footer(move |_, cx| {
+            footer.update(cx, |card, cx| {
+                if card.frozen() {
+                    card.question(card.args.p).into_any_element()
+                } else {
+                    card.form(true, cx).into_any_element()
+                }
+            })
+        })
+        .on_close(move |_, cx| {
+            drop(redraw);
+            let _ = closed.update(cx, |card, cx| {
+                card.full_open = false;
+                cx.notify();
             });
-            dialog
-                .centered()
-                .width(live_frame::full_dialog_width(window))
-                .title(title.clone())
-                .child(body)
         });
+        open_focus(overlay, window, cx);
         cx.notify();
     }
 
-    // Web full screen (Prototype.tsx:538-541): the tabs over the stage, the page filling it, the question, note and Send below.
-    fn full_body(&mut self, page: Entity<LivePage>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn width_controls(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let p = self.args.p;
-        let frozen = self.frozen();
         div()
-            .id("proto-full")
+            .id("proto-widths")
+            .role(Role::Group)
+            .aria_label("Page width")
             .flex()
-            .flex_col()
-            .gap(px(8.))
-            .children(self.tabs(true, window, cx))
-            .child(live_frame::surface(page, SurfaceMode::Full, Fit::Reflow).inert(frozen).into_any_element())
-            .child(if frozen {
-                self.question(p).into_any_element()
-            } else {
-                self.form(true, cx).into_any_element()
-            })
-            .into_any_element()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(10.))
+            .bg(p.soft)
+            .children(FOCUS_WIDTHS.into_iter().enumerate().map(|(i, (width, label, title))| {
+                let selected = self.focus_width == width;
+                Button::new(("proto-width", i))
+                    .ghost()
+                    .small()
+                    .flex_none()
+                    .h(px(26.))
+                    .px(px(9.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(if selected { p.line } else { gpui::transparent_black() })
+                    .text_size(px(13.))
+                    .text_color(if selected { p.ink } else { p.muted })
+                    .when(selected, |button| button.bg(p.surface))
+                    .cursor_pointer()
+                    .toggled(selected)
+                    .label(label)
+                    .tooltip(title)
+                    .on_click(cx.listener(move |card, _, _, cx| {
+                        card.focus_width = width;
+                        cx.notify();
+                    }))
+            }))
     }
 
     fn question(&self, p: Palette) -> Div {
@@ -817,9 +888,6 @@ impl ProtoCard {
 impl Render for ProtoCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.args.p;
-        if self.full_open && !window.has_active_dialog(cx) {
-            self.full_open = false;
-        }
         let frozen = self.frozen();
         let cur = self.tab.min(self.args.pages.len().saturating_sub(1));
         // Pending cards go live as they show (web: near the viewport); an answered one shows its picture if it has one.
@@ -946,6 +1014,7 @@ impl Render for ProtoCard {
             (None, None) => message(p, "Loading…", false).into_any_element(),
         };
         let pins = self.pins.clone();
+        let inline_height = self.inline_height.clone();
         div()
             .id("proto-frame")
             .role(Role::Group)
@@ -953,6 +1022,14 @@ impl Render for ProtoCard {
             .w(px((width + 2.).max(440.)))
             .max_w_full()
             .min_w_0()
+            .relative()
+            .when(self.full_open, |el| el.min_h(inline_height.get()))
+            .when(!self.full_open, |el| {
+                el.child(gpui::canvas(
+                    move |bounds, _, _| inline_height.set(bounds.size.height),
+                    |_, _, _, _| {},
+                ).absolute().inset_0())
+            })
             .overflow_hidden()
             .rounded(px(10.))
             .border_1()

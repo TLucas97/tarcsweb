@@ -198,13 +198,14 @@ const READ_MAX = 1 << 20;
 const SNIFF = 8000;
 const byName = new Intl.Collator('en', { numeric: true, sensitivity: 'base' }).compare;
 
-// A path the client named, relative to the session folder; null when its name leads outside ("..", absolute).
-// Symlinks inside the folder are followed, as the file cards do, so a linked folder on another volume opens too.
+// Both the requested path and its resolved target must stay inside the view root.
 async function within(cwd: string, rel: string) {
   if (rel.includes('\0')) return null;
   const root = await realpath(cwd);
   const full = resolve(root, rel);
-  return inside(root, full) ? realpath(full) : null;
+  if (!inside(root, full)) return null;
+  const target = await realpath(full);
+  return inside(root, target) ? { root, target } : null;
 }
 
 const why = (err: unknown) => {
@@ -214,16 +215,18 @@ const why = (err: unknown) => {
 
 export async function listTree(cwd: string, rel: string): Promise<{ entries: TreeEntry[]; more: number } | { error: string }> {
   try {
-    const dir = await within(cwd, rel);
-    if (!dir) return { error: 'Outside the session folder' };
+    const location = await within(cwd, rel);
+    if (!location) return { error: 'Outside the session folder' };
+    const { root, target: dir } = location;
     // A slow first git listing never holds the folder back; its rows just come undimmed.
     const late = new Promise<null>((ok) => setTimeout(ok, IGNORED_WAIT_MS, null));
-    const [raw, files] = await Promise.all([readdir(dir, { withFileTypes: true }), Promise.race([realpath(cwd).then((r) => filesOf(r)), late])]);
+    const [raw, files] = await Promise.all([readdir(dir, { withFileTypes: true }), Promise.race([filesOf(root), late])]);
     const base = rel.split('/').filter((s) => s && s !== '.').join('/');
     const entries = await Promise.all(
       raw.map(async (d): Promise<TreeEntry> => {
         const link = d.isSymbolicLink();
-        const isDir = link ? await stat(join(dir, d.name)).then((s) => s.isDirectory(), () => false) : d.isDirectory();
+        const target = link ? await realpath(join(dir, d.name)).catch(() => null) : null;
+        const isDir = target && inside(root, target) ? await stat(target).then((s) => s.isDirectory(), () => false) : d.isDirectory();
         const ignored = !!files && isIgnored(files, base ? `${base}/${d.name}` : d.name);
         return { name: d.name, dir: isDir, ...(link ? { link: true } : {}), ...(ignored ? { ignored: true } : {}) };
       }),
@@ -238,8 +241,9 @@ export async function listTree(cwd: string, rel: string): Promise<{ entries: Tre
 export async function readTree(cwd: string, rel: string): Promise<TreeFile> {
   const fail = (error: string): TreeFile => ({ text: null, size: 0, binary: false, tooLarge: false, error });
   try {
-    const path = await within(cwd, rel);
-    if (!path) return fail('Outside the session folder');
+    const location = await within(cwd, rel);
+    if (!location) return fail('Outside the session folder');
+    const { target: path } = location;
     const st = await stat(path);
     if (!st.isFile()) return fail('Not a file');
     const fh = await open(path, 'r');

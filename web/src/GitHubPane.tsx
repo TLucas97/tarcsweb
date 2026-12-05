@@ -161,6 +161,7 @@ type Picked = { k: string; f: GhFileChange; spec: GhDiffSpec; where: string };
 
 export default function GitHubPane({ on, live }: { on: boolean; live: boolean }) {
   const sessionId = useStore((s) => s.current);
+  const readOnly = useStore((s) => !!(s.current && s.viewRoots[s.current]));
   const home = useStore((s) => s.home);
   const connected = useStore((s) => s.connected);
   // This session's live turn blocks at once; the server still refuses on its own, and a reload follows each change.
@@ -251,7 +252,7 @@ export default function GitHubPane({ on, live }: { on: boolean; live: boolean })
   const retryList = (kind: Kind) => sessionId && send({ type: 'gh-list', sessionId, kind });
 
   const send1 = (src: string, action: GhAction) => {
-    if (!sessionId || running) return;
+    if (!sessionId || running || useStore.getState().viewRoots[sessionId]) return;
     const req = crypto.randomUUID();
     const bad = action.kind === 'checkout' || action.kind === 'create-branch' ? badBranch(action.branch) : null;
     const ok = !bad && send({ type: 'gh-action', sessionId, req, action });
@@ -260,7 +261,7 @@ export default function GitHubPane({ on, live }: { on: boolean; live: boolean })
   // Every action that changes the repository waits for the app's confirm dialog; Fetch runs at once.
   const ours = useRef<{ ask: ConfirmAsk; kind: GhAction['kind'] } | null>(null);
   const run: Run = (src, action, prBranch) => {
-    if (!sessionId || !state || running) return;
+    if (!sessionId || !state || running || readOnly) return;
     if (action.kind === 'fetch') return send1(src, action);
     const c = confirmFor(action, state, prBranch);
     if (!c) return;
@@ -323,9 +324,11 @@ export default function GitHubPane({ on, live }: { on: boolean; live: boolean })
             <Sync state={state} />
           </div>
           <div className="ghp-act">
-            <BranchPicker state={state} entry={view?.lists.branches} need={() => need('branches')} run={run} blocked={blocked} />
+            {readOnly
+              ? <span className="ghp-br"><GitBranchIcon /><span className="nm mono">{state.branch ?? 'Detached HEAD'}</span></span>
+              : <BranchPicker state={state} entry={view?.lists.branches} need={() => need('branches')} run={run} blocked={blocked} />}
             {/* No remote at all: nothing in the actions could run, so they stay out. */}
-            {primary(state) && <Actions state={state} act={act} running={running} run={run} />}
+            {!readOnly && primary(state) && <Actions state={state} act={act} running={running} run={run} />}
           </div>
           <ActResult act={act} srcs={['main', 'more', 'picker']} dismiss={dismiss} />
           {remoteOk && state.branch && <PrBox key={state.pr?.number ?? 0} pr={state.pr} state={state} narrow={narrow} full={wide} />}
@@ -357,7 +360,7 @@ export default function GitHubPane({ on, live }: { on: boolean; live: boolean })
               <div className="ghp-list" id={`${uid}-list`} role="tabpanel" aria-labelledby={`${uid}-t-${shownKind}`}>
                 <ListBody
                   entry={shownEntry} kind={shownKind} home={home} busy={state.busy} running={running} act={act} narrow={narrow}
-                  run={run} retry={() => retryList(shownKind)} dismiss={dismiss}
+                  run={run} retry={() => retryList(shownKind)} dismiss={dismiss} readOnly={readOnly}
                 />
               </div>
             )}
@@ -1166,9 +1169,9 @@ function RowActs({ name, prim, items, busy, running }: { name: string; prim: Row
   );
 }
 
-function ListBody({ entry, kind, home, busy, running, act, narrow, run, retry, dismiss }: {
+function ListBody({ entry, kind, home, busy, running, act, narrow, run, retry, dismiss, readOnly }: {
   entry: { list: GhListView; stale: boolean } | undefined; kind: Kind; home: string; busy: boolean; running: boolean; act: GhAct | null; narrow: boolean;
-  run: Run; retry: () => void; dismiss: () => void;
+  run: Run; retry: () => void; dismiss: () => void; readOnly: boolean;
 }) {
   const list = entry?.list;
   if (!list) return <p className="ghp-wait ghp-pad-x"><Led size="sm" pattern="calm" />Loading {LIST_NAMES[kind].toLowerCase()}…</p>;
@@ -1195,7 +1198,7 @@ function ListBody({ entry, kind, home, busy, running, act, narrow, run, retry, d
               {/* The number leads the meta line so a clamped title never hides it. */}
               <small>{[`#${p.number}`, p.branch, p.mine ? 'you' : p.author, p.draft && 'draft', p.checks === 'fail' ? 'checks failing' : p.checks === 'pending' && 'checks running', p.review === 'requested' ? 'review requested' : p.review === 'approved' ? 'approved' : p.review === 'changes' && 'changes requested'].filter(Boolean).join(' · ')}</small>
             </div>
-            {p.current ? <span className="ghp-tag">this branch</span> : (
+            {p.current ? <span className="ghp-tag">this branch</span> : !readOnly && (
               <RowActs
                 name={`#${p.number}`} busy={busyOn(`pr:${p.number}`)} running={running}
                 prim={{ label: 'New session', sub: `Open #${p.number} in a new session, in its own folder`, go: () => run(`pr:${p.number}`, { kind: 'open-pr', number: p.number }) }}
@@ -1232,7 +1235,7 @@ function ListBody({ entry, kind, home, busy, running, act, narrow, run, retry, d
             {/* git refuses to switch to, open or delete a branch checked out in any folder, so these rows only say where. */}
             {b.current ? <span className="ghp-tag" title="Checked out in this session's folder, so it cannot be switched to, opened in a new session or deleted">current</span>
               : b.worktree ? <span className="ghp-tag off" aria-disabled="true" title={`Open in ${tilde(b.worktree, home)}. Checked out there, so it cannot be switched to, opened in a new session or deleted here`}>in worktree</span>
-              : (
+              : !readOnly && (
                 <RowActs
                   name={b.name} busy={busyOn(`br:${b.name}`)} running={running}
                   prim={{ label: 'Switch', sub: `Switch to ${b.name}`, off: busy ? BUSY_WHY : undefined, go: () => run(`br:${b.name}`, { kind: 'checkout', branch: b.name }) }}

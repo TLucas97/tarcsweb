@@ -16,7 +16,7 @@ import type { HelperClientMessage, HelperServerMessage } from '../protocol.ts';
 import { recoverOwned, identity, sweepHelpers, type Owner } from './helperProcess.ts';
 
 export type Reservation = {
-  owner: object; callId: string; runId: string; token: string; abort: AbortController;
+  owner: object; callId: string; runId: string; token: string; abort: AbortController; native: boolean;
   muted: boolean; seq: number; meter: boolean; held: boolean; offer: number;
   socket?: WebSocket; supervisor?: ChildProcess; owned?: Owner; dir?: string; cdp?: Cdp; stopped?: Promise<void>; recovered?: Promise<void>;
 };
@@ -29,18 +29,24 @@ export class VoiceHelpers {
   private wss = new WebSocketServer({ noServer: true, maxPayload: tuning().helperPayloadBytes, perMessageDeflate: false });
   private pending = 0;
   private origin = '';
-  private swept: Promise<void> = Promise.resolve();
+  private swept?: Promise<void>;
   configure(port: number) {
     this.origin = `http://127.0.0.1:${port}`;
     if (IN_TAURI && process.platform === 'linux') this.swept = sweepHelpers(root);
   }
   private message: (r: Reservation, m: Exclude<HelperClientMessage, { type: 'helper-hello' }>) => void;
-  private failed: (r: Reservation, error: string) => void;
-  constructor(message: VoiceHelpers['message'], failed: VoiceHelpers['failed']) { this.message = message; this.failed = failed; }
+  private failed: (r: Reservation, error: string, nativeError?: string) => void;
+  constructor(message: VoiceHelpers['message'], failed: (r: Reservation, error: string) => void) {
+    this.message = message;
+    this.failed = (r, error, nativeError = 'Voice audio could not connect.') => failed(r, r.native ? nativeError : error);
+  }
   get(owner: object) { return this.reservations.get(owner); }
-  reserve(owner: object, callId: string) {
-    if (!IN_TAURI || process.platform !== 'linux' || !this.origin) throw new Error('Voice helper is unavailable in this window.');
-    const r: Reservation = { owner, callId, runId: randomUUID(), token: randomBytes(32).toString('hex'), abort: new AbortController(), muted: false, seq: 0, meter: false, held: false, offer: 0 };
+  reserve(owner: object, callId: string, native: boolean) {
+    if ((!IN_TAURI && !native) || process.platform !== 'linux' || !this.origin) {
+      throw new Error(native ? 'Voice calls are unavailable on this server.' : 'Voice helper is unavailable in this window.');
+    }
+    this.swept ??= sweepHelpers(root);
+    const r: Reservation = { owner, callId, runId: randomUUID(), token: randomBytes(32).toString('hex'), abort: new AbortController(), native, muted: false, seq: 0, meter: false, held: false, offer: 0 };
     this.reservations.set(owner, r);
     void this.launch(r).catch((e) => { if (this.current(r)) this.failed(r, e instanceof Error ? e.message : 'Voice helper failed.'); void this.stop(r); });
     return r;
@@ -55,6 +61,7 @@ export class VoiceHelpers {
   async serve(req: IncomingMessage, res: ServerResponse) {
     const path = (req.url ?? '').split('?')[0];
     if (path !== '/voice-helper' && !path.startsWith('/voice-helper/')) return false;
+    if (!IN_TAURI && !this.reservations.size) return false;
     const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Permissions-Policy': 'microphone=(self), camera=()', 'Content-Security-Policy': `default-src 'none'; script-src 'self'; connect-src ${this.origin.replace('http:', 'ws:')}; frame-ancestors 'none'` };
     if (req.method !== 'GET' || !['/voice-helper', '/voice-helper/helper.ts', '/voice-helper/media.ts'].includes(path)) { res.writeHead(404, headers).end(); return true; }
     if (path === '/voice-helper') { res.writeHead(200, { ...headers, 'Content-Type': 'text/html; charset=utf-8' }).end('<!doctype html><html><head><meta charset="utf-8"><title>Voice helper</title></head><body><script type="module" src="/voice-helper/helper.ts"></script></body></html>'); return true; }
@@ -117,7 +124,10 @@ export class VoiceHelpers {
     try {
       await this.swept;
       const chrome = await findUserChrome(); this.check(r);
-      if (!chrome) throw new Error('Chrome is not installed. Open the call in a browser.');
+      if (!chrome) {
+        this.failed(r, 'Chrome is not installed. Open the call in a browser.', 'Install Chrome to make voice calls.');
+        return void this.stop(r);
+      }
       await mkdir(root, { recursive: true, mode: 0o700 }); this.check(r);
       r.dir = await mkdtemp(join(root, `${process.pid}-`));
       if (!this.current(r)) { await rm(r.dir, { recursive: true, force: true }); return; }

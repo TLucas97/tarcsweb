@@ -2,9 +2,10 @@
 use super::*;
 use crate::live_frame::{self, Fit, LivePage, Mode as SurfaceMode, PageEvent, PageSpec, Staged};
 use crate::protocol::{ReplayPage, ServerMessage, ServerMessageReplayTheme};
+use crate::theme::focus_overlay::{close_focus, focus_open};
 use gpui::{
-    AnyView, AppContext as _, Bounds, BoxShadow, Context, Entity, FocusHandle, Global, Hsla, Pixels,
-    Render, ScrollHandle, Subscription, Task, canvas, point,
+    AppContext as _, Bounds, BoxShadow, Context, Entity, FocusHandle, Global, Hsla, Pixels,
+    ScrollHandle, Subscription, Task, canvas, point,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use serde_json::{Map, Value, json};
@@ -14,25 +15,16 @@ use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc, time::Instant};
 const SEG_MAX: usize = 24;
 const ADDED_MS: u64 = 1200;
 const MAX_H: f32 = 8000.;
-const GAP: f32 = 12.;
 const QUIZ_MAX: usize = 12;
 const QUIZ_OPEN_MAX: usize = 4000;
 const QUIZ_FOCUS_MS: u128 = 1500;
-// Web styles.css: .fv-top/.fv-foot sit 16 px in, the bars are 42 px tall; the stage pads both ends past them (--rp-top/--rp-bot).
-const BAR_INSET: f32 = 16.;
-const BAR_H: f32 = 42.;
-const STAGE_PAD: f32 = BAR_INSET + BAR_H + GAP;
-// .rp inset 8px and border 1px; .rpstage scrollbar-gutter: stable both-edges with the app's 8px scrollbars.
-const INSET: f32 = 8.;
 const GUTTER: f32 = 8.;
 
 // Web Replay.tsx and Rich.tsx icons, path for path.
 const REPLAY_ICON: &str = "M2.8 8a5.2 5.2 0 1 0 1.6-3.8M2.6 2.4v2.9h2.9";
 const PREV_ICON: &str = "M12.5 8h-9M7 4 3 8l4 4";
 const NEXT_ICON: &str = "M3.5 8h9M9 4l4 4-4 4";
-const OPEN_TAB_ICON: &str = "M12.5 9.5v3a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3M9.5 2.5h4v4M13.5 2.5l-6 6";
 const SEND_ICON: &str = "M8 2.5v7.2M4.9 6.6 8 9.7l3.1-3.1M3 13.2h10";
-const CLOSE_ICON: &str = "M4 4l8 8M12 4l-8 8";
 const FULL_ICON: &str = "M7.5 1.5h3v3M10.5 1.5 7 5M4.5 10.5h-3v-3M1.5 10.5 5 7";
 
 gpui::actions!(replay, [CloseReplay]);
@@ -144,7 +136,9 @@ fn page_doc(url: &str, cx: &mut App) -> Option<Result<Arc<str>, String>> {
     let fetching = cx.background_spawn(async move { fetch(&owned).map(Arc::from) });
     let url = url.to_owned();
     cx.spawn(async move |cx| {
-        let doc = fetching.await;
+        let doc = fetching.await.and_then(|html: Arc<str>| {
+            if html.trim().is_empty() { Err("The page is empty".into()) } else { Ok(html) }
+        });
         let _ = cx.update(|cx| {
             let docs = &mut cx.default_global::<Docs>().0;
             if let Some(entry) = docs.iter_mut().find(|(u, _)| *u == url) {
@@ -224,24 +218,6 @@ fn absolute(url: &str, origin: Option<&str>) -> Option<String> {
 
 fn composed(raw: &str, url: &str, theme: Option<crate::theme::Appearance>) -> Arc<str> {
     live_frame::compose_replay(raw, url, theme.map(live_frame::theme_name)).into()
-}
-
-// Opens `url` in the Browser panel; the system browser takes it when the panel cannot.
-fn open_in_panel(desktop: &WeakEntity<Desktop>, url: String, window: &mut Window, cx: &mut App) {
-    let shown = desktop
-        .update(cx, |app, cx| app.open_in_browser_panel(url.clone(), window, cx))
-        .unwrap_or(false);
-    if !shown {
-        cx.open_url(&url);
-    }
-}
-
-// Web replayDoc.ts pageTabUrl: a themed replay's page opens dark while the app is dark.
-fn open_tab(desktop: &WeakEntity<Desktop>, page: &ReplayPage, themed: bool, dark: bool, window: &mut Window, cx: &mut App) {
-    let origin = live_frame::origin(desktop, cx);
-    let Some(url) = absolute(&page.url, origin.as_deref()) else { return };
-    let suffix = if themed && dark { if url.contains('?') { "&theme=dark" } else { "?theme=dark" } } else { "" };
-    open_in_panel(desktop, format!("{url}{suffix}"), window, cx);
 }
 
 // Web replayDoc.ts replayText.
@@ -396,7 +372,7 @@ impl RenderOnce for ReplayCard {
             .border_b_1()
             .border_color(p.line)
             .bg(color(p, "--surface2", p.soft))
-            .text_size(scale.size(crate::theme::TypeRole::Meta))
+            .text_size(scale.reading_size(crate::theme::TypeRole::Meta))
             .text_color(p.muted)
             .child(
                 div()
@@ -404,7 +380,7 @@ impl RenderOnce for ReplayCard {
                     .px(px(6.))
                     .rounded(px(5.))
                     .bg(p.soft)
-                    .text_size(scale.size(crate::theme::TypeRole::Caption))
+                    .text_size(scale.reading_size(crate::theme::TypeRole::Caption))
                     .font_family(CODE_FONT)
                     .child("replay"),
             )
@@ -414,13 +390,13 @@ impl RenderOnce for ReplayCard {
                 el.child(
                     div()
                         .flex_none()
-                        .text_size(scale.size(crate::theme::TypeRole::Caption))
+                        .text_size(scale.reading_size(crate::theme::TypeRole::Caption))
                         .text_color(p.faint)
                         .child(format!("{n} page{}", if n > 1 { "s" } else { "" })),
                 )
             })
             .child(div().flex_1());
-        // Web .fh-acts: send the page list, open in browser, full screen; 22 px icons that show on hover.
+        // Keep the replay actions visible on hover like the web card.
         let mut actions = Vec::new();
         if let Some(info) = info.clone().filter(|info| !info.pages.is_empty()) {
             let text = replay_text(&info, &self.pngs);
@@ -434,12 +410,6 @@ impl RenderOnce for ReplayCard {
                             }
                         });
                     })
-                    .into_any_element(),
-            );
-            let (tab_desktop, first, themed) = (self.target.desktop.clone(), info.pages.get(start).cloned().unwrap_or_else(|| info.pages[0].clone()), info.themed);
-            actions.push(
-                header_button("replay-open-tab", OPEN_TAB_ICON, 16, "Open in browser", p)
-                    .on_click(move |_, window, cx| open_tab(&tab_desktop, &first, themed, dark(p), window, cx))
                     .into_any_element(),
             );
             let full = open.clone();
@@ -472,7 +442,7 @@ impl RenderOnce for ReplayCard {
             .border_color(p.line)
             .bg(p.surface)
             .text_color(p.ink)
-            .text_size(scale.size(crate::theme::TypeRole::Ui))
+            .text_size(scale.reading_size(crate::theme::TypeRole::Ui))
             .line_height(px(21. * scale.multiplier()));
         // Web .frame is max-content wide; a flex row sizes it to its content.
         div()
@@ -482,6 +452,7 @@ impl RenderOnce for ReplayCard {
                 key: "replay-frame-hover".into(),
                 frame,
                 replay: false,
+                motion: None,
                 trailing_action: None,
                 header: Some(header),
                 actions: div().id("replay-actions").flex().flex_none().items_center().gap(px(4.)).children(actions),
@@ -596,7 +567,7 @@ impl ReplayCard {
                         .px(px(7.))
                         .py(px(1.))
                         .rounded(px(6.))
-                        .text_size(scale.size(crate::theme::TypeRole::Meta))
+                        .text_size(scale.reading_size(crate::theme::TypeRole::Meta))
                         .text_color(p.muted)
                         .cursor_pointer()
                         .hover(|s| s.bg(p.soft).text_color(p.ink))
@@ -623,7 +594,7 @@ impl ReplayCard {
                     .flex_col()
                     .gap(px(2.))
                     .min_w(px(220.))
-                    .text_size(scale.size(crate::theme::TypeRole::Ui))
+                    .text_size(scale.reading_size(crate::theme::TypeRole::Ui))
                     .child(div().flex().flex_col().gap(px(2.)).children(rows))
                     .child(
                         div()
@@ -651,7 +622,7 @@ impl ReplayCard {
                                     .border_1()
                                     .border_b_2()
                                     .border_color(p.on_fill.opacity(0.3))
-                                    .text_size(scale.size(crate::theme::TypeRole::Caption))
+                                    .text_size(scale.reading_size(crate::theme::TypeRole::Caption))
                                     .font_family(CODE_FONT)
                                     .child("↵"),
                             ),
@@ -680,10 +651,10 @@ pub(crate) fn open_viewer(
     window: &mut Window,
     cx: &mut App,
 ) {
-    if info.pages.is_empty() {
+    if info.pages.is_empty() || replay_open(cx) {
         return;
     }
-    let back = window.focused(cx);
+    let title = title(&info.title, "Replay");
     let weak = desktop.clone();
     let view = cx.new(|cx| ReplayViewer {
         desktop,
@@ -698,7 +669,6 @@ pub(crate) fn open_viewer(
         opened: Instant::now(),
         revealed: None,
         focus: cx.focus_handle(),
-        back,
         scroll: ScrollHandle::new(),
         frame: Rc::new(Cell::new(None)),
         panel: Rc::new(Cell::new(None)),
@@ -710,20 +680,32 @@ pub(crate) fn open_viewer(
         left_page: None,
         loaded: std::collections::HashSet::new(),
     });
-    cx.default_global::<Viewers>().0 += 1;
-    cx.observe_release(&view, |_, cx| {
-        let viewers = &mut cx.default_global::<Viewers>().0;
-        *viewers = viewers.saturating_sub(1);
-    })
-    .detach();
-    let focus = view.read(cx).focus.clone();
-    focus.focus(window, cx);
     // Deferred: a caller may be inside a Desktop update.
-    window.defer(cx, move |_, cx| {
-        let _ = weak.update(cx, |app, cx| {
-            app.replay = Some(AnyView::from(view));
-            cx.notify();
+    window.defer(cx, move |window, cx| {
+        let Some(desktop) = weak.upgrade() else { return };
+        if replay_open(cx) {
+            return;
+        }
+        let p = desktop.read(cx).palette;
+        let actions = view.clone();
+        let footer = view.clone();
+        let focus = view.read(cx).focus.clone();
+        let redraw = window.observe(&view, cx, |_, window, _| window.refresh());
+        let overlay = FocusOverlay::new(title, p, FocusMode::Fill, move |stage, window, cx| {
+            view.update(cx, |view, cx| view.stage(stage.size, window, cx))
+        })
+        .replay()
+        .actions(move |_, cx| actions.update(cx, |view, cx| view.actions(cx)))
+        .footer(move |_, cx| footer.update(cx, |view, cx| view.footer(cx)))
+        .on_close(move |_, cx| {
+            drop(redraw);
+            cx.default_global::<Viewers>().0 = 0;
         });
+        open_focus(overlay, window, cx);
+        if focus_open(cx) {
+            cx.default_global::<Viewers>().0 = 1;
+            focus.focus(window, cx);
+        }
     });
 }
 
@@ -744,8 +726,6 @@ pub(crate) struct ReplayViewer {
     opened: Instant,
     revealed: Option<Instant>,
     focus: FocusHandle,
-    // What had focus when the viewer opened; it gets it back on close.
-    back: Option<FocusHandle>,
     scroll: ScrollHandle,
     // The page frame and the dialog panel in window coordinates, for the "Send to chat" pill.
     frame: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -770,16 +750,6 @@ impl ReplayViewer {
             self.left_page = Some(Instant::now());
         }
         self.in_page = now;
-    }
-
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(back) = self.back.take() {
-            back.focus(window, cx);
-        }
-        let _ = self.desktop.update(cx, |app, cx| {
-            app.replay = None;
-            cx.notify();
-        });
     }
 
     // A fresh page starts at the top, with focus on the viewer so the keys keep working.
@@ -812,6 +782,20 @@ impl ReplayViewer {
         cx.notify();
     }
 
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let infos = cx.default_global::<Infos>();
+        infos.refetched.remove(&self.key);
+        if matches!(infos.get(&self.key), Some(Load::Failed(_))) {
+            infos.remove(&self.key);
+        }
+        if let Some(page) = self.info.pages.get(self.i)
+            && let Some(url) = absolute(&page.url, live_frame::origin(&self.desktop, cx).as_deref())
+        {
+            cx.default_global::<Docs>().0.retain(|(cached, doc)| cached != &url || !matches!(doc, Some(Err(_))));
+        }
+        self.replay(window, cx);
+    }
+
     fn on_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match key {
             "n" | "ArrowRight" | "right" => self.go(self.i + 1, window, cx),
@@ -821,7 +805,6 @@ impl ReplayViewer {
                 }
             }
             "r" => self.replay(window, cx),
-            "Escape" | "escape" => self.close(window, cx),
             _ => return false,
         }
         true
@@ -951,6 +934,11 @@ impl ReplayViewer {
 
     // Keeps the current page and its neighbours live at the stage's size; the current page's load error, if any.
     fn live(&mut self, origin: Option<&str>, p: Palette, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        match cx.default_global::<Infos>().get(&self.key) {
+            Some(Load::Failed(error)) => return Some(error.clone()),
+            Some(Load::Loading(alive)) if alive.get() => return None,
+            _ => {}
+        }
         let theme = self.info.themed.then_some(p.appearance);
         let scale = window.scale_factor();
         let near = self.i.saturating_sub(1)..=(self.i + 1).min(self.info.pages.len().saturating_sub(1));
@@ -959,10 +947,19 @@ impl ReplayViewer {
         let mut failed = None;
         for k in near {
             let Some(page) = self.info.pages.get(k).cloned() else { continue };
-            let Some(url) = absolute(&page.url, origin) else { continue };
+            let Some(url) = absolute(&page.url, origin) else {
+                if k == self.i {
+                    failed = Some("The page is unavailable".into());
+                }
+                continue;
+            };
             let raw = match page_doc(&url, cx) {
                 Some(Ok(raw)) => raw,
-                Some(Err(error)) if k == self.i && !refetch_on_gone(&self.key, &url, &error, cx) => {
+                Some(Err(error)) if k == self.i => {
+                    if origin.is_some() && refetch_on_gone(&self.key, &url, &error, cx) {
+                        self.follow_info(window, cx);
+                        return None;
+                    }
                     failed = Some(error);
                     continue;
                 }
@@ -991,8 +988,11 @@ impl ReplayViewer {
                 None => {
                     let live = live_frame::page_for(spec, cx);
                     let sub = cx.subscribe_in(&live, window, move |this, _, event: &PageEvent, window, cx| {
-                        let PageEvent::Bridge(message) = event;
-                        this.bridge(k, message, window, cx);
+                        match event {
+                            PageEvent::Bridge(message) => this.bridge(k, message, window, cx),
+                            PageEvent::Ready if k == this.i => cx.notify(),
+                            PageEvent::Ready => {}
+                        }
                     });
                     self.pages.insert(k, (live.clone(), sub));
                     live
@@ -1000,6 +1000,9 @@ impl ReplayViewer {
             };
             let height = self.height(k);
             live.update(cx, |live, cx| live.warm((width, height), scale, cx));
+            if k == self.i {
+                failed = live.read(cx).failure().map(str::to_owned);
+            }
         }
         failed
     }
@@ -1110,44 +1113,27 @@ fn floating(p: Palette) -> Div {
         .shadow(shadow(p))
 }
 
-impl Render for ReplayViewer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl ReplayViewer {
+    fn stage(&mut self, room: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(desktop) = self.desktop.upgrade() else {
             return div().into_any_element();
         };
         let app = desktop.read(cx);
-        let (p, scale, origin) = (app.palette, app.text_scale, app.web_url());
+        let (p, scale, origin, lite) = (app.palette, app.text_scale, app.web_url(), app.lite_mode());
         // The conversation under the viewer changed; it closes with it.
         if !app.is_selected(&self.session) {
-            let desktop = self.desktop.clone();
-            window.defer(cx, move |_, cx| {
-                let _ = desktop.update(cx, |app, cx| {
-                    app.replay = None;
-                    cx.notify();
-                });
-            });
+            window.defer(cx, close_focus);
             return div().into_any_element();
         }
         self.track_focus(window, cx);
         self.follow_info(window, cx);
         let n = self.info.pages.len();
         let i = self.i.min(n.saturating_sub(1));
-        let Some(page) = self.info.pages.get(i).cloned() else {
-            let desktop = self.desktop.clone();
-            window.defer(cx, move |_, cx| {
-                let _ = desktop.update(cx, |app, cx| {
-                    app.replay = None;
-                    cx.notify();
-                });
-            });
+        if self.info.pages.get(i).is_none() {
+            window.defer(cx, close_focus);
             return div().into_any_element();
-        };
-        let title = title(&self.info.title, "Replay");
-        let viewport = window.viewport_size();
-        let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
-        // Inside .rp's inset and border; every page takes the whole stage width less the scrollbar gutters.
-        let (inner_w, inner_h) = (vw - 2. * INSET - 2., vh - 2. * INSET - 2.);
-        let width = (inner_w - 2. * GUTTER).max(320.);
+        }
+        let width = (f32::from(room.width) - 2. * GUTTER).max(1.);
         let failed = self.live(origin.as_deref(), p, width, window, cx);
         let painted = |k: usize, cx: &App| self.pages.get(&k).is_some_and(|(live, _)| live.read(cx).has_frame());
         if painted(i, cx) {
@@ -1159,29 +1145,40 @@ impl Render for ReplayViewer {
         let frame_bounds = self.frame.clone();
         let errored = failed.is_some();
         let body = match (showing, failed) {
-            (_, Some(error)) => message(p, &error, true).m_auto().into_any_element(),
-            (Some(k), None) => div()
-                .relative()
-                .flex_none()
-                .child(
-                    live_frame::surface(self.pages[&k].0.clone(), SurfaceMode::Full, Fit::Reflow)
-                        .inert(k != i)
-                        .staged(Staged { width, height: self.height(k), radius: if dark(p) { 6. } else { 0. } }),
-                )
-                .child(canvas(move |bounds, _, _| frame_bounds.set(Some(bounds)), |_, _, _, _| {}).absolute().size_full())
+            (_, Some(error)) => div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(message(p, &error, true))
+                .child(Button::new("replay-retry").small().outline().label("Retry")
+                    .on_click(cx.listener(|this, _, window, cx| this.retry(window, cx))))
                 .into_any_element(),
-            (None, None) => div().into_any_element(),
+            (Some(k), None) => {
+                let height = self.height(k);
+                let surface = live_frame::surface(self.pages[&k].0.clone(), SurfaceMode::Full, Fit::Reflow)
+                    .inert(k != i)
+                    .staged(Staged { width, height, radius: if dark(p) { 6. } else { 0. } });
+                // Tall pages need the stage's scrollbar to move the full frame.
+                let surface = if px(height) <= room.height { surface.page_wheel() } else { surface };
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(surface)
+                    .child(canvas(move |bounds, _, _| frame_bounds.set(Some(bounds)), |_, _, _, _| {}).absolute().size_full())
+                    .into_any_element()
+            }
+            (None, None) => message(p, "Loading…", false).into_any_element(),
         };
         // Revealed with the first frame, an error, or after 800 ms at the latest; then a 140 ms fade (web .rpstage iframe).
         if self.revealed.is_none() && (showing.is_some() || errored || self.opened.elapsed().as_millis() > 800) {
             self.revealed = Some(Instant::now());
         }
         let shown = match self.revealed {
-            Some(_) if cx.reduce_motion() => 1.,
+            _ if cx.reduce_motion() || lite => 1.,
             Some(at) => (at.elapsed().as_secs_f32() / 0.14).min(1.),
             None => 0.,
         };
-        if shown < 1. {
+        if shown < 1. && window.is_visible() {
             window.request_animation_frame();
         }
         let stage = div()
@@ -1190,56 +1187,53 @@ impl Render for ReplayViewer {
             .inset_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
+            .opacity(shown)
             .bg(stage_bg)
             .child(
                 div()
                     .w_full()
-                    .min_h(px(inner_h))
+                    .min_h(room.height)
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
                     .px(px(GUTTER))
-                    .pt(px(STAGE_PAD))
-                    .pb(px(STAGE_PAD))
                     .child(body),
             );
-        let caption = scale.size(crate::theme::TypeRole::Caption);
-        let chip = floating(p)
-            .flex_shrink(1.)
-            .min_w_0()
-            .overflow_hidden()
-            .h(px(BAR_H))
-            .gap(px(10.))
-            .pl(px(9.))
-            .pr(px(14.))
-            .py_0()
-            .text_size(scale.size(crate::theme::TypeRole::Ui))
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(6.))
-                    .rounded(px(5.))
-                    .bg(p.soft)
-                    .text_color(p.muted)
-                    .text_size(caption)
-                    .font_family(CODE_FONT)
-                    .child("replay"),
-            )
-            .child(div().min_w_0().truncate().child(title.clone()))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(caption)
-                    .text_color(p.muted)
-                    .child(format!("{} · {}", page.id, page.title)),
-            );
+        let pill = self.selection_pill(p, scale, cx);
+        let panel_bounds = self.panel.clone();
+        div()
+            .id("replay-viewer")
+            .relative()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| this.focus.focus(window, cx)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                let mods = event.keystroke.modifiers;
+                if !mods.control && !mods.alt && !mods.platform && !mods.shift
+                    && this.on_key(&event.keystroke.key, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(canvas(move |bounds, _, _| panel_bounds.set(Some(bounds)), |_, _, _, _| {}).absolute().size_full())
+            .child(stage)
+            .vertical_scrollbar(&self.scroll)
+            .children(pill)
+            .into_any_element()
+    }
+
+    fn actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(desktop) = self.desktop.upgrade() else { return div().into_any_element() };
+        let p = desktop.read(cx).palette;
+        let Some(page) = self.info.pages.get(self.i) else { return div().into_any_element() };
         let png = self.pngs.iter().find(|(id, _)| *id == page.id).and_then(|(_, png)| crate::conversation::local_image_path(png));
-        let (themed, session) = (self.info.themed, self.session.clone());
-        let bar = floating(p)
-            .flex_none()
-            .ml_auto()
+        let session = self.session.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(div().text_color(p.muted).truncate().child(format!("{} · {}", page.id, page.title)))
             .child(
                 bar_button("replay-again", REPLAY_ICON, "Replay the page animation (r)", p)
                     .on_click(cx.listener(|this, _, window, cx| this.replay(window, cx))),
@@ -1254,23 +1248,15 @@ impl Render for ReplayViewer {
                     });
                 })
             }))
-            .child({
-                let (desktop, tab) = (self.desktop.clone(), page.clone());
-                bar_button("replay-open-tab", OPEN_TAB_ICON, "Open in browser", p)
-                    .on_click(move |_, window, cx| open_tab(&desktop, &tab, themed, dark(p), window, cx))
-            })
-            .child(bar_button("replay-close", CLOSE_ICON, "Close (Esc)", p).on_click(cx.listener(|this, _, window, cx| this.close(window, cx))));
-        let top = div()
-            .absolute()
-            .top(px(BAR_INSET))
-            .left(px(BAR_INSET))
-            .right(px(BAR_INSET))
-            .flex()
-            .items_start()
-            .justify_between()
-            .gap(px(12.))
-            .child(chip)
-            .child(bar);
+            .into_any_element()
+    }
+
+    fn footer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(desktop) = self.desktop.upgrade() else { return div().into_any_element() };
+        let app = desktop.read(cx);
+        let (p, scale) = (app.palette, app.text_scale);
+        let n = self.info.pages.len();
+        let i = self.i.min(n.saturating_sub(1));
         let segments = (n > 1 && n <= SEG_MAX).then(|| {
             div().flex().gap(px(3.)).min_w_0().children(self.info.pages.iter().enumerate().map(|(k, seg)| {
                 let fill = if k == i { p.ink } else if k < i { p.line2 } else { color(p, "--track", p.line) };
@@ -1291,15 +1277,16 @@ impl Render for ReplayViewer {
             }))
         });
         let last = i + 1 >= n;
+        let view = cx.entity().downgrade();
         let foot = floating(p)
-            .text_size(scale.size(crate::theme::TypeRole::Ui))
+            .text_size(scale.reading_size(crate::theme::TypeRole::Ui))
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .min_w(px(40.))
                     .pl(px(8.))
-                    .text_size(scale.size(crate::theme::TypeRole::Meta))
+                    .text_size(scale.reading_size(crate::theme::TypeRole::Meta))
                     .text_color(p.faint)
                     .child(div().text_color(p.ink).font_weight(gpui::FontWeight::SEMIBOLD).child((if n > 0 { i + 1 } else { 0 }).to_string()))
                     .child(format!(" / {n}")),
@@ -1317,7 +1304,7 @@ impl Render for ReplayViewer {
             )
             .child(
                 div()
-                    .id("replay-next")
+                    .id(if last { "replay-done" } else { "replay-next" })
                     .role(Role::Button)
                     .aria_label(if last { "Done" } else { "Next page" })
                     .flex_none()
@@ -1335,24 +1322,20 @@ impl Render for ReplayViewer {
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if last { "Close (Esc)" } else { "Next page (n)" }).build(window, cx))
                     .child(if last { "Done" } else { "Next" })
                     .when(!last, |el| el.child(icon(16, NEXT_ICON, 1.6).size(px(15.))))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(move |_, window, cx| {
                         if last {
-                            this.close(window, cx)
+                            close_focus(window, cx);
                         } else {
-                            this.go(i + 1, window, cx)
+                            let _ = view.update(cx, |this, cx| this.go(i + 1, window, cx));
                         }
-                    })),
+                    }),
             );
-        let foot = div()
-            .absolute()
-            .bottom(px(BAR_INSET))
-            .left(px(BAR_INSET))
-            .right(px(BAR_INSET))
-            .flex()
-            .justify_center()
-            .child(foot);
+        div().flex().justify_center().child(foot).into_any_element()
+    }
+
+    fn selection_pill(&self, p: Palette, scale: TextScale, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
         // Web .rp-send: under the end of the selection, kept inside the dialog.
-        let pill = self.picked.as_ref().zip(self.frame.get()).zip(self.panel.get()).map(|((picked, frame), panel)| {
+        self.picked.as_ref().zip(self.frame.get()).zip(self.panel.get()).map(|((picked, frame), panel)| {
             let (_, x, y) = picked;
             let (fx, fy) = (f32::from(frame.origin.x - panel.origin.x), f32::from(frame.origin.y - panel.origin.y));
             let (pw, ph) = (f32::from(panel.size.width), f32::from(panel.size.height));
@@ -1374,64 +1357,12 @@ impl Render for ReplayViewer {
                 .border_color(p.line)
                 .bg(p.surface)
                 .text_color(p.ink)
-                .text_size(scale.size(crate::theme::TypeRole::Meta))
+                .text_size(scale.reading_size(crate::theme::TypeRole::Meta))
                 .shadow(shadow(p))
                 .cursor_pointer()
                 .child(icon(16, SEND_ICON, 1.5).size(px(14.)))
                 .child(if self.added.is_some() { "Added" } else { "Send to chat" })
                 .on_click(cx.listener(|this, _, window, cx| this.to_chat(window, cx)))
-        });
-        let panel_bounds = self.panel.clone();
-        let scrim: Hsla = match p.appearance {
-            crate::theme::Appearance::Light => gpui::rgba(0x2b2a272e).into(),
-            crate::theme::Appearance::Dark => gpui::rgba(0x00000059).into(),
-            crate::theme::Appearance::Carbon => gpui::rgba(0x0000008c).into(),
-        };
-        div()
-            .id("replay-viewer")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .opacity(shown)
-            .bg(scrim)
-            // Web closedby="any": a click on the backdrop closes.
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| this.close(window, cx)))
-            .child(
-                div()
-                    .id("replay-dialog")
-                    .role(Role::Dialog)
-                    .aria_label(format!("Replay: {title}"))
-                    .absolute()
-                    .inset(px(INSET))
-                    .border_1()
-                    .border_color(p.line)
-                    .rounded(px(10.))
-                    .bg(p.bg)
-                    .text_color(p.ink)
-                    .overflow_hidden()
-                    .occlude()
-                    .key_context("ReplayViewer")
-                    .track_focus(&self.focus)
-                    .on_action(cx.listener(|this, _: &CloseReplay, window, cx| this.close(window, cx)))
-                    // A click outside the page takes focus from it, as the web stage and toolbar buttons do.
-                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| this.focus.focus(window, cx)))
-
-                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                        let mods = event.keystroke.modifiers;
-                        if mods.control || mods.alt || mods.platform || mods.shift {
-                            return;
-                        }
-                        // A modal: plain keys never reach the composer or the conversation underneath.
-                        this.on_key(&event.keystroke.key, window, cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(canvas(move |bounds, _, _| panel_bounds.set(Some(bounds)), |_, _, _, _| {}).absolute().size_full())
-                    .child(stage)
-                    .vertical_scrollbar(&self.scroll)
-                    .child(top)
-                    .child(foot)
-                    .children(pill),
-            )
-            .into_any_element()
+        })
     }
 }

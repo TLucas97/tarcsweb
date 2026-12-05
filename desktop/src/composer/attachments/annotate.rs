@@ -14,7 +14,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
-use std::{cell::Cell, fmt::Write as _, rc::Rc, sync::Arc};
+use std::{cell::Cell, fmt::Write as _, rc::Rc, sync::Arc, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
@@ -48,6 +48,9 @@ const TEXT_K: f32 = 4.;
 const TEXT_MIN: f32 = 12.;
 const HALO: f32 = 0.11;
 const TEXT_FONT: &str = "Noto Sans";
+const OPEN_MS: f32 = 240.;
+const CLOSE_MS: f32 = 180.;
+const EASE: [f32; 4] = [0.23, 1., 0.32, 1.];
 
 #[derive(Clone)]
 struct Mark {
@@ -61,8 +64,7 @@ struct Mark {
 
 pub(crate) struct Annotator {
     desktop: WeakEntity<Desktop>,
-    session: String,
-    key: u64,
+    target: AnnotationTarget,
     name: String,
     image: Arc<RenderImage>,
     natural: (f32, f32),
@@ -76,6 +78,8 @@ pub(crate) struct Annotator {
     draft: Option<(f32, f32, Entity<InputState>)>,
     confirm: bool,
     saving: bool,
+    opened: Instant,
+    closing: Option<Instant>,
     error: Option<String>,
     version: u64,
     layer: Option<(u64, Arc<RenderImage>)>,
@@ -88,6 +92,14 @@ pub(crate) struct Annotator {
     svg: SvgRenderer,
 }
 
+type CaptureSave = Box<dyn Fn(File, &mut Window, &mut App) -> bool>;
+
+enum AnnotationTarget {
+    Composer { session: String, key: u64 },
+    Board { session: String },
+    Capture(CaptureSave),
+}
+
 impl Desktop {
     pub(in crate::composer) fn open_annotator(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.store.current.clone().filter(|_| self.can_write()) else {
@@ -96,18 +108,63 @@ impl Desktop {
         let Some(file) = self.composer_ui.draft.tray.files.iter().find(|f| f.key == key) else {
             return;
         };
-        let format = match file.upload.mime.as_str() {
-            "image/png" => ImageFormat::Png,
-            "image/jpeg" => ImageFormat::Jpeg,
-            "image/webp" => ImageFormat::Webp,
-            "image/gif" => ImageFormat::Gif,
-            _ => return,
+        let (data, name, mime) = (file.upload.data.clone(), file.upload.name.clone(), file.upload.mime.clone());
+        self.show_annotator(Some((data, &mime)), name, AnnotationTarget::Composer { session, key }, window, cx);
+    }
+
+    pub(in crate::composer) fn open_drawing_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.store.current.clone().filter(|_| self.can_write()) else {
+            return;
         };
-        let (data, name) = (file.upload.data.clone(), file.upload.name.clone());
+        self.show_annotator(None, "Drawing board".into(), AnnotationTarget::Board { session }, window, cx);
+    }
+
+    pub(crate) fn open_capture_annotator(
+        &self,
+        upload: &crate::protocol::Upload,
+        save: impl Fn(crate::protocol::Upload, Arc<RenderImage>, &mut Window, &mut App) -> bool + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_annotator(
+            Some((upload.data.clone(), &upload.mime)), upload.name.clone(),
+            AnnotationTarget::Capture(Box::new(move |file, window, cx| {
+                file.preview.is_some_and(|preview| save(file.upload, preview, window, cx))
+            })), window, cx,
+        );
+    }
+
+    fn show_annotator(
+        &self, source: Option<(String, &str)>, name: String, target: AnnotationTarget,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let source = match source {
+            Some((data, mime)) => {
+                let format = match mime {
+                    "image/png" => ImageFormat::Png,
+                    "image/jpeg" => ImageFormat::Jpeg,
+                    "image/webp" => ImageFormat::Webp,
+                    "image/gif" => ImageFormat::Gif,
+                    _ => return,
+                };
+                Some((data, format))
+            }
+            None => None,
+        };
         let svg = cx.svg_renderer();
         let decode = cx.background_executor().spawn({
             let svg = svg.clone();
-            async move { Image::from_bytes(format, decode_base64(&data)?).to_image_data(svg).ok() }
+            async move {
+                let image = if let Some((data, format)) = source {
+                    Image::from_bytes(format, decode_base64(&data)?)
+                } else {
+                    let paper = image::RgbaImage::from_pixel(1200, 800, image::Rgba([255; 4]));
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    paper.write_to(&mut png, image::ImageFormat::Png).ok()?;
+                    Image::from_bytes(ImageFormat::Png, png.into_inner())
+                };
+                image.to_image_data(svg).ok()
+            }
         });
         let desktop = cx.weak_entity();
         cx.spawn_in(window, async move |_, cx| {
@@ -118,8 +175,7 @@ impl Desktop {
                 let size = image.size(0);
                 let view = cx.new(|cx| Annotator {
                     desktop,
-                    session,
-                    key,
+                    target,
                     name,
                     natural: (size.width.0.max(1) as f32, size.height.0.max(1) as f32),
                     image,
@@ -133,6 +189,8 @@ impl Desktop {
                     draft: None,
                     confirm: false,
                     saving: false,
+                    opened: Instant::now(),
+                    closing: None,
                     error: None,
                     version: 0,
                     layer: None,
@@ -220,7 +278,7 @@ impl Annotator {
     }
 
     fn pointer_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.live.is_some() || self.confirm || self.saving {
+        if self.live.is_some() || self.confirm || self.saving || self.closing.is_some() {
             return;
         }
         // A click while typing only ends the box.
@@ -322,7 +380,7 @@ impl Annotator {
     }
 
     fn ask_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.saving || self.closing.is_some() {
             return;
         }
         if self.marks.is_empty() {
@@ -334,12 +392,34 @@ impl Annotator {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing.is_some() {
+            return;
+        }
+        let animate = window.is_visible() && !cx.reduce_motion()
+            && self.desktop.upgrade().is_some_and(|desktop| !desktop.read(cx).lite_mode());
+        if animate {
+            self.closing = Some(Instant::now());
+            cx.notify();
+            cx.spawn_in(window, async move |view, cx| {
+                cx.background_executor().timer(Duration::from_millis(CLOSE_MS as u64)).await;
+                let _ = view.update_in(cx, |view, window, cx| view.finish_close(window, cx));
+            }).detach();
+        } else {
+            self.finish_close(window, cx);
+        }
+    }
+
+    fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.drop_image(self.image.clone(), Some(window));
         if let Some((_, layer)) = self.layer.take() {
             cx.drop_image(layer, Some(window));
         }
         window.close_dialog(cx);
-        let _ = self.desktop.update(cx, |app, cx| app.focus_composer(window, cx));
+        if matches!(self.target, AnnotationTarget::Composer { .. }) {
+            let _ = self.desktop.update(cx, |app, cx| app.focus_composer(window, cx));
+        } else if matches!(self.target, AnnotationTarget::Board { .. }) {
+            let _ = self.desktop.update(cx, |app, cx| app.composer_triggers.add.focus(window, cx));
+        }
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -392,7 +472,7 @@ impl Annotator {
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_draft(true, window, cx);
-        if self.saving || self.marks.is_empty() {
+        if self.saving || self.closing.is_some() || self.marks.is_empty() {
             return;
         }
         self.saving = true;
@@ -412,10 +492,14 @@ impl Annotator {
             let file = render.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 view.saving = false;
-                let replaced = file.is_some_and(|file| {
-                    view.desktop
-                        .update(cx, |app, cx| app.replace_attachment(&view.session, view.key, file, window, cx))
-                        .unwrap_or(false)
+                let replaced = file.is_some_and(|file| match &view.target {
+                    AnnotationTarget::Composer { session, key } => view.desktop
+                        .update(cx, |app, cx| app.replace_attachment(session, *key, file, window, cx))
+                        .unwrap_or(false),
+                    AnnotationTarget::Board { session } => view.desktop
+                        .update(cx, |app, cx| app.add_drawing_attachment(session, file, window, cx))
+                        .unwrap_or(false),
+                    AnnotationTarget::Capture(save) => save(file, window, cx),
                 });
                 if replaced {
                     view.close(window, cx);
@@ -459,6 +543,24 @@ impl Annotator {
 }
 
 impl Desktop {
+    fn add_drawing_attachment(
+        &mut self, session: &str, file: File, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let tray = &mut self.composer_ui.draft_mut(session).tray;
+        if tray.files.len() >= super::MAX_FILES {
+            return false;
+        }
+        tray.files.push(file);
+        if self.is_selected(session) {
+            self.save_composer_draft(window, cx);
+        } else {
+            let snapshot = self.composer_ui.draft_mut(session).clone();
+            self.composer_ui.persistence.enqueue(session.to_owned(), snapshot, cx);
+        }
+        cx.notify();
+        true
+    }
+
     fn replace_attachment(
         &mut self,
         session: &str,
@@ -673,6 +775,21 @@ fn paint_mark(mark: &Mark, origin: gpui::Point<Pixels>, k: f32, window: &mut Win
 impl Render for Annotator {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.desktop.upgrade().map(|d| d.read(cx).palette);
+        let animate = window.is_visible() && !cx.reduce_motion()
+            && self.desktop.upgrade().is_some_and(|desktop| !desktop.read(cx).lite_mode());
+        let opacity = if animate {
+            let elapsed = self.closing.unwrap_or(self.opened).elapsed().as_secs_f32() * 1000.;
+            let duration = if self.closing.is_some() { CLOSE_MS } else { OPEN_MS };
+            if elapsed < duration {
+                window.request_animation_frame();
+            }
+            let t = crate::theme::bezier(EASE, (elapsed / duration).min(1.));
+            if self.closing.is_some() { 1. - t } else { t }
+        } else if self.closing.is_some() {
+            0.
+        } else {
+            1.
+        };
         let (ink, muted, line, soft, surface) = palette.map_or(
             (gpui::white(), gpui::white().opacity(0.6), gpui::white().opacity(0.1), gpui::white().opacity(0.06), gpui::black()),
             |p| (p.ink, p.muted, p.line, p.soft, p.surface),
@@ -779,7 +896,13 @@ impl Render for Annotator {
                         .small()
                         .primary()
                         .label(if busy { "Saving…" } else { "Save" })
-                        .tooltip(if self.marks.is_empty() { "Draw something to save" } else { "Replace the attachment with this drawing" })
+                        .tooltip(if self.marks.is_empty() {
+                            "Draw something to save"
+                        } else if matches!(self.target, AnnotationTarget::Board { .. }) {
+                            "Attach the drawing"
+                        } else {
+                            "Replace the attachment with this drawing"
+                        })
                         .disabled(busy || self.marks.is_empty() && self.draft.is_none())
                         .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
                 )
@@ -919,6 +1042,7 @@ impl Render for Annotator {
             .flex_col()
             .gap(px(10.))
             .h(viewport.height - px(120.))
+            .opacity(opacity)
             .bg(surface)
             .child(toolbar)
             .child(

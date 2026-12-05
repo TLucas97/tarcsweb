@@ -593,6 +593,8 @@ function rowOfItem(id: string, item: Item) {
       return <ChunkGuard><Suspense fallback={null}><CmdrNoteRow item={item} /></Suspense></ChunkGuard>;
     case 'switch':
       return <SwitchRow item={item} />;
+    case 'link-mark':
+      return <LinkMarkRow item={item} />;
     case 'advisor':
       return <AdvisorRow item={item} />;
   }
@@ -606,6 +608,15 @@ function SwitchRow({ item }: { item: Extract<Item, { kind: 'switch' }> }) {
     <div className="prov-switch" data-id={item.id} role="separator" aria-label={`Switched from ${sideName(item.from)} to ${sideName(item.to)}`}>
       <span><b>{sideName(item.from)}</b> → <b>{sideName(item.to)}</b></span>
       {item.at ? <time className="mono" dateTime={new Date(item.at).toISOString()}>{clock(item.at)}</time> : null}
+    </div>
+  );
+}
+
+// A session-link milestone ("Ana unlinked · 17:52") between two rows.
+function LinkMarkRow({ item }: { item: Extract<Item, { kind: 'link-mark' }> }) {
+  return (
+    <div className="prov-switch lk-divider" data-id={item.id} role="separator" aria-label={`${item.text}, ${clock(item.at)}`}>
+      <span>{item.text} · <time dateTime={new Date(item.at).toISOString()}>{clock(item.at)}</time></span>
     </div>
   );
 }

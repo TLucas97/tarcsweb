@@ -5,7 +5,7 @@ import type { AgentRow, FileTouch, ProcRow, Steps } from '../../server/protocol.
 import { useStore, type ProcLog as ProcLogState } from './store.ts';
 import { openLogView, useFocus } from './Focus.tsx';
 import { send } from './socket.ts';
-import { Check, GLYPH, MidCut, reduceMotion, tickText } from './bits.tsx';
+import { Check, GLYPH, MidCut, XIcon, reduceMotion, tickText } from './bits.tsx';
 import { legacyText, loadedText, useAgentTexts } from './panel.ts';
 import { LedBar, activityOf } from './led.tsx';
 import { Robot } from './robot.tsx';
@@ -336,9 +336,8 @@ const AXIS_STEPS = [1, 2, 5, 10, 15, 20, 30, 45, 60, 90, 120].map((m) => m * 60_
 function AgentsFull({ agents, procs, sessionId, sel, onSel }: {
   agents: AgentRow[]; procs: ProcRow[]; sessionId: string; sel: string | null; onSel: (id: string) => void;
 }) {
-  const log = useStore((s) => s.log);
   // The bars grow with time, so the timeline ticks while anything in it runs.
-  const now = useClock(agents.some((a) => !a.main && live(a.state)) || procs.some((p) => p.state === 'running') ? 1000 : 0);
+  const now = useClock(agents.some((a) => !a.main && live(a.state)) ? 1000 : 0);
   // The main thread shows in the conversation, so the timeline lists subagents only.
   const order = agents.filter((a) => !a.main).sort((x, y) => x.startedAt - y.startedAt);
   const subs = order.filter((a) => !a.main);
@@ -348,17 +347,12 @@ function AgentsFull({ agents, procs, sessionId, sel, onSel }: {
   // Wall-clock labels and a "now" line make it read as a timeline: a bar sits where its agent started.
   const span = AXIS_STEPS.find((s) => s >= (t1 - t0) * 1.05) ?? Math.ceil(((t1 - t0) * 1.05) / 3_600_000) * 3_600_000;
   const nowAt = Math.min(100, ((now - t0) / span) * 100);
-  const proc = sel?.startsWith('proc:') ? procs.find((p) => `proc:${p.id}` === sel) : undefined;
-  const picked = proc ? undefined : order.find((a) => a.id === sel) ?? subs.findLast((a) => live(a.state)) ?? subs.at(-1) ?? order[0];
-  // A process opens its log in the detail pane, never as a popover over the full view.
-  const pickProc = (p: ProcRow) => {
-    onSel(`proc:${p.id}`);
-    openLog(sessionId, p.id, true);
-  };
+  // With nothing picked, the newest running agent shows, else the newest one.
+  const picked = order.find((a) => a.id === sel) ?? subs.findLast((a) => live(a.state)) ?? subs.at(-1) ?? order[0];
   // Arrow keys walk the agent rows and open what they land on; focus stays in the list while the detail swaps.
   const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
     const d = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
-    const row = (e.target as Element).closest<HTMLElement>('.tlr:not(.proc)');
+    const row = (e.target as Element).closest<HTMLElement>('.tlr');
     if (!d || !row || !order.length) return;
     e.preventDefault();
     // From the focused row, which Tab may have moved away from the selected one.
@@ -393,30 +387,48 @@ function AgentsFull({ agents, procs, sessionId, sel, onSel }: {
           );
         })}
         {subs.length > 0 && <div className="axis"><span>{hhmm(t0)}</span><span>{hhmm(t0 + span / 2)}</span><span>{hhmm(t0 + span)}</span></div>}
-        {procs.length > 0 && <div className="tl-sec">Processes</div>}
-        {procs.map((p) => (
-          <button key={p.id} className={`tlr proc ${PROC_CLASS[p.state]}${proc === p ? ' sel' : ''}`} onClick={() => pickProc(p)}>
-            <span className="no"></span>
-            <span className="st"><ProcLed state={p.state} /></span>
-            <span className="nm" title={p.command}><b className={p.label ? undefined : 'mono'}>{procName(p)}</b><small>{p.state === 'failed' && p.exit ? `exit ${p.exit}` : PROC_LABEL[p.state]}</small></span>
-            <span className="gantt none"></span>
-            <span className="t">{elapsed(p, now)}</span>
-          </button>
-        ))}
       </div>
-      {proc && log?.inline && log.taskId === proc.id && <div className="adet ilog"><LogBody key={proc.id} log={log} /></div>}
-      {picked && <AgentDetail key={`${sessionId}|${picked.id}`} a={picked} sessionId={sessionId} />}
+      {picked
+        ? <AgentDetail key={`${sessionId}|${picked.id}`} a={picked} sessionId={sessionId} procs={procs.filter((p) => p.owner?.id === picked.id)} />
+        : <div className="adet"><div className="empty">No subagents yet.</div></div>}
     </div>
   );
 }
 
+// Stops a running process from a log's header; the row's own state says when it ended.
+function LogStop({ sessionId, p }: { sessionId: string; p: ProcRow | undefined }) {
+  if (p?.state !== 'running') return null;
+  return <button type="button" className="btnx" onClick={() => send({ type: 'stop-task', sessionId, taskId: p.id })}><Stop /> Stop</button>;
+}
+
 // One agent run: who it is and how it stands up top, then the run read as a chat (AgentChat.tsx, loaded on first open).
-function AgentDetail({ a, sessionId }: { a: AgentRow; sessionId: string }) {
+function AgentDetail({ a, sessionId, procs }: { a: AgentRow; sessionId: string; procs: ProcRow[] }) {
   const running = live(a.state);
   const tier = tierLabel(a);
   const stop = useStopMark(sessionId, a);
   const t = useAgentText(sessionId, a);
   const what = a.main ? 'Stop turn' : a.kind === 'workflow' ? 'Stop workflow' : 'Stop agent';
+  // A picked process's log takes the chat's place until it is picked again or closed.
+  const [logId, setLogId] = useState<string | null>(null);
+  const log = useStore((s) => s.log);
+  const showing = logId && log?.inline && log.sessionId === sessionId && log.taskId === logId ? log : null;
+  useEffect(() => {
+    if (!logId) return;
+    return () => {
+      const l = useStore.getState().log;
+      if (l?.inline && l.taskId === logId) closeLog();
+    };
+  }, [logId]);
+  const pickLog = (p: ProcRow) => {
+    if (showing?.taskId === p.id) return setLogId(null);
+    openLog(sessionId, p.id, true);
+    setLogId(p.id);
+  };
+  const back = (
+    <button type="button" className="fx-btn" aria-label="Back to the chat" title="Back to the chat" onClick={() => setLogId(null)}>
+      <XIcon />
+    </button>
+  );
   return (
     <div className="adet ac-pane">
       <header className="ac-head">
@@ -442,10 +454,29 @@ function AgentDetail({ a, sessionId }: { a: AgentRow; sessionId: string }) {
           {!!a.used && <span>{tok(a.used)} tokens used</span>}
           {!!a.toolUses && <span>{a.toolUses} tool call{a.toolUses > 1 ? 's' : ''}</span>}
         </div>
+        {procs.length > 0 && (
+          <div className="ad-procs" role="group" aria-label={`Processes ${a.name} started`}>
+            {procs.map((p) => {
+              const note = procNote(p);
+              return (
+                <button key={p.id} type="button" className={`adp ${PROC_CLASS[p.state]}`} aria-pressed={showing?.taskId === p.id} title={p.command} onClick={() => pickLog(p)}>
+                  <ProcLed state={p.state} />
+                  <span className={`c${p.label ? '' : ' mono'}`}>{procName(p)}</span>
+                  {note && <span className="i">{note}</span>}
+                  <span className="t"><ProcClock p={p} /></span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </header>
-      <Suspense fallback={<div className="ac" />}>
-        <AgentChat a={a} sessionId={sessionId} t={t} />
-      </Suspense>
+      {showing ? (
+        <div className="ilog ad-log"><LogBody key={showing.taskId} log={showing} expand={<><LogStop sessionId={sessionId} p={procs.find((p) => p.id === showing.taskId)} />{back}</>} /></div>
+      ) : (
+        <Suspense fallback={<div className="ac" />}>
+          <AgentChat a={a} sessionId={sessionId} t={t} />
+        </Suspense>
+      )}
     </div>
   );
 }
@@ -466,36 +497,205 @@ const roughDur = (ms: number) => {
 // A finished process shows a rough age; a running one its exact time.
 function ProcClock({ p }: { p: ProcRow }) {
   const now = useClock(p.state === 'running' ? 1000 : 0);
-  return <Flap text={p.state === 'running' ? elapsed(p, now) : roughDur((p.endedAt ?? now) - p.startedAt)} hops={TIMER_HOPS} />;
+  return <Flap text={p.state === 'running' ? elapsed(p, now) : roughDur(p.ms ?? (p.endedAt ?? now) - p.startedAt)} hops={TIMER_HOPS} />;
 }
 
-function Procs({ procs, q, sessionId }: { procs: ProcRow[]; q: string; sessionId: string }) {
-  const list = q ? procs.filter((p) => p.command.toLowerCase().includes(q) || !!p.label?.toLowerCase().includes(q)) : procs;
-  const running = procs.filter((p) => p.state === 'running').length;
-  if (!list.length) return null;
+type Owner = NonNullable<ProcRow['owner']>;
+const OWNER_TAG: Partial<Record<Owner['kind'], string>> = { codex: 'Codex', opencode: 'OpenCode' };
+
+// Who started a process: the main session, a subagent, or a Codex/OpenCode agent with a small tag.
+function OwnerTag({ o, q }: { o: Owner; q: string }) {
+  const tag = OWNER_TAG[o.kind];
   return (
-    <div className="procs">
-      <div className="pr-h"><span>Processes</span><span><Flap text={`${running} running`} /></span></div>
-      <div className="pr-list">
-        {list.map((p) => {
-          const name = procName(p);
+    <span className={`pr-own ${o.kind}`} title={`Started by ${tag ? `${tag} · ` : ''}${o.label}`}>
+      {tag && <i>{tag}</i>}<span>{hl(o.label, q)}</span>
+    </span>
+  );
+}
+
+const procMatch = (p: ProcRow, q: string) => `${p.command}\n${p.label ?? ''}\n${p.owner?.label ?? ''}`.toLowerCase().includes(q);
+
+const OWNER_KIND: Record<Owner['kind'], string> = { main: 'Main', agent: 'Subagent', codex: 'Codex', opencode: 'OpenCode' };
+const MAIN: Owner = { kind: 'main', label: 'Main session' };
+
+// Processes split by who started them, in order of each owner's first process.
+function byOwner(procs: ProcRow[]) {
+  const groups = new Map<string, { o: Owner; rows: ProcRow[] }>();
+  for (const p of procs) {
+    const o = p.owner ?? MAIN;
+    const key = o.kind === 'main' ? 'main' : `${o.kind}:${o.id ?? o.label}`;
+    const g = groups.get(key);
+    if (g) g.rows.push(p);
+    else groups.set(key, { o, rows: [p] });
+  }
+  return [...groups.values()];
+}
+
+function OwnerHead({ o, rows, q }: { o: Owner; rows: ProcRow[]; q: string }) {
+  const running = rows.filter((p) => p.state === 'running').length;
+  return (
+    <div className={`pr-grp ${o.kind}`}>
+      <b aria-hidden="true">{OWNER_KIND[o.kind][0]}</b>
+      <span>{o.kind === 'main' ? OWNER_KIND.main : hl(o.label, q)}</span>
+      {o.kind !== 'main' && <i>{OWNER_KIND[o.kind]}</i>}
+      <small>{running ? `${running} running` : rows.length}</small>
+    </div>
+  );
+}
+
+function ProcItem({ p, q, sessionId, own = true }: { p: ProcRow; q: string; sessionId: string; own?: boolean }) {
+  // Multi-line scripts keep one row height: their lines join with " · ".
+  const name = procName(p).split('\n').map((l) => l.trim()).filter(Boolean).join(' · ');
+  const note = procNote(p);
+  return (
+    <div className={`pr ${PROC_CLASS[p.state]}`}>
+      <button className="pr-open" data-proc={p.id} title={p.command} aria-label={`${name}, ${note ?? PROC_LABEL[p.state]}${p.owner ? `, started by ${p.owner.label}` : ''}`} onClick={() => openLog(sessionId, p.id)}>
+        <ProcLed state={p.state} />
+        <span className={`c${p.label ? '' : ' mono'}`}>{hl(name, q)}</span>
+        {note && <span className="i">{note}</span>}
+        {own && p.owner && <OwnerTag o={p.owner} q={q} />}
+        <span className="t"><ProcClock p={p} /></span>
+      </button>
+      {p.state === 'running' && (
+        <button className="pr-stop" aria-label={`Stop ${name}`} title="Stop" onClick={() => send({ type: 'stop-task', sessionId, taskId: p.id })}><Stop /></button>
+      )}
+    </div>
+  );
+}
+
+// Full screen: the processes in a list, the picked one's log beside it; with nothing picked, the newest running one, else the newest.
+function ProcsFull({ procs, sessionId }: { procs: ProcRow[]; sessionId: string }) {
+  const [sel, setSel] = useState<string | null>(null);
+  const log = useStore((s) => s.log);
+  const picked = procs.find((p) => p.id === sel) ?? procs.findLast((p) => p.state === 'running') ?? procs.at(-1);
+  const pid = picked?.id;
+  useEffect(() => {
+    const l = useStore.getState().log;
+    if (pid && !(l?.inline && l.sessionId === sessionId && l.taskId === pid)) openLog(sessionId, pid, true);
+  }, [pid, sessionId]);
+  // The inline log belongs to this view; leaving it stops the stream.
+  useEffect(() => () => {
+    if (useStore.getState().log?.inline) closeLog();
+  }, []);
+  const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const d = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+    const row = (e.target as Element).closest<HTMLElement>('.tlr');
+    if (!d || !row) return;
+    e.preventDefault();
+    const at = procs.findIndex((p) => p.id === row.dataset.id);
+    const next = procs[Math.max(0, Math.min(procs.length - 1, at + d))];
+    setSel(next.id);
+    e.currentTarget.querySelector<HTMLElement>(`.tlr[data-id="${CSS.escape(next.id)}"]`)?.focus();
+  };
+  const shown = log?.inline && picked && log.taskId === picked.id ? log : null;
+  return (
+    <div className="afull pfull">
+      <div className="tline" aria-label="Processes" role="group" onKeyDown={onKey}>
+        {procs.map((p) => {
           const note = procNote(p);
           return (
-            <div key={p.id} className={`pr ${PROC_CLASS[p.state]}`}>
-              <button className="pr-open" data-proc={p.id} title={p.command} aria-label={`${name}, ${note ?? PROC_LABEL[p.state]}`} onClick={() => openLog(sessionId, p.id)}>
-                <ProcLed state={p.state} />
-                <span className={`c${p.label ? '' : ' mono'}`}>{hl(name, q)}</span>
-                {note && <span className="i">{note}</span>}
-                <span className="t"><ProcClock p={p} /></span>
-              </button>
-              {p.state === 'running' && (
-                <button className="pr-stop" aria-label={`Stop ${name}`} title="Stop" onClick={() => send({ type: 'stop-task', sessionId, taskId: p.id })}><Stop /></button>
-              )}
-            </div>
+            <button key={p.id} data-id={p.id} className={`tlr proc ${PROC_CLASS[p.state]}${p === picked ? ' sel' : ''}`} aria-current={p === picked || undefined} onClick={() => setSel(p.id)}>
+              <span className="st"><ProcLed state={p.state} /></span>
+              <span className="nm" title={p.command}>
+                <b className={p.label ? undefined : 'mono'}>{procName(p)}</b>
+                <small>{note ?? PROC_LABEL[p.state]}{p.owner && <> · {OWNER_TAG[p.owner.kind] ? `${OWNER_TAG[p.owner.kind]} · ` : ''}{p.owner.label}</>}</small>
+              </span>
+              <span className="t"><ProcClock p={p} /></span>
+            </button>
           );
         })}
       </div>
+      {shown ? <div className="adet ilog"><LogBody key={shown.taskId} log={shown} expand={<LogStop sessionId={sessionId} p={picked} />} /></div> : <div className="adet" />}
     </div>
+  );
+}
+
+// The Processes tab of SideCard: every process of the session with who started it, the log on click.
+export function Processes({ on, full, slot }: { on: boolean; full: boolean; slot?: HTMLElement | null }) {
+  const sessionId = useStore((s) => s.current);
+  const all = useStore((s) => (s.current ? s.panels[s.current]?.procs : undefined));
+  // Cleared rows stay hidden until "Show"; a running one always shows.
+  const [cleared, setCleared] = useState<Record<string, string[]>>({});
+  const [searching, setSearching] = useState(false);
+  const [query, setQuery] = useState('');
+  const listRef = useRef<HTMLDivElement>(null);
+  const hidden = new Set(sessionId ? cleared[sessionId] ?? [] : []);
+  const procs = (all ?? []).filter((p) => p.state === 'running' || !hidden.has(p.id));
+  const finished = procs.filter((p) => p.state !== 'running');
+  const running = (all ?? []).filter((p) => p.state === 'running').length;
+  useEffect(() => useSide.setState({ procs: running }), [running]);
+  const q = query.trim().toLowerCase();
+  const list = q ? procs.filter((p) => procMatch(p, q)) : procs;
+  const groups = byOwner(list);
+  const clearFinished = () => sessionId && setCleared({ ...cleared, [sessionId]: [...hidden, ...finished.map((p) => p.id)] });
+  const showCleared = () => sessionId && setCleared({ ...cleared, [sessionId]: [] });
+
+  const setSearch = (v: boolean) => {
+    setSearching(v);
+    if (!v) setQuery('');
+  };
+  useEffect(() => {
+    if (!on) setSearch(false);
+  }, [on]);
+  useEffect(() => {
+    setSearch(false);
+  }, [full]);
+
+  const fades = () => {
+    const el = listRef.current;
+    if (!el) return;
+    el.classList.toggle('mt', el.scrollTop > 2);
+    el.classList.toggle('mb', el.scrollTop + el.clientHeight < el.scrollHeight - 2);
+  };
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(fades);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [on, full, list.length]);
+
+  const tools = (
+    <HeaderSearch searching={searching} setSearch={setSearch} query={query} placeholder="Search processes or owners" what="processes"
+      onQuery={(v) => {
+        setQuery(v);
+        if (listRef.current) listRef.current.scrollTop = 0;
+      }}
+    >
+      {!!all?.length && !searching && <span className="pr-run">{running} running</span>}
+    </HeaderSearch>
+  );
+
+  return (
+    <>
+      {on && slot && createPortal(tools, slot)}
+      <section className={`panel prc${full ? ' full' : ''}`} id="sc-procs" role="tabpanel" aria-labelledby="sc-t-procs" hidden={!on}>
+        <div className="body"><div>
+          {full && on && sessionId && list.length ? (
+            <ProcsFull procs={list} sessionId={sessionId} />
+          ) : (
+            <div className="alist plist" ref={listRef} onScroll={fades}>
+              {list.length && sessionId
+                ? groups.length > 1
+                  ? groups.map((g) => (
+                      <div className="pr-sec" key={g.rows[0].id}>
+                        <OwnerHead o={g.o} rows={g.rows} q={q} />
+                        <div className="pr-rows">{g.rows.map((p) => <ProcItem key={p.id} p={p} q={q} sessionId={sessionId} own={false} />)}</div>
+                      </div>
+                    ))
+                  : list.map((p) => <ProcItem key={p.id} p={p} q={q} sessionId={sessionId} />)
+                : <div className="empty">{q ? `No process matches “${query.trim()}”` : 'No processes yet.'}</div>}
+            </div>
+          )}
+          {sessionId && (finished.length > 0 || hidden.size > 0) && (
+            <div className="aclean">
+              {finished.length > 0 && <button className="btnx" onClick={clearFinished}>Clear {finished.length} finished</button>}
+              {hidden.size > 0 && <button className="btnx" onClick={showCleared}>Show {hidden.size} cleared</button>}
+            </div>
+          )}
+        </div></div>
+      </section>
+    </>
   );
 }
 
@@ -624,6 +824,40 @@ const SearchIcon = () => (
   <svg className="mg" width="13" height="13" viewBox="0 0 14 14"><circle cx="6" cy="6" r="4.3" /><path d="m9.3 9.3 3 3" /></svg>
 );
 
+// A tab's search in the card header, with that tab's own controls before it.
+function HeaderSearch({ searching, setSearch, query, onQuery, placeholder, what, children }: {
+  searching: boolean; setSearch: (on: boolean) => void; query: string; onQuery: (v: string) => void; placeholder: string; what: string; children?: ReactNode;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (!searching) return;
+    const t = setTimeout(() => inputRef.current?.focus(), 60);
+    return () => clearTimeout(t);
+  }, [searching]);
+  return (
+    <div className={`ph-x${searching ? ' searching' : ''}`}>
+      {children}
+      <label className="srch">
+        <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="var(--decor)" strokeWidth="1.5" strokeLinecap="round"><circle cx="6" cy="6" r="4.3" /><path d="m9.3 9.3 3 3" /></svg>
+        <input
+          ref={inputRef} placeholder={placeholder} autoComplete="off" aria-label={placeholder} value={query} tabIndex={searching ? 0 : -1}
+          onChange={(e) => onQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key !== 'Escape') return;
+            e.preventDefault();
+            e.stopPropagation();
+            setSearch(false);
+          }}
+        />
+      </label>
+      <button className="min sbtn" aria-label={searching ? 'Close search' : `Search ${what}`} title={searching ? 'Close search' : placeholder} onClick={() => setSearch(!searching)}>
+        <SearchIcon />
+        <svg className="x" width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" /></svg>
+      </button>
+    </div>
+  );
+}
+
 // The Agents tab of SideCard; on is its tab showing, full the card in full screen.
 // head and others, on the commander's tab only: the count over every session, and the other sessions' agents under its own.
 // slot: the card header's spot for this tab's search and Stop all.
@@ -637,24 +871,24 @@ export function Agents({ on, full, head, others, slot }: { on: boolean; full: bo
   const [query, setQuery] = useState('');
   const [openRows, setOpenRows] = useState<ReadonlySet<string>>(new Set());
   const listRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
 
   const active = !!panel?.active || !!panel?.agents.length || !!panel?.procs.length;
   const allAgents = panel?.agents ?? [];
+  // Clearing here hides finished agents only; the Processes tab clears its own rows.
   const hidden = new Set(sessionId ? cleared[sessionId] ?? [] : []);
   const agents = allAgents.filter((a) => live(a.state) || !hidden.has(a.id));
-  const procs = (panel?.procs ?? []).filter((p) => p.state === 'running' || !hidden.has(p.id));
   // Forget the clear when work resumes, so the next completion remains visible too.
+  const agentRows = panel?.agents;
   useEffect(() => {
-    if (!sessionId || !panel) return;
-    const activeIds = new Set([...panel.agents.filter((a) => live(a.state)), ...panel.procs.filter((p) => p.state === 'running')].map((a) => a.id));
+    if (!sessionId || !agentRows) return;
+    const activeIds = new Set(agentRows.filter((a) => live(a.state)).map((a) => a.id));
     setCleared((prev) => {
       const ids = prev[sessionId];
       if (!ids?.some((id) => activeIds.has(id))) return prev;
       return { ...prev, [sessionId]: ids.filter((id) => !activeIds.has(id)) };
     });
-  }, [sessionId, panel]);
-  const finished = [...agents.filter((a) => !a.main && !live(a.state)), ...procs.filter((p) => p.state !== 'running')];
+  }, [sessionId, agentRows]);
+  const finished = agents.filter((a) => !a.main && !live(a.state));
   let usedSum = 0;
   for (const a of allAgents) if (!a.main) usedSum += a.used ?? 0;
   const clearFinished = () => sessionId && setCleared({ ...cleared, [sessionId]: [...hidden, ...finished.map((a) => a.id)] });
@@ -693,8 +927,7 @@ export function Agents({ on, full, head, others, slot }: { on: boolean; full: bo
 
   const setSearch = (on: boolean) => {
     setSearching(on);
-    if (on) setTimeout(() => inputRef.current?.focus(), 60);
-    else setQuery('');
+    if (!on) setQuery('');
   };
 
   // Search starts over in each layout. The inline log belongs to the full view; leaving it stops the stream.
@@ -759,33 +992,18 @@ export function Agents({ on, full, head, others, slot }: { on: boolean; full: bo
 
   // Search and Stop all live in the card's header while this tab shows, so the list starts right under it.
   const tools = (
-    <div className={`ph-x${searching ? ' searching' : ''}`}>
-          {sessionId && stoppable.length >= 2 && (
-            <button className={`btnx ph-stopall${armed ? ' armed' : ''}`} aria-label={armed ? `Stop ${stoppable.length} agents?` : 'Stop all running agents'} title={armed ? `Click again to stop ${stoppable.length} agents` : 'Stop every running agent'} onClick={(e) => { e.stopPropagation(); stopAll(); }}>
-              <Stop /><span className="lbl">{armed ? `Stop ${stoppable.length} agents?` : 'Stop all'}</span>
-            </button>
-          )}
-          <label className="srch">
-            <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="var(--decor)" strokeWidth="1.5" strokeLinecap="round"><circle cx="6" cy="6" r="4.3" /><path d="m9.3 9.3 3 3" /></svg>
-            <input
-              ref={inputRef} placeholder="Search agents or files" autoComplete="off" aria-label="Search agents or files" value={query} tabIndex={searching ? 0 : -1}
-              onChange={(e) => {
-                setQuery(e.target.value);
-                if (listRef.current) listRef.current.scrollTop = 0;
-              }}
-              onKeyDown={(e) => {
-                if (e.key !== 'Escape') return;
-                e.preventDefault();
-                e.stopPropagation();
-                setSearch(false);
-              }}
-            />
-          </label>
-          <button className="min sbtn" aria-label={searching ? 'Close search' : 'Search agents'} title={searching ? 'Close search' : 'Search agents or files'} onClick={() => setSearch(!searching)}>
-            <SearchIcon />
-            <svg className="x" width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" /></svg>
-          </button>
-    </div>
+    <HeaderSearch searching={searching} setSearch={setSearch} query={query} placeholder="Search agents or files" what="agents"
+      onQuery={(v) => {
+        setQuery(v);
+        if (listRef.current) listRef.current.scrollTop = 0;
+      }}
+    >
+      {sessionId && stoppable.length >= 2 && (
+        <button className={`btnx ph-stopall${armed ? ' armed' : ''}`} aria-label={armed ? `Stop ${stoppable.length} agents?` : 'Stop all running agents'} title={armed ? `Click again to stop ${stoppable.length} agents` : 'Stop every running agent'} onClick={(e) => { e.stopPropagation(); stopAll(); }}>
+          <Stop /><span className="lbl">{armed ? `Stop ${stoppable.length} agents?` : 'Stop all'}</span>
+        </button>
+      )}
+    </HeaderSearch>
   );
 
   return (
@@ -796,7 +1014,7 @@ export function Agents({ on, full, head, others, slot }: { on: boolean; full: bo
         <div className="body"><div>
           {head !== undefined && <div className="pr-h cmd-sec"><span>This session</span>{runningCount > 0 && <span><Flap text={`${runningCount} running`} /></span>}</div>}
           {full && sessionId && active ? (
-            <AgentsFull agents={rows} procs={procs} sessionId={sessionId} sel={sel} onSel={setSel} />
+            <AgentsFull agents={rows} procs={panel?.procs ?? []} sessionId={sessionId} sel={sel} onSel={setSel} />
           ) : (
           <div className="alist" ref={listRef} onScroll={fades}>
             {!active || !sessionId ? (
@@ -813,6 +1031,7 @@ export function Agents({ on, full, head, others, slot }: { on: boolean; full: bo
             )}
           </div>
           )}
+          {others}
           {sessionId && (finished.length > 0 || hidden.size > 0 || usedSum > 0) && (
             <div className="aclean">
               {finished.length > 0 && <button className="btnx" onClick={clearFinished}>Clear {finished.length} finished</button>}
@@ -820,8 +1039,6 @@ export function Agents({ on, full, head, others, slot }: { on: boolean; full: bo
               {usedSum > 0 && <span className="aused" title="Tokens used by the subagents in this panel, cleared ones included">{tok(usedSum)} tokens used</span>}
             </div>
           )}
-          {sessionId && !full && <Procs procs={procs} q={q} sessionId={sessionId} />}
-          {others}
         </div></div>
       </section>
       <ProcLog />

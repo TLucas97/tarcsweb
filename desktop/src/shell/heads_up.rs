@@ -40,15 +40,20 @@ pub(super) struct HeadsUpState {
     open: bool,
     capture_fixture: bool,
     stack_trigger: Option<gpui::FocusHandle>,
-    expanded: HashSet<String>,
-    // The open panel paints outside the stack's hitbox, so outside clicks test it separately.
-    panel_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    expanded: Option<String>,
+    pin_diffs: HashSet<String>,
+    flow_height: std::rc::Rc<std::cell::Cell<gpui::Pixels>>,
 }
 
 impl HeadsUpState {
     pub(super) fn reset_viewport(&mut self) {
         self.visible.clear();
         self.composer_ready = false;
+        self.flow_height.set(px(0.));
+    }
+
+    pub(super) fn flow_height(&self) -> gpui::Pixels {
+        self.flow_height.get()
     }
 
     pub(super) fn clear_answers(&mut self) {
@@ -185,7 +190,6 @@ impl Desktop {
 
     pub(crate) fn close_heads_up_stack(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.heads_up.open) {
-            self.heads_up.panel_bounds.set(None);
             cx.notify();
         }
     }
@@ -440,7 +444,13 @@ impl Desktop {
         let notices = session
             .as_ref()
             .and_then(|id| self.store.notifications.get(id));
-        let pins = notices.map_or(&[][..], |notices| notices.group_asks.as_slice());
+        let commander = self.store.selected().is_some_and(|session| {
+            session.kind == Some(crate::protocol::SessionKind::Commander)
+        });
+        let pins = notices.map_or(&[][..], |notices| {
+            if commander { &notices.commander_asks } else { &notices.group_asks }
+        });
+        let pin_scope = if commander { "other sessions" } else { "sub-sessions" };
         let mut terminal: Vec<_> = self
             .store
             .terminal
@@ -499,7 +509,7 @@ impl Desktop {
             self.heads_up.fresh = None;
             self.heads_up.timer = None;
             self.heads_up.open = false;
-            self.heads_up.expanded.clear();
+            self.heads_up.expanded = None;
         } else if let Some(added) = keys.iter().find(|key| !self.heads_up.seen.contains(*key)) {
             self.heads_up.fresh = Some(added.clone());
             let timer = cx.background_executor().timer(Duration::from_secs(4));
@@ -515,24 +525,62 @@ impl Desktop {
             for entry in &entries {
                 let key = entry.key();
                 if entry.claims().is_some() && !self.heads_up.seen.contains(&key) {
-                    self.heads_up.expanded.insert(key);
+                    self.heads_up.expanded = Some(key);
                     self.heads_up.open = many;
+                    break;
                 }
             }
         }
-        self.heads_up.expanded.retain(|key| keys.contains(key));
+        if self.heads_up.expanded.as_ref().is_some_and(|key| !keys.contains(key)) {
+            self.heads_up.expanded = None;
+        }
+        self.heads_up.pin_diffs.retain(|key| !switched && pins.iter().any(|pin| pin.id == *key));
         self.heads_up.seen = keys.iter().cloned().collect();
         if !many {
             self.heads_up.open = false;
         }
         if entries.is_empty() && pins.is_empty() {
+            self.heads_up.flow_height.set(px(0.));
             return None;
         }
-        let pinned: Vec<_> = pins
-            .iter()
-            .map(|pin| self.render_pinned_ask(pin, cx))
-            .collect();
         let p = self.palette;
+        let viewport = window.viewport_size();
+        let compact_open = self.heads_up.open && viewport.height < px(500.);
+        let room = self.heads_up_room(window) + if compact_open { px(30.) } else { px(0.) };
+        let width = (viewport.width - px(24.)).max(px(0.)).min(px(620.));
+        let pins_height = (viewport.height * 0.36).min(px(320.))
+            .min(if entries.is_empty() { room } else { room * 0.5 });
+        let has_pins = !pins.is_empty();
+        let motion = window.is_visible() && !cx.reduce_motion() && !self.lite_mode();
+        let pinned = has_pins.then(|| {
+            div()
+                .id("pinned-asks")
+                .role(Role::Group)
+                .aria_label(format!("Asks waiting in {pin_scope}"))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .max_h(pins_height)
+                .p(px(2.))
+                .children((pins.len() > 1).then(|| {
+                    div().flex_none().px(px(4.)).py(px(2.))
+                        .text_size(self.text_scale.size(TypeRole::Meta))
+                        .text_color(p.muted)
+                        .child(format!("{} asks waiting in {pin_scope}", pins.len()))
+                }))
+                .child(
+                    div().id("pinned-ask-list")
+                        .flex().flex_col().min_h_0().gap(px(6.)).overflow_y_scroll()
+                        .children(pins.iter().map(|pin| self.render_pinned_ask(pin, cx))),
+                )
+        });
+        let strip_growth = if viewport.width >= px(720.) && session.is_some() {
+            self.working_strip_height() - px(34.)
+        } else {
+            px(0.)
+        };
+        let flow_height = self.heads_up.flow_height.clone();
+        let flow_margin = if compact_open { px(0.) } else { px(30.) - strip_growth };
         let mut column = div()
             .id("action-heads-ups")
             .role(Role::Group)
@@ -540,10 +588,15 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap(px(5.))
-            .mb(px(30.))
+            .mb(flow_margin)
             .w_full()
-            .max_w(px(620.))
+            .relative()
+            .max_w(width)
             .text_size(self.text_scale.size(TypeRole::Ui))
+            .child(gpui::canvas(
+                move |bounds, _, _| flow_height.set(bounds.size.height + flow_margin),
+                |_, _, _, _| {},
+            ).absolute().inset_0())
             .children(pinned);
         if !many {
             return Some(
@@ -564,6 +617,21 @@ impl Desktop {
             .and_then(|key| keys.iter().position(|id| id == key));
         let top = &entries[fresh.unwrap_or(0)];
         let label = top.label();
+        let accessible_label = format!("{label}, {} more heads-ups", entries.len() - 1);
+        let urgent = matches!(top, Entry::Terminal(..))
+            || matches!(top, Entry::Notice(notice) if notice.need);
+        let dot_color = if urgent { p.accent } else { p.appearance.color("--coral-soft").unwrap_or(p.accent) };
+        let badge_label = div().min_w_0().truncate().text_color(p.ink).child(label);
+        let badge_label = if motion {
+            badge_label.with_animation(
+                (gpui::ElementId::from("heads-up-badge-label"), gpui::SharedString::from(top.key())),
+                Animation::new(Duration::from_millis(200))
+                    .with_easing(|t| crate::theme::bezier(crate::theme::OUT, t)),
+                |label, progress| label.relative().top(px(4. * (1. - progress))).opacity(progress),
+            ).into_any_element()
+        } else {
+            badge_label.into_any_element()
+        };
         let count = entries.len() - 1;
         let open = self.heads_up.open;
         let stack_trigger = self.heads_up.stack_trigger.get_or_insert_with(|| cx.focus_handle()).clone();
@@ -587,7 +655,7 @@ impl Desktop {
                 cx,
             )
             .on_click(cx.listener(move |app, _, _, cx| {
-                app.heads_up.expanded.insert(key.clone());
+                app.heads_up.expanded = Some(key.clone());
                 app.heads_up.open = true;
                 cx.notify();
             }))
@@ -600,15 +668,13 @@ impl Desktop {
             .flex()
             .items_center()
             .gap(px(5.))
-            .max_w(px(420.))
+            .max_w(px(420.).min(width))
             .min_h(px(36.))
             .pr(px(5.))
             .rounded(px(9.))
             .border_1()
             .border_color(
-                if matches!(top, Entry::Terminal(..))
-                    || matches!(top, Entry::Notice(notice) if notice.need)
-                {
+                if urgent {
                     p.accent.opacity(0.45)
                 } else {
                     p.line
@@ -619,7 +685,7 @@ impl Desktop {
                 div()
                     .id("heads-up-stack-status")
                     .flex_shrink_1()
-                    .min_w_0()
+                    .min_w(px(56.))
                     .aria_expanded(open)
                     .child(
                         Button::new("heads-up-stack").cursor_pointer()
@@ -633,17 +699,18 @@ impl Desktop {
                             } else {
                                 "Show all heads-ups"
                             })
-                            .accessibility_label(format!("{label}, {count} more heads-ups"))
+                            .accessibility_label(accessible_label)
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(8.))
                                     .min_w_0()
+                                    .max_w_full()
                                     .child(
-                                        div().size(px(7.)).flex_none().rounded_full().bg(p.amber),
+                                        div().size(px(7.)).flex_none().rounded_full().bg(dot_color),
                                     )
-                                    .child(div().min_w_0().truncate().text_color(p.ink).child(label))
+                                    .child(badge_label)
                                     .child(
                                         div()
                                             .flex_none()
@@ -682,9 +749,8 @@ impl Desktop {
                     .border(px(1.5))
                     .border_color(p.amber.opacity(ring_opacity))
             }));
-        column = column.relative().child(enter_heads_up(badge, "heads-up-badge-in", cx));
         if open {
-            // The web `.hu-panel`: one card above the stack, out of flow, so the transcript stays put.
+            let unfolded = self.heads_up.expanded.is_some() || self.plugin_notice_open;
             let rows: Vec<_> = entries
                 .iter()
                 .filter_map(|entry| self.heads_up_row(entry, session.as_deref(), true, window, cx))
@@ -692,22 +758,23 @@ impl Desktop {
                 .map(|(index, row)| {
                     // `.hub + .hub` draws its top border inside the 36px row.
                     div()
+                        .flex_none()
                         .border_t_1()
                         .border_color(if index > 0 { p.line } else { gpui::transparent_black() })
                         .child(row)
+                        .into_any_element()
                 })
                 .collect();
-            let viewport = window.viewport_size();
+            let height = (room - px(44.) - if has_pins { pins_height } else { px(0.) }).max(px(0.));
+            let row_height = px(36.).max(self.text_scale.size(TypeRole::Ui) * 1.3 + px(9.));
+            let scroll = window.use_keyed_state("heads-up-rows-scroll", cx, |_, _| {
+                gpui::ScrollHandle::new()
+            }).read(cx).clone();
             let panel = div()
                 .id("heads-up-list")
-                .occlude()
-                .absolute()
-                // 620 plus the ring the web draws outside its box.
-                .left(px(-7.))
-                .bottom(gpui::relative(1.))
-                .w(px(622.).min(viewport.width - px(30.)))
-                .max_h(viewport.height - px(244.))
-                .overflow_y_scroll()
+                .block_mouse_except_scroll()
+                .w_full()
+                .flex().flex_col()
                 .p(px(4.))
                 .rounded(px(12.))
                 .border_1()
@@ -719,36 +786,28 @@ impl Desktop {
                     blur_radius: px(28.),
                     spread_radius: px(-16.),
                     inset: false,
-                }])
-                .children(rows)
-                .child({
-                    let bounds = self.heads_up.panel_bounds.clone();
-                    gpui::canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {})
-                        .absolute()
-                        .inset_0()
-                });
-            let panel = if cx.reduce_motion() {
-                panel.mb(px(0.5)).into_any_element()
+                }]);
+            let panel = if unfolded {
+                panel.max_h(height.max(row_height + px(10.))).overflow_y_scroll().children(rows)
+            } else {
+                panel.child(crate::conversation::notice_rows("heads-up-rows", rows, height, row_height, scroll))
+            };
+            let panel = if !motion {
+                panel.into_any_element()
             } else {
                 panel
                     .with_animation(
                         "heads-up-panel-in",
                         gpui::Animation::new(Duration::from_millis(180)),
-                        |panel, progress| {
+                        move |panel, progress| {
                             let eased = crate::dock::css_out(progress);
-                            panel
-                                .mb(px(0.5 - 4. * (1. - eased)))
-                                .w(px(622. * (0.98 + 0.02 * eased)))
-                                .opacity(eased)
+                            panel.relative().top(px(4. * (1. - eased))).opacity(eased)
                         },
                     )
                     .into_any_element()
             };
             column = column
-                .on_mouse_down_out(cx.listener(|app, event: &gpui::MouseDownEvent, window, cx| {
-                    if app.heads_up.panel_bounds.get().is_some_and(|area| area.contains(&event.position)) {
-                        return;
-                    }
+                .on_mouse_down_out(cx.listener(|app, _: &gpui::MouseDownEvent, window, cx| {
                     if let Some(focus) = app.heads_up.stack_trigger.as_ref() {
                         focus.focus(window, cx);
                     }
@@ -763,9 +822,9 @@ impl Desktop {
                         cx.stop_propagation();
                     }
                 }))
-                .child(gpui::deferred(panel).with_priority(1));
+                .child(panel);
         }
-        Some(column.into_any_element())
+        Some(column.child(enter_heads_up(badge, "heads-up-badge-in", cx)).into_any_element())
     }
 
     fn heads_up_row(
@@ -783,7 +842,7 @@ impl Desktop {
         }
         let label = entry.label();
         let key = entry.key();
-        let open = self.heads_up.expanded.contains(&key);
+        let open = self.heads_up.expanded.as_ref() == Some(&key);
         let detail = entry.diff();
         let claims = entry.claims();
         let toggle = (detail.is_some() || claims.is_some()).then(|| {
@@ -798,9 +857,7 @@ impl Desktop {
             div().id("heads-up-disclosure").aria_expanded(open).child(
                 self.heads_up_button("toggle-heads-up-detail", label, false, cx)
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        if !app.heads_up.expanded.remove(&key) {
-                            app.heads_up.expanded.insert(key.clone());
-                        }
+                        app.heads_up.expanded = (app.heads_up.expanded.as_ref() != Some(&key)).then(|| key.clone());
                         cx.notify();
                     })),
             )
@@ -829,12 +886,127 @@ impl Desktop {
             _ => None,
         };
         let p = self.palette;
+        let need = matches!(entry, Entry::Terminal(..))
+            || matches!(entry, Entry::Notice(notice) if notice.need);
+        let unfolded = open && (detail.is_some() || claims.is_some());
+        let text = if in_panel && unfolded {
+            div()
+                .min_w_0()
+                .child(div().truncate().text_color(p.ink).child(label.clone()))
+                .children(command.map(|(tool, command)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .min_w_0()
+                        .text_size(self.text_scale.size(TypeRole::Meta))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(tool.to_owned()))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(p.muted)
+                                .font_family(crate::theme::CODE_FONT)
+                                .child(command.to_owned()),
+                        )
+                }))
+                .children(fallback_detail.map(|value| {
+                    div()
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(p.muted)
+                        .text_size(self.text_scale.size(TypeRole::Meta))
+                        .truncate()
+                        .child(value)
+                }))
+        } else {
+            // `.hub .tx`: one line; the title keeps its width and the detail after it ellipsises first.
+            let meta = TypeRole::Meta.scaled(1.);
+            let line = div().flex().items_center().min_w_0().overflow_hidden();
+            match command {
+                // `AskText`: the source as `.tq-w`, then the tool in bold and the command in mono.
+                Some((tool, command)) => line
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w_full()
+                            .truncate()
+                            .mr(px(8.))
+                            .text_size(meta)
+                            .text_color(p.muted)
+                            .child(label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.ink)
+                            .child(tool.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .ml(px(4.))
+                            .text_color(p.ink)
+                            .font_family(crate::theme::CODE_FONT)
+                            .child(command.to_owned()),
+                    ),
+                None => line
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w_full()
+                            .truncate()
+                            .text_color(p.ink)
+                            .child(label.clone()),
+                    )
+                    .children(fallback_detail.map(|value| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .ml(px(8.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_size(meta)
+                            .text_color(p.muted)
+                            .child(value)
+                    })),
+            }
+        };
+        let buttons = self.heads_up_buttons(entry, session, false, cx);
+        let actions = (toggle.is_some() || !buttons.is_empty()).then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .children(toggle)
+                .children(buttons)
+        });
         let row = div()
             .id(key.clone())
             .role(Role::Status)
-            .aria_label(label.clone())
+            .aria_label(label)
+            // `.hus > .hub`: content-sized up to 420px, coral edge when it needs the user, 14px (`--fs-ui`) text.
             .when(!in_panel, |row| {
-                row.p(px(5.)).pl(px(10.)).rounded(px(10.)).border_1().border_color(p.line).bg(p.surface)
+                row.flex()
+                    .flex_col()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(if need { p.accent.opacity(0.45) } else { p.line })
+                    .bg(p.surface)
+                    .text_size(TypeRole::Ui.scaled(1.))
+                    .when(!unfolded, |row| {
+                        row.self_start()
+                            .max_w(px(420.))
+                            .min_h(px(36.))
+                            .justify_center()
+                            .pt(px(4.))
+                            .pr(px(5.))
+                            .pb(px(4.))
+                            .pl(px(12.))
+                    })
+                    // `.hus > .hub:has(> .tq-d)`: an unfolded diff or claim list widens it to 620px.
+                    .when(unfolded, |row| row.w_full().max_w(px(620.)).p(px(8.)).gap(px(8.)))
             })
             // `.hu-panel .hub`: no card of its own, 36px tall, 4/5/4/12 padding.
             .when(in_panel, |row| {
@@ -844,50 +1016,16 @@ impl Desktop {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(if in_panel { 10. } else { 6. }))
-                    .child(div().size(px(7.)).flex_none().rounded_full().bg(p.amber))
-                    .child(
-                        div()
-                            .when(!in_panel, |label| label.flex_1())
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_color(if in_panel { p.ink } else { p.muted })
-                                    .child(label),
-                            )
-                            .children(command.map(|(tool, command)| {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .min_w_0()
-                                    .text_size(self.text_scale.size(TypeRole::Meta))
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(tool.to_owned()),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(p.muted)
-                                            .font_family(crate::theme::CODE_FONT)
-                                            .child(command.to_owned()),
-                                    )
-                            }))
-                            .children(fallback_detail.map(|value| {
-                                div()
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(p.muted)
-                                    .text_size(self.text_scale.size(TypeRole::Meta))
-                                    .truncate()
-                                    .child(value)
-                            })),
-                    )
-                    .children(toggle)
-                    .children(self.heads_up_buttons(entry, session, false, cx)),
+                    .line_height(self.text_scale.size(TypeRole::Ui) * 1.3)
+                    .gap(px(10.))
+                    .min_w_0()
+                    .child(div().size(px(7.)).flex_none().rounded_full().bg(if need {
+                        p.accent
+                    } else {
+                        p.appearance.color("--coral-soft").unwrap_or(p.accent)
+                    }))
+                    .child(text)
+                    .children(actions),
             )
             .children(
                 detail
@@ -1035,17 +1173,21 @@ impl Desktop {
 
     fn render_pinned_ask(&self, pin: &PinnedAsk, cx: &Context<Self>) -> AnyElement {
         let p = self.palette;
-        let label = format!(
-            "{} · {}",
-            pin.name,
-            pin.ask.title.as_deref().unwrap_or(&pin.ask.summary)
+        let session = pin.ask.session_id.clone();
+        let open = self.heads_up.pin_diffs.contains(&pin.id);
+        let project = crate::dock::basename(&pin.cwd);
+        let target = pin.ask.command.as_deref().unwrap_or(&pin.ask.summary);
+        let context = pin.ask.title.as_ref().map_or_else(
+            || project.to_owned(),
+            |title| format!("{project} · {title}"),
         );
         div()
             .id(pin.id.clone())
             .role(Role::Group)
-            .aria_label(label.clone())
+            .aria_label(format!("{}: {} {target}", pin.name, pin.ask.tool))
             .flex()
-            .items_center()
+            .flex_col()
+            .flex_none()
             .gap(px(6.))
             .p(px(5.))
             .pl(px(10.))
@@ -1053,8 +1195,43 @@ impl Desktop {
             .border_1()
             .border_color(p.line)
             .bg(p.surface)
-            .child(div().flex_1().min_w_0().truncate().child(label))
-            .children(self.peer_buttons(&pin.ask, cx))
+            .child(
+                div().flex().items_center().gap(px(6.)).min_w_0()
+                    .child(div().size(px(7.)).flex_none().rounded_full().bg(p.amber))
+                    .child(
+                        div().flex_1().min_w_0()
+                            .child(
+                                div().flex().items_center().min_w_0().gap(px(4.))
+                                    .child(div().id("pinned-ask-session")
+                                        .role(Role::Button).focusable().tab_stop(true)
+                                        .aria_label(format!("Open session {}", pin.name))
+                                        .min_w_0().truncate().cursor_pointer().text_color(p.accent_text)
+                                        .child(pin.name.clone())
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            app.open_session(session.clone(), window, cx);
+                                        })))
+                                    .child(div().min_w_0().truncate().text_color(p.muted).child(context)),
+                            )
+                            .child(div().flex().items_center().gap(px(5.)).min_w_0()
+                                .text_size(self.text_scale.size(TypeRole::Meta))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(pin.ask.tool.clone()))
+                                .child(div().min_w_0().truncate().text_color(p.muted)
+                                    .font_family(crate::theme::CODE_FONT).child(target.to_owned()))),
+                    )
+                    .children(pin.ask.detail.as_ref().map(|_| {
+                        let key = pin.id.clone();
+                        self.heads_up_button("pinned-ask-diff", if open { "Hide" } else { "Diff" }, false, cx)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if !app.heads_up.pin_diffs.remove(&key) {
+                                    app.heads_up.pin_diffs.insert(key.clone());
+                                }
+                                cx.notify();
+                            }))
+                    }))
+                    .children(self.peer_buttons(&pin.ask, cx)),
+            )
+            .children(pin.ask.detail.as_ref().filter(|_| open)
+                .map(|diff| self.render_diff(diff, &pin.id, None, &cx.entity())))
             .into_any_element()
     }
 

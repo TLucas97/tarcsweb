@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "tarcsweb",
-  "version": "0.24.1",
+  "version": "0.25.0",
   "identifier": "dev.tarcsweb.app",
   "plugins": {
     "updater": {
@@ -21,6 +21,14 @@
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico", "icons/icon.icns"],
     "windows": { "nsis": { "installMode": "currentUser" }, "webviewInstallMode": { "type": "embedBootstrapper" } },
     "macOS": { "entitlements": "Entitlements.plist", "infoPlist": "Info.plist", "hardenedRuntime": true, "signingIdentity": "-" },
-    "linux": { "appimage": { "bundleMediaFramework": true } }
+    "linux": {
+      "appimage": { "bundleMediaFramework": true },
+      "deb": {
+        "recommends": ["libxcb1", "libxkbcommon0", "libxkbcommon-x11-0", "libasound2 | libasound2t64", "libvulkan1"],
+        "files": {
+          "/usr/share/applications/dev.tarcsweb.gpui.desktop": "linux/dev.tarcsweb.gpui.desktop"
+        }
+      }
+    }
   }
 }

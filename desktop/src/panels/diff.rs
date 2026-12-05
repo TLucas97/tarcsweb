@@ -4,15 +4,18 @@ use crate::{
         FileDiffHunksItem, ServerEvent, ServerMessage, ToolDetail,
     },
     shell::Desktop,
-    theme::{CODE_FONT, Palette},
+    theme::{
+        CODE_FONT, Palette, dialog as kit,
+        focus_overlay::{FocusMode, FocusOverlay, open_focus},
+    },
 };
 use gpui::{
     AnyElement, AppContext, ClipboardItem, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Role, ScrollHandle,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, WeakEntity, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{
-    Disableable as _, Sizable as _, WindowExt as _,
+    Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     diff::{
         Diff, DiffAnnotation, DiffDecoration, DiffFile, DiffHunkSeparator, DiffInlineUnit,
@@ -20,7 +23,7 @@ use gpui_component::{
     },
 };
 use gpui_kit_assets::IconName;
-use std::{collections::BTreeMap, fmt::Write as _, sync::Arc};
+use std::{collections::BTreeMap, fmt::Write as _, sync::Arc, time::{Duration, Instant}};
 
 pub(super) struct DiffBrowse {
     session: String,
@@ -46,6 +49,19 @@ struct Revert {
 }
 
 impl DiffBrowse {
+    fn new(session: String, card: Option<String>, title: String, files: Vec<ChangeFile>, more: f64, selected: usize, detail: Option<FileDiff>) -> Self {
+        Self {
+            session, card, title, files, more, selected,
+            detail: detail.map(|diff| Some(Arc::new(diff))),
+            context: BTreeMap::new(),
+            context_revision: 0,
+            loading_context: None,
+            revealed_context: None,
+            context_error: false,
+            revert: None,
+        }
+    }
+
     pub(super) fn observe(&mut self, message: &ServerMessage) {
         let current = self.files.get(self.selected).map(|file| file.path.as_str());
         match message {
@@ -148,6 +164,10 @@ impl Desktop {
         let Some(session) = self.store.current.clone() else {
             return;
         };
+        self.show_diff_focus(Self::tool_diff(session, detail), window, cx);
+    }
+
+    fn tool_diff(session: String, detail: &DiffDetail) -> DiffBrowse {
         let file = ChangeFile {
             path: detail.path.clone(),
             add: detail.add,
@@ -171,7 +191,7 @@ impl Desktop {
             lines: None,
             revertable: None,
         };
-        self.show_diff(
+        DiffBrowse::new(
             session,
             None,
             "Changes".to_owned(),
@@ -179,9 +199,7 @@ impl Desktop {
             0.,
             0,
             Some(diff),
-            window,
-            cx,
-        );
+        )
     }
 
     pub(super) fn open_file_diff(
@@ -190,16 +208,25 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let events = self.panel_ui.events.get_mut();
+        if let Some(diff) = self.file_diff(path) {
+            self.show_diff_focus(diff, window, cx);
+        } else if !self.open_file_view(path, None, window, cx) {
+            self.open_file_tree(window, cx);
+        }
+    }
+
+    fn file_diff(&self, path: &str) -> Option<DiffBrowse> {
+        let session = self.store.current.clone()?;
+        let mut events = self.panel_ui.events.borrow_mut();
         events.refresh(&self.store);
         let card = events.changes.values().filter(|event| {
             matches!(&event.body, ServerEvent::Changes { files, .. } if files.iter().any(|file| file.path == path))
-        }).max_by_key(|event| event.seq).and_then(|event| match &event.body {
-            ServerEvent::Changes { id, .. } => Some(id.clone()),
-            _ => None,
-        });
-        if let Some(card) = card {
-            self.open_changes_diff(&card, Some(path), window, cx);
+        }).max_by_key(|event| event.seq);
+        if let Some(event) = card
+            && let ServerEvent::Changes { id, name, files, more, .. } = &event.body
+            && let Some(selected) = files.iter().position(|file| file.path == path)
+        {
+            Some(DiffBrowse::new(session, Some(id.clone()), name.clone(), files.clone(), *more, selected, None))
         } else if let Some(detail) = self.store.active.events.iter().rev().find_map(|event| {
             let ServerEvent::Tool {
                 detail:
@@ -226,10 +253,68 @@ impl Desktop {
                 created: *created,
             })
         }) {
-            self.open_tool_diff(&detail, window, cx);
-        } else if !self.open_file_view(path, None, window, cx) {
-            self.open_file_tree(window, cx);
+            Some(Self::tool_diff(session, &detail))
+        } else {
+            None
         }
+    }
+
+    pub(super) fn sync_work_file(&mut self, cx: &mut Context<Self>) {
+        let active = self.panel_ui.expanded && self.panel == super::PanelId::Files;
+        if !active || self.store.current.is_none() {
+            self.panel_ui.work_diff = None;
+            self.panel_ui.work_diff_view = None;
+            self.panel_ui.work_file_pick = None;
+            self.panel_ui.work_files_session = None;
+            self.panel_ui.work_file_focus.get_mut().clear();
+            return;
+        }
+        if !self.panel_ui.work_files_dirty && self.panel_ui.work_files_session == self.store.current {
+            return;
+        }
+        self.panel_ui.work_files_dirty = false;
+        self.panel_ui.work_files_session.clone_from(&self.store.current);
+        let mut files: Vec<_> = self.changed_files().into_iter().collect();
+        if let Some((_, path)) = self.panel_ui.work_file_pick.as_ref().filter(|(session, path)| {
+            self.is_selected(session) && files.iter().any(|(candidate, _)| candidate == path)
+        }) {
+            if self.panel_ui.work_diff.is_none() && let Some(diff) = self.file_diff(path) {
+                self.panel_ui.work_diff = Some(diff);
+                self.request_diff(true);
+            }
+            return;
+        }
+        files.sort_by(|(_, a), (_, b)| b.seq.cmp(&a.seq).then_with(|| b.last_touch.total_cmp(&a.last_touch)));
+        // A saved change card is the first choice, followed by a loaded tool preview.
+        let first = files.first();
+        let path = first.filter(|(_, file)| file.seq > 0)
+            .or_else(|| files.iter().find(|(path, _)| self.file_diff(path).is_some()))
+            .or(first).map(|(path, _)| path.as_str());
+        if let Some(path) = path {
+            self.pick_work_file(path, cx);
+        } else {
+            self.panel_ui.work_diff = None;
+            self.panel_ui.work_file_pick = None;
+        }
+    }
+
+    pub(super) fn pick_work_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(session) = self.store.current.clone() else { return };
+        if self.panel_ui.work_file_pick.as_ref().is_some_and(|(sid, current)| sid == &session && current == path) {
+            return;
+        }
+        let revert = self.panel_ui.work_diff.take().filter(|diff| diff.session == session)
+            .and_then(|diff| diff.revert);
+        self.panel_ui.work_file_pick = Some((session, path.to_owned()));
+        self.panel_ui.work_diff = self.file_diff(path).map(|mut diff| {
+            diff.revert = revert;
+            diff
+        });
+        self.request_diff(true);
+        if self.panel_ui.work_diff_view.is_none() {
+            self.panel_ui.work_diff_view = Some(self.new_diff_view(true, cx));
+        }
+        cx.notify();
     }
 
     pub(super) fn open_latest_diff(
@@ -267,68 +352,67 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.panel_ui.diff = Some(DiffBrowse {
-            session,
-            card,
-            title,
-            files,
-            more,
-            selected,
-            detail: detail.map(|detail| Some(Arc::new(detail))),
-            context: BTreeMap::new(),
-            context_revision: 0,
-            loading_context: None,
-            revealed_context: None,
-            context_error: false,
-            revert: None,
-        });
-        self.request_diff();
+        self.show_diff_focus(DiffBrowse::new(session, card, title, files, more, selected, detail), window, cx);
+    }
+
+    fn new_diff_view(&self, embedded: bool, cx: &mut Context<Self>) -> Entity<DiffView> {
         let desktop = cx.entity();
         let focus = cx.focus_handle();
-        let view_focus = focus.clone();
         let state = cx.new(|cx| {
             DiffState::new([], cx)
                 .with_context_lines(None)
                 .with_inline_unit(Some(DiffInlineUnit::Word))
                 .with_inline_max_line_length(1000)
         });
-        let view = cx.new(|cx: &mut Context<DiffView>| {
+        cx.new(|cx: &mut Context<DiffView>| {
             cx.observe(&desktop, |_, _, cx| cx.notify()).detach();
             DiffView {
-                desktop,
+                desktop: desktop.downgrade(),
                 state,
+                embedded,
                 loaded: None,
+                loading: None,
                 gaps: Vec::new(),
                 changed_lines: Vec::new(),
                 syntax: false,
-                focus: view_focus,
+                focus,
                 hunk: 0,
                 files_scroll: ScrollHandle::new(),
             }
-        });
+        })
+    }
+
+    fn show_diff_focus(&mut self, diff: DiffBrowse, window: &mut Window, cx: &mut Context<Self>) {
+        let title = diff.title.clone();
+        self.panel_ui.diff = Some(diff);
+        self.request_diff(false);
+        let view = self.new_diff_view(false, cx);
+        let focus = view.read(cx).focus.clone();
         let desktop = cx.weak_entity();
-        let scrim = self.chrome_scrim(0.22);
-        gpui_component::Theme::update(cx, |theme| theme.colors.overlay = scrim);
-        window.open_dialog(cx, move |dialog, window, _| {
-            let desktop = desktop.clone();
-            dialog
-                .width(window.viewport_size().width - px(24.))
-                .p(px(11.))
-                .margin_top(px(12.))
-                .close_button(false)
-                .child(view.clone())
-                .on_close(move |_, _, cx| {
+        open_focus(
+            FocusOverlay::new(title, self.palette, FocusMode::Fill, move |_, _, _| view.clone())
+                .on_close(move |_, cx| {
                     let _ = desktop.update(cx, |app, cx| {
                         app.panel_ui.diff = None;
                         cx.notify();
                     });
-                })
-        });
+                }),
+            window,
+            cx,
+        );
         focus.focus(window, cx);
     }
 
-    fn request_diff(&mut self) {
-        let Some(view) = self.panel_ui.diff.as_ref() else {
+    fn diff_browse(&self, embedded: bool) -> Option<&DiffBrowse> {
+        if embedded { self.panel_ui.work_diff.as_ref() } else { self.panel_ui.diff.as_ref() }
+    }
+
+    fn diff_slot(&mut self, embedded: bool) -> &mut Option<DiffBrowse> {
+        if embedded { &mut self.panel_ui.work_diff } else { &mut self.panel_ui.diff }
+    }
+
+    fn request_diff(&mut self, embedded: bool) {
+        let Some(view) = self.diff_browse(embedded) else {
             return;
         };
         if let (Some(id), Some(file)) = (&view.card, view.files.get(view.selected)) {
@@ -338,7 +422,7 @@ impl Desktop {
                 path: file.path.clone(),
             };
             if !self.request(message)
-                && let Some(view) = &mut self.panel_ui.diff
+                && let Some(view) = self.diff_slot(embedded)
             {
                 view.detail = Some(None);
             }
@@ -346,10 +430,12 @@ impl Desktop {
     }
 }
 
-struct DiffView {
-    desktop: Entity<Desktop>,
+pub(super) struct DiffView {
+    desktop: WeakEntity<Desktop>,
     state: Entity<DiffState>,
+    embedded: bool,
     loaded: Option<(Arc<FileDiff>, usize)>,
+    loading: Option<(String, Instant, gpui::Task<()>)>,
     gaps: Vec<Gap>,
     changed_lines: Vec<(DiffSide, usize)>,
     syntax: bool,
@@ -563,7 +649,7 @@ fn counts(p: Palette, add: f64, rm: f64, on_fill: bool) -> gpui::Div {
 
 impl DiffView {
     fn choose(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.desktop.update(cx, |app, cx| {
+        let _ = self.desktop.update(cx, |app, cx| {
             if let Some(view) = &mut app.panel_ui.diff
                 && index != view.selected
                 && index < view.files.len()
@@ -575,7 +661,7 @@ impl DiffView {
                 view.loading_context = None;
                 view.revealed_context = None;
                 view.context_error = false;
-                app.request_diff();
+                app.request_diff(false);
                 cx.notify();
             }
         });
@@ -583,12 +669,10 @@ impl DiffView {
     }
 
     fn jump(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let Some(Some(diff)) = self
-            .desktop
+        let Some(desktop) = self.desktop.upgrade() else { return };
+        let Some(Some(diff)) = desktop
             .read(cx)
-            .panel_ui
-            .diff
-            .as_ref()
+            .diff_browse(self.embedded)
             .and_then(|view| view.detail.as_ref())
         else {
             return;
@@ -615,7 +699,7 @@ impl DiffView {
         cx.notify();
     }
 
-    fn gap_button(gap: Gap, desktop: Entity<Desktop>, enabled: bool, p: Palette) -> Button {
+    fn gap_button(gap: Gap, desktop: WeakEntity<Desktop>, embedded: bool, enabled: bool, p: Palette) -> Button {
         let count = gap.count.min(300);
         Button::new(("diff-gap", gap.old)).cursor_pointer()
             .ghost()
@@ -648,8 +732,8 @@ impl DiffView {
             )
             .disabled(!enabled)
             .on_click(move |_, _, cx| {
-                desktop.update(cx, |app, cx| {
-                    let Some(view) = &mut app.panel_ui.diff else {
+                let _ = desktop.update(cx, |app, cx| {
+                    let Some(view) = app.diff_slot(embedded) else {
                         return;
                     };
                     let (Some(id), Some(file)) = (view.card.clone(), view.files.get(view.selected))
@@ -671,13 +755,13 @@ impl DiffView {
                         count: count as f64,
                     };
                     if !app.request(msg)
-                        && let Some(view) = &mut app.panel_ui.diff
+                        && let Some(view) = app.diff_slot(embedded)
                     {
                         view.loading_context = None;
                         view.context_error = true;
                     }
                     cx.notify();
-                })
+                });
             })
     }
 
@@ -687,36 +771,32 @@ impl DiffView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let app = self.desktop.read(cx);
-        let Some(file) = app.panel_ui.diff.as_ref().and_then(|view| view.files.get(view.selected)) else {
+        let Some(desktop) = self.desktop.upgrade() else { return };
+        let app = desktop.read(cx);
+        let Some(file) = app.diff_browse(self.embedded).and_then(|view| view.files.get(view.selected)) else {
             return;
         };
         let title = hunk.map_or_else(
             || format!("Revert {}?", file.path),
             |index| format!("Revert change {} in {}?", index + 1, file.path),
         );
+        let palette = app.palette;
         let view = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let view = view.clone();
-            dialog
-                .title(title.clone())
-                .confirm()
-                .ok_text("Revert")
-                .on_ok(move |_, _, cx| {
-                    view.update(cx, |view, cx| view.revert(hunk, false, cx)).is_ok()
-                })
+        kit::confirm(window, cx, palette, title, None, "Revert", false, move |_, cx| {
+            let _ = view.update(cx, |view, cx| view.revert(hunk, false, cx));
         });
     }
 
     fn revert(&mut self, hunk: Option<usize>, undo: bool, cx: &mut Context<Self>) {
-        self.desktop.update(cx, |app, cx| {
+        let embedded = self.embedded;
+        let _ = self.desktop.update(cx, |app, cx| {
             if !app.can_write()
                 || app.store.active.transcript.status == crate::protocol::Status::Working
             {
                 return;
             }
-            let selected = app.store.current.as_deref();
-            let Some(view) = app.panel_ui.diff.as_mut().filter(|view| selected == Some(view.session.as_str())) else {
+            let selected = app.store.current.clone();
+            let Some(view) = app.diff_slot(embedded).as_mut().filter(|view| selected.as_ref() == Some(&view.session)) else {
                 return;
             };
             let (Some(id), Some(file)) = (view.card.clone(), view.files.get(view.selected)) else {
@@ -763,8 +843,7 @@ impl DiffView {
             });
             if !app.request(message)
                 && let Some(revert) = app
-                    .panel_ui
-                    .diff
+                    .diff_slot(embedded)
                     .as_mut()
                     .and_then(|view| view.revert.as_mut())
             {
@@ -777,9 +856,7 @@ impl DiffView {
 
 impl Render for DiffView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let desktop = self.desktop.clone();
-        let app = desktop.read(cx);
-        let p = app.palette;
+        let embedded = self.embedded;
         let root = div()
             .id("diff-view")
             .track_focus(&self.focus)
@@ -787,11 +864,12 @@ impl Render for DiffView {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .h((window.viewport_size().height - px(64.)).max(px(200.)));
-        let Some(view) = app
-            .panel_ui
-            .diff
-            .as_ref()
+            .size_full()
+            .min_h_0();
+        let Some(desktop) = self.desktop.upgrade() else { return root };
+        let app = desktop.read(cx);
+        let p = app.palette;
+        let Some(view) = app.diff_browse(embedded)
             .filter(|view| app.is_selected(&view.session))
         else {
             return root;
@@ -800,6 +878,21 @@ impl Render for DiffView {
         let split = !app.panel_ui.diff_unified;
         let active_index = view.selected;
         let file_count = view.files.len();
+        let waiting = view.detail.is_none() && file_count > 0;
+        let dim_previous = waiting && embedded && self.loaded.is_some();
+        let delay = Duration::from_millis(if embedded { 300 } else { 400 });
+        if waiting {
+            let path = &view.files[active_index].path;
+            if self.loading.as_ref().is_none_or(|(previous, _, _)| previous != path) {
+                self.loading = Some((path.clone(), Instant::now(), cx.spawn(async move |view, cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                })));
+            }
+        } else {
+            self.loading = None;
+        }
+        let elapsed = self.loading.as_ref().map_or(Duration::ZERO, |(_, start, _)| start.elapsed());
         let changed = match (&self.loaded, detail) {
             (Some((previous, revision)), Some(current)) => {
                 !Arc::ptr_eq(previous, current) || *revision != view.context_revision
@@ -807,8 +900,9 @@ impl Render for DiffView {
             (None, None) => false,
             _ => true,
         };
-        let one_side = detail.is_some_and(|diff| diff.created || deleted(diff));
-        if changed {
+        let shown = detail.or_else(|| self.loaded.as_ref().map(|(diff, _)| diff).filter(|_| dim_previous));
+        let one_side = shown.is_some_and(|diff| diff.created || deleted(diff));
+        if changed && !dim_previous {
             let same_file = self
                 .loaded
                 .as_ref()
@@ -866,17 +960,22 @@ impl Render for DiffView {
             self.state.update(cx, |state, cx| state.set_mode(mode, cx));
         }
         let app = desktop.read(cx);
-        let view = app.panel_ui.diff.as_ref().expect("dialog state");
+        let view = app.diff_browse(embedded).expect("diff state");
         let detail = view.detail.as_ref().and_then(Option::as_ref);
         let hunk_count = detail.map_or(0, |diff| diff.hunks.len());
         let hunk_index = self.hunk.min(hunk_count.saturating_sub(1));
         let sidebar_width = px(280.).min(window.viewport_size().width * 0.3);
-        let body_width = window.viewport_size().width - sidebar_width - px(48.);
+        let viewport = window.viewport_size().width;
+        let body_width = if embedded {
+            (super::work_content_width(viewport) - super::WorkSplit::list_width(true, viewport)).max(px(0.))
+        } else {
+            viewport - sidebar_width - px(48.)
+        };
         let (add, rm) = view
             .files
             .iter()
             .fold((0., 0.), |(add, rm), file| (add + file.add, rm + file.rm));
-        let sidebar = div()
+        let sidebar = || div()
             .id("diff-files")
             .role(Role::Region)
             .aria_label("Changed files")
@@ -1106,8 +1205,12 @@ impl Render for DiffView {
                                 .text_color(p.muted)
                                 .label("Open file")
                                 .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.desktop.update(cx, |app, cx| {
-                                        app.replace_diff_with_file(&open_path, line, window, cx);
+                                    let _ = view.desktop.update(cx, |app, cx| {
+                                        if view.embedded {
+                                            app.open_file_view(&open_path, line, window, cx);
+                                        } else {
+                                            app.replace_diff_with_file(&open_path, line, window, cx);
+                                        }
                                     });
                                 })),
                         )
@@ -1128,16 +1231,16 @@ impl Render for DiffView {
                                     button.bg(p.surface).border_1().border_color(p.line)
                                 })
                                 .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.desktop.update(cx, |app, cx| {
+                                    let _ = view.desktop.update(cx, |app, cx| {
                                         app.panel_ui.diff_unified = !mode;
                                         app.panel_ui.preferences.diff_unified = !mode;
                                         app.save_native_preferences();
                                         cx.notify();
-                                    })
+                                    });
                                 }))
                         }),
                     ))
-                    .when(file_count > 1, |row| {
+                    .when(!embedded && file_count > 1, |row| {
                         row.child(
                             Button::new("diff-prev-file").cursor_pointer()
                                 .ghost()
@@ -1202,12 +1305,12 @@ impl Render for DiffView {
                                     .icon(IconName::Close)
                                     .tooltip("Dismiss")
                                     .on_click(cx.listener(|view, _, _, cx| {
-                                        view.desktop.update(cx, |app, cx| {
-                                            if let Some(diff) = &mut app.panel_ui.diff {
+                                        let _ = view.desktop.update(cx, |app, cx| {
+                                            if let Some(diff) = app.diff_slot(view.embedded) {
                                                 diff.revert = None;
                                             }
                                             cx.notify();
-                                        })
+                                        });
                                     })),
                             )
                         }),
@@ -1221,7 +1324,41 @@ impl Render for DiffView {
                     .as_deref()
                     .or((diff.hunks.is_empty()).then_some("No line changes")),
             };
-            if let Some(note) = note {
+            if dim_previous {
+                let motion = !app.lite_mode() && !cx.reduce_motion() && window.is_visible();
+                let progress = if motion { (elapsed.as_secs_f32() / 0.12).min(1.) } else { 1. };
+                if progress < 1. {
+                    window.request_animation_frame();
+                }
+                body = body.child(div().id("diff-pending-previous").role(Role::Status)
+                    .aria_label("Loading diff").flex_1().min_h_0()
+                    .opacity(1. - 0.55 * crate::dock::css_ease(progress))
+                    .child(Diff::new(&self.state).size_full().header_visible(false).soft_wrap(true)
+                        .change_background(false).syntax_highlight(self.syntax)));
+            } else if waiting {
+                let mut loading = div().id("diff-loading").role(Role::Status)
+                    .aria_label("Loading diff").flex_1().min_h_0().overflow_hidden();
+                if elapsed >= delay {
+                    if embedded {
+                        let line = app.text_scale.size(crate::theme::TypeRole::Meta);
+                        loading = loading.flex().flex_col().px(px(20.)).py(px(8.)).children(
+                            [62., 48., 74., 30., 0., 56., 82., 44., 68., 36., 0., 52., 70., 40.]
+                                .into_iter().map(|width| div().h(line * 1.65).flex_none().flex().items_center()
+                                    .child(div().w(gpui::relative(width / 100.)).h(line * 0.7)
+                                        .rounded(px(4.)).bg(p.soft))),
+                        );
+                    } else {
+                        loading = loading.flex().items_center().justify_center().text_color(p.muted);
+                        if app.lite_mode() || cx.reduce_motion() || !window.is_visible() {
+                            loading = loading.child(crate::dock::chrome_icon(IconName::Loader));
+                        } else {
+                            loading = loading.child(gpui_component::spinner::Spinner::new().color(p.muted)
+                                .with_size(px(16.)));
+                        }
+                    }
+                }
+                body = body.child(loading);
+            } else if let Some(note) = note {
                 body = body.child(empty(p, note));
             } else if let Some(diff) = detail {
                 let inline_gaps: Vec<_> = self
@@ -1233,13 +1370,13 @@ impl Render for DiffView {
                 let enabled =
                     view.loading_context.is_none() && view.card.is_some() && diff.lines.is_some();
                 let truncated = diff.truncated;
-                let annotation_desktop = desktop.clone();
+                let annotation_desktop = self.desktop.clone();
                 body = body
                     .children(
                         self.gaps
                             .iter()
                             .filter(|gap| gap.previous.is_none())
-                            .map(|gap| Self::gap_button(*gap, desktop.clone(), enabled, p)),
+                            .map(|gap| Self::gap_button(*gap, self.desktop.clone(), embedded, enabled, p)),
                     )
                     .child(
                         div().flex_1().min_h_0().child(
@@ -1302,6 +1439,7 @@ impl Render for DiffView {
                                                         .child(Self::gap_button(
                                                             *gap,
                                                             annotation_desktop.clone(),
+                                                            embedded,
                                                             enabled,
                                                             p,
                                                         )),
@@ -1340,48 +1478,28 @@ impl Render for DiffView {
                 match event.keystroke.key.as_str() {
                     "p" => view.jump(-1, cx),
                     "n" => view.jump(1, cx),
-                    "up" | "k" if file_count > 0 => {
+                    "up" | "k" if !embedded && file_count > 0 => {
                         view.choose((active_index + file_count - 1) % file_count, cx)
                     }
-                    "down" | "j" if file_count > 0 => {
+                    "down" | "j" if !embedded && file_count > 0 => {
                         view.choose((active_index + 1) % file_count, cx)
                     }
                     _ => return,
                 }
                 cx.stop_propagation();
             }))
-            .child(
+            .when(!embedded, |root| root.child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .px(px(6.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(view.title.clone()),
-                    )
                     .child(div().text_color(p.muted).child(format!(
-                        "· {file_count} file{}",
+                        "{file_count} file{}",
                         if file_count == 1 { "" } else { "s" }
                     )))
-                    .child(counts(p, add, rm, false))
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("diff-close").cursor_pointer()
-                            .ghost()
-                            .small()
-                            .icon(IconName::Close)
-                            .tooltip("Close")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.desktop.update(cx, |app, cx| {
-                                    app.panel_ui.diff = None;
-                                    cx.notify();
-                                });
-                                window.close_dialog(cx);
-                            })),
-                    ),
-            )
+                    .child(counts(p, add, rm, false)),
+            ))
             .child(
                 div()
                     .flex()
@@ -1392,10 +1510,10 @@ impl Render for DiffView {
                     .bg(p.surface)
                     .border_1()
                     .border_color(p.line)
-                    .child(sidebar)
+                    .when(!embedded, |frame| frame.child(sidebar()))
                     .child(body),
             )
-            .child(
+            .when(!embedded, |root| root.child(
                 div()
                     .px(px(6.))
                     .flex()
@@ -1407,7 +1525,7 @@ impl Render for DiffView {
                     .child("switch files ·")
                     .children(["p", "n"].map(|key| diff_keycap(key, p)))
                     .child("previous or next change"),
-            )
+            ))
     }
 }
 

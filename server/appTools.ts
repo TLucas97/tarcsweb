@@ -5,7 +5,7 @@ import { createSdkMcpServer, tool, type SdkMcpToolDefinition } from '@anthropic-
 import { z } from 'zod';
 import {
   APP_TOOLS, BROWSER_CHOICE, BROWSER_RECORD, CHART_MAX, CODE_TOOL, CODEX_TOOLS, OPENCODE_TOOLS, PROTO_ROWS_MAX, PROTO_STYLES_MAX, THEME_LINE, VISUAL_MODE, acceptOf, chartCuts, checklistText, planCuts, protoText, roundKindOf, roundText, tableCuts, uploadText,
-  protoPath, withStyles,
+  protoPath, withStyles, VISUAL_ROWS_MAX,
 } from './tools.ts';
 import { browser } from './browser.ts';
 import type { EndWhy, Saved } from './recorder.ts';
@@ -25,12 +25,15 @@ import { checkImage, readImage, saveAsked } from './files.ts';
 import { oneLine } from './text.ts';
 import { renderUi } from './modTools.ts';
 import type { LogArgs } from './commanderLog.ts';
+import type { LinkBroker } from './link/manager.ts';
+import { LINK_TOOL_NAMES, linkTools } from './link/tools.ts';
 
 export type RoundInput = { title?: string; questions: { title: string; options: { label: string }[]; kind?: string }[] };
 // extra: the round's optional free note, beside the per-question answers.
 export type RoundSent = { picks: RoundPick[]; extra: string };
 // The session side of ask_round: one pick per question, or null when the round was cancelled.
-export type RoundBroker = (round: RoundInput, signal: AbortSignal | undefined, toolUseId: string | undefined) => Promise<RoundSent | null>;
+// tool: the full tool name the card's tool_use carries (ask_predict passes its own); ask_round by default.
+export type RoundBroker = (round: RoundInput, signal: AbortSignal | undefined, toolUseId: string | undefined, tool?: string) => Promise<RoundSent | null>;
 export type ProtoInput = { title: string; question: string; html: string; variants?: { html: string }[]; from_check?: string };
 export type ProtoSent = { values: Record<string, unknown>; note: string; variant?: string | null; comments?: ProtoComment[] };
 // The session side of ask_prototype: what the user sent, or null when the call was cancelled.
@@ -95,6 +98,8 @@ export type Brokers = {
   visualMode?: VisualModeBroker;
   // Code Mode on: the code tool runs a program whose inner calls pass the user's hooks and rules (codeMode/run.ts).
   code?: CodeBroker;
+  // The session link's remote_* tools (link/manager.ts).
+  link?: LinkBroker;
 };
 export type ProjectCommandArgs = { action: 'list' | 'add' | 'update' | 'remove'; id?: string; label?: string; command?: string; cwd?: string; kind?: 'service' | 'action'; destructive?: boolean };
 
@@ -162,7 +167,7 @@ export function visualModeText(where: VisualWhere, kind: VisualKind, figure?: bo
 // Allowed without a prompt: a Codex agent asks for its own approvals under the tab's mode; browser_record and
 // browser_choice go through the session's browser choice card.
 // project_command only suggests; nothing runs until the user accepts and clicks. manage_session asks its own card before a delete.
-export const APP_TOOL_NAMES = [...Object.values(APP_TOOLS), ...Object.values(CODEX_TOOLS), ...Object.values(OPENCODE_TOOLS), BROWSER_RECORD, BROWSER_CHOICE, VISUAL_MODE, CODE_TOOL, 'mcp__app__open_session', 'mcp__app__session_message', 'mcp__app__group_summary', 'mcp__app__manage_session', 'mcp__app__project_command', 'mcp__app__session_overview', 'mcp__app__session_read', 'mcp__app__commander_log'];
+export const APP_TOOL_NAMES = [...Object.values(APP_TOOLS), ...Object.values(CODEX_TOOLS), ...Object.values(OPENCODE_TOOLS), BROWSER_RECORD, BROWSER_CHOICE, VISUAL_MODE, CODE_TOOL, 'mcp__app__open_session', 'mcp__app__session_message', 'mcp__app__group_summary', 'mcp__app__manage_session', 'mcp__app__project_command', 'mcp__app__session_overview', 'mcp__app__session_read', 'mcp__app__commander_log', ...LINK_TOOL_NAMES];
 // Added to the commander's allow list only; the tool refuses unless auto-approve is on.
 export const PERMISSION_ANSWER = 'mcp__app__permission_answer';
 
@@ -471,12 +476,13 @@ export function callServer({ codex, claude, sessions }: { codex: CodexBroker; cl
 
 // The app's MCP server ("app"): in-process for Claude, over HTTP for Codex, which leaves out tools it has natively (omit).
 // The web UI renders the visuals' inputs, so their handlers only acknowledge.
-export function appServer({ round, upload, prototype, checklist, open, codex, claude, opencode, sessions, browserChoice, commands, protoChecks = new Map(), visualMode, code }: Brokers, omit: string[] = []) {
+export function appServer({ round, upload, prototype, checklist, open, codex, claude, opencode, sessions, browserChoice, commands, protoChecks = new Map(), visualMode, code, link }: Brokers, omit: string[] = []) {
   return createSdkMcpServer({
     name: 'app',
     version: '1.0.0',
     alwaysLoad: true,
     tools: ([
+      ...(link ? linkTools(link) : []),
       ...(sessions?.commander ? commanderTools(sessions, sessions.commander, true) : sessions ? [
         tool('open_session', OPEN_SESSION.description, OPEN_SESSION.shape, async (args, extra) => sessions.open(args, callOf(extra).signal).then(said, failed), LOAD),
         tool('group_summary',
@@ -551,6 +557,30 @@ export function appServer({ round, upload, prototype, checklist, open, codex, cl
           if (sent === null) return NO_ANSWER;
           if (sent.picks.every((p) => p.option === null && !p.note.trim()) && !sent.extra.trim()) return said(SKIPPED);
           return { content: [{ type: 'text' as const, text: roundText(input, sent.picks, sent.extra) }] };
+        },
+        LOAD,
+      ),
+      tool(
+        'ask_predict',
+        'Teach by prediction: show a static picture of a situation above ONE question and wait for the user\'s answer. The picture shows the moment BEFORE the outcome and never the answer itself, not even a hint of it. It is static, drawn like a render_ui picture (same canvas, base style and theme variables): no animation, no controls. One question per call: give 2-4 options to pick from, or none for a free-text answer. '
+          + 'After the user answers, judge the answer yourself. Reveal the outcome (for example an animation with render_ui) only when the answer is right or after 2-3 failed tries; otherwise ask a narrower question with a new call.',
+        {
+          title: z.string().optional().describe('Short title of the card'),
+          question: z.string().min(1).describe('The question, short, e.g. what happens next?'),
+          html: z.string().min(1).describe('The static picture of the situation before the outcome: a fragment or a full document, as for render_ui'),
+          width: z.number().optional().describe('Canvas width in px, 320-1800 (default 960)'),
+          rows: z.number().optional().describe(`Height in rows of 19 px, 4-${VISUAL_ROWS_MAX} (default 20); nothing scrolls`),
+          options: z.array(z.object({ label: z.string(), description: z.string().optional() })).min(2).max(4).optional().describe('2-4 options to pick from; leave out for a free-text answer'),
+          setup: z.string().optional().describe('One short line of context above the question'),
+        },
+        async (args, extra) => {
+          // Same answer path as ask_round: a one-question round, typed when it has no options.
+          const input = { title: args.title, questions: [{ title: args.question, options: args.options ?? [], kind: args.options ? 'choice' : 'text' }] };
+          const x = callOf(extra);
+          const sent = await round(input, x.signal, x.id, APP_TOOLS.predict);
+          if (sent === null) return NO_ANSWER;
+          if (sent.picks.every((p) => p.option === null && !p.note.trim()) && !sent.extra.trim()) return said(SKIPPED);
+          return said(roundText(input, sent.picks, sent.extra));
         },
         LOAD,
       ),

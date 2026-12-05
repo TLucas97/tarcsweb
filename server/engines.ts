@@ -3,6 +3,7 @@ import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { launch, openSurface } from './appWindow.ts';
+import { config } from './config.ts';
 import type { EngineInfo, OpenMode } from './protocol.ts';
 import { saveSettings } from './settings.ts';
 import { IN_TAURI, shellSend } from './shell.ts';
@@ -77,15 +78,27 @@ function spawnNative(gen?: number, exited?: (error: string) => void): string | n
 // Opens the native client without a switch (a folder opened from the file manager).
 export const openNative = () => Promise.resolve(spawnNative());
 
-const ready = new Map<number, () => void>();
+const pending = new Map<number, { mode: OpenMode; finish: (error: string | null) => void }>();
 // A client opened by switch gen says it is on screen.
-export const engineReady = (gen: number) => ready.get(gen)?.();
+export const engineReady = (gen: number) => pending.get(gen)?.finish(null);
+export function engineFailed(gen: number, error: string): boolean {
+  const attempt = pending.get(gen);
+  if (attempt?.mode !== 'native') return false;
+  attempt.finish(error);
+  return true;
+}
 
 let generation = 0;
 let chain: Promise<unknown> = Promise.resolve();
 let announce: (mode: OpenMode, gen: number) => void = () => {};
 // index.ts tells every client which engine took over.
 export const onEngineOpened = (fn: typeof announce) => void (announce = fn);
+
+export function rememberNativeFallback(): Promise<string | null> {
+  const job = chain.then(() => config.openMode === 'native' ? saveSettings({ askEngine: true }) : null);
+  chain = job;
+  return job;
+}
 
 const withGen = (path: string, gen: number) => {
   const url = new URL(path, 'http://app.invalid');
@@ -105,16 +118,20 @@ export function switchEngine(mode: OpenMode, path = '/', patch: { askEngine?: bo
     }
     let fail: (error: string) => void = () => {};
     const outcome = new Promise<string | null>((done) => {
-      const timer = setTimeout(() => done(`${mode === 'native' ? 'The native client' : 'The new window'} did not open in time.`), READY_MS);
-      fail = (error) => { clearTimeout(timer); done(error); };
-      ready.set(gen, () => { clearTimeout(timer); done(null); });
+      const finish = (error: string | null) => {
+        clearTimeout(timer);
+        pending.delete(gen);
+        done(error);
+      };
+      const timer = setTimeout(() => finish(`${mode === 'native' ? 'The native client' : 'The new window'} did not open in time.`), READY_MS);
+      fail = finish;
+      pending.set(gen, { mode, finish });
     });
     const started = mode === 'native' ? spawnNative(gen, fail)
       : mode === 'desktop' && !IN_TAURI ? await launch(desktopBinary()!, ['--engine-gen', String(gen)])
       : await openSurface(mode, withGen(path, gen));
     if (started) fail(started);
     const error = await outcome;
-    ready.delete(gen);
     if (error) return { error };
     const saved = await saveSettings({ openMode: mode, ...patch });
     if (saved) return { error: saved };

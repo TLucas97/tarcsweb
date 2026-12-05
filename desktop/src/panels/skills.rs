@@ -7,7 +7,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, AppContext, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, ParentElement, Render, Role,
+    FontWeight, InteractiveElement, IntoElement, ParentElement, Render, Role, ScrollHandle,
     StatefulInteractiveElement, Styled, WeakEntity, Window, div,
     prelude::FluentBuilder, px,
 };
@@ -18,9 +18,10 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -53,10 +54,60 @@ struct SkillsView {
     search: Entity<InputState>,
     focus: FocusHandle,
     requested: bool,
+    load_started: Instant,
+    navigation_depth: Option<usize>,
+    navigation_motion: Option<(Instant, f32)>,
     deep_note: Entity<TextareaState>,
     deep_open: bool,
     recent_messages: bool,
     session_summary: bool,
+    scroll: ScrollHandle,
+    index_confirm: bool,
+}
+
+#[derive(IntoElement)]
+struct IndexProgress {
+    done: f64,
+    total: f64,
+    palette: crate::theme::Palette,
+    lite: bool,
+}
+
+impl gpui::RenderOnce for IndexProgress {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let ratio = if self.total > 0. { (self.done / self.total).clamp(0., 1.) as f32 } else { 0. };
+        let motion = !self.lite && !cx.reduce_motion() && window.is_visible();
+        let state = window.use_keyed_state("index-progress-fill", cx, |_, _| {
+            Cell::new((0_f32, ratio, Instant::now()))
+        });
+        let state = state.read(cx);
+        let (mut from, mut target, mut started) = state.get();
+        let sample = |from: f32, target: f32, at: Instant| {
+            let elapsed = (at.elapsed().as_secs_f32() / 0.3).min(1.);
+            from + (target - from) * crate::dock::css_out(elapsed)
+        };
+        if !motion {
+            state.set((ratio, ratio, Instant::now()));
+        } else if target != ratio {
+            from = sample(from, target, started);
+            target = ratio;
+            started = Instant::now();
+            state.set((from, target, started));
+        }
+        let fill = if motion { sample(from, target, started) } else { ratio };
+        if motion && from != target && started.elapsed() < Duration::from_millis(300) {
+            window.request_animation_frame();
+        }
+        let p = self.palette;
+        div().id("skills-index-progress").role(Role::ProgressIndicator)
+            .aria_label("Index progress").aria_numeric_value(self.done)
+            .aria_min_numeric_value(0.).aria_max_numeric_value(self.total)
+            .aria_value(format!("{} of {}", self.done, self.total))
+            .h(px(3.)).mx(px(2.)).mt(px(8.)).mb(px(2.)).rounded(px(2.)).overflow_hidden()
+            .bg(p.appearance.color("--track").unwrap_or(p.line))
+            .child(div().h_full().w(gpui::relative(fill))
+                .bg(p.appearance.color("--coral").unwrap_or(p.accent)))
+    }
 }
 
 impl Desktop {
@@ -107,16 +158,27 @@ impl Desktop {
                 _ => {}
             })
             .detach();
+            if requested {
+                cx.spawn(async |view, cx| {
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                }).detach();
+            }
             SkillsView {
                 desktop: desktop.downgrade(),
                 session,
                 search,
                 focus: cx.focus_handle(),
                 requested,
+                load_started: Instant::now(),
+                navigation_depth: None,
+                navigation_motion: None,
                 deep_note,
                 deep_open: false,
                 recent_messages: true,
                 session_summary: true,
+                scroll: ScrollHandle::new(),
+                index_confirm: false,
             }
         });
         if self.show_composer_skills_library(view.clone().into(), window, cx) {
@@ -150,10 +212,11 @@ impl SkillsView {
 }
 
 impl Render for SkillsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let app = self.desktop().read(cx);
         let p = app.palette;
         let location = app.panel_ui.skill_location.clone();
+        let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
         let mut root = div()
             .id("skills-library")
             .role(Role::Region)
@@ -204,27 +267,32 @@ impl Render for SkillsView {
                     .gap(px(6.))
                     .pb(px(8.))
                     .border_b_1()
-                    .border_color(p.line)
+                    .border_color(p.soft)
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .h(px(38.))
+                            .h(px(36.))
+                            .pl(px(10.))
+                            .pr(px(6.))
                             .rounded(px(8.))
                             .bg(p.soft)
+                            .border_1()
+                            .border_color(if search_focused { p.line2 } else { gpui::transparent_black() })
                             .child(
                                 Input::new(&self.search)
                                     .cleanable(true)
                                     .aria_label("Search skills")
                                     .prefix(gpui_component::Icon::new(IconName::Search))
-                                    .h(px(38.))
+                                    .h_full()
                                     .appearance(false)
                                     .bordered(false),
                             ),
                     ),
             );
         if !self.requested {
-            return root.child(div().p(px(8.)).text_color(p.muted).child("Not connected to the server"));
+            return root.children(self.index_status(app, 0., cx))
+                .child(div().p(px(8.)).text_color(p.muted).child("Not connected to the server"));
         }
         if self.session != app.store.current {
             return root;
@@ -239,13 +307,15 @@ impl Render for SkillsView {
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .py(px(6.))
+                .gap(px(10.))
+                .pt(px(8.))
                 .child(
                     Button::new("suggest-skills").cursor_pointer()
                         .outline()
                         .small()
-                        .icon(crate::dock::chrome_icon(IconName::Sparkles))
+                        .h(px(30.))
+                        .rounded(px(8.))
+                        .icon(crate::dock::chrome_icon(IconName::Sparkles).text_color(p.accent_text))
                         .label(
                             if busy
                                 && !suggestion.is_some_and(|suggestion| suggestion.deep.is_some())
@@ -262,7 +332,11 @@ impl Render for SkillsView {
                     Button::new("deep-skills").cursor_pointer()
                         .outline()
                         .small()
-                        .icon(gpui_component::Icon::empty().data(br#"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h6M2.5 12h4"/><circle cx="11.75" cy="10.75" r="2.25"/><path d="m13.4 12.4 1.35 1.35"/></svg>"#))
+                        .h(px(30.))
+                        .rounded(px(8.))
+                        .icon(gpui_component::Icon::empty()
+                            .data(br#"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h6M2.5 12h4"/><circle cx="11.75" cy="10.75" r="2.25"/><path d="m13.4 12.4 1.35 1.35"/></svg>"#)
+                            .text_color(p.accent_text))
                         .label("Describe and search deeper")
                         .selected(self.deep_open)
                         .disabled(self.session.is_none())
@@ -286,15 +360,28 @@ impl Render for SkillsView {
         );
         if self.deep_open {
             let can_search = !busy && !self.deep_note.read(cx).value().trim().is_empty();
+            let note_focused = self.deep_note.read(cx).focus_handle(cx).is_focused(window);
             root = root.child(
                 div()
-                    .p(px(6.))
-                    .rounded(px(8.))
-                    .bg(p.soft)
+                    .py(px(6.))
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(Textarea::new(&self.deep_note))
+                    .child(
+                        div()
+                            .min_h(px(62.))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(8.))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(if note_focused {
+                                p.appearance.color("--decor").unwrap_or(p.line2)
+                            } else {
+                                p.line2
+                            })
+                            .child(Textarea::new(&self.deep_note).appearance(false).bordered(false)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -343,9 +430,41 @@ impl Render for SkillsView {
                     ),
             );
         }
+        let pending = app.panel_ui.skills_catalog.as_ref()
+            .map_or(0., |catalog| catalog.authors_pending + catalog.themes_pending);
+        let index_status = self.index_status(app, pending, cx);
         let Some(catalog) = app.panel_ui.skills_catalog.clone() else {
-            return root.child(div().p(px(8.)).text_color(p.muted).child("Loading skills…"));
+            return root.children(index_status).child(div().id("skills-catalog-loading").role(Role::Status)
+                .aria_label("Loading skills").flex_1().min_h_0().overflow_hidden()
+                .when(self.load_started.elapsed() >= Duration::from_millis(150), |body| {
+                    body.children([112., 86., 132., 104., 121., 91.].into_iter().map(|width| {
+                        div().flex().items_center().gap(px(8.)).px(px(8.)).h(px(44.)).flex_none()
+                            .child(div().size(px(16.)).rounded(px(4.)).bg(p.soft))
+                            .child(div().flex_1().flex().flex_col().gap(px(5.))
+                                .child(div().w(px(width)).h(px(10.)).rounded(px(4.)).bg(p.soft))
+                                .child(div().w(px(width + 22.)).h(px(8.)).rounded(px(4.)).bg(p.soft)))
+                            .child(div().w(px(16.)).h(px(10.)).rounded(px(4.)).bg(p.soft))
+                    }))
+                }));
         };
+        let depth = usize::from(location.folder.is_some())
+            + usize::from(location.family.is_some()) + usize::from(location.detail.is_some());
+        if let Some(previous) = self.navigation_depth.replace(depth)
+            && previous != depth
+        {
+            self.navigation_motion = Some((Instant::now(), if depth > previous { 12. } else { -12. }));
+            self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
+        let (offset, opacity) = self.navigation_motion
+            .filter(|_| !app.lite_mode() && !cx.reduce_motion() && window.is_visible())
+            .map_or((px(0.), 1.), |(at, direction)| {
+                let progress = (at.elapsed().as_secs_f32() / 0.16).min(1.);
+                if progress < 1. {
+                    window.request_animation_frame();
+                }
+                let eased = crate::dock::css_out(progress);
+                (px(direction * (1. - eased)), eased)
+            });
         let detail = location
             .detail
             .as_ref()
@@ -357,8 +476,9 @@ impl Render for SkillsView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .pt(px(6.))
-            .gap(px(2.));
+            .track_scroll(&self.scroll)
+            .gap(px(2.))
+            .children(index_status);
         if location.query.is_empty() {
             if let Some(suggestion) = suggestion {
                 body = body.child(self.suggestions(suggestion, &catalog, cx));
@@ -395,7 +515,8 @@ impl Render for SkillsView {
                                     Button::new(label).cursor_pointer()
                                         .ghost()
                                         .small()
-                                        .label(label)
+                                        .accessibility_label(label)
+                                        .child(div().text_size(px(13.)).child(label))
                                         .text_color(if group == location.group_by {
                                             p.ink
                                         } else {
@@ -472,7 +593,10 @@ impl Render for SkillsView {
             );
         }
         if let Some(skill) = detail {
-            return root.child(body.child(self.detail(skill, &catalog, cx)));
+            return root.child(self.scroll_area(
+                body.child(self.detail(skill, &catalog, cx)).relative().left(offset).opacity(opacity),
+                p.surface,
+            ));
         }
         if !location.query.is_empty() {
             let skills = matches(&catalog, &location.query);
@@ -577,12 +701,133 @@ impl Render for SkillsView {
                 let (label, sub) = folder_label(&catalog, location.group_by, key);
                 self.folder_row(key.to_owned(), label, sub, count, false, cx)
             }));
+            if pending > 0. && !self.index_confirm && app.panel_ui.skills_organize_progress.is_none()
+                && app.panel_ui.skills_organize_result.is_none()
+            {
+                body = body.child(div().flex_none().flex().items_center().gap(px(10.))
+                    .mt(px(8.)).pt(px(10.)).pb(px(2.)).px(px(8.)).border_t_1().border_color(p.soft)
+                    .child(div().flex_1().font_weight(FontWeight::MEDIUM).child("Index"))
+                    .child(Button::new("skills-index-agent").cursor_pointer().ghost().small()
+                        .icon(crate::dock::chrome_icon(IconName::Sparkles))
+                        .label("Run agent").accessibility_label("Run the skills indexing agent")
+                        .disabled(!self.can_index(app))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.index_confirm = true;
+                            view.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                            cx.notify();
+                        }))));
+            }
         }
-        root.child(body)
+        root.child(self.scroll_area(body.relative().left(offset).opacity(opacity), p.surface))
     }
 }
 
 impl SkillsView {
+    fn can_index(&self, app: &Desktop) -> bool {
+        app.can_write() || (self.session.is_none() && app.store.connected() && app.stress.is_none())
+    }
+
+    fn start_index(&mut self, pending: f64, cx: &mut Context<Self>) {
+        self.index_confirm = false;
+        let session_id = self.session.clone();
+        let _ = self.desktop.update(cx, |app, cx| {
+            if app.store.current != session_id || !self.can_index(app)
+                || app.panel_ui.skills_organize_progress.is_some()
+            {
+                return;
+            }
+            if app.request(ClientMessage::SkillsOrganize { session_id }) {
+                app.panel_ui.skills_organize_progress = Some((0., pending));
+                app.panel_ui.skills_organize_result = None;
+            } else {
+                app.panel_ui.skills_organize_result = Some(Err("Not connected to the server".to_owned()));
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn index_status(&self, app: &Desktop, pending: f64, cx: &Context<Self>) -> Option<AnyElement> {
+        let p = app.palette;
+        let block = div().flex_none().flex().flex_col().my(px(4.)).p(px(8.))
+            .rounded(px(10.)).bg(p.soft).text_size(app.text_scale.size(crate::theme::TypeRole::Meta));
+        let row = || div().flex().items_center().gap(px(8.));
+        let start = |id, label| Button::new(id).cursor_pointer().ghost().small().label(label)
+            .disabled(!self.can_index(app)).on_click(cx.listener(move |view, _, _, cx| view.start_index(pending, cx)));
+        if let Some((done, total)) = app.panel_ui.skills_organize_progress {
+            let done = done.min(total);
+            return Some(block.child(row()
+                .child(div().id("skills-index-running").role(Role::Status).flex_1()
+                    .child(format!("Indexing {done} of {total}…")))
+                .child(Button::new("stop-skills-index").cursor_pointer().ghost().small().label("Stop")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        let _ = view.desktop.update(cx, |app, cx| {
+                            if !app.request(ClientMessage::SkillsOrganizeStop) {
+                                app.panel_ui.skills_organize_result = Some(Err("Not connected to the server".to_owned()));
+                            }
+                            app.panel_ui.skills_organize_progress = None;
+                            cx.notify();
+                        });
+                    }))))
+                .child(IndexProgress { done, total, palette: p, lite: app.lite_mode() }).into_any_element());
+        }
+        if let Some(result) = &app.panel_ui.skills_organize_result {
+            let dismiss = Button::new("dismiss-skills-index").cursor_pointer().ghost().small()
+                .icon(IconName::Close).accessibility_label("Dismiss index result")
+                .on_click(cx.listener(|view, _, _, cx| {
+                    let _ = view.desktop.update(cx, |app, cx| {
+                        app.panel_ui.skills_organize_result = None;
+                        cx.notify();
+                    });
+                }));
+            let message = match result {
+                Ok(report) => {
+                    let plural = |n: f64| super::github::plural(n as u64, "skill");
+                    let mut summary = Vec::new();
+                    if report.checked > 0. {
+                        summary.push(if report.found > 0. {
+                            format!("Found authors for {}", plural(report.found))
+                        } else {
+                            format!("No authors named in the {} read", plural(report.checked))
+                        });
+                    }
+                    if let Some(sorted) = report.sorted.filter(|&n| n > 0.) {
+                        summary.push(format!("Sorted {} by theme", plural(sorted)));
+                    }
+                    if summary.is_empty() { "Nothing left to index".into() } else { summary.join(" · ") }
+                }
+                Err(error) => error.clone(),
+            };
+            return Some(block.child(row()
+                .child(div().id("skills-index-result").flex_1().min_w_0()
+                    .role(if result.is_err() { Role::Alert } else { Role::Status })
+                    .when(result.is_err(), |text| text.text_color(p.red)).child(message))
+                .when(result.is_err(), |row| row.child(start("retry-skills-index", "Try again")))
+                .child(dismiss)).into_any_element());
+        }
+        self.index_confirm.then(|| block.child(row()
+            .child(div().flex_1().child("Index skills with an agent?"))
+            .child(Button::new("cancel-skills-index").cursor_pointer().ghost().small().label("Cancel")
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.index_confirm = false;
+                    cx.notify();
+                })))
+            .child(start("start-skills-index", "Index"))).into_any_element())
+    }
+
+    // Web .sk-scroll shows a soft cut at the bottom edge while more rows remain.
+    fn scroll_area(&self, body: gpui::Stateful<gpui::Div>, surface: gpui::Hsla) -> gpui::Div {
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(body)
+            .child(crate::dock::menu_bottom_fade(self.scroll.clone(), surface, 28.))
+    }
+
     fn suggest(&mut self, deep: Option<SkillDeep>, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
@@ -772,13 +1017,15 @@ impl SkillsView {
             div()
                 .flex()
                 .flex_col()
-                .py(px(4.))
+                .pb(px(4.))
                 .border_b_1()
                 .border_color(p.line)
                 .child(
                     div()
                         .px(px(8.))
-                        .py(px(5.))
+                        .min_h(px(28.))
+                        .pt(px(6.))
+                        .pb(px(2.))
                         .text_size(px(12.))
                         .text_color(p.muted)
                         .child("Recent"),
@@ -807,7 +1054,7 @@ impl SkillsView {
                                 .items_center()
                                 .gap(px(8.))
                                 .px(px(8.))
-                                .py(px(7.))
+                                .h(px(53.))
                                 .rounded(px(7.))
                                 .role(Role::Button)
                                 .aria_label(skill.name.clone())

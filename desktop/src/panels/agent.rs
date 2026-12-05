@@ -3,15 +3,15 @@ use crate::{
     conversation::{local_time, markdown_view},
     dock::led::{self, Led},
     protocol::{
-        AgentRow, AgentRowKind, AgentState, AgentText, ClientMessage, FileTouchMode, ProcRow,
-        ProcState, WatchEntry, WatchKind, WatchSub,
+        AgentRow, AgentRowKind, AgentState, AgentText, ClientMessage, FileTouchMode, WatchEntry,
+        WatchKind, WatchSub,
     },
     shell::Desktop,
-    theme::{CODE_FONT, TypeRole},
+    theme::{CODE_FONT, TypeRole, dialog as kit},
 };
 use gpui::{
-    AnyElement, AppContext, Context, Entity, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Render, Role, ScrollHandle, StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, AppContext, Context, Entity, Focusable as _, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Render, Role, ScrollHandle, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px, relative,
 };
 use gpui_component::{
@@ -20,10 +20,7 @@ use gpui_component::{
     input::{InputEvent, Textarea, TextareaState},
 };
 use gpui_kit_assets::IconName;
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-};
+use std::{borrow::Cow, collections::{HashSet, VecDeque}};
 
 // Web AgentChat.tsx constants: a prompt past these folds; a long finished run of tool calls shows its last SHOW.
 const PROMPT_FOLD: usize = 1200;
@@ -35,6 +32,42 @@ const ACTIVITY_KEEP: usize = 200;
 const STOP_WAIT_MS: u128 = 8000;
 const TEXT_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
 const AXIS_STEPS: [f64; 11] = [1., 2., 5., 10., 15., 20., 30., 45., 60., 90., 120.];
+
+#[derive(IntoElement)]
+struct AgentTimeline {
+    timeline: AnyElement,
+    detail: AnyElement,
+    border: Hsla,
+}
+
+impl gpui::RenderOnce for AgentTimeline {
+    fn render(self, window: &mut Window, _: &mut gpui::App) -> impl IntoElement {
+        let narrow = window.viewport_size().width < px(720.);
+        div().flex().flex_1().min_h_0().border_t_1().border_color(self.border)
+            .when(narrow, |body| body.flex_col())
+            .child(div().flex_none().min_h_0().overflow_hidden().border_color(self.border)
+                .map(|pane| if narrow {
+                    pane.w_full().h(relative(0.45)).border_b_1()
+                } else {
+                    pane.w(relative(0.26)).min_w(px(300.)).max_w(px(400.)).h_full().border_r_1()
+                })
+                .child(self.timeline))
+            .child(self.detail)
+    }
+}
+
+#[derive(IntoElement)]
+struct WideTimeline(AnyElement);
+
+impl gpui::RenderOnce for WideTimeline {
+    fn render(self, window: &mut Window, _: &mut gpui::App) -> impl IntoElement {
+        if window.viewport_size().width >= px(720.) {
+            self.0
+        } else {
+            gpui::Empty.into_any_element()
+        }
+    }
+}
 
 pub(super) struct AgentDetail {
     pub session: String,
@@ -49,6 +82,7 @@ pub(super) struct AgentDetail {
     pub final_fetched: bool,
     // Shown in the full-screen pane, not the docked dialog.
     pub inline: bool,
+    compact: bool,
 }
 
 #[derive(Default)]
@@ -60,7 +94,7 @@ pub(super) struct Activity {
 
 impl AgentDetail {
     fn new(session: String, id: String, inline: bool) -> Self {
-        Self { session, id, text: None, loaded_rev: f64::NAN, text_asked: None, activity: None, final_fetched: false, inline }
+        Self { session, id, text: None, loaded_rev: f64::NAN, text_asked: None, activity: None, final_fetched: false, inline, compact: false }
     }
 
     pub(super) fn text_arrived(&mut self) {
@@ -71,7 +105,7 @@ impl AgentDetail {
 
     // Polling is needed while steps stream, while the text is behind its row, or before the final steps fetch.
     fn needs_poll(&self, agent: &AgentRow) -> bool {
-        let steps = has_activity(agent) && (live(agent) || !self.final_fetched);
+        let steps = !self.compact && has_activity(agent) && (live(agent) || !self.final_fetched);
         steps || agent.rev != self.loaded_rev
     }
 
@@ -111,7 +145,7 @@ fn has_activity(agent: &AgentRow) -> bool {
         || (agent.kind == AgentRowKind::Claude && agent.relay.is_some() && agent.parent.is_none())
 }
 
-fn now_ms() -> f64 {
+pub(super) fn now_ms() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -181,11 +215,11 @@ impl Desktop {
         self.sync_agent_poll(cx);
         self.sync_agent_stops();
         let full = self.panel_ui.expanded && self.panel == PanelId::Agents;
-        // The inline log belongs to the full view; leaving it stops the stream (web `closeLog`).
-        if !full && self.inline_log_open() {
+        if self.inline_log_open() && (!full || self.panel_ui.agent_detail.as_ref()
+            .is_none_or(|detail| !self.is_selected(&detail.session))) {
             self.close_process_log();
         }
-        if !full || !self.store.connected() || self.inline_log_open() {
+        if !full || !self.store.connected() {
             return;
         }
         let Some(session) = self.store.current.as_ref() else {
@@ -218,6 +252,7 @@ impl Desktop {
         if let Some(id) = id {
             self.open_agent_inline(id, window, cx);
         } else if self.panel_ui.agent_pane.take().is_some() {
+            self.close_process_log();
             self.panel_ui.agent_detail = None;
         }
     }
@@ -235,25 +270,53 @@ impl Desktop {
             return;
         };
         let name = agent.name.clone();
-        self.panel_ui.agent_detail = Some(AgentDetail::new(session, id, false));
+        let detail = self.panel_ui.agent_detail.take()
+            .filter(|detail| detail.compact && detail.session == session && detail.id == id);
+        let mut detail = detail.unwrap_or_else(|| AgentDetail::new(session, id, false));
+        detail.compact = false;
+        self.panel_ui.agent_detail = Some(detail);
         self.panel_ui.agent_pane = None;
         self.request_agent_detail();
         let view = AgentView::new(false, window, cx);
         let desktop = cx.weak_entity();
+        let p = self.palette;
         window.open_dialog(cx, move |dialog, window, _| {
             let desktop = desktop.clone();
-            dialog
-                .title(name.clone())
+            kit::compact_frame(dialog, 720., p, window)
                 .on_ok(|_, _, _| false)
-                .width(px(720.).min(window.viewport_size().width - px(32.)))
-                .child(view.clone())
+                .child(kit::titled_body(name.clone(), p).child(view.clone()))
                 .on_close(move |_, _, cx| {
                     let _ = desktop.update(cx, |app, cx| {
-                        app.panel_ui.agent_detail = None;
+                        let keep = app.panel_ui.agent_detail.as_ref().is_some_and(|detail| {
+                            app.panel_ui.agent.as_ref().is_some_and(|(session, id)| {
+                                session == &detail.session && id == &detail.id
+                            })
+                        });
+                        if keep && let Some(detail) = &mut app.panel_ui.agent_detail {
+                            detail.compact = true;
+                        } else {
+                            app.panel_ui.agent_detail = None;
+                        }
                         cx.notify();
                     });
                 })
         });
+    }
+
+    pub(super) fn toggle_compact_agent(&mut self, id: String, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.panel_ui.agent = None;
+            if self.panel_ui.agent_detail.as_ref().is_some_and(|detail| detail.compact) {
+                self.panel_ui.agent_detail = None;
+            }
+        } else if let Some(session) = self.store.current.clone() {
+            self.panel_ui.agent = Some((session.clone(), id.clone()));
+            let mut detail = AgentDetail::new(session, id, false);
+            detail.compact = true;
+            self.panel_ui.agent_detail = Some(detail);
+            self.request_agent_detail();
+        }
+        cx.notify();
     }
 
     // The full view's detail pane: the picked agent's header and its run read as a chat.
@@ -279,6 +342,7 @@ impl Desktop {
             return;
         };
         let (session_id, id) = (detail.session.clone(), detail.id.clone());
+        let compact = detail.compact;
         let since = detail.activity.as_ref().map_or(0., |activity| activity.rev);
         let Some((rev, running, activity)) = self
             .agents()
@@ -288,7 +352,7 @@ impl Desktop {
             return;
         };
         let asked = self.request(ClientMessage::AgentLoad { session_id: session_id.clone(), id: id.clone() });
-        let fetched = activity && self.request(ClientMessage::AgentActivity { session_id, since: vec![(id, since)] });
+        let fetched = activity && !compact && self.request(ClientMessage::AgentActivity { session_id, since: vec![(id, since)] });
         if let Some(detail) = &mut self.panel_ui.agent_detail {
             if asked {
                 detail.text_asked = Some((rev, std::time::Instant::now()));
@@ -302,7 +366,12 @@ impl Desktop {
     fn sync_agent_poll(&mut self, cx: &mut Context<Self>) {
         let full = self.panel_ui.expanded && self.panel == PanelId::Agents && self.panel_ui.agent_pane.is_some();
         let want = self.panel_ui.agent_detail.as_ref().and_then(|detail| {
-            let shown = !detail.inline || full;
+            let shown = if detail.compact {
+                !self.panel_ui.expanded && self.panel == PanelId::Agents
+                    && self.panel_ui.agent.as_ref().is_some_and(|(session, id)| session == &detail.session && id == &detail.id)
+            } else {
+                !detail.inline || full
+            };
             let agent = self.agents().find(|agent| agent.id == detail.id)?;
             (shown && self.store.connected() && self.is_selected(&detail.session) && detail.needs_poll(agent))
                 .then(|| (detail.session.clone(), detail.id.clone()))
@@ -342,7 +411,7 @@ impl Desktop {
             (detail.session == session_id && detail.id == id).then(|| {
                 let since = detail.activity.as_ref().map_or(0., |activity| activity.rev);
                 let retry = detail.text_asked.is_none_or(|(rev, at)| rev != agent.rev || at.elapsed() >= TEXT_RETRY);
-                (agent.rev, live(agent), has_activity(agent), since, retry && agent.rev != detail.loaded_rev)
+                (agent.rev, live(agent), !detail.compact && has_activity(agent), since, retry && agent.rev != detail.loaded_rev)
             })
         });
         let Some((rev, running, activity, since, reload)) = state.filter(|_| self.store.connected()) else {
@@ -373,7 +442,7 @@ impl Desktop {
         more
     }
 
-    // Capture-only: "panel:agents:log" opens the first process inline, "panel:agents:keys:up+up" presses
+    // Capture-only: "panel:agents:log" opens the picked agent's first log, "panel:agents:keys:up+up" presses
     // arrows on the picked timeline row, "panel:agents:stop" clicks Stop twice, ":leave" exits full screen.
     pub(super) fn capture_agents_hook(&mut self, view: &str, window: &mut Window, cx: &mut Context<Self>) {
         let action = view["panel:agents:".len()..].to_owned();
@@ -386,7 +455,11 @@ impl Desktop {
                 let picked = app.panel_ui.agent_detail.as_ref().map(|detail| detail.id.clone());
                 match action.as_str() {
                     "log" => {
-                        let task = app.store.panels.get(&session).and_then(|panel| panel.procs.first()).map(|proc| proc.id.clone());
+                        let task = picked.as_deref().and_then(|id| {
+                            app.processes()
+                                .find(|proc| proc.owner.as_ref().and_then(|owner| owner.id.as_deref()) == Some(id))
+                                .map(|proc| proc.id.clone())
+                        });
                         if let Some(task) = task {
                             app.open_process_log_inline(session, task, cx);
                         }
@@ -439,8 +512,6 @@ impl Desktop {
         rows: Vec<&AgentRow>,
         query: &str,
         now: f64,
-        cleared: Option<&HashMap<String, f64>>,
-        footer: Option<AnyElement>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let p = self.palette;
@@ -477,20 +548,6 @@ impl Desktop {
             .unwrap_or_else(|| (want / 3_600_000.).ceil() * 3_600_000.)
             .max(60_000.);
         let now_at = unit((now - t0) / span);
-        let procs: Vec<&ProcRow> = self
-            .store
-            .panels
-            .get(&session)
-            .into_iter()
-            .flat_map(|panel| &panel.procs)
-            .filter(|proc| {
-                (proc.state == ProcState::Running
-                    || cleared.and_then(|ids| ids.get(&proc.id)) != Some(&proc.started_at))
-                    && (query.is_empty()
-                        || proc.command.to_lowercase().contains(query)
-                        || proc.label.as_ref().is_some_and(|l| l.to_lowercase().contains(query)))
-            })
-            .collect();
         let ids: Vec<String> = order.iter().map(|a| a.id.clone()).collect();
         let count = order.len();
         let focus: Vec<gpui::FocusHandle> = {
@@ -510,6 +567,8 @@ impl Desktop {
                 _ => p.ink.opacity(if selected { 1. } else { 0.75 }),
             };
             let elapsed = duration(agent.ended_at.unwrap_or(now) - agent.started_at);
+            let bar_tip = format!("Started {} · {} {elapsed}", hhmm(agent.started_at),
+                if running { "running" } else { "ran" });
             let id = agent.id.clone();
             let model = if agent.kind == AgentRowKind::Workflow {
                 format!("workflow · {}", model_line(agent))
@@ -529,7 +588,6 @@ impl Desktop {
                 .tab_stop(true)
                 .flex()
                 .flex_col()
-                .gap(px(8.))
                 .w_full()
                 .px(px(10.))
                 .py(px(9.))
@@ -600,13 +658,18 @@ impl Desktop {
                         ),
                 )
                 .when(!agent.main, |row| {
-                    row.child(
+                    row.child(WideTimeline(
                         div()
+                            .id("agent-time-bar")
+                            .mt(px(8.))
                             .ml(px(56.))
                             .relative()
                             .h(px(6.))
                             .rounded(px(3.))
                             .bg(if selected { hover } else { p.soft })
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(bar_tip.clone()).build(window, cx)
+                            })
                             .child(
                                 div()
                                     .absolute()
@@ -627,11 +690,12 @@ impl Desktop {
                                     .border_l_1()
                                     .border_dashed()
                                     .border_color(coral.opacity(0.45)),
-                            ),
-                    )
+                            )
+                            .into_any_element(),
+                    ))
                 })
         });
-        let axis = (count > 0).then(|| {
+        let axis = (count > 0).then(|| WideTimeline(
             div()
                 .flex()
                 .justify_between()
@@ -643,134 +707,35 @@ impl Desktop {
                 .child(hhmm(t0))
                 .child(hhmm(t0 + span / 2.))
                 .child(hhmm(t0 + span))
-        });
-        let proc_rows = procs.iter().map(|proc| {
-            let name = super::processes::process_name(proc).to_owned();
-            let elapsed = duration(proc.ended_at.unwrap_or(now) - proc.started_at);
-            let state = match proc.state {
-                ProcState::Failed => proc.exit.map_or("failed".to_owned(), |exit| format!("exit {exit}")),
-                ProcState::Running => "running".to_owned(),
-                ProcState::Done => "done".to_owned(),
-                _ => "stopped".to_owned(),
-            };
-            let led = match proc.state {
-                ProcState::Done => div()
-                    .text_color(p.appearance.color("--green").unwrap_or(p.muted))
-                    .child(crate::dock::chrome_icon(IconName::Check).with_size(gpui_component::Size::Size(px(11.)))),
-                ProcState::Failed => div()
-                    .text_color(p.red)
-                    .child(crate::dock::chrome_icon(IconName::Close).with_size(gpui_component::Size::Size(px(11.)))),
-                ProcState::Running => div().size(px(7.)).rounded_full().bg(coral),
-                _ => div().size(px(7.)).rounded_full().bg(p.ink.opacity(0.18)),
-            };
-            let (session, task) = (session.clone(), proc.id.clone());
-            let selected = self.inline_log_task() == Some(proc.id.as_str());
-            div()
-                .id(format!("tl-proc-{}", proc.id))
-                .role(Role::Button)
-                .aria_label(format!("{name}, {state}"))
-                .aria_selected(selected)
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .px(px(10.))
-                .py(px(9.))
-                .rounded(px(9.))
-                .cursor_pointer()
-                .when(selected, |row| row.bg(p.soft))
-                .when(!selected, |row| row.hover(|row| row.bg(surface2)))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    if app.inline_log_task() != Some(task.as_str()) {
-                        app.close_process_log();
-                        app.open_process_log_inline(session.clone(), task.clone(), cx);
-                    }
-                }))
-                .child(div().w(px(20.)).flex_none())
-                .child(div().size(px(16.)).flex_none().flex().items_center().justify_center().child(led))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(meta)
-                                .when(proc.label.as_ref().is_none_or(|l| l.is_empty()), |n| n.font_family(CODE_FONT))
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(meta)
-                                .text_color(if proc.state == ProcState::Failed { p.accent_text } else { faint })
-                                .child(state),
-                        ),
-                )
-                .child(
-                    div()
-                        .w(px(74.))
-                        .flex_none()
-                        .text_right()
-                        .text_size(meta)
-                        .text_color(faint)
-                        .child(elapsed),
-                )
-        });
+                .into_any_element(),
+        ));
         let timeline = div()
             .id("agent-timeline")
             .role(Role::Group)
             .aria_label("Agents")
-            .w(relative(0.26))
-            .min_w(px(300.))
-            .max_w(px(400.))
-            .flex_none()
-            .h_full()
+            .size_full()
             .overflow_y_scroll()
-            .border_r_1()
-            .border_color(p.soft)
             .pt(px(10.))
             .px(px(12.))
             .pb(px(16.))
             .children(rows)
             .children(axis)
-            .when(!procs.is_empty(), |list| {
-                list.child(
-                    div()
-                        .mt(px(18.))
-                        .mx(px(10.))
-                        .mb(px(6.))
-                        .text_size(meta)
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(faint)
-                        .child("PROCESSES"),
-                )
-            })
-            .children(proc_rows)
             .when(count == 0 && !query.is_empty(), |list| {
                 list.child(div().p(px(10.)).text_color(p.muted).child(format!("No agent touched “{query}”")))
             });
-        let detail = match self.render_inline_log(now, cx) {
-            Some(log) => Some(log),
-            None => self.panel_ui.agent_pane.clone().filter(|_| picked.is_some()).map(|view| view.into_any_element()),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .border_t_1()
-                    .border_color(p.soft)
-                    .child(timeline)
-                    .child(div().flex_1().min_w_0().h_full().children(detail)),
-            )
-            .children(footer)
-            .into_any_element()
+        let processes = picked.as_deref().and_then(|id| self.render_processes(Some(id), "", now, cx));
+        let detail = picked.as_ref().and_then(|_| {
+            self.render_inline_log(now, cx)
+                .or_else(|| self.panel_ui.agent_pane.clone().map(|view| view.into_any_element()))
+        });
+        AgentTimeline {
+            border: p.soft,
+            timeline: timeline.into_any_element(),
+            detail: div().flex().flex_col().flex_1().min_w_0().min_h_0()
+                .children(processes)
+                .child(div().flex_1().min_h_0().children(detail))
+                .into_any_element(),
+        }.into_any_element()
     }
 }
 
@@ -877,8 +842,18 @@ pub(super) struct AgentView {
     files_open: bool,
     // The agent whose first scroll (report or newest line) already ran.
     placed: Option<String>,
+    follow_live: bool,
+    pending: VecDeque<PendingFollowUp>,
+    acknowledged: VecDeque<f64>,
     send_error: Option<String>,
     placeholder_for: Option<String>,
+}
+
+struct PendingFollowUp {
+    at: f64,
+    after: f64,
+    text: String,
+    relay: bool,
 }
 
 impl AgentView {
@@ -892,6 +867,11 @@ impl AgentView {
         });
         cx.new(|cx: &mut Context<Self>| {
             cx.observe(&desktop, |_, _, cx| cx.notify()).detach();
+            if !inline {
+                let focus = draft.focus_handle(cx);
+                cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
+                cx.on_blur(&focus, window, |_, _, cx| cx.notify()).detach();
+            }
             cx.subscribe_in(&draft, window, |view, _, event, window, cx| {
                 match event {
                     InputEvent::PressEnter { shift: false, .. } => view.send(window, cx),
@@ -910,6 +890,9 @@ impl AgentView {
                 prompt_all: false,
                 files_open: false,
                 placed: None,
+                follow_live: true,
+                pending: VecDeque::new(),
+                acknowledged: VecDeque::new(),
                 send_error: None,
                 placeholder_for: None,
             }
@@ -921,30 +904,39 @@ impl AgentView {
         if text.is_empty() {
             return;
         }
-        let sent = self.desktop.update(cx, |app, cx| {
+        let pending = self.desktop.update(cx, |app, cx| {
             let Some(detail) = &app.panel_ui.agent_detail else {
-                return false;
+                return None;
             };
+            let agent = app.agents().find(|agent| agent.id == detail.id)?;
             if !app.can_write()
                 || !app.is_selected(&detail.session)
-                || !app.agents().any(|agent| agent.id == detail.id && agent.can_message)
+                || !agent.can_message
             {
-                return false;
+                return None;
             }
+            let after = detail.text.as_ref().and_then(Option::as_ref)
+                .and_then(|text| text.follow_ups.last()).map_or(0., |item| item.at);
+            let relay = agent.relay.is_some();
             let sent = app.request(ClientMessage::AgentMessage {
                 session_id: detail.session.clone(),
                 agent_id: detail.id.clone(),
-                text,
+                text: text.clone(),
             });
             if sent {
                 app.request_agent_detail();
             }
             cx.notify();
-            sent
+            sent.then_some(PendingFollowUp { at: now_ms(), after, text, relay })
         });
-        if sent {
+        if let Some(pending) = pending {
+            if self.pending.len() == 5 {
+                self.pending.pop_front();
+            }
+            self.pending.push_back(pending);
             self.send_error = None;
             self.draft.update(cx, |draft, cx| draft.set_value("", window, cx));
+            self.follow_live = true;
             self.scroll.scroll_to_bottom();
         } else {
             self.send_error = Some("Not connected. Your message is still here; try again.".to_owned());
@@ -1479,6 +1471,18 @@ impl AgentView {
             out.push(div().text_size(look.meta).text_color(look.faint).child(note).into_any_element());
         }
         // A null reply means the server has no text for this run; only a pending one reads as loading.
+        for pending in &self.pending {
+            out.push(div().max_w(px(760.)).self_start().rounded(px(10.))
+                .border_1().border_dashed().border_color(app.palette.line2)
+                .px(px(14.)).py(px(8.)).text_color(look.muted)
+                .child(div().flex().items_center().justify_between().gap(px(8.))
+                    .text_size(look.meta)
+                    .child(if pending.relay { "Sent to the main agent to pass on" } else { "Sent" })
+                    .children(local_time::clock(pending.at)))
+                .child(div().text_size(px(16. * look.scale)).line_height(relative(1.5))
+                    .whitespace_normal().child(pending.text.clone()))
+                .into_any_element());
+        }
         if !loaded && detail.text.is_none() {
             out.push(div().text_size(look.meta).text_color(look.faint).child("Loading…").into_any_element());
         }
@@ -1698,7 +1702,7 @@ impl Render for AgentView {
             ui: app.text_scale.size(TypeRole::Ui),
             meta: app.text_scale.size(TypeRole::Meta),
             caption: app.text_scale.size(TypeRole::Caption),
-            scale: app.text_scale.multiplier(),
+            scale: app.text_scale.shell_ratio(),
         };
         let root = div()
             .flex()
@@ -1711,6 +1715,25 @@ impl Render for AgentView {
             return root;
         };
         let session = detail.session.clone();
+        if let Some(text) = detail.text.as_ref().and_then(Option::as_ref) {
+            self.pending.retain(|pending| {
+                let mut units = 0;
+                let end = pending.text.char_indices().find_map(|(index, ch)| {
+                    units += ch.len_utf16();
+                    (units > 4000).then_some(index)
+                }).unwrap_or(pending.text.len());
+                let wanted = squash(&pending.text[..end]);
+                let Some(ack) = text.follow_ups.iter().find(|follow| {
+                    follow.at > pending.after && !self.acknowledged.contains(&follow.at)
+                        && squash(&follow.text) == wanted
+                }) else { return true };
+                if self.acknowledged.len() == 20 {
+                    self.acknowledged.pop_front();
+                }
+                self.acknowledged.push_back(ack.at);
+                false
+            });
+        }
         let (items, report_at, loaded) = self.render_chat(app, agent, detail, &look, cx);
         let running = live(agent);
         let can_message = agent.can_message;
@@ -1728,31 +1751,61 @@ impl Render for AgentView {
         if loaded && self.placed.as_deref() != Some(agent_id.as_str()) {
             self.placed = Some(agent_id.clone());
             match report_at.filter(|_| !running) {
-                Some(index) => self.scroll.scroll_to_item(index),
+                Some(index) => {
+                    self.follow_live = false;
+                    self.scroll.scroll_to_top_of_item(index);
+                }
                 None => self.scroll.scroll_to_bottom(),
+            }
+        } else if self.follow_live {
+            if let Some(index) = report_at.filter(|_| !running) {
+                self.follow_live = false;
+                self.scroll.scroll_to_top_of_item(index);
+            } else if running {
+                self.scroll.scroll_to_bottom();
             }
         }
         // A centred reading column, the main chat's reply width (web `--acp`).
         let column = |content: gpui::Div| div().w_full().px(px(28.)).child(content.w_full().max_w(px(860.)).mx_auto());
         root.children(header.map(|header| div().flex_none().border_b_1().border_color(look.soft).child(column(header))))
             .child(
-                div()
+                div().relative().flex_1().min_h_0().child(div()
                     .id("agent-activity")
                     .role(Role::Log)
                     .aria_label("Agent activity")
-                    .flex_1()
-                    .min_h_0()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .pt(px(24.))
+                    .pb(px(32.))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .child(column(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(16.))
-                            .pt(px(24.))
-                            .pb(px(32.))
-                            .whitespace_normal()
-                            .children(items),
+                    .on_scroll(cx.listener(|_, _, window, cx| {
+                        let view = cx.weak_entity();
+                        window.defer(cx, move |_, cx| {
+                            let _ = view.update(cx, |view, cx| {
+                                let follow = view.scroll.max_offset().y + view.scroll.offset().y <= px(24.);
+                                if view.follow_live != follow {
+                                    view.follow_live = follow;
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }))
+                    .children(items.into_iter().map(|item| {
+                        column(div().whitespace_normal().child(item)).flex_none()
+                    })))
+                    .when(running && !self.follow_live, |body| body.child(
+                        div().absolute().bottom(px(12.)).left_0().right_0().flex().justify_center()
+                            .child(Button::new("agent-jump-live").ghost().cursor_pointer()
+                                .icon(IconName::ArrowDown).h(px(36.)).rounded_full().px(px(14.))
+                                .bg(p.fill).text_color(p.on_fill).label("Jump to live")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.follow_live = true;
+                                    view.scroll.scroll_to_bottom();
+                                    cx.notify();
+                                }))),
                     )),
             )
             .child(div().flex_none().border_t_1().border_color(look.soft).child(column(
@@ -1763,6 +1816,35 @@ impl Render for AgentView {
                         if !can_message {
                             return composer.text_size(look.meta).text_color(look.faint).child(off_note);
                         }
+                        let label = format!("Message {}", agent.name);
+                        let draft = if !self.inline && can_send {
+                            let focused = self.draft.focus_handle(cx).contains_focused(window, cx);
+                            kit::text_area(&self.draft, label, false, p, window, cx)
+                                .w_auto()
+                                .flex_1()
+                                .min_h(px(38.))
+                                .px(px(11.))
+                                .bg(p.surface)
+                                .border_color(if focused { p.muted } else { p.line })
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h(px(38.))
+                                .px(px(4.))
+                                .py(px(1.))
+                                .rounded(px(8.))
+                                .bg(p.surface)
+                                .shadow(vec![gpui::BoxShadow::new(px(0.), px(0.), look.line).spread_radius(px(1.))])
+                                .text_size(look.ui)
+                                .child(
+                                    Textarea::new(&self.draft)
+                                        .appearance(false)
+                                        .disabled(!can_send)
+                                        .aria_label(label)
+                                        .w_full(),
+                                )
+                        };
                         composer
                             .flex()
                             .flex_col()
@@ -1772,25 +1854,7 @@ impl Render for AgentView {
                                     .flex()
                                     .items_end()
                                     .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .min_h(px(38.))
-                                            .px(px(4.))
-                                            .py(px(1.))
-                                            .rounded(px(8.))
-                                            .bg(p.surface)
-                                            .shadow(vec![gpui::BoxShadow::new(px(0.), px(0.), look.line).spread_radius(px(1.))])
-                                            .text_size(look.ui)
-                                            .child(
-                                                Textarea::new(&self.draft)
-                                                    .appearance(false)
-                                                    .disabled(!can_send)
-                                                    .aria_label(format!("Message {}", agent.name))
-                                                    .w_full(),
-                                            ),
-                                    )
+                                    .child(draft)
                                     .child(
                                         Button::new("send-to-agent")
                                             .cursor_pointer()

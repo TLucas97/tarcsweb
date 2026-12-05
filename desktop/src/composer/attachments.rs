@@ -4,6 +4,10 @@ use super::Draft;
 use crate::{
     protocol::{FileKind, TextLink, Upload},
     shell::Desktop,
+    theme::{
+        TypeRole,
+        focus_overlay::{FocusMode, FocusOverlay, close_focus, open_focus},
+    },
 };
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Focusable as _, Image, ImageFormat,
@@ -12,7 +16,7 @@ use gpui::{
     WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    Sizable as _, WindowExt as _,
+    Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{BufferPoint, DisplayPoint, Enter, Rope, RopeExt as _, Textarea, TextareaState},
 };
@@ -25,6 +29,30 @@ const MAX_PASTES: usize = 20;
 const MAX_LINKS: usize = 50;
 const IMAGE_BYTES: u64 = 5_250_000;
 const ATTACHMENT_TINTS: [u32; 6] = [0xc48c1e, 0x3b78d6, 0x349158, 0x8c5cd2, 0xce4c6c, 0x1c929c];
+
+pub(super) fn composer_mention_marks(text: &Rope) -> Vec<Range<usize>> {
+    if !text.chars().any(|ch| ch == '@') {
+        return Vec::new();
+    }
+    let text = text.to_string();
+    let mut until = 0;
+    text.match_indices('@').filter_map(|(start, _)| {
+        if start < until || start > 0 && !text[..start].ends_with(char::is_whitespace) {
+            return None;
+        }
+        let next = &text[start + 1..];
+        let len = if let Some(quoted) = next.strip_prefix('"') {
+            let (path, _) = quoted.split_once('"')?;
+            (!path.is_empty() && !path.contains('\n')).then_some(path.len() + 2)?
+        } else {
+            let path = next.split(|ch: char| ch.is_whitespace() || ch == '"').next()?
+                .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
+            path.contains(['.', '/', '~']).then_some(path.len())?
+        };
+        until = start + 1 + len;
+        Some(start..until)
+    }).collect()
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 struct File {
@@ -934,6 +962,55 @@ impl Desktop {
         true
     }
 
+    pub(crate) fn prepare_browser_capture(
+        bytes: Vec<u8>,
+        id: u64,
+        label: &str,
+        svg: &SvgRenderer,
+    ) -> Result<(Upload, Arc<RenderImage>), String> {
+        let label: String = label.trim().chars()
+            .filter(|ch| !ch.is_control() && !matches!(ch, '/' | '\\')).take(80).collect();
+        let name = if label.is_empty() { format!("Capture {id}.png") } else { format!("{id} - {label}.png") };
+        let image = Image::from_bytes(ImageFormat::Png, bytes);
+        let (upload, preview) = Source::image(name, &image, svg)?;
+        preview.map(|preview| (upload, preview)).ok_or_else(|| "The screenshot could not be loaded.".into())
+    }
+
+    pub(crate) fn attach_browser_captures(
+        &mut self,
+        session: &str,
+        images: impl ExactSizeIterator<Item = (Upload, Arc<RenderImage>)>,
+        details: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if !self.can_write() || !self.store.roster.iter().any(|row| row.id == session) {
+            return Err("The captures could not be added to their session.");
+        }
+        let tray = &mut self.composer_ui.draft_mut(session).tray;
+        if tray.files.len() + tray.reading + images.len() + 1 > MAX_FILES {
+            return Err("10 files max");
+        }
+        tray.files.extend(images.map(|(upload, preview)| File { key: rand::random(), upload, preview: Some(preview) }));
+        tray.files.push(File {
+            key: rand::random(),
+            upload: Upload { name: "Browser feedback.txt".into(), kind: FileKind::Text, mime: "text/plain".into(), data: details },
+            preview: None,
+        });
+        tray.note = None;
+        if self.is_selected(session) {
+            self.panel_ui.browser_full = false;
+            self.warm_composer();
+            self.save_composer_draft(window, cx);
+            self.focus_composer(window, cx);
+        } else {
+            let draft = self.composer_ui.draft_mut(session).clone();
+            self.composer_ui.persistence.enqueue(session.to_owned(), draft, cx);
+        }
+        cx.notify();
+        Ok(())
+    }
+
     /// Behavior suite: drops the test images from the draft, then attaches `paths`.
     pub(crate) fn behave_reset_tray(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let tray = &mut self.composer_ui.draft.tray;
@@ -1188,9 +1265,8 @@ impl Desktop {
         let editor = cx.new(|cx| TextareaState::new(window, cx).default_value(paste.text.clone()));
         let save_editor = editor.clone();
         let desktop = cx.weak_entity();
-        let viewer = desktop.clone();
         let palette = self.palette;
-        let save = std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+        let save = move |window: &mut Window, cx: &mut App| {
             let value = save_editor.read(cx).value();
             let _ = desktop.update(cx, |app, cx| {
                 let tray = &mut app.composer_ui.draft_mut(&session).tray;
@@ -1216,49 +1292,32 @@ impl Desktop {
                 }
                 cx.notify();
             });
-        });
+        };
         let input = editor.clone();
-        window.open_dialog(cx, move |dialog, window, cx| {
-            let size = window.viewport_size();
-            let font_size = if size.width <= px(720.) { 21. } else { 27. };
-            let on_close = save.clone();
-            let apply = editor.clone();
-            let save = save.clone();
-            let key = viewer.upgrade().map(|app| app.read(cx).composer_kbd("ctrl ↵").ml(px(8.)));
-            dialog
-                .centered()
-                .width(size.width - px(24.))
-                .h(size.height - px(24.))
-                .p(px(0.))
-                .bg(palette.bg)
-                .border_color(palette.line)
-                .rounded(px(16.))
-                .title(div().pl(px(20.)).h(px(48.)).flex().items_center()
-                    .text_size(px(14.)).font_weight(gpui::FontWeight::NORMAL)
-                    .text_color(palette.muted).child("Edit pasted text"))
-                .content(move |content, window, _| {
-                    let save = save.clone();
-                    content.flex_1().min_h_0().w_full().items_center()
-                        .pt(window.viewport_size().height * 0.06)
-                        .pb(px(24.)).px(px(24.))
-                        .child(div().id("pasted-text-editor").w_full().max_w(px(736.)).h_full()
-                            .capture_action(move |action: &Enter, window, cx| {
-                                if action.secondary {
-                                    cx.stop_propagation();
-                                    save(window, cx);
-                                    window.close_dialog(cx);
-                                }
-                            })
-                            .child(Textarea::new(&apply).aria_label("Pasted text")
-                                .appearance(false).w_full().h(gpui::relative(1.))
-                                .text_size(px(font_size)).line_height(px(font_size * 1.65))))
-                })
-                .footer(div().flex().items_center().gap(px(4.)).px(px(20.)).pb(px(12.))
-                    .text_size(px(13.)).text_color(palette.faint)
-                    .child("Edits are kept when it closes").children(key).child("close now"))
-                .on_ok(|_, _, _| false)
-                .on_close(move |_, window, cx| on_close(window, cx))
-        });
+        let overlay = FocusOverlay::new(
+            "Edit pasted text", palette, FocusMode::Editor, move |stage, _, _| {
+                let font_size = stage.text_size.unwrap_or(px(27.));
+                div()
+                    .id("pasted-text-editor")
+                    .size_full()
+                    .capture_action(|action: &Enter, window, cx| {
+                        if action.secondary {
+                            cx.stop_propagation();
+                            close_focus(window, cx);
+                        }
+                    })
+                    .child(
+                        Textarea::new(&editor)
+                            .aria_label("Pasted text")
+                            .appearance(false)
+                            .size_full()
+                            .text_size(font_size)
+                            .line_height(font_size * 1.65),
+                    )
+            },
+        )
+        .on_close(save);
+        open_focus(overlay, window, cx);
         window.defer(cx, move |window, cx| input.update(cx, |input, cx| {
             let end = input.text().len();
             input.set_selected_range(end..end, cx);
@@ -1321,7 +1380,8 @@ impl Desktop {
 
     pub(super) fn render_composer_link_marks(&self) -> Option<impl IntoElement> {
         let tray = &self.composer_ui.draft.tray;
-        if tray.links.is_empty() {
+        let mentions = self.composer_ui.mentions.clone();
+        if tray.links.is_empty() && mentions.is_empty() {
             return None;
         }
         let keys = tray.attachment_keys().collect::<Vec<_>>();
@@ -1348,7 +1408,12 @@ impl Desktop {
                 let point = map.display_pos_to_buffer_pos(DisplayPoint::new(row, 0));
                 text.line_start_offset(point.line) + point.col
             };
-            for (range, tint) in &marks {
+            let blue = gpui::Hsla::from(gpui::rgb(0x3b78d6));
+            let mention_marks = mentions.iter()
+                .filter(|range| !marks.iter().any(|(link, _)| link.start < range.end && range.start < link.end))
+                .map(|range| (range, blue, 0.13, 0.55));
+            let link_marks = marks.iter().map(|(range, tint)| (range, *tint, 0.2, 0.6));
+            for (range, tint, fill, underline) in mention_marks.chain(link_marks) {
                 let start = range.start.max(text.line_start_offset(visible.start));
                 let end = range.end.min(text.line_end_offset(visible.end.saturating_sub(1)));
                 if start >= end {
@@ -1374,7 +1439,7 @@ impl Desktop {
                         let fragment = text.slice(from..to).to_string();
                         a.left() + window.text_system().shape_line(
                             fragment.clone().into(), size, &[gpui::TextRun {
-                                len: fragment.len(), font: font.clone(), color: *tint,
+                                len: fragment.len(), font: font.clone(), color: tint,
                                 background_color: None, underline: None, strikethrough: None,
                             }], None,
                         ).width
@@ -1385,11 +1450,11 @@ impl Desktop {
                         gpui::point(right, a.bottom() - px(1.)),
                     ).intersect(&clip);
                     if bounds.size.width > px(0.) && bounds.size.height > px(1.5) {
-                        window.paint_quad(gpui::quad(bounds, px(3.), tint.opacity(0.2), px(0.), *tint, gpui::BorderStyle::Solid));
+                        window.paint_quad(gpui::quad(bounds, px(3.), tint.opacity(fill), px(0.), tint, gpui::BorderStyle::Solid));
                         window.paint_quad(gpui::fill(gpui::Bounds::from_corners(
                             gpui::point(bounds.left(), bounds.bottom() - px(1.5)),
                             bounds.bottom_right(),
-                        ), tint.opacity(0.6)));
+                        ), tint.opacity(underline)));
                     }
                 }
             }
@@ -1630,15 +1695,15 @@ impl Desktop {
                             .snap_to_window_with_margin(px(8.))
                             .child(tools),
                     )
-                    .with_priority(2),
+                    .with_priority(if self.composer_focus_layered() { super::focus::PANEL_LAYER + 2 } else { 2 }),
                 )
                 .into_any_element(),
         )
     }
 
-    pub(super) fn render_attachment_tray(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_attachment_tray(&self, focus_viewport: Option<gpui::Pixels>, cx: &Context<Self>) -> Option<AnyElement> {
         let Draft { tray, skills, .. } = &self.composer_ui.draft;
-        if tray.is_empty() && tray.note.is_none() && skills.is_empty() {
+        if tray.is_empty() && skills.is_empty() {
             return None;
         }
         let palette = self.palette;
@@ -1729,7 +1794,10 @@ impl Desktop {
                     let name = upload.name.clone();
                     let preview = preview.clone();
                     let size = preview.size(0);
-                    let w = (54. * size.width.0 as f32 / size.height.0.max(1) as f32).clamp(64., 160.);
+                    let h = focus_viewport.map_or(px(54.), |height| (height * 0.12).min(px(96.)));
+                    let max_width = if focus_viewport.is_some() { 180. } else { 160. };
+                    let w = (f32::from(h) * size.width.0 as f32 / size.height.0.max(1) as f32)
+                        .clamp(64., max_width);
                     chip.p(px(3.))
                         .tooltip({
                             let name = format!("Attachment {num}: {name}");
@@ -1743,12 +1811,15 @@ impl Desktop {
                                 .focusable()
                                 .tab_stop(true)
                                 .cursor_pointer()
+                                .tooltip(|window, cx| {
+                                    gpui_component::tooltip::Tooltip::new("Draw on this image").build(window, cx)
+                                })
                                 .rounded(px(6.))
                                 .focus_visible(|style| style.border_2().border_color(palette.accent))
                                 .child(
                                     img(preview)
                                         .w(px(w))
-                                        .h(px(54.))
+                                        .h(h)
                                         .rounded(px(6.))
                                         .object_fit(ObjectFit::Cover),
                                 )
@@ -1773,7 +1844,7 @@ impl Desktop {
                         .pr(px(6.))
                         .gap(px(6.))
                         .max_w(px(260.))
-                        .text_size(px(12.))
+                        .text_size(self.text_scale.reading_size(TypeRole::Meta))
                         .tooltip({
                             let name = format!("Attachment {num}: {name}");
                             move |window, cx| gpui_component::tooltip::Tooltip::new(name.clone()).build(window, cx)
@@ -1801,7 +1872,7 @@ impl Desktop {
                         .pl(px(10.))
                         .pr(px(6.))
                         .gap(px(8.))
-                        .text_size(px(12.))
+                        .text_size(self.text_scale.reading_size(TypeRole::Meta))
                         .role(gpui::Role::Button)
                         .aria_label(format!("Attachment {num}: pasted text, {lines} lines"))
                         .focusable()
@@ -1827,9 +1898,11 @@ impl Desktop {
                                 .ghost()
                                 .h(px(22.))
                                 .px(px(7.))
-                                .text_size(px(12.))
                                 .text_color(palette.muted)
-                                .label("Put in message")
+                                .accessibility_label("Put in message")
+                                .child(div()
+                                    .text_size(self.text_scale.reading_size(TypeRole::Meta))
+                                    .child("Put in message"))
                                 .tooltip("Put the text in the message, where you pasted it")
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     cx.stop_propagation();
@@ -1844,35 +1917,58 @@ impl Desktop {
         Some(
             div()
                 .id("composer-attachment-tray")
-                .max_h(px(152.))
+                .max_h(focus_viewport.map_or(px(152.), |height| (height * 0.16).min(px(144.))))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(4.))
                 .pt(px(2.))
                 .child(chips)
-                .when_some(tray.note.as_ref(), |tray, note| {
-                    tray.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_color(palette.muted)
-                            .child(note.clone())
-                            .child(
-                                Button::new("dismiss-attachment-note").cursor_pointer()
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .accessibility_label("Dismiss attachment notice")
-                                    .on_click(cx.listener(|app, _, _, cx| {
-                                        app.composer_ui.draft.tray.note = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                })
                 .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_attachment_status(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let tray = &self.composer_ui.draft.tray;
+        let p = self.palette;
+        let message = tray.note.clone().or_else(|| tray.is_reading().then(|| "Reading attachments…".into()))?;
+        Some(
+            div()
+                .id("composer-attachment-status")
+                .role(gpui::Role::Status)
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .pl(px(10.))
+                .pr(px(4.))
+                .py(px(4.))
+                .rounded(px(8.))
+                .text_size(self.text_scale.reading_size(TypeRole::Meta))
+                .text_color(p.ink)
+                .bg(if tray.note.is_some() {
+                    p.appearance.color("--redT").unwrap_or(p.soft)
+                } else {
+                    p.soft
+                })
+                .child(div().flex_1().min_w_0().child(message))
+                .when(tray.note.is_some(), |note| {
+                    note.child(
+                        Button::new("dismiss-attachment-note")
+                            .cursor_pointer()
+                            .ghost()
+                            .xsmall()
+                            .size(px(22.))
+                            .rounded(px(5.))
+                            .icon(IconName::Close)
+                            .accessibility_label("Dismiss")
+                            .tooltip("Dismiss")
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.composer_ui.draft.tray.note = None;
+                                app.focus_composer(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                }),
         )
     }
 }

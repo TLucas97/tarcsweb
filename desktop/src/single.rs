@@ -1,37 +1,6 @@
 // One native client per server: a second start asks the running one to come forward.
 use async_channel::Receiver;
 
-#[cfg(target_os = "linux")]
-mod restart {
-    use std::{
-        env, io, os::unix::process::CommandExt, path::PathBuf, process::Command, sync::OnceLock,
-    };
-
-    static EXECUTABLE: OnceLock<io::Result<PathBuf>> = OnceLock::new();
-
-    pub(crate) fn remember_executable() {
-        // Cargo can replace the inode that /proc/self/exe points to while we are running.
-        let _ = EXECUTABLE.get_or_init(env::current_exe);
-    }
-
-    pub(crate) fn relaunch() -> io::Error {
-        let executable = match EXECUTABLE.get_or_init(env::current_exe) {
-            Ok(path) => path,
-            Err(error) => return io::Error::other(error.to_string()),
-        };
-        let mut args = env::args_os();
-        let mut command = Command::new(executable);
-        if let Some(arg0) = args.next() {
-            command.arg0(arg0);
-        }
-        // UnixListener is close-on-exec, so a failed exec leaves this instance reachable.
-        command.args(args).exec()
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) use restart::{relaunch, remember_executable};
-
 pub(crate) enum Claim {
     // This process is the client; the receiver yields the switch gen of each forwarded start (0: none).
     First(Receiver<u64>),

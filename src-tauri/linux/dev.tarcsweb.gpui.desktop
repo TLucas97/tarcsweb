@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=tarcsweb
+Exec=tarcsweb
+Icon=tarcsweb
+NoDisplay=true
+StartupWMClass=dev.tarcsweb.gpui

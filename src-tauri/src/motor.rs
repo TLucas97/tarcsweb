@@ -24,6 +24,20 @@ impl Motor {
             .map(|v| v.parse::<u16>())
             .transpose()
             .map_err(|e| e.to_string())?;
+        if crate::update::source_dir().is_some() {
+            let port = preferred.unwrap_or(24816);
+            if TcpListener::bind(("127.0.0.1", port)).is_err() {
+                return Err(format!("Port {port} is in use. Quit the other server and reopen tarcsweb."));
+            }
+            return Ok(Self {
+                port,
+                attached: false,
+                waiting_wsl: false,
+                log: format!("Starting launcher-owned tarcsweb on {port}"),
+                #[cfg(unix)]
+                _tray_lock: None,
+            });
+        }
         // Tests replace the production probes with isolated ports, never the owner's live ports.
         let ports = match std::env::var("TARCSWEB_PROBE_PORTS") {
             Ok(value) => value

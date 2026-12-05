@@ -226,8 +226,21 @@ pub enum GhClientMessage {
 }
 
 impl GhClientMessage {
-    pub fn wire(&self) -> super::ClientMessage {
-        super::ClientMessage::Unknown(serde_json::to_value(self).unwrap_or(Value::Null))
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::Load { session_id, .. } | Self::List { session_id, .. }
+            | Self::Diff { session_id, .. } | Self::Action { session_id, .. } => session_id,
+        }
+    }
+
+    pub fn wire(&self, view_root: Option<&str>) -> super::ClientMessage {
+        let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let Some(path) = view_root
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("viewRoot".into(), Value::String(path.into()));
+        }
+        super::ClientMessage::Unknown(value)
     }
 }
 

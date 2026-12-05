@@ -28,6 +28,8 @@ use super::{
 };
 use std::{cell::RefCell, sync::Arc};
 
+const CAPTURE_SESSION: &str = "local-replay";
+
 actions!(
     panels,
     [
@@ -42,8 +44,10 @@ actions!(
 #[derive(Default)]
 pub(crate) struct PanelState {
     pub hidden: bool,
+    pub(crate) work_sheet: bool,
     pub(crate) panel_hidden_changed: Option<std::time::Instant>,
     pub expanded: bool,
+    pub(crate) card_drag: Option<crate::dock::CardDrag>,
     pub agent: Option<(String, String)>,
     pub pinned: Vec<String>,
     pub preferences: NativePreferences,
@@ -55,9 +59,13 @@ pub(crate) struct PanelState {
     pub(super) task_groups: std::collections::HashMap<(String, String), bool>,
     pub(super) task_scroll: gpui::ScrollHandle,
     pub(super) task_step_seen: std::rc::Rc<RefCell<Option<(String, String, usize)>>>,
-    pub(super) agent_search: Option<gpui::Entity<gpui_component::input::InputState>>,
+    pub(crate) agent_search: Option<gpui::Entity<gpui_component::input::InputState>>,
     pub(super) agent_cleared:
         std::collections::HashMap<String, std::collections::HashMap<String, f64>>,
+    pub(super) process_cleared:
+        std::collections::HashMap<String, std::collections::HashMap<String, f64>>,
+    // Owner groups folded in Processes, by (session, owner key).
+    pub(super) process_folded: std::collections::HashSet<(String, String)>,
     pub(super) agent_stop_armed: Option<String>,
     pub(super) agent_hovered: Option<(String, String)>,
     // Stops sent from here, by "session|agent", for "Stopping…" and "Did not stop".
@@ -71,6 +79,8 @@ pub(crate) struct PanelState {
     pub connect: Option<ConnectStatus>,
     pub codex: Option<CodexStatus>,
     pub opencode: Option<OpencodeStatus>,
+    pub(super) checking_claude: bool,
+    pub(super) checking_codex: bool,
     pub login: Option<LoginState>,
     pub codex_login: Option<CodexLoginState>,
     pub codex_models: Vec<CodexModel>,
@@ -87,9 +97,18 @@ pub(crate) struct PanelState {
     pub history_target: Option<String>,
     pub settings_request: Option<String>,
     pub settings_result: Option<String>,
+    pub(super) link_relay_input: Option<gpui::Entity<InputState>>,
     pub(super) file_browse: Option<FileBrowse>,
     pub(super) diff: Option<DiffBrowse>,
+    pub(super) work_diff: Option<DiffBrowse>,
+    pub(super) work_diff_view: Option<gpui::Entity<super::diff::DiffView>>,
+    pub(super) work_file_pick: Option<(String, String)>,
+    pub(super) work_files_session: Option<String>,
+    pub(super) work_files_dirty: bool,
+    pub(super) work_file_focus: RefCell<std::collections::HashMap<String, gpui::FocusHandle>>,
+    pub(super) work_file_scroll: gpui::ScrollHandle,
     pub(super) browser: Option<gpui::Entity<super::browser::BrowserView>>,
+    pub(super) browser_captures: std::rc::Rc<RefCell<super::browser::CaptureTray>>,
     pub(crate) browser_full: bool,
     header_browser_address: Option<gpui::Entity<InputState>>,
     header_browser_running: bool,
@@ -101,9 +120,15 @@ pub(crate) struct PanelState {
     pub(super) skills_catalog: Option<Arc<SkillCatalog>>,
     pub(super) skill_usage: Vec<SkillUse>,
     pub(super) skill_suggestion: Option<SkillSuggestion>,
+    pub(super) skills_organize_progress: Option<(f64, f64)>,
+    pub(super) skills_organize_result: Option<Result<SkillsOrganizeReport, String>>,
     pub(super) agent_detail: Option<AgentDetail>,
     pub(super) agent_pane: Option<gpui::Entity<super::agent::AgentView>>,
     pub(super) process_log: Option<super::processes::ProcessLog>,
+    pub(super) work_process_pick: Option<(String, String)>,
+    pub(super) process_rows_focus: RefCell<std::collections::HashMap<String, gpui::FocusHandle>>,
+    pub(super) process_rows_scroll: gpui::ScrollHandle,
+    pub(super) commander_work: Option<(String, Vec<crate::protocol::CmdrAgents>)>,
     pub(super) events: RefCell<PanelEvents>,
     pub(super) files_request: Option<(String, i64, String)>,
     pub(super) files_net: Vec<ChangeIndexFile>,
@@ -115,6 +140,12 @@ pub(crate) struct PanelState {
     // The server's answer to `quit-check`; None while it is pending.
     pub(crate) quit_work: Option<crate::protocol::QuitWork>,
     pub(crate) quit_owned_fixture: bool,
+}
+
+pub(super) struct SkillsOrganizeReport {
+    pub(super) found: f64,
+    pub(super) checked: f64,
+    pub(super) sorted: Option<f64>,
 }
 
 pub(super) struct SearchResults {
@@ -163,16 +194,38 @@ impl PanelState {
         if let Some(diff) = &mut self.diff {
             diff.observe(message);
         }
+        if let Some(diff) = &mut self.work_diff {
+            diff.observe(message);
+        }
         if let Some(log) = &mut self.process_log {
             log.observe(message);
         }
         match message {
+            ServerMessage::Panel { session_id, .. } if Some(session_id.as_str()) == current => {
+                self.work_files_dirty = true;
+            }
+            ServerMessage::Events { session_id, replace: None, .. } | ServerMessage::History { session_id, .. }
+                if Some(session_id.as_str()) == current =>
+            {
+                self.work_files_dirty = true;
+            }
             ServerMessage::Found { query, dirs } => {
                 self.found_folders = Some((query.clone(), dirs.clone()));
             }
             ServerMessage::Skills { catalog, used } => {
                 self.skills_catalog = Some(Arc::new(catalog.clone()));
                 self.skill_usage.clone_from(used);
+            }
+            ServerMessage::SkillsOrganizeProgress { done, total } => {
+                self.skills_organize_progress = Some((*done, *total));
+                self.skills_organize_result = None;
+            }
+            ServerMessage::SkillsOrganized { found, checked, sorted, error } => {
+                self.skills_organize_progress = None;
+                self.skills_organize_result = Some(match error {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(SkillsOrganizeReport { found: *found, checked: *checked, sorted: *sorted }),
+                });
             }
             ServerMessage::SkillsSuggestStep { session_id, step } => {
                 if let Some(suggestion) = self
@@ -208,6 +261,7 @@ impl PanelState {
                 self.files_request = None;
                 self.files_ready = false;
                 self.files_debounce = None;
+                self.work_files_dirty = true;
             }
             ServerMessage::ChangesIndexed {
                 session_id,
@@ -220,9 +274,16 @@ impl PanelState {
             {
                 self.files_net.clone_from(files);
                 self.files_ready = true;
+                self.work_files_dirty = true;
             }
-            ServerMessage::ConnectStatus { status } => self.connect = Some(status.clone()),
-            ServerMessage::CodexStatus { status } => self.codex = Some(status.clone()),
+            ServerMessage::ConnectStatus { status } => {
+                self.connect = Some(status.clone());
+                self.checking_claude = false;
+            }
+            ServerMessage::CodexStatus { status } => {
+                self.codex = Some(status.clone());
+                self.checking_codex = false;
+            }
             ServerMessage::OpencodeStatus { status } => self.opencode = Some(status.clone()),
             ServerMessage::Login { login } => self.login = Some(login.clone()),
             ServerMessage::CodexLogin { login } => self.codex_login = Some(login.clone()),
@@ -235,9 +296,30 @@ impl PanelState {
             ServerMessage::CallVoices { voices } => self.call_voices.clone_from(voices),
             ServerMessage::Limits { limits } => self.limits = Some(limits.clone()),
             ServerMessage::Map {
-                session_id, usage, ..
+                session_id, usage, cmdr, cmdr_order, full, ..
             } if Some(session_id.as_str()) == current => {
                 self.usage = Some((session_id.clone(), usage.clone()));
+                if *full {
+                    self.commander_work = cmdr.as_ref().map(|rows| (session_id.clone(), rows.agents.clone()));
+                } else if let Some(rows) = cmdr {
+                    let (id, previous) = self.commander_work.get_or_insert_with(|| (session_id.clone(), Vec::new()));
+                    if id != session_id {
+                        id.clone_from(session_id);
+                        previous.clear();
+                    }
+                    for row in &rows.agents {
+                        if let Some(existing) = previous.iter_mut().find(|existing| existing.id == row.id) {
+                            *existing = row.clone();
+                        } else {
+                            previous.push(row.clone());
+                        }
+                    }
+                    if let Some(order) = cmdr_order.as_ref().and_then(|order| order.agents.as_ref()) {
+                        let mut by_id: std::collections::HashMap<_, _> = previous.drain(..)
+                            .map(|row| (row.id.clone(), row)).collect();
+                        previous.extend(order.iter().filter_map(|id| by_id.remove(id)));
+                    }
+                }
             }
             ServerMessage::SearchFound {
                 query,
@@ -323,6 +405,11 @@ impl PanelState {
             ServerMessage::QuitCheck { work } => self.quit_work = Some(work.clone()),
             _ => {}
         }
+    }
+
+    pub(crate) fn stop_account_checks(&mut self) {
+        self.checking_claude = false;
+        self.checking_codex = false;
     }
 }
 
@@ -535,6 +622,9 @@ impl Desktop {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
+        if window.viewport_size().width < px(1024.) {
+            self.panel_ui.work_sheet = !hidden;
+        }
         if self.panel_ui.hidden != hidden {
             self.panel_ui.hidden = hidden;
             self.panel_ui.panel_hidden_changed = Some(std::time::Instant::now());
@@ -546,7 +636,7 @@ impl Desktop {
             self.panel_tab_focus(self.panel).clone()
         };
         window.defer(cx, move |window, cx| focus.focus(window, cx));
-        if window.viewport_size().width < px(1024.) || self.stress.is_some() {
+        if window.viewport_size().width < px(1024.) || self.stress.is_some() || self.offline_replay {
             return;
         }
         if let Some(id) = &self.store.current {
@@ -630,6 +720,7 @@ impl Desktop {
         match view {
             "tasks" | "panel:tasks" => self.panel = PanelId::Tasks,
             "agents" | "panel:agents" => self.panel = PanelId::Agents,
+            "processes" | "panel:processes" => self.panel = PanelId::Processes,
             view if view.starts_with("panel:agents:") => self.capture_agents_hook(view, window, cx),
             "files" | "panel:files" => self.panel = PanelId::Files,
             "github" | "panel:github" => {
@@ -645,6 +736,7 @@ impl Desktop {
             }
             "panel:minimized" => {
                 self.panel_ui.hidden = true;
+                self.panel_ui.work_sheet = false;
                 self.panel_ui.panel_hidden_changed = Some(std::time::Instant::now());
                 self.panel_ui.expanded = false;
             }
@@ -654,6 +746,18 @@ impl Desktop {
                 self.capture_composer_overlay(view, window, cx);
             }
             "confirm:quit" => self.confirm_quit(window, cx),
+            // Dialog captures for the current session; each closes on Escape without acting.
+            "dialog:rename" | "dialog:handoff" => {
+                let id = self.store.current.clone().unwrap_or_default();
+                let view = view.to_owned();
+                let desktop = cx.weak_entity();
+                window.defer(cx, move |window, cx| {
+                    let _ = desktop.update(cx, |app, cx| match view.as_str() {
+                        "dialog:rename" => app.rename_session(id, window, cx),
+                        _ => app.take_to_session(id, window, cx),
+                    });
+                });
+            }
             // Shows the owned-server copy without starting a server.
             "confirm:quit:owned" => {
                 self.panel_ui.quit_owned_fixture = true;
@@ -704,6 +808,14 @@ impl Desktop {
             "dock:app-menu" | "dock:session-menu" => {
                 self.capture_chrome_menu(crate::dock::ChromeMenu::App, window, cx);
             }
+            // Opens the link popover on the current session without starting an invite.
+            "title:link" | "title:link:join" => {
+                let join = view == "title:link:join";
+                let desktop = cx.weak_entity();
+                window.defer(cx, move |window, cx| {
+                    let _ = desktop.update(cx, |app, cx| app.capture_link_popover(join, window, cx));
+                });
+            }
             "dock:tab-menu" => {
                 if let Some(id) = self.store.current.clone() {
                     self.capture_chrome_menu(crate::dock::ChromeMenu::Tab(id), window, cx);
@@ -749,7 +861,7 @@ impl Desktop {
                         "panel:browser" => app.open_browser_panel(true, window, cx),
                         "panel:browser:full" => {
                             app.open_browser_panel(true, window, cx);
-                            app.panel_ui.browser_full = true;
+                            app.open_browser_focus(window, cx);
                         }
                         view if view.starts_with("panel:diff:") => {
                             app.open_latest_diff(Some(&view["panel:diff:".len()..]), window, cx)
@@ -788,11 +900,21 @@ impl Desktop {
         self.capture_overlay_input(window, cx);
     }
 
-    // Capture fixture, offline only (shot.sh's default unreachable server): TARCSWEB_GPUI_CAPTURE_REPLAY=/abs/replay.json
-    // shows a local replay card read from disk; TARCSWEB_GPUI_CAPTURE_REPLAY_STEPS runs `open@N;click@x,y;key@n;theme;wait@ms`.
+    pub(crate) fn offline_replay_requested() -> bool {
+        std::env::var("WAYLAND_DISPLAY").as_deref() == Ok("tarcsweb-shot")
+            && std::env::var("TARCSWEB_WS_URL").as_deref() == Ok("ws://127.0.0.1:1/ws")
+            && std::env::var_os("TARCSWEB_GPUI_CAPTURE_REPLAY").is_some()
+    }
+
+    pub(crate) fn capture_has_session(&self) -> bool {
+        self.offline_replay && self.is_selected(CAPTURE_SESSION) && self.store.selected().is_some()
+    }
+
     pub(crate) fn capture_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if self.store.connected() || DONE.load(std::sync::atomic::Ordering::Relaxed) {
+        if !self.offline_replay
+            || DONE.load(std::sync::atomic::Ordering::Relaxed)
+        {
             return;
         }
         let Ok(path) = std::env::var("TARCSWEB_GPUI_CAPTURE_REPLAY") else { return };
@@ -819,13 +941,18 @@ impl Desktop {
             themed: manifest["theme"] == "auto",
             quiz: None,
         };
-        let (session, id) = ("local-replay", "capture-replay");
+        let (session, id) = (CAPTURE_SESSION, "capture-replay");
         let key = format!("{session}:{id}");
         crate::blocks::remember_replay(key.clone(), info.clone(), cx);
         self.store.active = Default::default();
         self.list.reset(0);
-        self.store.current = Some(session.into());
-        self.store.notice = None;
+        self.store.notice = manifest["notice"].as_str().map(Into::into);
+        if manifest["lite"] == true {
+            self.store.perf = Some(crate::protocol::PerfProfile::Lite);
+        }
+        if manifest["reduceMotion"] == true {
+            cx.set_reduce_motion(true);
+        }
         let events = serde_json::json!([
             { "type": "user", "id": "capture-user", "text": "Show the replay" },
             { "type": "tool", "id": id, "name": "mcp__replay__open", "verb": "replay", "summary": info.title,
@@ -838,9 +965,51 @@ impl Desktop {
                 self.store.active.transcript.apply(&event);
             }
         }
-        self.store.active.transcript.set_snapshot_status(crate::protocol::Status::Idle);
+        let heads_ups = serde_json::from_value::<Vec<crate::protocol::HeadsUp>>(manifest["headsUps"].clone())
+            .unwrap_or_default();
+        if let Ok(mut summary) =
+            serde_json::from_value::<crate::protocol::SessionSummary>(manifest["session"].clone())
+        {
+            summary.id = session.into();
+            summary.cwd = "/nonexistent/gpui-scratch".into();
+            self.store.roster.push(summary);
+            self.store.tab_order.push(session.into());
+            let notices = self.store.notifications.entry(session.into()).or_default();
+            notices.heads_ups.clone_from(&heads_ups);
+            if let Some(step) = manifest["workingStep"].as_str() {
+                notices.working_step = step.to_owned();
+            }
+            if let Ok(mut panel) = serde_json::from_value::<crate::protocol::Panel>(manifest["panel"].clone()) {
+                let now = super::agent::now_ms();
+                for row in &mut panel.procs {
+                    if row.started_at <= 0. {
+                        row.started_at += now;
+                    }
+                    if let Some(ended) = row.ended_at.as_mut().filter(|ended| **ended <= 0.) {
+                        *ended += now;
+                    }
+                }
+                self.store.panels.insert(session.into(), panel);
+            }
+            self.store.voice_on = manifest["voiceRecap"] == true;
+        }
+        self.store.current = Some(session.into());
+        self.store.active.transcript.set_snapshot_status(if manifest["running"] == true && self.capture_has_session() {
+            crate::protocol::Status::Working
+        } else {
+            crate::protocol::Status::Idle
+        });
+        if let Some(summary) = self.store.roster.last_mut().filter(|row| row.id == session) {
+            summary.state = if manifest["running"] == true {
+                crate::protocol::DockState::Working
+            } else {
+                crate::protocol::DockState::Idle
+            };
+        }
         self.resize_rows(0, []);
         self.jump_to_latest();
+        self.capture_call_fixture(&path, window, cx);
+        self.capture_sending(window, cx);
         let steps = std::env::var("TARCSWEB_GPUI_CAPTURE_REPLAY_STEPS").unwrap_or_default();
         cx.spawn_in(window, async move |desktop, cx| {
             for step in steps.split(';').map(str::trim).filter(|step| !step.is_empty()) {
@@ -849,23 +1018,82 @@ impl Desktop {
                 cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
                 let (key, info) = (key.clone(), info.clone());
                 let weak = desktop.clone();
+                let heads_ups = &heads_ups;
+                let point = |arg: &str| {
+                    let (x, y) = arg.split_once(',')?;
+                    Some(gpui::point(px(x.parse::<f32>().ok()?), px(y.parse::<f32>().ok()?)))
+                };
                 // Outside any Desktop update: the dispatched input runs the app's own listeners.
                 let applied = cx.update(|window, cx| match op {
                     "open" => {
                         let page = arg.parse::<usize>().unwrap_or(1).clamp(1, info.pages.len().max(1)) - 1;
                         crate::blocks::open_replay(weak, key, session.into(), std::rc::Rc::new(info), Vec::new(), page, window, cx);
                     }
-                    "click" => {
-                        if let Some((x, y)) = arg.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))) {
-                            let position = gpui::point(px(x), px(y));
-                            window.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position, ..Default::default() }), cx);
-                            window.dispatch_event(gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                                button: gpui::MouseButton::Left, position, modifiers: Default::default(), click_count: 1, first_mouse: false,
+                    "click" | "down" | "move" | "drag" | "up" => {
+                        if let Some(position) = point(arg) {
+                            let button = gpui::MouseButton::Left;
+                            window.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                                position, pressed_button: matches!(op, "drag" | "up").then_some(button), ..Default::default()
                             }), cx);
+                            let event = match op {
+                                "click" | "down" => Some(gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                                    button, position, modifiers: Default::default(), click_count: 1, first_mouse: false,
+                                })),
+                                "up" => Some(gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                                    button, position, modifiers: Default::default(), click_count: 1,
+                                })),
+                                _ => None,
+                            };
+                            if let Some(event) = event {
+                                window.dispatch_event(event, cx);
+                            }
+                        }
+                    }
+                    "wheel" => {
+                        if let Some((position, dy)) = arg.rsplit_once(',')
+                            && let (Some(position), Ok(dy)) = (point(position), dy.parse::<f32>())
+                        {
+                            window.dispatch_event(gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                                position, delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-dy))),
+                                ..Default::default()
+                            }), cx);
+                        }
+                    }
+                    "resize" => {
+                        if let Some(dimensions) = point(arg) {
+                            window.resize(gpui::size(dimensions.x, dimensions.y));
+                        }
+                    }
+                    "text" => {
+                        for ch in arg.chars() {
+                            let text = ch.to_string();
+                            let key = gpui::Keystroke { key: text.clone(), key_char: Some(text), modifiers: Default::default() };
+                            window.dispatch_keystroke(key.clone(), cx);
+                            window.dispatch_event(gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke: key }), cx);
                         }
                     }
                     "theme" => {
                         let _ = weak.update(cx, |app, cx| app.toggle_theme(window, cx));
+                    }
+                    "status" | "heads-up" | "focus" => {
+                        let _ = weak.update(cx, |app, cx| {
+                            if !app.capture_has_session() {
+                                return;
+                            }
+                            match (op, arg) {
+                                ("status", _) => app.capture_session_status(arg),
+                                ("heads-up", "off" | "on") => {
+                                    let notices = heads_ups.iter()
+                                        .filter(|notice| arg == "on" || app.conversation_owns_heads_up(notice))
+                                        .cloned()
+                                        .collect();
+                                    app.store.notifications.entry(session.into()).or_default().heads_ups = notices;
+                                }
+                                ("focus", "composer") => app.composer.read(cx).focus_handle(cx).focus(window, cx),
+                                _ => {}
+                            }
+                            cx.notify();
+                        });
                     }
                     "key" => {
                         if let Ok(key) = gpui::Keystroke::parse_with_os(arg, cx.platform_info().os) {
@@ -880,18 +1108,53 @@ impl Desktop {
                 }
                 // A real click paints between press and release; a live page listens for the release only then.
                 if op == "click"
-                    && let Some((x, y)) = arg.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?)))
+                    && let Some(position) = point(arg)
                 {
                     cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
                     let _ = cx.update(|window, cx| {
                         window.dispatch_event(gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                            button: gpui::MouseButton::Left, position: gpui::point(px(x), px(y)), modifiers: Default::default(), click_count: 1,
+                            button: gpui::MouseButton::Left, position, modifiers: Default::default(), click_count: 1,
                         }), cx);
                     });
                 }
             }
         })
         .detach();
+    }
+
+    fn capture_session_status(&mut self, status: &str) {
+        use crate::protocol::{DockState, ServerEvent, Status};
+
+        let (transcript, dock) = match status {
+            "working" => (Status::Working, DockState::Working),
+            "idle" => (Status::Idle, DockState::Idle),
+            "done" | "error" => (Status::Idle, DockState::Done),
+            _ => return,
+        };
+        let rows = self.store.active.transcript.rows.len();
+        let changed = self.store.active.transcript.apply(&ServerEvent::Status { state: transcript });
+        let error = (status == "error").then(|| {
+            self.store.active.transcript.apply(&ServerEvent::Error {
+                message: "The sample turn stopped on an error.".into(),
+            })
+        }).flatten();
+        self.resize_rows(rows, changed.into_iter().chain(error));
+        if let Some(summary) = self.store.roster.iter_mut().find(|row| row.id == CAPTURE_SESSION) {
+            summary.state = dock;
+            summary.failed = (status == "error").then_some(crate::protocol::LiteralBool::<true>);
+        }
+    }
+
+    pub(crate) fn capture_proto_answer(&self, session: &str, answer: &crate::protocol::ProtoAnswer) -> bool {
+        if session != "local-replay" || self.store.connected()
+            || std::env::var("WAYLAND_DISPLAY").as_deref() != Ok("tarcsweb-shot")
+            || std::env::var("TARCSWEB_WS_URL").as_deref() != Ok("ws://127.0.0.1:1/ws")
+            || std::env::var_os("TARCSWEB_GPUI_CAPTURE_REPLAY").is_none()
+        {
+            return false;
+        }
+        let Some(path) = std::env::var_os("TARCSWEB_GPUI_CAPTURE_PROTO_ANSWER") else { return false };
+        serde_json::to_vec_pretty(answer).is_ok_and(|bytes| std::fs::write(path, bytes).is_ok())
     }
 
     fn offline_settings_capture() -> bool {
@@ -1040,19 +1303,18 @@ impl Desktop {
                 }),
             )
             .capture_key_down(cx.listener(|app, event: &gpui::KeyDownEvent, window, cx| {
-                if !app.permission_shortcut(event, window, cx) {
+                if !crate::shell::modal_open(window, cx) && !app.permission_shortcut(event, window, cx) {
                     app.prompt_key(&event.keystroke, window, cx);
                 }
             }))
             .on_key_down(cx.listener(|app, event: &gpui::KeyDownEvent, window, cx| {
-                if app.terminal_ask_key(&event.keystroke, window, cx) {
+                if crate::shell::modal_open(window, cx) || app.terminal_ask_key(&event.keystroke, window, cx) {
                     return;
                 }
                 let modifiers = event.keystroke.modifiers;
                 if !modifiers.control
                     && !modifiers.alt
                     && !modifiers.platform
-                    && !crate::shell::modal_open(window, cx)
                     && window.focused(cx).is_none()
                     && !app.dock_open
                     && !app.panel_ui.expanded
@@ -1078,7 +1340,6 @@ impl Desktop {
                 }
                 if modifiers.alt == modifiers.control
                     || modifiers.platform
-                    || crate::shell::modal_open(window, cx)
                     || app.dock_open
                     || app.panel_ui.runbar.open
                 {
@@ -1122,8 +1383,10 @@ impl Desktop {
                 }
             }))
             .on_action(cx.listener(|app, _: &crate::shell::Interrupt, window, cx| {
-                if crate::shell::modal_open(window, cx) {
+                if window.has_active_dialog(cx) {
                     window.close_dialog(cx);
+                } else if crate::shell::modal_open(window, cx) {
+                    return;
                 } else if app.dock_motion.has_open_menu() {
                     app.close_chrome_menu(window, cx);
                 } else if app.panel_ui.runbar.open {
@@ -1138,6 +1401,8 @@ impl Desktop {
                 } else if app.panel_ui.expanded {
                     app.panel_ui.expanded = false;
                     app.set_side_panel_hidden(window.viewport_size().width < px(1024.), window, cx);
+                } else if app.panel_ui.work_sheet {
+                    app.set_side_panel_hidden(true, window, cx);
                 } else {
                     app.interrupt();
                 }
@@ -1208,7 +1473,6 @@ impl Desktop {
     pub(crate) fn render_header_actions(&self, cx: &Context<Self>) -> impl gpui::IntoElement {
         let desktop = cx.weak_entity();
         let selected = self.store.selected().is_some();
-        let web = self.web_url();
         let p = self.palette;
         div()
             .id("session-tools")
@@ -1225,6 +1489,8 @@ impl Desktop {
                     .small()
                     .ghost()
                     .size(px(30.))
+                    .rounded(px(8.))
+                    .tooltip(if selected { "Find in conversation (Ctrl+F)" } else { "Command palette" })
                     .text_color(self.palette.muted)
                     .when(self.conversation_find_open(),
                         |button| button.bg(p.appearance.color("--track").unwrap_or(p.soft)))
@@ -1241,6 +1507,8 @@ impl Desktop {
                     .small()
                     .ghost()
                     .size(px(30.))
+                    .rounded(px(8.))
+                    .tooltip("Browse files")
                     .text_color(self.palette.muted)
                     .icon(crate::dock::path_icon(14, "M1.8 3.2h3.6l1.3 1.4h5.5v6.6H1.8z").size(px(14.)))
                     .accessibility_label("Browse files")
@@ -1252,30 +1520,39 @@ impl Desktop {
                     .small()
                     .ghost()
                     .size(px(30.))
+                    .rounded(px(8.))
+                    .tooltip(if self.call_active { "Show voice call" } else { "Start voice call" })
                     .text_color(self.palette.muted)
                     .child(
+                        // Sized past the glyph so the dot stays inside the button's clip.
                         div()
                             .relative()
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .child(crate::dock::path_icon(14, "M4.6 1.8H3.1a1.3 1.3 0 0 0-1.3 1.4c.5 4.8 4.2 8.5 9 9a1.3 1.3 0 0 0 1.4-1.3V9.4l-2.5-1-1.3 1.3a7.2 7.2 0 0 1-3.1-3.1l1.3-1.3z").size(px(14.)))
-                            .when(self.call_active, |icon| {
+                            .when(self.call_live(), |icon| {
                                 icon.child(
                                     div()
                                         .absolute()
-                                        .top(px(-2.))
-                                        .right(px(-3.))
+                                        .top(px(0.))
+                                        .right(px(0.))
                                         .size(px(6.))
                                         .rounded_full()
                                         .bg(p.appearance.color("--green").unwrap_or(p.accent)),
                                 )
                             }),
                     )
-                    .accessibility_label(if self.call_active { "Show the voice call in web" } else { "Voice call in web" })
-                    .disabled(web.is_none())
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        if let Some(url) = app.web_url() {
-                            cx.open_url(&url);
-                        }
-                    })),
+                    .accessibility_label(if self.call_active { "Show voice call" } else { "Start voice call" })
+                    .disabled(if self.call_active {
+                        false
+                    } else if self.native_call_available() {
+                        !selected || !self.store.connected()
+                    } else {
+                        !selected || !self.call_capability_known() || self.web_url().is_none()
+                    })
+                    .on_click(cx.listener(|app, _, window, cx| app.start_call(window, cx))),
             )
             .child(
                 self.dock_motion.measure_chrome_trigger(crate::dock::ChromeMenu::Browser, Button::new("browser-panel").cursor_pointer()
@@ -1283,6 +1560,7 @@ impl Desktop {
                     .small()
                     .ghost()
                     .size(px(30.))
+                    .rounded(px(8.))
                     .text_color(self.palette.muted)
                     .when(self.dock_motion.menu_open(&crate::dock::ChromeMenu::Browser),
                         |button| button.bg(p.appearance.color("--track").unwrap_or(p.soft)))
@@ -1312,6 +1590,7 @@ impl Desktop {
                     .small()
                     .ghost()
                     .size(px(30.))
+                    .rounded(px(8.))
                     .text_color(self.palette.muted)
                     .child(
                         div()
@@ -1337,7 +1616,6 @@ impl Desktop {
                         let palette = desktop.clone();
                         let arrange = desktop.clone();
                         let panels = desktop.clone();
-                        let web = web.clone();
                         let mut menu = menu
                             .item(
                                 PopupMenuItem::new("Settings").on_click(move |_, window, cx| {
@@ -1367,19 +1645,9 @@ impl Desktop {
                                             app.panel_ui.preferences.side_tab =
                                                 Some(PanelId::Files);
                                             app.set_side_panel_hidden(false, window, cx);
-                                            app.panel_ui.expanded =
-                                                window.viewport_size().width < px(1024.);
+                                            app.panel_ui.expanded = false;
                                             cx.notify();
                                         });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("Open in web")
-                                    .disabled(web.is_none())
-                                    .on_click(move |_, _, cx| {
-                                        if let Some(url) = &web {
-                                            cx.open_url(url);
-                                        }
                                     }),
                             );
                         if let Some(session) = app.store.selected().cloned() {

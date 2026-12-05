@@ -1,7 +1,8 @@
 use super::{ChromeMenu, basename, chrome_icon};
 use crate::{
-    protocol::{ClientMessage, DockState, HandoffPhase, PastSession, Provider, RemoteStateState, SessionKind},
+    protocol::{ClientMessage, DockState, HandoffPhase, PastSession, Provider, RemoteStateState, SessionKind, SessionSummary, WorkRoot},
     shell::Desktop,
+    theme::dialog::KitDisabled as _,
 };
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
@@ -10,15 +11,92 @@ use gpui::{
 use gpui_component::{
     Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    input::{Escape, Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{Escape, Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
 };
 use gpui_kit_assets::IconName;
 use std::cell::Cell;
 
-struct TitleEdit {
-    input: Entity<InputState>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenameSpot {
+    Tab,
+    Title,
+    // A Rail tile or a large-sidebar row.
+    Row,
+}
+
+/// The one inline name editor, on a dock tab, a sidebar row or the header title, as the web `RenameInput`.
+pub(crate) struct InlineRename {
+    pub(crate) id: String,
+    pub(crate) spot: RenameSpot,
+    original: String,
+    pub(crate) input: Entity<InputState>,
     _events: Subscription,
+}
+
+/// The field sized to its text (web `field-sizing:content`); Esc cancels and a click outside blurs it, which saves.
+#[derive(IntoElement)]
+pub(crate) struct RenameField {
+    pub(crate) input: Entity<InputState>,
+    pub(crate) font_size: Pixels,
+    pub(crate) bold: bool,
+    pub(crate) min: Pixels,
+    pub(crate) max: Pixels,
+    pub(crate) pad: Pixels,
+    pub(crate) fill: Option<gpui::Hsla>,
+    pub(crate) radius: Pixels,
+    pub(crate) shadow: Vec<gpui::BoxShadow>,
+    pub(crate) height: Option<Pixels>,
+    // Takes the row's width instead of its text's, as the web `.dp-nm` (`flex:1`).
+    pub(crate) grow: bool,
+    pub(crate) desktop: WeakEntity<Desktop>,
+}
+
+pub(crate) fn rename_ring(color: gpui::Hsla, spread: f32) -> gpui::BoxShadow {
+    gpui::BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(spread), inset: false }
+}
+
+impl RenderOnce for RenameField {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self { input, font_size, bold, min, max, pad, fill, radius, shadow, height, grow, desktop } = self;
+        let chars = input.read(cx).value();
+        let font = if bold { window.text_style().font().bold() } else { window.text_style().font() };
+        let text_width = window.text_system().shape_line(chars.clone(), font_size, &[gpui::TextRun {
+            len: chars.len(), font, color: window.text_style().color,
+            background_color: None, underline: None, strikethrough: None,
+        }], None).width;
+        let cancel = input.clone();
+        let outside_input = input.clone();
+        div()
+            .id("inline-rename")
+            .when(grow, |field| field.flex_1().min_w_0())
+            .when(!grow, |field| field.flex_none().w((text_width + pad * 2. + px(4.)).max(min).min(max)))
+            .flex()
+            .items_center()
+            .when_some(height, |field, height| field.h(height))
+            .when_some(fill, |field, fill| field.bg(fill))
+            .rounded(radius)
+            .shadow(shadow)
+            .capture_action(move |_: &Escape, window, cx| {
+                // Keeps Esc from stopping a turn or closing a panel, as the web field does.
+                cx.stop_propagation();
+                let _ = desktop.update(cx, |app, cx| app.finish_inline_rename(&cancel, false, true, window, cx));
+            })
+            .on_mouse_down_out(move |_, window, cx| {
+                if outside_input.focus_handle(cx).is_focused(window) {
+                    window.blur(cx);
+                }
+            })
+            .child(Input::new(&input)
+                .aria_label("Session name")
+                .xsmall()
+                .appearance(false)
+                .w_full()
+                .px(pad)
+                .text_size(font_size)
+                .line_height(font_size + px(4.))
+                .when(bold, |field| field.font_weight(gpui::FontWeight::BOLD)))
+    }
 }
 
 #[derive(IntoElement)]
@@ -29,72 +107,46 @@ struct SessionTitle {
     font_size: Pixels,
     editable: bool,
     commander: bool,
+    editing: Option<Entity<InputState>>,
     focus: FocusHandle,
     palette: crate::theme::Palette,
     desktop: WeakEntity<Desktop>,
 }
 
-impl SessionTitle {
-    fn finish(edit: &Entity<Option<TitleEdit>>, id: &str, original: &str, desktop: &WeakEntity<Desktop>, save: bool, cx: &mut App) {
-        let Some(active) = edit.update(cx, |edit, cx| {
-            let active = edit.take();
-            if active.is_some() {
-                cx.notify();
-            }
-            active
-        }) else {
-            return;
-        };
-        let value = active.input.read(cx).value();
-        let title = value.trim();
-        if save && !title.is_empty() && title != original {
-            let _ = desktop.update(cx, |app, _| {
-                if app.is_selected(id) && app.can_write() {
-                    app.request(ClientMessage::Rename { id: id.into(), title: title.into() });
-                }
-            });
+#[derive(IntoElement)]
+struct RemoteActivity {
+    body: AnyElement,
+    animate: bool,
+}
+
+impl RenderOnce for RemoteActivity {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        use gpui::AnimationExt as _;
+        let body = div().flex_none().child(self.body);
+        if self.animate && !cx.reduce_motion() && window.is_visible() {
+            body.with_animation("remote-activity",
+                gpui::Animation::new(std::time::Duration::from_millis(1800)).repeat().with_max_fps(30.),
+                |body, progress| {
+                    let pulse = 1. - (2. * progress - 1.).abs();
+                    body.opacity(0.3 + 0.7 * super::css_ease(pulse))
+                },
+            ).into_any_element()
+        } else {
+            body.into_any_element()
         }
     }
 }
 
 impl RenderOnce for SessionTitle {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let edit = window.use_keyed_state(
-            (gpui::ElementId::from("session-title-edit"), self.id.clone()),
-            cx,
-            |_, _| None::<TitleEdit>,
-        );
-        let Self { id, name, width, font_size, editable, commander, focus, palette, desktop } = self;
-        if let Some(active) = edit.read(cx) {
-            let input = active.input.clone();
-            let chars = input.read(cx).value();
-            let font = window.text_style().font().bold();
-            let text_width = window.text_system().shape_line(chars.clone(), font_size, &[gpui::TextRun {
-                len: chars.len(), font, color: palette.ink,
-                background_color: None, underline: None, strikethrough: None,
-            }], None).width;
-            let cancel = edit.clone();
-            let outside_input = input.clone();
-            return div()
-                .id("session-title-editor")
-                .w((text_width + px(16.)).max(px(80.)).min(width))
-                .capture_action(move |_: &Escape, window, cx| {
-                    cx.stop_propagation();
-                    Self::finish(&cancel, &id, &name, &desktop, false, cx);
-                    focus.focus(window, cx);
-                })
-                .on_mouse_down_out(move |_, window, cx| {
-                    if outside_input.focus_handle(cx).is_focused(window) {
-                        window.blur(cx);
-                    }
-                })
-                .child(Input::new(&input)
-                    .aria_label("Session name")
-                    .xsmall()
-                    .appearance(false).rounded(px(6.)).bg(palette.soft)
-                    .px(px(6.))
-                    .text_size(font_size).line_height(px(16.)).font_weight(gpui::FontWeight::BOLD))
-                .into_any_element();
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let Self { id, name, width, font_size, editable, commander, editing, focus, palette, desktop } = self;
+        if let Some(input) = editing {
+            // Web `.ttl-nm`: soft fill, radius 6, 6px sides pulled out by -6px, 80px to min(560px, 36vw).
+            let max = px(560.).min(window.viewport_size().width * 0.36).min(width).max(px(80.));
+            return div().mx(px(-6.)).child(RenameField {
+                input, font_size, bold: true, min: px(80.), max, pad: px(6.), fill: Some(palette.soft),
+                radius: px(6.), shadow: Vec::new(), height: None, grow: false, desktop,
+            }).into_any_element();
         }
         let heading = div().id("session-title").role(Role::Heading).max_w(width).truncate()
             .text_size(font_size).font_weight(gpui::FontWeight::BOLD).child(name.clone());
@@ -109,36 +161,8 @@ impl RenderOnce for SessionTitle {
                 .size(px(12.)).text_color(palette.faint))
             .accessibility_label("Rename session")
             .on_click(move |_, window, cx| {
-                let input = cx.new(|cx| InputState::new(window, cx).default_value(name.clone())
-                    .validate(|title, _| title.encode_utf16().count() <= 80));
-                let weak_edit = edit.downgrade();
-                let (id, name, desktop, focus) = (id.clone(), name.clone(), desktop.clone(), focus.clone());
-                let events = edit.update(cx, |_, cx| {
-                    cx.subscribe_in(&input, window, move |_, _, event: &InputEvent, window, cx| {
-                        let enter = matches!(event, InputEvent::PressEnter { .. });
-                        if enter || matches!(event, InputEvent::Blur) {
-                            let (weak_edit, id, name, desktop, focus) =
-                                (weak_edit.clone(), id.clone(), name.clone(), desktop.clone(), focus.clone());
-                            window.defer(cx, move |window, cx| {
-                                if let Some(edit) = weak_edit.upgrade() {
-                                    Self::finish(&edit, &id, &name, &desktop, true, cx);
-                                    if enter {
-                                        focus.focus(window, cx);
-                                    }
-                                }
-                            });
-                        } else if matches!(event, InputEvent::Change) {
-                            cx.notify();
-                        }
-                    })
-                });
-                input.update(cx, |input, cx| {
-                    input.focus(window, cx);
-                    input.select_all(window, cx);
-                });
-                edit.update(cx, |edit, cx| {
-                    *edit = Some(TitleEdit { input, _events: events });
-                    cx.notify();
+                let _ = desktop.update(cx, |app, cx| {
+                    app.start_inline_rename(id.clone(), RenameSpot::Title, window, cx);
                 });
             })
             .into_any_element()
@@ -166,6 +190,76 @@ fn recent_menu_item(
 }
 
 impl Desktop {
+    fn select_view_root(&mut self, session: &str, path: Option<&str>, cx: &mut Context<Self>) {
+        if self.store.view_root(session) == path {
+            return;
+        }
+        if let Some(path) = path {
+            let known = self.store.roster.iter().find(|s| s.id == session)
+                .and_then(|s| s.work_roots.as_ref())
+                .is_some_and(|roots| roots.iter().any(|root| root.path == path));
+            if !known {
+                return;
+            }
+            self.store.view_roots.insert(session.into(), path.into());
+        } else {
+            self.store.view_roots.remove(session);
+        }
+        self.github_root_changed(session, cx);
+        cx.notify();
+    }
+
+    fn work_root_chip(
+        &self, session: &SessionSummary, roots: &[WorkRoot], selected: Option<&WorkRoot>,
+        viewport: Pixels, cx: &Context<Self>,
+    ) -> AnyElement {
+        let root_label = |root: &WorkRoot| {
+            format!("{} · {}", basename(&root.path), root.branch.as_deref().unwrap_or("Detached HEAD"))
+        };
+        let root = selected.unwrap_or(&roots[0]);
+        let original = session.branch.as_ref().map_or_else(|| basename(&session.cwd).to_owned(),
+            |branch| format!("{} · {branch}", basename(&session.cwd)));
+        let title = "Choose panel folder";
+        let label = selected.map_or_else(|| root_label(root), |_| basename(&session.cwd).to_owned());
+        let chip = Button::new("work-root").ghost().xsmall().cursor_pointer()
+            .h(px(22.)).px(px(8.)).rounded(px(6.))
+            .max_w((viewport * 0.30).min(px(300.))).min_w_0()
+            .bg(self.palette.soft)
+            .text_color(if selected.is_some() { self.palette.ink } else { self.palette.muted })
+            .text_size(self.text_scale.size(crate::theme::TypeRole::Meta))
+            .child(div().flex().min_w_0().items_center().gap(px(5.)).font_family(crate::theme::CODE_FONT)
+                .child("↳")
+                .child(div().min_w_0().truncate().child(label))
+                .child(chrome_icon(IconName::ChevronDown).size(px(10.))))
+            .tooltip(title).accessibility_label(title);
+        let id = session.id.clone();
+        let active = selected.map(|root| root.path.clone());
+        let destination = root.path.clone();
+        let can_continue = root.can_continue.is_some() && self.can_write();
+        let items: Vec<_> = std::iter::once((None, original))
+            .chain(roots.iter().map(|root| (Some(root.path.clone()), root_label(root)))).collect();
+        let desktop = cx.weak_entity();
+        chip.dropdown_menu(move |mut menu, _, _| {
+            for (path, label) in &items {
+                let desktop = desktop.clone();
+                let id = id.clone();
+                let picked = path == &active;
+                let path = path.clone();
+                menu = menu.item(PopupMenuItem::new(label.clone()).checked(picked).on_click(move |_, _, cx| {
+                    let _ = desktop.update(cx, |app, cx| app.select_view_root(&id, path.as_deref(), cx));
+                }));
+            }
+            let desktop = desktop.clone();
+            let session_id = id.clone();
+            let view_root = destination.clone();
+            menu.separator().item(PopupMenuItem::new("Continue in worktree").disabled(!can_continue).on_click(move |_, _, cx| {
+                let _ = desktop.update(cx, |app, _| {
+                    app.request(ClientMessage::ContinueInWorktree { session_id: session_id.clone(), view_root: view_root.clone() });
+                });
+            }))
+        }).into_any_element()
+    }
+
     pub(super) fn recent_session_menu(
         &self,
         id: String,
@@ -187,7 +281,7 @@ impl Desktop {
                     .on_click(move |_, window, cx| {
                         let _ = open_desktop.update(cx, |app, cx| app.open_session(open_id.clone(), window, cx));
                     }))
-                .item(recent_menu_item("Open as widget", "Reopens it beside this session", widget, palette)
+                .item(recent_menu_item("Widgets in web", "Open the web client", widget, palette)
                     .disabled(widget_url.is_none())
                     .on_click(move |_, _, cx| {
                         if let Some(url) = &widget_url {
@@ -301,7 +395,7 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(crate) fn render_title_row(&self, max_width: gpui::Pixels, cx: &Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_title_row(&self, max_width: Pixels, viewport: Pixels, cx: &Context<Self>) -> impl IntoElement {
         use gpui::{InteractiveElement as _, Role};
         div()
             .id("conversation-title")
@@ -321,22 +415,31 @@ impl Desktop {
             })
             .children(self.store.selected().map(|session| {
                 let id = session.id.clone();
+                let roots = session.work_roots.as_deref().unwrap_or_default();
+                let active = self.store.view_root(&id);
+                let selected = roots.iter().find(|root| Some(root.path.as_str()) == active);
+                let branch = selected.map(|root| root.branch.as_deref().unwrap_or("Detached HEAD"))
+                    .or(session.branch.as_deref());
+                let editing = self.dock_motion.rename.as_ref()
+                    .filter(|rename| rename.id == id && rename.spot == RenameSpot::Title)
+                    .map(|rename| rename.input.clone());
                 div()
                     .flex()
                     .items_center()
                     .gap(px(3.))
                     .min_w_0()
-                    .child(SessionTitle {
+                    .children((viewport >= px(720.) || editing.is_some()).then(|| SessionTitle {
                         id: id.clone(),
                         name: session.name.clone(),
                         width: max_width,
                         font_size: px(12.),
                         editable: self.can_write(),
                         commander: session.kind == Some(SessionKind::Commander),
+                        editing,
                         focus: self.rename_title_focus.clone(),
                         palette: self.palette,
                         desktop: cx.weak_entity(),
-                    })
+                    }))
                     .child(
                         div().relative().child(
                         Button::new("session-menu").cursor_pointer()
@@ -365,29 +468,46 @@ impl Desktop {
                             move |bounds, _, _| anchor.set(Some(point(bounds.center().x, bounds.bottom() + px(8.))))
                         }, |_, _, _, _| {}).absolute().inset_0()),
                     )
+                    .children(branch.filter(|_| viewport >= px(400.)).map(|branch| {
+                        let repo = basename(selected.map_or_else(|| super::folder_path(session), |root| root.path.as_str()));
+                        let tooltip = format!("{repo} · {branch}");
+                        div()
+                            .id("repository-branch")
+                            .flex().items_center().gap(px(5.))
+                            .max_w(if selected.is_some() { (viewport * 0.39).min(px(360.)) } else { (viewport * 0.22).min(px(320.)) }).min_w_0()
+                            .px(px(8.)).py(px(2.)).rounded(px(6.))
+                            .bg(self.palette.soft)
+                            .text_size(self.text_scale.size(crate::theme::TypeRole::Meta))
+                            .text_color(self.palette.muted)
+                            .font_family(crate::theme::CODE_FONT)
+                            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
+                            .child(div().min_w_0().truncate().child(repo.to_owned()))
+                            .child(div().flex_none().text_color(self.palette.faint)
+                                .child(chrome_icon(IconName::GitBranch).size(px(12.))))
+                            .child(div().min_w_0().truncate().child(branch.to_owned()))
+                    }))
+                    .children((!roots.is_empty()).then(|| self.work_root_chip(session, roots, selected, viewport, cx)))
                     .children(session.remote.as_ref().map(|remote| {
                         let p = self.palette;
-                        let (label, status, color, bg) = match remote.state {
+                        let (label, color, bg) = match remote.state {
                             RemoteStateState::On => (
                                 "Remote",
-                                "Remote Control is on",
                                 p.accent_text,
                                 p.appearance.color("--coral-wash").unwrap_or(p.soft),
                             ),
                             RemoteStateState::Error => (
                                 "Remote failed",
-                                "Remote Control stopped",
                                 p.red,
                                 p.appearance.color("--redT").unwrap_or(p.soft),
                             ),
-                            _ => ("Connecting…", "Connecting to claude.ai…", p.muted, p.soft),
+                            _ => ("Connecting…", p.muted, p.soft),
                         };
-                        let url = remote.url.clone();
-                        let error = remote.error.clone();
-                        let failed = remote.state == RemoteStateState::Error;
-                        let desktop = cx.weak_entity();
-                        let enabled = self.can_write();
-                        Button::new("remote-control").cursor_pointer()
+                        let bounds = self.dock_motion.remote_bounds.clone();
+                        let opening = !matches!(remote.state, RemoteStateState::On | RemoteStateState::Error);
+                        div().id("remote-control-trigger").relative().flex_none()
+                        .aria_expanded(self.dock_motion.menu_open(&ChromeMenu::Remote))
+                        .child(Button::new("remote-control").cursor_pointer()
+                            .when_some(self.dock_motion.chrome_trigger(&ChromeMenu::Remote), |button, focus| button.track_focus(focus))
                             .ghost()
                             .xsmall()
                             .h(px(22.))
@@ -396,72 +516,85 @@ impl Desktop {
                             .bg(bg)
                             .text_color(color)
                             .text_size(px(12.))
-                            .icon(chrome_icon(IconName::Smartphone).size(px(12.)))
-                            .label(label)
-                            .accessibility_label(format!("Remote Control, {label}"))
-                            .dropdown_menu(move |menu, _, _| {
-                                let mut menu = menu.label(status);
-                                if let Some(error) = &error {
-                                    menu = menu.label(error.clone());
-                                }
-                                if let Some(url) = &url {
-                                    let copy = url.clone();
-                                    let open = url.clone();
-                                    menu = menu
-                                        .item(
-                                            PopupMenuItem::new("Copy link")
-                                                .icon(IconName::Copy)
-                                                .on_click(move |_, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(copy.clone()),
-                                                    )
-                                                }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new("Open")
-                                                .icon(IconName::ExternalLink)
-                                                .on_click(move |_, _, cx| cx.open_url(&open)),
-                                        );
-                                }
-                                let action = |label, on| {
-                                    let desktop = desktop.clone();
-                                    let session_id = id.clone();
-                                    PopupMenuItem::new(label).disabled(!enabled).on_click(
-                                        move |_, _, cx| {
-                                            let _ = desktop.update(cx, |app, _| {
-                                                app.request(ClientMessage::RemoteControl {
-                                                    session_id: session_id.clone(),
-                                                    on,
-                                                })
-                                            });
-                                        },
-                                    )
-                                };
-                                menu.item(action(
-                                    if failed { "Dismiss" } else { "Turn off" },
-                                    false,
-                                ))
-                                .when(failed, |menu| menu.item(action("Try again", true)))
+                            .child(RemoteActivity {
+                                body: chrome_icon(IconName::Smartphone).size(px(12.)).into_any_element(),
+                                animate: opening && !self.lite_mode(),
                             })
+                            .child(label)
+                            .tooltip("Remote Control")
+                            .accessibility_label(format!("Remote Control, {label}"))
+                            .on_click(cx.listener(|app, event: &gpui::ClickEvent, window, cx| {
+                                app.toggle_chrome_menu(ChromeMenu::Remote, event.position(), window, cx);
+                            })))
+                        .child(gpui::canvas(move |measured, _, _| bounds.set(Some(measured)),
+                            |_, _, _, _| {}).absolute().inset_0())
                     }))
-                    .children(session.branch.as_ref().map(|branch| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .ml(px(5.))
-                            .px(px(5.))
-                            .rounded(px(5.))
-                            .text_size(self.text_scale.size(crate::theme::TypeRole::Meta))
-                            .text_color(self.palette.muted)
-                            .font_family(crate::theme::CODE_FONT)
-                            .child(
-                                chrome_icon(IconName::GitBranch)
-                                    .with_size(gpui_component::Size::Size(px(12.))),
-                            )
-                            .child(branch.clone())
-                    }))
+                    // Web App.tsx: LinkChip follows the branch chip and RemoteChip.
+                    .children(self.render_link_chip(cx))
             }))
+    }
+
+    pub(super) fn render_remote_menu(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let session = self.store.selected()?;
+        let remote = session.remote.as_ref()?;
+        let session_id = &session.id;
+        let p = self.palette;
+        let failed = remote.state == RemoteStateState::Error;
+        let connecting = !failed && remote.state != RemoteStateState::On;
+        let (heading, dot) = if failed {
+            ("Remote Control stopped", p.red)
+        } else if connecting {
+            ("Connecting to claude.ai…", p.appearance.color("--decor").unwrap_or(p.muted))
+        } else {
+            ("Remote Control is on", p.appearance.color("--green").unwrap_or(p.accent))
+        };
+        let action = |label, on| {
+            let session_id = session_id.clone();
+            Button::new(label).cursor_pointer().ghost().small().h(px(28.)).rounded(px(7.))
+                .label(label).disabled(!self.can_write())
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    if app.can_write() && app.request(ClientMessage::RemoteControl { session_id: session_id.clone(), on }) && !on {
+                        app.close_chrome_menu(window, cx);
+                    }
+                }))
+        };
+        Some(div().flex().flex_col().gap(px(8.))
+            .child(div().id("remote-status").role(Role::Status).flex().items_center().gap(px(8.))
+                .child(RemoteActivity {
+                    body: div().size(px(7.)).rounded_full().bg(dot).into_any_element(),
+                    animate: connecting && !self.lite_mode(),
+                })
+                .child(div().font_weight(gpui::FontWeight::BOLD).child(heading)))
+            .children(failed.then(|| {
+                div().text_size(px(13.)).whitespace_normal().text_color(p.red)
+                    .child(remote.error.clone().unwrap_or_else(|| "The connection to claude.ai failed.".to_owned()))
+            }))
+            .children(remote.url.as_ref().map(|url| {
+                let copy = url.clone();
+                let tooltip = url.clone();
+                div().flex().items_center().gap(px(4.)).h(px(32.)).pl(px(10.)).pr(px(4.))
+                    .rounded(px(8.)).bg(p.soft)
+                    .child(div().id("remote-address").flex_1().min_w_0().truncate()
+                        .font_family(crate::theme::CODE_FONT).text_size(px(12.))
+                        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
+                        .child(url.trim_start_matches("https://").to_owned()))
+                    .child(Button::new("copy-remote-address").cursor_pointer().ghost().small().size(px(26.))
+                        .icon(IconName::Copy).tooltip("Copy link").accessibility_label("Copy link")
+                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))
+            }))
+            .child(div().flex().justify_end().gap(px(6.))
+                .child(action(if failed { "Dismiss" } else { "Turn off" }, false))
+                .children(failed.then(|| action("Try again", true).bg(p.fill).text_color(p.on_fill)))
+                .children(remote.url.as_ref().filter(|_| !failed).map(|url| {
+                    let url = url.clone();
+                    Button::new("open-remote").cursor_pointer().ghost().small().h(px(28.)).rounded(px(7.))
+                        .bg(p.fill).text_color(p.on_fill).label("Open")
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            cx.open_url(&url);
+                            app.close_chrome_menu(window, cx);
+                        }))
+                })))
+            .into_any_element())
     }
 
     pub(super) fn tab_menu(&self, id: &str, cx: &Context<Self>) -> AnyElement {
@@ -510,18 +643,37 @@ impl Desktop {
                 },
             )
         };
-        let confirm = |label, icon, detail, message: ClientMessage| {
-            self.chrome_menu_row(
-                label,
+        // Web SessionMenu `useArm`: the first click turns the row red and asks again; the second acts. `guard` false acts at once.
+        let red_tint = self.palette.appearance.color("--redT").unwrap_or(self.palette.red.opacity(0.12));
+        let red_text = self.palette.appearance.color("--coralD").unwrap_or(self.palette.red);
+        let armed = |key: &str, guard: bool, (label, armed_label): (&'static str, &'static str), icon, side,
+                     (detail, armed_detail): (&'static str, &'static str), message: ClientMessage| {
+            let key = format!("{key}:{id}");
+            let on = self.dock_motion.menu_armed.as_deref() == Some(key.as_str());
+            self.chrome_menu_item(
+                label.into(),
+                if on { armed_label } else { label }.into(),
                 icon,
-                Some(detail),
-                None,
+                Some(if on { armed_detail } else { detail }),
+                side,
                 enabled,
+                on.then_some((red_tint, red_text)),
                 cx,
-                move |app, window, cx| {
-                    app.confirm_session_change(label, detail, message.clone(), window, cx);
-                },
             )
+            .on_click(cx.listener(move |app, _, window, cx| {
+                if guard && app.dock_motion.menu_armed.as_deref() != Some(key.as_str()) {
+                    app.arm_menu_row(key.clone(), cx);
+                    return;
+                }
+                app.dock_motion.menu_armed = None;
+                app.close_chrome_menu(window, cx);
+                if app.stress.is_none() && app.request(message.clone())
+                    && let ClientMessage::Close { session_id } = &message
+                {
+                    app.dock_motion.last_closed = Some(session_id.clone());
+                }
+                cx.notify();
+            }))
         };
         let web = self.web_url();
         let fallback = |label, icon, detail| {
@@ -551,13 +703,14 @@ impl Desktop {
                     .border_color(self.palette.line)
                     .child(self.robot_swatches(id, cx)),
             )
-            .child(action(
-                "Close",
+            .child(armed(
+                "close",
+                busy,
+                ("Close", "Stop and close?"),
                 IconName::Close,
-                "Stops it here; the history stays",
                 Some("alt W"),
-                enabled,
-                Self::close_session,
+                ("Stops it here; the history stays", "Click again. Its turn and agents stop"),
+                ClientMessage::Close { session_id: id.clone() },
             ))
             .child(action(
                 "Rename",
@@ -596,13 +749,9 @@ impl Desktop {
                 },
             ))
             .child(fallback(
-                "Open as widget",
+                "Widgets in web",
                 IconName::PanelRight,
-                if self.is_selected(id) {
-                    "Shows up once you switch sessions"
-                } else {
-                    "Chat with it from any session"
-                },
+                "Open the web client",
             ))
             .child(wire(
                 "Reload",
@@ -664,6 +813,14 @@ impl Desktop {
                     },
                 ))
             })
+            .child(action(
+                "Link with someone",
+                IconName::ExternalLink,
+                "See each other's sessions live",
+                None,
+                enabled,
+                Self::open_link,
+            ))
             .children(session.parent.as_ref().map(|parent| {
                 let parent_id = parent.id.clone();
                 self.chrome_menu_row(
@@ -704,10 +861,13 @@ impl Desktop {
                             ))
                         },
                     )
-                    .child(confirm(
-                        "Delete group",
+                    .child(armed(
+                        "group",
+                        true,
+                        ("Delete group", "Delete the group?"),
                         IconName::Trash,
-                        "Removes the group and its shared summary",
+                        None,
+                        ("Removes the group and its shared summary", "Click again. Its sessions keep running"),
                         ClientMessage::GroupDelete {
                             group_id: group.id.clone(),
                         },
@@ -725,30 +885,46 @@ impl Desktop {
                     move |app, window, cx| app.open_session(branch_id.clone(), window, cx),
                 )
             }))
-            .child(confirm(
-                "Archive",
+            .child(armed(
+                "archive",
+                busy,
+                ("Archive", "Stop and archive?"),
                 IconName::Archive,
-                "Closes it and hides it from the list",
+                None,
+                ("Closes it and hides it from the list", "Click again. Its turn and agents stop"),
                 ClientMessage::Archive {
                     id: id.clone(),
                     archived: true,
                 },
             ))
             .child(self.menu_separator().my(px(6.)))
-            .child(confirm(
-                "Delete",
+            .child(armed(
+                "delete",
+                true,
+                ("Delete", "Delete forever?"),
                 IconName::Trash,
-                "Removes the transcript for good",
+                None,
+                (
+                    if session.worktree.is_some() {
+                        "Removes the transcript for good; its worktree stays"
+                    } else {
+                        "Removes the transcript for good"
+                    },
+                    "Click again. It also disappears from claude --resume",
+                ),
                 ClientMessage::Delete {
                     id: id.clone(),
                     worktree: None,
                 },
             ))
             .when(session.worktree.is_some(), |menu| {
-                menu.child(confirm(
-                    "Delete with its worktree",
+                menu.child(armed(
+                    "wt",
+                    true,
+                    ("Delete with its worktree", "Delete it and its worktree?"),
                     IconName::Trash,
-                    "Also removes the worktree folder",
+                    None,
+                    ("Also removes the worktree folder; its git branch stays", "Click again. Kept if it has uncommitted changes"),
                     ClientMessage::Delete {
                         id: id.clone(),
                         worktree: Some(crate::protocol::LiteralBool),
@@ -758,52 +934,9 @@ impl Desktop {
             .into_any_element()
     }
 
-    // The web `.pal.quit-dialog`: centred, 140ms fade and 160ms rise from 4px above.
-    fn take_to_session(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.store.roster.iter().find(|session| session.id == id) else { return };
-        let folder = cx.new(|cx| InputState::new(window, cx).default_value(session.cwd.clone()));
-        let focus = cx.new(|cx| TextareaState::new(window, cx).auto_grow(4, 8));
-        cx.observe(&folder, |_, _, cx| cx.notify()).detach();
-        cx.observe(&focus, |_, _, cx| cx.notify()).detach();
-        let desktop = cx.weak_entity();
-        let initial = Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if initial.replace(false) {
-                focus.focus_handle(cx).focus(window, cx);
-            }
-            let path = folder.read(cx).value().trim().to_owned();
-            let instruction = focus.read(cx).text().to_string().trim().to_owned();
-            let valid = !path.is_empty() && path.encode_utf16().count() <= 4_096
-                && !instruction.is_empty() && instruction.encode_utf16().count() <= 16_000;
-            let id = id.clone();
-            let desktop = desktop.clone();
-            dialog.title("Take to a new session").width(px(520.).min(window.viewport_size().width - px(32.)))
-                .child(div().flex().flex_col().gap(px(8.))
-                    .child("Destination folder")
-                    .child(Input::new(&folder).aria_label("Destination folder"))
-                    .child("Focus for the new session")
-                    .child(Textarea::new(&focus).aria_label("Focus for the new session")))
-                .footer(div().flex().justify_end().gap(px(8.))
-                    .child(Button::new("handoff-cancel").cursor_pointer().ghost().label("Cancel")
-                        .on_click(|_, window, cx| window.close_dialog(cx)))
-                    .child(Button::new("handoff-open").cursor_pointer().primary().label("Write handoff and open session")
-                        .disabled(!valid)
-                        .on_click(move |_, window, cx| {
-                            let sent = desktop.update(cx, |app, cx| {
-                                let sent = app.request(ClientMessage::RequestSession {
-                                    session_id: id.clone(), folder: path.clone(), instruction: instruction.clone(),
-                                });
-                                if sent {
-                                    app.select(id.clone(), window, cx);
-                                }
-                                cx.notify();
-                                sent
-                            }).unwrap_or(false);
-                            if sent {
-                                window.close_dialog(cx);
-                            }
-                        })))
-        });
+    // Like the web, this is the session palette's transfer mode (`panels/switcher.rs`), not a separate dialog.
+    pub(crate) fn take_to_session(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_handoff_palette(id, window, cx);
     }
 
     fn read_shared_summary(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -811,7 +944,9 @@ impl Desktop {
             return;
         }
         let desktop = cx.weak_entity();
+        let p = self.palette;
         window.open_dialog(cx, move |dialog, window, cx| {
+            use crate::theme::dialog as kit;
             let body = desktop.upgrade().map(|desktop| {
                 let app = desktop.read(cx);
                 let group = app.store.roster.iter().find(|session| session.id == id)
@@ -833,10 +968,11 @@ impl Desktop {
                     }).collect::<Vec<_>>().join("\n"),
                 }
             }).unwrap_or_default();
-            dialog.title("Shared group summary").width(px(760.).min(window.viewport_size().width - px(32.)))
-                .child(div().id("dock-group-summary").role(Role::Document).aria_label("Shared group summary")
-                    .max_h((window.viewport_size().height - px(160.)).max(px(100.)))
-                    .overflow_y_scroll().whitespace_normal().child(body))
+            kit::compact_frame(dialog, 760., p, window)
+                .child(kit::titled_body("Shared group summary", p)
+                    .child(div().id("dock-group-summary").role(Role::Document).aria_label("Shared group summary")
+                        .max_h((window.viewport_size().height - px(160.)).max(px(100.)))
+                        .overflow_y_scroll().whitespace_normal().child(body)))
         });
     }
 
@@ -997,29 +1133,14 @@ impl Desktop {
                                 .gap(px(8.))
                                 // Real buttons, so Tab reaches them, the focus ring shows and Enter or Space acts.
                                 .child(
-                                    Button::new("quit-cancel").cursor_pointer()
+                                    crate::theme::dialog::secondary_button("quit-cancel", "Cancel", p)
                                         .track_focus(&cancel_focus)
-                                        .ghost()
-                                        .label("Cancel")
-                                        .h(px(34.))
-                                        .px(px(12.))
-                                        .rounded(px(6.))
-                                        .text_size(px(14.))
-                                        .text_color(p.muted)
                                         .on_click(|_, window, cx| window.close_dialog(cx)),
                                 )
                                 .child(
-                                    Button::new("quit-confirm").cursor_pointer()
+                                    crate::theme::dialog::primary_button("quit-confirm", "Quit tarcsweb", p, cx)
                                         .track_focus(&quit_focus)
-                                        .label("Quit tarcsweb")
-                                        .h(px(34.))
-                                        .px(px(14.))
-                                        .rounded(px(8.))
-                                        .bg(p.fill)
-                                        .border_color(p.fill)
-                                        .text_color(p.on_fill)
-                                        .text_size(px(14.))
-                                        .disabled(!can_quit)
+                                        .kit_disabled(!can_quit)
                                         .on_click(|_, window, _| window.remove_window()),
                                 ),
                         )
@@ -1040,108 +1161,90 @@ impl Desktop {
         });
     }
 
-    pub(crate) fn rename_session(
-        &mut self,
-        id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Renames in place like the web `setEditing`: on the dock tab in the top layout, else on its Rail or sidebar row.
+    pub(crate) fn rename_session(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let spot = if self.dock_layout(window.viewport_size().width) == super::DockLayout::Top {
+            RenameSpot::Tab
+        } else {
+            RenameSpot::Row
+        };
+        self.start_inline_rename(id, spot, window, cx);
+    }
+
+    pub(crate) fn start_inline_rename(&mut self, id: String, spot: RenameSpot, window: &mut Window, cx: &mut Context<Self>) {
         if self.stress.is_some() || !self.store.connected() {
             return;
         }
-        let name = self
-            .store
-            .roster
-            .iter()
-            .find(|session| session.id == id)
-            .map(|session| session.name.as_str())
-            .or_else(|| {
-                self.store
-                    .past
-                    .iter()
-                    .find(|session| session.id == id)
-                    .map(|session| session.name.as_str())
-            });
-        let Some(name) = name else {
+        let Some(original) = self.store.roster.iter().find(|session| session.id == id).map(|session| session.name.clone()) else {
             return;
         };
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(name.to_owned()));
-        let initial_focus = Cell::new(true);
-        let desktop = cx.weak_entity();
-        let p = self.palette;
-        // Returns whether the rename was sent, so the dialog closes only then.
-        let save = std::rc::Rc::new({
-            let input = input.clone();
-            move |cx: &mut App| {
-                let title = input
-                    .read(cx)
-                    .value()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(80)
-                    .collect::<String>();
-                !title.is_empty()
-                    && desktop
-                        .update(cx, |app, cx| {
-                            let sent = app.stress.is_none()
-                                && app.request(ClientMessage::Rename { id: id.clone(), title });
-                            cx.notify();
-                            sent
-                        })
-                        .unwrap_or(false)
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(original.clone())
+            .validate(|title, _| title.encode_utf16().count() <= 80));
+        let events = cx.subscribe_in(&input, window, |_, input, event: &InputEvent, window, cx| {
+            let enter = matches!(event, InputEvent::PressEnter { .. });
+            if enter || matches!(event, InputEvent::Blur) {
+                // Deferred: finishing drops this subscription.
+                let (input, desktop) = (input.clone(), cx.weak_entity());
+                window.defer(cx, move |window, cx| {
+                    let _ = desktop.update(cx, |app, cx| app.finish_inline_rename(&input, true, enter, window, cx));
+                });
+            } else if matches!(event, InputEvent::Change) {
+                cx.notify();
             }
         });
-        let cancel_focus = cx.focus_handle();
-        // Centred like the web's `.pal` frame, with the app's fill button instead of the stock alert.
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if initial_focus.replace(false) {
-                input.focus_handle(cx).focus(window, cx);
-            }
-            let on_ok = save.clone();
-            let on_save = save.clone();
-            dialog
-                .centered()
-                .close_button(false)
-                .width(px(420.).min(window.viewport_size().width - px(32.)))
-                .title(div().text_size(px(16.)).font_weight(gpui::FontWeight::SEMIBOLD).child("Rename session"))
-                .child(Input::new(&input).aria_label("Session name"))
-                .on_ok({
-                    let cancel = cancel_focus.clone();
-                    move |_, window, cx| cancel.is_focused(window) || on_ok(cx)
-                })
-                .footer(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap(px(8.))
-                        .child(
-                            Button::new("rename-cancel").cursor_pointer()
-                                .track_focus(&cancel_focus)
-                                .ghost()
-                                .label("Cancel")
-                                .h(px(34.))
-                                .text_color(p.muted)
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("rename-save").cursor_pointer()
-                                .label("Save")
-                                .h(px(34.))
-                                .px(px(14.))
-                                .rounded(px(8.))
-                                .bg(p.fill)
-                                .border_color(p.fill)
-                                .text_color(p.on_fill)
-                                .on_click(move |_, window, cx| {
-                                    if on_save(cx) {
-                                        window.close_dialog(cx);
-                                    }
-                                }),
-                        ),
-                )
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
         });
+        self.dock_motion.rename = Some(InlineRename { id, spot, original, input, _events: events });
+        cx.notify();
+    }
+
+    /// Enter and blur save, Esc cancels; `refocus` returns focus to the tab or title it edited.
+    pub(crate) fn finish_inline_rename(
+        &mut self,
+        input: &Entity<InputState>,
+        save: bool,
+        refocus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dock_motion.rename.as_ref().is_none_or(|rename| rename.input.entity_id() != input.entity_id()) {
+            return;
+        }
+        let Some(rename) = self.dock_motion.rename.take() else { return };
+        let title = input.read(cx).value().split_whitespace().collect::<Vec<_>>().join(" ")
+            .chars().take(80).collect::<String>();
+        if save && !title.is_empty() && title != rename.original && self.stress.is_none() {
+            self.request(ClientMessage::Rename { id: rename.id.clone(), title });
+        }
+        if refocus {
+            let focus = match rename.spot {
+                RenameSpot::Title => Some(self.rename_title_focus.clone()),
+                RenameSpot::Tab => self.dock_tab_focus.get(&rename.id).cloned(),
+                RenameSpot::Row => None,
+            };
+            if let Some(focus) = focus {
+                focus.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    // Web `useArm(3000)`: the armed row falls back after three seconds.
+    fn arm_menu_row(&mut self, key: String, cx: &mut Context<Self>) {
+        self.dock_motion.menu_armed = Some(key.clone());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.dock_motion.menu_armed.as_ref() == Some(&key) {
+                    app.dock_motion.menu_armed = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(crate) fn close_session(
@@ -1181,6 +1284,31 @@ impl Desktop {
         }
     }
 
+    pub(super) fn close_tab_direct(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.stress.is_some() || !self.store.connected() {
+            return;
+        }
+        let busy = self.store.roster.iter().find(|session| session.id == id)
+            .is_some_and(|session| matches!(session.state, DockState::Working | DockState::Waiting) || session.background);
+        if busy && self.dock_motion.tab_close_armed.as_deref() != Some(id) {
+            self.dock_motion.tab_close_armed = Some(id.to_owned());
+            self.dock_motion.tab_close_timer = Some(cx.spawn(async move |desktop, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                let _ = desktop.update(cx, |app, cx| {
+                    app.dock_motion.tab_close_armed = None;
+                    cx.notify();
+                });
+            }));
+        } else {
+            self.dock_motion.tab_close_armed = None;
+            self.dock_motion.tab_close_timer = None;
+            if self.request(ClientMessage::Close { session_id: id.to_owned() }) {
+                self.dock_motion.last_closed = Some(id.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn confirm_session_change(
         &self,
         title: &'static str,
@@ -1189,23 +1317,24 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The web ConfirmDialog names its action and paints it red when it stops or removes something.
+        let (action, danger) = match &message {
+            ClientMessage::Close { .. } => ("Stop and close", true),
+            ClientMessage::Delete { .. } | ClientMessage::GroupDelete { .. } => ("Delete", true),
+            ClientMessage::Archive { .. } => ("Archive", false),
+            ClientMessage::RunRemove { .. } => ("Remove", true),
+            ClientMessage::RunFreePort { .. } => ("Take over", true),
+            ClientMessage::RunStart { .. } => ("Run", true),
+            _ => ("Confirm", false),
+        };
         let desktop = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let desktop = desktop.clone();
-            let message = message.clone();
-            dialog
-                .title(title)
-                .description(description)
-                .confirm()
-                .on_ok(move |_, _, cx: &mut App| {
-                    desktop
-                        .update(cx, |app, cx| {
-                            let sent = app.stress.is_none() && app.request(message.clone());
-                            cx.notify();
-                            sent
-                        })
-                        .unwrap_or(false)
-                })
+        crate::theme::dialog::confirm(window, cx, self.palette, title, Some(description.into()), action, danger, move |_, cx| {
+            let _ = desktop.update(cx, |app, cx| {
+                if app.stress.is_none() {
+                    app.request(message.clone());
+                }
+                cx.notify();
+            });
         });
     }
 }

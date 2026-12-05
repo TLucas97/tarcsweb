@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { codexFast, firstSentence, type AgentLive, type AgentRow, type AgentState, type AgentText, type CodexSpeed, type DiffDetail, type DiffLine, type FileTouch, type Mode, type Steps, type WatchEntry, type WatchSub } from '../protocol.ts';
 import { diffHunks, unpatch } from '../changes.ts';
 import { displayPath, failBrief, oneLine } from '../text.ts';
-import { lastStamp } from '../agents.ts';
+import { lastStamp, type AgentTracker } from '../agents.ts';
 import { cardCommand } from '../tools.ts';
 import { errorMessage } from './main.ts';
 import { codexAccount } from './account.ts';
@@ -53,6 +53,7 @@ export type CodexHost = {
   cwd: string;
   mode: () => Mode;
   changed: () => void;
+  tracker: AgentTracker;
   // A file an agent changed, with both texts for the diff cards (note when they could not be worked out).
   edited: (owner: string, path: string, before: string | null, after: string | null, note: string | null, add: number, rm: number) => void;
   ask: (ask: CodexAsk) => Promise<ApprovalDecision>;
@@ -206,16 +207,21 @@ export class CodexAgents {
       stopping: null, reported: false, idle: undefined, unsub: () => {}, said: null,
       lastAt: now, toolUses: 0, shell: false, acts: [], actRev: 0, actRevs: new WeakMap(), actDropped: 0, actOpen: new Map(),
     };
+    this.runs.set(id, run);
     run.unsub = thread.subscribe((e) => this.on(run, e));
     thread.onApproval((a) => this.approve(run, a));
     try {
       await thread.startTurn(args.prompt);
     } catch (e) {
+      run.reported = true;
+      run.error = this.modelError(errText(e), thread.model);
+      this.finish(run, 'failed');
+      this.trim();
       run.unsub();
       void thread.close();
-      throw new Error(this.modelError(errText(e), thread.model));
+      this.host.changed();
+      throw new Error(run.error);
     }
-    this.runs.set(id, run);
     this.trim();
     this.host.changed();
     return { id, threadId: thread.id, model: thread.model, effort: thread.effort };
@@ -374,10 +380,12 @@ export class CodexAgents {
           r.changes.set(e.item.id, e.item.changes);
           if (r.changes.size > ITEMS_MAX) r.changes.delete(r.changes.keys().next().value!);
         }
+        if (e.item.type === 'commandExecution') this.command(r, e.item, e.at, false);
         this.actStart(r, e.item);
         break;
       }
       case 'item-completed':
+        if (e.item.type === 'commandExecution') this.command(r, e.item, e.at, true);
         this.itemDone(r, e.item);
         this.actDone(r, e.item);
         break;
@@ -414,6 +422,7 @@ export class CodexAgents {
         r.unsub();
         break;
       case 'output-delta': {
+        this.host.tracker.externalOutput('codex', r.id, e.itemId, e.delta);
         const a = r.actOpen.get(e.itemId);
         if (a) {
           a.out = clip((a.out ?? '') + e.delta);
@@ -443,6 +452,17 @@ export class CodexAgents {
 
   private touchAct(r: Run, e: WatchEntry) {
     r.actRevs.set(e, ++r.actRev);
+  }
+
+  private command(r: Run, item: Extract<ThreadItem, { type: 'commandExecution' }>, at: number, ended: boolean) {
+    const ms = item.durationMs ?? undefined;
+    const state = item.status === 'declined' ? 'stopped' : item.status === 'failed' || (item.exitCode ?? 0) !== 0 ? 'failed' : 'done';
+    this.host.tracker.externalCommand({
+      owner: { kind: 'codex', id: r.id, label: r.name }, tool: item.id, cwd: item.cwd || r.thread.cwd,
+      command: shellText(item.command), startedAt: at - (ended ? ms ?? 0 : 0),
+      ...(ended ? { state, endedAt: at, exit: item.exitCode, ms, error: item.status === 'declined' ? 'Declined' : undefined } : {}),
+      output: item.aggregatedOutput || undefined,
+    });
   }
 
   private actStart(r: Run, item: ThreadItem) {
@@ -579,6 +599,7 @@ export class CodexAgents {
 
   private finish(r: Run, state: AgentState) {
     if (r.state !== 'running') return;
+    this.host.tracker.externalEnded('codex', r.id);
     r.state = state;
     r.endedAt = Date.now();
     r.activity = '';

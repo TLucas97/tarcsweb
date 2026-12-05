@@ -3,6 +3,7 @@ import { closeSession, deleteSession, deleteWithWorktree, resumeSession, setArch
 import { ArchiveIcon, BranchIcon, Check, PencilIcon, TrashIcon, XIcon, useArm } from './bits.tsx';
 import { usePins } from './prefs.ts';
 import { PhoneIcon, toggleRemote } from './Remote.tsx';
+import { LinkIcon, openLink } from './Link.tsx';
 import { handoffLive } from './handoff.ts';
 import { send } from './socket.ts';
 import { setPalette, useStore } from './store.ts';
@@ -180,6 +181,10 @@ export function SessionMenu({ target, onClose, onRename }: { target: MenuTarget 
               <span className="side"><span className="ck"><Check /></span></span>
             </button>
           )}
+          <button className="mi" role="menuitem" onClick={act(() => openLink(id))}>
+            <span className="nm2"><LinkIcon />Link with someone</span>
+            <small>See each other's sessions live</small>
+          </button>
           {parent && (
             <button className="mi" role="menuitem" onClick={act(() => resumeSession(parent.id))}>
               <span className="nm2"><BranchIcon />Branched from</span><small>{parent.name}</small>

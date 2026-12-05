@@ -5,7 +5,72 @@ const PAGE_TOKENS: &str = ":where(:root){color-scheme:light;--bg:#fff;--ink:#1d2
 
 const SCROLL_CSS: &str = "html{overflow:auto;overscroll-behavior:contain}body{height:auto;min-height:100%;overflow:visible}";
 
-const ESC_BRIDGE: &str = "<script>addEventListener('keydown',e=>{if(e.key==='Escape'&&!e.defaultPrevented)parent.postMessage({fxEsc:1},'*')})</script>";
+// Live documents have their own stylesheets, outside the app's global scrollbar rule.
+const SCROLLBAR_CSS: &str = r#"
+:where(:root){--frame-scroll-hover:#dcd8cc;--frame-scroll-x:1px;--frame-scroll-y:1px}
+:where(:root[data-theme=dark]){--frame-scroll-hover:#46433c}
+:where(:root[data-theme=dark][data-skin=carbon]){--frame-scroll-hover:#2b2f35}
+::-webkit-scrollbar{width:calc(8 * var(--frame-scroll-x));height:calc(8 * var(--frame-scroll-y))}
+::-webkit-scrollbar,::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}
+::-webkit-scrollbar-thumb{border:solid transparent;border-width:calc(2 * var(--frame-scroll-y)) calc(2 * var(--frame-scroll-x));background-clip:padding-box;border-radius:999px;background-color:transparent}
+:hover::-webkit-scrollbar-thumb{background-color:var(--frame-scroll-hover)}
+::-webkit-scrollbar-thumb:hover{background-color:color-mix(in srgb,var(--ink,#2b2a27) 45%,transparent)}
+::-webkit-scrollbar-button{display:none;width:0;height:0}
+html[data-frame-scroll]{scrollbar-width:none}
+[data-frame-thumb]{position:fixed;z-index:2147483645;box-sizing:border-box;border:solid transparent;border-radius:999px;background:var(--frame-scroll-hover) padding-box;visibility:hidden;touch-action:none}
+[data-frame-thumb][hidden]{display:none}
+[data-frame-thumb="y"]{right:0;width:calc(8 * var(--frame-scroll-x));border-width:0 calc(2 * var(--frame-scroll-x))}
+[data-frame-thumb="x"]{bottom:0;height:calc(8 * var(--frame-scroll-y));border-width:calc(2 * var(--frame-scroll-y)) 0}
+html:hover>[data-frame-thumb]{visibility:visible}
+[data-frame-thumb]:hover,[data-frame-thumb]:active{background-color:color-mix(in srgb,var(--ink,#2b2a27) 45%,transparent)}
+"#;
+
+// Chromium's styled viewport scrollbar takes layout space, so draw its thumb over the page.
+const SCROLLBAR_BRIDGE: &str = r#"<script>addEventListener('DOMContentLoaded',()=>{
+const root=document.documentElement, page=document.scrollingElement??root;
+if(getComputedStyle(root).scrollbarWidth==='none')return;
+root.dataset.frameScroll='';
+for(const vertical of [true,false]){
+  const thumb=document.createElement('div');
+  thumb.dataset.frameThumb=vertical?'y':'x';
+  thumb.dataset.protoUi='';
+  thumb.hidden=true;
+  root.append(thumb);
+  const offset=vertical?'scrollTop':'scrollLeft', extent=vertical?'scrollHeight':'scrollWidth';
+  const viewport=vertical?'clientHeight':'clientWidth', position=vertical?'top':'left';
+  const length=vertical?'height':'width', pointer=vertical?'clientY':'clientX';
+  let travel=0, range=0, rtl=false, drag=null;
+  const place=()=>{thumb.style[position]=travel*(rtl?1+page[offset]/range:page[offset]/range)+'px'};
+  const update=()=>{
+    const room=page[viewport], total=page[extent], style=getComputedStyle(page);
+    range=total-room;
+    rtl=!vertical&&style.direction==='rtl';
+    thumb.hidden=range<=0||['hidden','clip'].includes(vertical?style.overflowY:style.overflowX);
+    if(thumb.hidden)return;
+    const size=Math.min(room,Math.max(18,room*room/total));
+    travel=room-size;
+    thumb.style[length]=size+'px';
+    place();
+  };
+  addEventListener('scroll',()=>{if(!thumb.hidden)place()},{passive:true});
+  root.addEventListener('pointerenter',update);
+  addEventListener('resize',update);
+  new ResizeObserver(update).observe(document.body);
+  thumb.addEventListener('pointerdown',e=>{
+    if(e.button!==0||travel===0)return;
+    drag=[e[pointer],page[offset]];
+    thumb.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  });
+  thumb.addEventListener('pointermove',e=>{if(drag)page[offset]=drag[1]+(e[pointer]-drag[0])*range/travel});
+  thumb.addEventListener('lostpointercapture',()=>drag=null);
+}
+})</script>"#;
+
+// Chrome's default select popup is outside the captured page.
+const PICKER_CSS: &str = ":where(select:not([multiple]):not([size])),::picker(select){appearance:base-select}";
+
+const ESC_BRIDGE: &str = "<script>addEventListener('keydown',e=>{if(e.key==='Escape'&&e.isTrusted&&!document.querySelector('select:open,dialog:modal,:popover-open'))setTimeout(()=>{if(!e.defaultPrevented)window.__protoHost?.('\"escape\"')},0)})</script>";
 
 pub(crate) fn theme_name(appearance: Appearance) -> &'static str {
     match appearance {
@@ -56,7 +121,7 @@ fn after_open_tag(html: &str, tag: &str) -> Option<usize> {
 pub(crate) fn compose(html: &str, title: &str, interactive: bool, extra: &str, theme: Option<&str>) -> String {
     let title = if title.is_empty() { "visual" } else { title }.replace('<', "&lt;");
     let head = format!(
-        "<meta charset=\"utf-8\"><title>{title}</title><style id=\"visual-base\">{}{}</style>{}{ESC_BRIDGE}{extra}",
+        "<meta charset=\"utf-8\"><title>{title}</title><style id=\"visual-base\">{}{PICKER_CSS}{SCROLLBAR_CSS}{}</style>{}{ESC_BRIDGE}{SCROLLBAR_BRIDGE}{extra}",
         base_css(theme.is_some()),
         if interactive { SCROLL_CSS } else { "" },
         theme.map(theme_head).unwrap_or_default(),
@@ -68,6 +133,25 @@ pub(crate) fn compose(html: &str, title: &str, interactive: bool, extra: &str, t
         return format!("{}<head>{head}</head>{}", &html[..at], &html[at..]);
     }
     format!("<!doctype html><html><head>{head}</head><body>{html}</body></html>")
+}
+
+pub(crate) fn visual_canvas(doc: &str, width: f32, height: f32) -> String {
+    let source = doc.replace('&', "&amp;").replace('"', "&quot;");
+    format!(r#"<!doctype html><meta charset="utf-8"><style>
+html,body{{margin:0;height:100%;overflow:hidden}}iframe{{display:block;border:0;transform-origin:0 0}}
+</style><iframe id="canvas" sandbox="allow-scripts allow-same-origin" width="{width}" height="{height}" srcdoc="{source}"></iframe>
+<script>
+const frame=document.getElementById('canvas');
+function fit(){{
+  const x=innerWidth/{width},y=innerHeight/{height};
+  frame.style.transform='scale('+x+','+y+')';
+  const style=frame.contentDocument?.documentElement?.style;
+  style?.setProperty('--frame-scroll-x',1/x+'px');
+  style?.setProperty('--frame-scroll-y',1/y+'px');
+}}
+fit();frame.addEventListener('load',fit);addEventListener('resize',fit);
+addEventListener('message',e=>{{if(e.source===window&&e.data?.fxTheme)frame.contentWindow.postMessage(e.data,'*')}});
+</script>"#)
 }
 
 // The web Prototype.tsx BRIDGE, verbatim, after a script that relays its messages to the app through a DevTools binding.
@@ -156,8 +240,8 @@ pub(crate) fn compose_replay(html: &str, base: &str, theme: Option<&str>) -> Str
         None => REPLAY_BASE_CSS.to_owned(),
     };
     let head = format!(
-        "<meta charset=\"utf-8\"><base href=\"{}\"><style>{css}</style>{}{REPLAY_BRIDGE}",
-        base.replace('"', "%22"),
+        "<meta charset=\"utf-8\"><base href=\"{}\"><style>{css}{SCROLLBAR_CSS}</style>{}{SCROLLBAR_BRIDGE}{REPLAY_BRIDGE}",
+        base.replace('&', "&amp;").replace('"', "%22"),
         theme.map(theme_head).unwrap_or_default(),
     );
     if let Some(at) = after_open_tag(html, "head") {

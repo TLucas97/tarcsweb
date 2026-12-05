@@ -8,6 +8,7 @@ import { tuning } from '../profile.ts';
 import { guard } from './util.ts';
 import type { AdvisorCalls } from './advisor.ts';
 import type { CacheCreation } from './handoff.ts';
+import type { WorkRoots } from './workRoots.ts';
 
 type Streaming = { id: string; name: string; json: string; timer: ReturnType<typeof setTimeout> | null };
 type Thought = { id: string; index: number; since: number; text: string; pending: string; end?: number; matched?: boolean };
@@ -23,6 +24,7 @@ export type SystemMessage = Extract<SDKMessage, { type: 'system' }>;
 export type StreamHost = {
   cwd: string;
   tools: ToolLog;
+  workRoots: WorkRoots;
   // A phone turn holds the stream until its prompt is read.
   intercept: (m: SDKMessage) => boolean;
   track: (m: SDKMessage) => void;
@@ -43,6 +45,8 @@ export type StreamHost = {
   mainToolCall: (id: string, name: string, input: unknown) => void;
   dropLogPartials: (id: string) => void;
   toolResult: (id: string, content: unknown, isError: boolean) => void;
+  // A mod rewrote this main-thread tool result.
+  toolRewritten: (id: string) => void;
   result: (m: ResultMessage) => void;
   rateLimit: (info: SDKRateLimitInfo) => void;
   system: (m: SystemMessage) => void;
@@ -130,6 +134,7 @@ export class Stream {
         h.touch();
         for (const block of m.message.content) {
           if (block.type !== 'tool_use') continue;
+          h.workRoots.toolCall(block.id, block.name, block.input);
           h.toolSeen(block.id, block.name, block.input);
           if (m.parent_tool_use_id) h.tools.subCall(block.id, block.name, block.input);
         }
@@ -176,12 +181,20 @@ export class Stream {
         if (!Array.isArray(m.message.content)) return;
         for (const b of m.message.content) {
           if (b.type !== 'tool_result') continue;
+          h.workRoots.toolResult(b.tool_use_id, !!b.is_error);
           // A subagent's results draw nothing; only its visual checks are kept for the main's from_check.
           if (m.parent_tool_use_id) h.tools.subResult(b.tool_use_id, b.content);
           else h.toolResult(b.tool_use_id, b.content, !!b.is_error);
         }
+        // Not in the SDK types yet: set when a mod's session.append hook changed a result before Claude read it.
+        const meta = (m as { tool_result_meta?: { id?: string; rewritten_by_plugin?: boolean }[] }).tool_result_meta;
+        if (!m.parent_tool_use_id && Array.isArray(meta)) for (const r of meta) if (r.rewritten_by_plugin && r.id) h.toolRewritten(r.id);
         return;
       }
+      case 'tool_progress':
+        // Long calls report what they run; the main thread's goes to the live line, with the time once it passes a minute.
+        if (m.parent_tool_use_id || !m.description) return;
+        return h.activity(m.elapsed_time_seconds >= 60 ? `${m.description} · ${Math.floor(m.elapsed_time_seconds / 60)}m` : m.description);
       case 'result':
         h.advisor.turnEnd(m.modelUsage);
         return h.result(m);
@@ -189,6 +202,7 @@ export class Stream {
         h.advisor.rateLimit(m.rate_limit_info);
         return h.rateLimit(m.rate_limit_info);
       case 'system':
+        if (m.subtype === 'permission_denied') h.workRoots.toolResult(m.tool_use_id, true);
         return h.system(m);
     }
   }
@@ -250,6 +264,7 @@ export class Stream {
 
   // Turn end: a message's deltas and its assistant blocks never span two turns.
   turnEnded() {
+    // Work-root tool calls stay pending past the turn: a subagent's result can land after it (the map is capped).
     this.lastPartial.clear();
     this.streamedIds.clear();
   }

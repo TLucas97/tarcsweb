@@ -1,5 +1,6 @@
 use super::{Row, toggle_disclosure, working::WorkingClock};
 use crate::{
+    dock::led::{Led, LedPattern},
     protocol::{AdvisorBilling, AdvisorState, ServerEvent},
     shell::Desktop,
     theme::{CODE_FONT, TypeRole},
@@ -54,25 +55,13 @@ impl Desktop {
             .px(px(12.))
             .py(px(7.))
             .child(
-                div()
-                    .relative()
-                    .flex_none()
-                    .size(px(14.))
-                    .children((0..9).map(|cell| {
-                        div()
-                            .absolute()
-                            .left(px(1. + 4. * (cell % 3) as f32))
-                            .top(px(1. + 4. * (cell / 3) as f32))
-                            .size(px(2.5))
-                            .rounded_full()
-                            .bg(if failed && matches!(cell, 0 | 2 | 4 | 6 | 8) {
-                                p.red
-                            } else if live && matches!(cell, 3 | 5) {
-                                p.accent
-                            } else {
-                                p.muted.opacity(0.22)
-                            })
-                    })),
+                Led::new(
+                    row.id.clone(),
+                    if live { LedPattern::Think } else if failed { LedPattern::Fault } else { LedPattern::Calm },
+                    if failed { p.red } else { p.accent },
+                    p.muted.opacity(0.22),
+                    live && self.window_visible && !self.lite_mode(),
+                ).in_slot(14.),
             )
             .child(
                 div()
@@ -85,7 +74,7 @@ impl Desktop {
             .when(live, |el| {
                 el.child(WorkingClock {
                     since: *since,
-                    stopwatch: true,
+                    stopwatch: false,
                     tiles: None,
                 })
             })
@@ -106,6 +95,10 @@ impl Desktop {
                     .and_then(|u| u.cost_usd)
                     .map(|n| div().flex_none().font_family(CODE_FONT).child(cost(n))),
             )
+            .children(error.as_ref().filter(|error| failed && *error != "stopped").map(|error| {
+                div().min_w_0().max_w(px(240.)).truncate()
+                    .font_family(CODE_FONT).child(error.clone())
+            }))
             .children(billing.map(|(tag, _)| {
                 let (background, foreground) = if tag == "plan" {
                     (
@@ -123,7 +116,7 @@ impl Desktop {
                     .rounded_full()
                     .bg(background)
                     .text_color(foreground)
-                    .text_size(self.text_scale.size(TypeRole::Caption))
+                    .text_size(self.text_scale.reading_size(TypeRole::Caption))
                     .px(px(7.))
                     .child(tag)
             }))
@@ -139,9 +132,9 @@ impl Desktop {
         let line = |label: &'static str, value: String| {
             div()
                 .flex()
-                .gap(px(8.))
-                .child(div().w(px(70.)).text_color(p.muted).child(label))
-                .child(value)
+                .gap(px(18.))
+                .child(div().flex_none().w(px(52.)).text_color(p.muted).child(label))
+                .child(div().min_w_0().text_color(p.ink).child(value))
         };
         let id = row.id.clone();
         let desktop = entity.downgrade();
@@ -149,7 +142,7 @@ impl Desktop {
             .flex().flex_col().w_full().max_w(px(1000.)).overflow_hidden()
             .border_1().border_color(if live { p.accent.opacity(0.4) } else { p.line })
             .rounded(px(10.)).bg(p.surface).text_color(p.muted)
-            .text_size(self.text_scale.size(TypeRole::Ui))
+            .text_size(self.text_scale.reading_size(TypeRole::Ui))
             .child(if live { head.into_any_element() } else {
                 head.id(key).role(Role::Button).aria_label(row.text.clone()).aria_expanded(open)
                     .focusable().tab_stop(true).cursor_pointer().hover(move |el| el.bg(p.hover))
@@ -159,10 +152,10 @@ impl Desktop {
                         });
                     }).into_any_element()
             })
-            .when(open, |el| el.child(div().flex().flex_col().gap(px(4.))
-                .px(px(14.)).py(px(10.)).border_t_1().border_color(p.line)
-                .children(model.as_ref().map(|value| line("Model", value.clone())))
-                .children(usage.as_ref().map(|u| div()
+            .when(open, |el| el.child(div().flex().flex_col().gap(px(5.))
+                .px(px(14.)).pt(px(10.)).pb(px(12.)).border_t_1().border_color(p.line)
+                .children(model.as_ref().map(|value| line("Model", crate::composer::label_model(value))))
+                .children(usage.as_ref().map(|u| div().flex().flex_col().gap(px(5.))
                     .child(line("Read", format!("{:.0} tokens · the whole conversation", u.input)))
                     .child(line("Wrote", format!("{:.0} tokens", u.output)))
                     .children(u.cost_usd.map(|n| line("Cost", format!("{} · estimate", cost(n)))))))
@@ -170,7 +163,10 @@ impl Desktop {
                 .children(error.as_ref().map(|err| line("Error", err.clone())))
                 .when(!failed, |body| body
                     .when(usage.is_none(), |body| body.child(line("Tokens", "Not reported".into())))
-                    .child(div().text_color(p.muted).child(text.clone().unwrap_or_else(|| "The advice is encrypted. Claude reads it; the app can only show that it arrived.".into()))))))
+                    .children(text.as_ref().map(|advice| {
+                        div().mt(px(5.)).px(px(10.)).py(px(8.)).rounded(px(8.))
+                            .bg(p.soft).text_color(p.ink).child(advice.clone())
+                    })))))
             .into_any_element()
     }
 }

@@ -4,25 +4,25 @@ use super::{
     stretch, toggle_button,
 };
 use crate::{
-    blocks::{BlockContext, InPlaceFind, render_block, render_table_card},
+    blocks::{BlockContext, InPlaceFind, render_occurrence, render_table_card},
     protocol::{Align, TableSpec},
     shell::Desktop,
-    theme::{CODE_FONT, Palette},
+    theme::{CODE_FONT, Palette, TypeRole, block_motion, focus_overlay::{FocusMode, FocusOverlay, open_focus}},
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Bounds, ClipboardItem, ElementId, Entity, Font, HighlightStyle, HitboxBehavior,
+    AnyElement, App, AppContext as _, Bounds, ClipboardItem, ElementId, Entity, Font, HighlightStyle, HitboxBehavior,
     ImageSource, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, Overflow, ParentElement, Pixels, Point, RenderOnce, Role, ShapedLine,
-    SharedString, StatefulInteractiveElement, StyleRefinement, Styled, StyledImage, TextRun,
-    WeakEntity, Window, canvas, div, fill, img, point, px, rems,
+    SharedString, Size, StatefulInteractiveElement, StyleRefinement, Styled, StyledImage, TextRun,
+    WeakEntity, Window, canvas, div, fill, img, point, px, rems, size,
 };
 use gpui_component::{
     ActiveTheme as _,
     button::{Button, ButtonVariants},
     text::{
         InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext,
-        MarkdownPlugin, RenderedText, TextView, TextViewStyle, markdown_ast,
+        MarkdownPlugin, RenderedText, TextView, TextViewState, TextViewStyle, markdown_ast,
     },
 };
 use serde_json::Value;
@@ -32,6 +32,7 @@ use std::{
     fmt::Write as _,
     ops::Range,
     path::{Path, PathBuf},
+    process::Command,
     rc::Rc,
     sync::Arc,
 };
@@ -348,15 +349,16 @@ impl Desktop {
             _ => None,
         };
         let desktop = entity.downgrade();
+        let probe_desktop = desktop.clone();
         let id = row.id.clone();
         let entity = entity.clone();
         let features = source.features;
-        let view = move |view: TextView, cx: &App, document: &RenderedText| {
+        let view = move |view: TextView, cx: &App, document: &RenderedText, reading| {
             let app = entity.read(cx);
             let row = &app.store.active.transcript.rows[index];
-            app.markdown_document(row, index, &entity, features, live, view, document)
+            app.markdown_document(row, index, &entity, features, live, view, document, reading)
         };
-        super::find::MessageText {
+        let text = super::find::MessageText {
             source: source.text,
             tint_source: source.tints,
             stretch_opened: row.stretch_opened,
@@ -370,8 +372,20 @@ impl Desktop {
                 px(0.)
             },
             view,
+        };
+        if let Some(reveal) = &self.conversation_scroll.stretch_reveal
+            && reveal.row == row.id
+        {
+            StretchProbe {
+                namespace: std::any::type_name_of_val(&text),
+                text: text.into_any_element(),
+                reveal: reveal.clone(),
+                desktop: probe_desktop,
+            }
+            .into_any_element()
+        } else {
+            text.into_any_element()
         }
-        .into_any_element()
     }
 
     fn markdown_document(
@@ -383,15 +397,17 @@ impl Desktop {
         live: bool,
         view: TextView,
         document: &RenderedText,
+        reading: Option<f32>,
     ) -> TextView {
         let session = self.store.current.clone().unwrap_or_default();
         let weak = entity.downgrade();
         let palette = self.palette;
         let text_scale = self.text_scale;
         let multiplier = text_scale.multiplier();
+        let frame_opacity = 1. - reading.unwrap_or_default() * 0.5;
         let row_id = row.id.clone();
         let report_failed = row.kind == super::Kind::Assistant && !live;
-        let web_url = self.web_url();
+        let web_url = features.images.then(|| self.web_url()).flatten();
         let render_weak = weak.clone();
         let render_session = session.clone();
         let needs_stretch = features.stretch;
@@ -439,8 +455,18 @@ impl Desktop {
         let gfm_session = session.clone();
         let reader = weak.clone();
         let reading_row = row.id.clone();
-        let view = style_markdown(view, features.embedded_images, palette, multiplier)
+        let measuring_stretch = self
+            .conversation_scroll
+            .stretch_reveal
+            .as_ref()
+            .is_some_and(|reveal| {
+                reveal.row == row.id && reveal.phase.get() != StretchRevealPhase::AwaitingLayout
+            });
+        let view = style_markdown_frames(view, features.embedded_images, palette, multiplier, frame_opacity)
             .on_reveal(move |bounds, window, cx| {
+                if measuring_stretch {
+                    return;
+                }
                 let reader = reader.clone();
                 let row = reading_row.clone();
                 window.defer(cx, move |_, cx| {
@@ -465,8 +491,18 @@ impl Desktop {
                     live,
                 )
             })
-            .table_actions(move |table, _, _| {
+            .table_actions(move |table, window, _| {
                 let source: SharedString = table.markdown.clone().into();
+                let inline_size = size(px(520.).min(window.viewport_size().width), px(30. * (table.rows.len() + 1) as f32));
+                let draft = super::DraftText {
+                    session: gfm_session.clone(),
+                    desktop: gfm_desktop.clone(),
+                    text: source,
+                    prefix: "",
+                    tooltip: "Attach this table to your message",
+                    icon_only: false,
+                    font_size: text_scale.reading_size(TypeRole::Meta),
+                };
                 div()
                     .id("markdown-table-actions")
                     .flex()
@@ -475,23 +511,10 @@ impl Desktop {
                     .opacity(0.)
                     .group_hover("assistant-reply", |style| style.opacity(1.))
                     .in_focus(|style| style.opacity(1.))
-                    .child(super::DraftText {
-                        session: gfm_session.clone(),
-                        desktop: gfm_desktop.clone(),
-                        text: source.clone(),
-                        prefix: "",
-                        tooltip: "Attach this table to your message",
-                        icon_only: false,
-                    })
+                    .child(draft.clone())
                     .child(
-                        super::reader_button(
-                            "read-table",
-                            "Full screen",
-                            "Table",
-                            source,
-                            palette,
-                            multiplier,
-                        )
+                        markdown_focus_button("read-table", "Table".into(), draft, palette, multiplier,
+                            move |_| inline_size, None)
                         // The web toolbar shows the ⤢ glyph, with the label as its tooltip.
                         .label("")
                         .child(div().text_size(px(16.)).child("⤢"))
@@ -513,27 +536,14 @@ impl Desktop {
                     );
                     return;
                 }
+                if open_app_link(url, &link_desktop, window, cx) {
+                    return;
+                }
                 if !url.starts_with(['#', '?'])
                     && !url.starts_with("//")
-                    && (!url.starts_with("/files/") || url.starts_with("/files/local/"))
+                    && !url.starts_with("/files/")
                 {
-                    let raw = url
-                        .strip_prefix("/files/local/")
-                        .and_then(|local| {
-                            let (_, path) = local.split_once('/')?;
-                            Some(
-                                if path
-                                    .get(..3)
-                                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("%2f"))
-                                {
-                                    path.to_owned()
-                                } else {
-                                    format!("/{path}")
-                                },
-                            )
-                        })
-                        .unwrap_or_else(|| url.to_string());
-                    let (path, line) = super::file_location(&raw);
+                    let (path, line) = super::file_location(url);
                     if !path.contains("://")
                         && !path.contains(':')
                         && let Some(path) = decode_path(&path)
@@ -544,6 +554,7 @@ impl Desktop {
                         return;
                     }
                 }
+                let web_url = link_desktop.upgrade().and_then(|app| app.read(cx).web_url());
                 if let Some(url) = browser_url(url, web_url.as_deref()) {
                     cx.open_url(&url);
                 }
@@ -556,7 +567,7 @@ impl Desktop {
             });
         let extensions =
             MarkdownExtensions::default().parser_revision(u64::from(live && features.cards));
-        let extensions = if row.kind == super::Kind::Assistant {
+        let extensions = if row.kind == super::Kind::Assistant && reading.is_none() {
             extensions.plugin(ReplyHeading {
                 palette,
                 multiplier,
@@ -571,7 +582,21 @@ impl Desktop {
             return view.markdown_extensions(extensions);
         }
         let extensions = if needs_stretch {
-            extensions.plugin(StretchLink {
+            extensions.block_parser(|node, context| {
+                let position = node.position()?;
+                let source = context.source().as_ptr() as usize;
+                let start = context.offset() + position.start.offset;
+                let end = context.offset() + position.end.offset;
+                STRETCH_BLOCK.with(|block| {
+                    if !block.get().is_some_and(|(previous, from, to)| {
+                        previous == source && from <= start && end <= to
+                    }) {
+                        block.set(Some((source, start, end)));
+                    }
+                });
+                None
+            })
+            .plugin(StretchLink {
                 desktop: weak,
                 session,
                 row_id: row_id.clone(),
@@ -587,6 +612,7 @@ impl Desktop {
         let extensions = if features.images {
             extensions.plugin(InlineMedia {
                 desktop: render_weak.clone(),
+                web_url: web_url.clone(),
                 palette,
                 find: block_search.clone(),
             })
@@ -619,13 +645,8 @@ impl Desktop {
                     );
                 }
                 if code.lang.as_deref() != Some("ui") {
-                    let prose = matches!(
-                        code.lang.as_deref(),
-                        None | Some(
-                            "" | "text" | "txt" | "plain" | "plaintext" | "markdown" | "md"
-                        )
-                    );
-                    if !may_fold_code || code.value.lines().count() <= 40 || (live && !closed) {
+                    let prose = wraps_code(code.lang.as_deref().unwrap_or_default());
+                    if !may_fold_code || code.value.split('\n').count() <= 40 || (live && !closed) {
                         return Some(
                             MarkdownNode::new(
                                 "tarcsweb-plain-code",
@@ -672,8 +693,7 @@ impl Desktop {
                 else {
                     return div().into_any_element();
                 };
-                let mut body = gpui::StyledText::new(code.clone());
-                let mut has_code_hits = false;
+                let mut highlights = Vec::new();
                 if let Some((query, selected, document, hits)) = &code_search {
                     let offset = node
                         .source_range()
@@ -686,8 +706,7 @@ impl Desktop {
                         .color("--coral")
                         .unwrap_or(palette.accent);
                     let ranges = super::find::matching_ranges(code, query);
-                    has_code_hits = !ranges.is_empty();
-                    body = body.with_highlights(ranges.into_iter().enumerate().map(
+                    highlights.extend(ranges.into_iter().enumerate().map(
                         |(index, range)| {
                             let current = *selected == Some(index + offset);
                             (
@@ -705,19 +724,13 @@ impl Desktop {
                         },
                     ));
                 }
-                let font_size = (13. * multiplier).max(12.);
+                let font_size = f32::from(text_scale.reading_size(TypeRole::Meta));
                 let line_height = px(font_size * 1.75);
-                let width = (code
-                    .lines()
-                    .map(|line| line.chars().count())
-                    .max()
-                    .unwrap_or(1) as f32
-                    * 0.6
-                    * font_size
-                    + 66.)
-                    .max(520.);
-                let content = if *wrap || *live || has_code_hits {
-                    body.into_any_element()
+                let width = code_width(code, px(font_size), 1.).max(px(520.));
+                let content = if *wrap {
+                    wrapped_code(code, &highlights, palette, px(font_size), line_height, 1.).into_any_element()
+                } else if *live || !highlights.is_empty() {
+                    gpui::StyledText::new(code.clone()).with_highlights(highlights).into_any_element()
                 } else {
                     let fence = "`".repeat(
                         code.split(|ch| ch != '`')
@@ -729,21 +742,7 @@ impl Desktop {
                     );
                     let source =
                         format!("{fence}{}\n{code}\n{fence}", lang.as_deref().unwrap_or(""));
-                    let mut style = TextViewStyle::default().code_block(
-                        StyleRefinement::default()
-                            .font_family(CODE_FONT)
-                            .text_size(px(font_size))
-                            .line_height(line_height)
-                            .p(px(0.))
-                            .border_0()
-                            // The frame paints the surface, so the selection shows under the code.
-                            .bg(gpui::transparent_black()),
-                    );
-                    style.highlight_theme = palette.appearance.syntax_theme();
-                    // CodeSelect owns selection inside the block; the reply's view owns it across.
-                    TextView::markdown("highlighted-code", source)
-                        .style(style)
-                        .code_block_actions(|_, _, _| div())
+                    highlighted_code(source.into(), palette, px(font_size), line_height)
                         .selectable(false)
                         .into_any_element()
                 };
@@ -752,12 +751,12 @@ impl Desktop {
                 let frame = div()
                     .id(("code-frame", offset))
                     .group("code-frame")
-                    .w(px(width))
+                    .w(width)
                     .max_w_full()
                     .rounded(px(10.))
                     .border_1()
                     .border_color(palette.line)
-                    .bg(palette.surface)
+                    .opacity(frame_opacity)
                     .overflow_hidden()
                     .child(
                         canvas(
@@ -780,6 +779,7 @@ impl Desktop {
                     palette,
                     multiplier,
                     *live,
+                    Some(frame_bounds.clone()),
                 );
                 let header = header
                     .min_h(px(37.5))
@@ -790,39 +790,25 @@ impl Desktop {
                         .appearance
                         .color("--surface2")
                         .unwrap_or(palette.surface));
-                let lines = div()
-                    .flex()
-                    .items_start()
-                    .when(!*wrap, |el| el.min_w(px(width - 2.)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(CODE_GUTTER)
-                            .pr(px(12.))
-                            .text_right()
-                            .text_color(palette.appearance.color("--dot").unwrap_or(palette.muted))
-                            .children(
-                                (1..=code.lines().count())
-                                    .map(|n| div().h(line_height).child(n.to_string())),
-                            ),
-                    )
-                    .child(div().flex_1().min_w_0().pr(px(18.)).child(content));
                 let lines = if *wrap {
-                    lines.into_any_element()
+                    content
                 } else {
+                    let lines = numbered_code(code, content, palette, line_height, 1.)
+                        .min_w(width - px(2.));
                     CodeSelect {
                         key: ("code-select", offset).into(),
                         code: code.clone(),
                         lang: lang.clone().unwrap_or_default(),
                         desktop: plain_desktop.clone(),
                         frame: frame_bounds,
-                        min_width: px(width - 2.),
+                        min_width: width - px(2.),
                         content: lines.into_any_element(),
                     }
                     .into_any_element()
                 };
                 let body = div()
                     .id("plain-code-body")
+                    .bg(palette.surface)
                     .when(!*wrap, |body| body.overflow_x_scroll().whitespace_nowrap())
                     .font_family(CODE_FONT)
                     .text_size(px(font_size))
@@ -833,6 +819,7 @@ impl Desktop {
                     key: ("code-frame-hover", offset).into(),
                     frame,
                     replay: false,
+                    motion: None,
                     trailing_action: None,
                     header: Some(header),
                     actions,
@@ -845,7 +832,7 @@ impl Desktop {
                 let markdown_ast::Node::Code(code) = node else {
                     return None;
                 };
-                let lines = code.value.lines().count();
+                let lines = code.value.split('\n').count();
                 if lines <= 40 || matches!(code.lang.as_deref(), Some("ui" | "math" | "mermaid")) {
                     return None;
                 }
@@ -861,10 +848,7 @@ impl Desktop {
                         + 1,
                 );
                 let lang = code.lang.as_deref().unwrap_or_default();
-                let prose = matches!(
-                    lang,
-                    "" | "text" | "txt" | "plain" | "plaintext" | "markdown" | "md"
-                );
+                let prose = wraps_code(lang);
                 let preview = if prose {
                     preview
                 } else {
@@ -937,13 +921,8 @@ impl Desktop {
                             multiplier,
                             false,
                         )))
-                        .child(
-                            div()
-                                .font_family(CODE_FONT)
-                                .text_size(px(14. * multiplier))
-                                .p(px(10.))
-                                .child(source),
-                        )
+                        .child(wrapped_code(&source, &[], palette, TypeRole::Meta.scaled(multiplier),
+                            TypeRole::Meta.scaled(multiplier) * 1.75, 1.).py(px(8.)))
                         .into_any_element()
                 } else {
                     markdown_view("folded-code-body", source, palette, multiplier)
@@ -966,11 +945,12 @@ impl Desktop {
                 };
                 div()
                     .id((ElementId::from("folded-code"), key.clone()))
+                    .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .flex()
                     .flex_col()
                     .items_start()
                     .w_full()
-                    .child(contents)
+                    .child(div().w_full().opacity(frame_opacity).child(contents))
                     .child(toggle_button(
                         key,
                         if open {
@@ -994,6 +974,8 @@ impl Desktop {
         let table_find = block_search.clone();
         let image_find = block_search.clone();
         let ui_find = block_search;
+        let visual_row = SharedString::from(format!("ui-occurrence:{render_session}:{row_id}"));
+        let lite_visuals = self.lite_mode();
         view.markdown_block_renderer("tarcsweb-table", move |node, _, _| {
             let context = BlockContext {
                 session_id: &table_session,
@@ -1005,7 +987,10 @@ impl Desktop {
             node.data::<TableSpec>().map_or_else(
                 || div().into_any_element(),
                 |table| {
-                    let card = render_table_card(table, &context);
+                    let card = div()
+                        .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .child(render_table_card(table, &context))
+                        .into_any_element();
                     if let Some(find) = card_find(&table_find, node) {
                         find.decorate(card, true)
                     } else {
@@ -1016,6 +1001,10 @@ impl Desktop {
         })
         .markdown_block_renderer("tarcsweb-ui", move |node, window, cx| {
             let find = card_find(&ui_find, node);
+            let occurrence = ElementId::named_usize(
+                visual_row.clone(),
+                node.source_range().map_or(0, |range| range.start),
+            );
             let context = BlockContext {
                 session_id: &render_session,
                 palette,
@@ -1038,52 +1027,34 @@ impl Desktop {
                         .into_any_element();
                 }
                 Some(UiFence::Pending(Some(kind))) => {
-                    let label = match kind.as_str() {
-                        "chart" => "Building chart…",
-                        "compare" => "Building comparison…",
-                        "stats" => "Building stats…",
-                        "callout" => "Building note…",
-                        "kv" => "Building facts…",
-                        "donut" => "Building donut…",
-                        "progress" => "Building progress…",
-                        "checklist" => "Building checklist…",
-                        "steps" => "Building steps…",
-                        "timeline" => "Building timeline…",
-                        "tree" => "Building tree…",
-                        "proscons" => "Weighing pros and cons…",
-                        "files" => "Listing files…",
-                        _ => "Building visual…",
-                    };
                     return div()
-                        .id("pending-visual")
-                        .role(Role::Status)
-                        .border_1()
-                        .border_color(palette.line)
-                        .rounded(px(10.))
-                        .bg(palette.surface)
-                        .text_color(palette.muted)
-                        .px(px(12.))
-                        .py(px(6.))
-                        .child(label)
+                        .id(occurrence)
+                        .child(block_motion::pending("pending-visual-led".into(), kind, palette, false, lite_visuals, cx))
                         .into_any_element();
                 }
                 Some(UiFence::Ready(data)) => {
-                    if let Some(kind) = data.get("type").and_then(Value::as_str)
-                        && let Some(element) = render_block(kind, data, &context)
-                    {
-                        // A label marked in place needs no separate query tag.
-                        return if let Some(find) = find {
-                            let in_place = context.find.as_ref().is_some_and(|find| find.found.get());
-                            find.decorate(element, !in_place)
-                        } else {
-                            element
-                        };
+                    match render_occurrence(data, &context, occurrence.clone(), live, lite_visuals) {
+                        Ok(element) => {
+                            let element = div()
+                                .id(occurrence)
+                                .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                                .child(element)
+                                .into_any_element();
+                            // A label marked in place needs no separate query tag.
+                            return if let Some(find) = find {
+                                let in_place = context.find.as_ref().is_some_and(|find| find.found.get());
+                                find.decorate(element, !in_place)
+                            } else {
+                                element
+                            };
+                        }
+                        Err(reason) => reason,
                     }
-                    "The visual has an unsupported type or fields.".to_owned()
                 }
                 Some(UiFence::Invalid(reason)) => reason.clone(),
                 None => return div().into_any_element(),
             };
+            let reason: String = reason.chars().take(500).collect();
             if report_failed {
                 let source = node.as_markdown().to_owned();
                 let why = reason.chars().take(200).collect::<String>();
@@ -1099,9 +1070,10 @@ impl Desktop {
             let code_session = render_session.clone();
             let code_desktop = render_weak.clone();
             div()
+                .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(px(6.))
                 .child(
                     markdown_view("raw-ui", node.as_markdown().to_owned(), palette, multiplier)
                         .code_block_actions(move |block, _, _| {
@@ -1118,15 +1090,21 @@ impl Desktop {
                 )
                 .child(
                     div()
+                        .px(px(2.))
+                        .flex()
+                        .flex_wrap()
+                        .items_baseline()
+                        .gap_x(px(8.))
                         .text_color(palette.muted)
-                        .text_size(px(13. * multiplier))
-                        .child(format!("This visual could not be drawn. {reason}")),
+                        .text_size(text_scale.reading_size(TypeRole::Meta))
+                        .child("This visual could not be drawn")
+                        .child(div().min_w_0().text_color(palette.faint).child(reason)),
                 )
                 .into_any_element()
         })
-        .markdown_block_parser(|node, context| {
+        .markdown_block_parser(move |node, context| {
             let raw = context.node_source(node)?.trim();
-            let (media, label) = image_block(raw)?;
+            let (media, label) = image_block(raw, web_url.as_deref())?;
             Some(
                 MarkdownNode::new("tarcsweb-image", media)
                     .text(label.clone())
@@ -1310,6 +1288,7 @@ fn media_thumbnail(
     let source = media.thumbnail();
     div()
         .id(("conversation-image", index))
+        .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .relative()
         .group("attachable-image")
         .role(Role::Button)
@@ -1359,6 +1338,7 @@ pub(crate) fn tool_image_thumbnail(
 
 struct InlineMedia {
     desktop: WeakEntity<Desktop>,
+    web_url: Option<String>,
     palette: Palette,
     find: Option<CardSearch>,
 }
@@ -1454,13 +1434,8 @@ impl MarkdownPlugin for ReplyHeading {
         let (level, has_previous, inline) = node
             .data::<(u8, bool, SharedString)>()
             .expect("reply heading payload");
-        let size = px(match level {
-            1 => 24.,
-            2 => 21.,
-            3 => 18.,
-            _ => 16.,
-        } * self.multiplier);
-        let margin = (px(22.) - window.rem_size() * MARKDOWN_PARAGRAPH_GAP).max(px(0.));
+        let size = reply_heading_size(*level, self.multiplier);
+        let margin = reply_heading_margin(window);
         // The parent's range highlights skip this nested view, so Find marks the heading text here.
         let marked = self.find.as_ref().and_then(|(query, selected, document)| {
             let range = document.range_for_source(node.source_range()?)?;
@@ -1538,9 +1513,7 @@ impl MarkdownPlugin for InlineMedia {
             }
             _ => return None,
         };
-        let media = local_image_path(path)
-            .map(ConversationImage::Local)
-            .or_else(|| image.then(|| ConversationImage::remote(path)).flatten())?;
+        let media = markdown_image(path, image, self.web_url.as_deref())?;
         let label = if label.is_empty() {
             "Image".to_owned()
         } else {
@@ -1594,7 +1567,129 @@ struct StretchLink {
     find: Option<(RenderedText, Vec<std::ops::Range<usize>>)>,
 }
 
+pub(super) struct StretchReveal {
+    row: SharedString,
+    key: usize,
+    block: Cell<Option<(usize, usize)>>,
+    phase: Cell<StretchRevealPhase>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StretchRevealPhase {
+    AwaitingLayout,
+    Measuring,
+    Draining,
+}
+
+struct StretchProbe {
+    namespace: &'static str,
+    text: gpui::AnyElement,
+    reveal: Rc<StretchReveal>,
+    desktop: WeakEntity<Desktop>,
+}
+
+impl IntoElement for StretchProbe {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl gpui::Element for StretchProbe {
+    type RequestLayoutState = Entity<TextViewState>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let layout = self.text.request_layout(window, cx);
+        // MessageText's RenderOnce keeps its text state in the component's namespace.
+        let state = window.with_element_namespace(self.namespace, |window| {
+            window.use_keyed_state("message-text", cx, |_, cx| TextViewState::markdown("", cx))
+        });
+        (layout, state)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.text.prepaint(window, cx);
+        let reveal = self.reveal.clone();
+        if reveal.phase.get() == StretchRevealPhase::AwaitingLayout {
+            let Some((start, end)) = reveal.block.take() else {
+                return;
+            };
+            let document = state.read(cx).rendered_text();
+            let Some(range) = document.range_for_source(start..end) else {
+                return;
+            };
+            let state = state.clone();
+            reveal.phase.set(StretchRevealPhase::Measuring);
+            // Kit exposes line coordinates through the list's autoscroll request.
+            window.defer(cx, move |_, cx| {
+                let _ = state.update(cx, |state, cx| state.reveal_range(range, cx));
+            });
+            return;
+        }
+        let line = window.take_autoscroll();
+        let first = reveal.phase.replace(StretchRevealPhase::Draining)
+            == StretchRevealPhase::Measuring;
+        let desktop = self.desktop.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = desktop.update(cx, |app, cx| {
+                if !app.conversation_scroll.stretch_reveal.as_ref().is_some_and(|current| {
+                    Rc::ptr_eq(current, &reveal)
+                }) {
+                    return;
+                }
+                if let Some(line) = line {
+                    if first {
+                        app.reveal_stretch(line.top(), window, cx);
+                    }
+                } else {
+                    app.conversation_scroll.stretch_reveal = None;
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.text.paint(window, cx);
+    }
+}
+
 thread_local! {
+    // Block parsers run before their children, so the inline link can retain its outer block.
+    static STRETCH_BLOCK: Cell<Option<(usize, usize, usize)>> = const { Cell::new(None) };
     // The hovered stretch, shared by its word parts, and the last part painted (key, part, right, y).
     static STRETCH_HOVER: RefCell<Option<(SharedString, usize)>> = const { RefCell::new(None) };
     static STRETCH_LAST_PART: std::cell::Cell<Option<(usize, usize, gpui::Pixels, gpui::Pixels)>> =
@@ -1625,8 +1720,16 @@ impl MarkdownPlugin for StretchLink {
             .map(ToString::to_string)
             .collect::<String>();
         let code = link.children.iter().any(|child| matches!(child, markdown_ast::Node::InlineCode(_)));
+        let block = link.position.as_ref().and_then(|position| {
+            STRETCH_BLOCK.get().and_then(|(source, start, end)| {
+                (source == cx.source().as_ptr() as usize
+                    && start <= cx.offset() + position.start.offset
+                    && cx.offset() + position.end.offset <= end)
+                    .then_some((start, end))
+            })
+        });
         Some(
-            MarkdownNode::new(self.name(), (key, code))
+            MarkdownNode::new(self.name(), (key, code, block))
                 .text(label)
                 .markdown(cx.node_source(node)?.to_owned()),
         )
@@ -1639,9 +1742,18 @@ impl MarkdownPlugin for StretchLink {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<InlineElement> {
-        let ((key, part), code) = *node.data::<((usize, usize), bool)>()?;
+        let ((key, part), code, block) =
+            *node.data::<((usize, usize), bool, Option<(usize, usize)>)>()?;
         let label = node.as_text().to_owned();
         let open = label == "«";
+        if open
+            && let Some(app) = self.desktop.upgrade()
+            && let Some(reveal) = &app.read(cx).conversation_scroll.stretch_reveal
+            && reveal.row == self.row_id
+            && reveal.key == key
+        {
+            reveal.block.set(block);
+        }
         let desktop = self.desktop.clone();
         let session = self.session.clone();
         let row_id = self.row_id.clone();
@@ -1683,6 +1795,7 @@ impl MarkdownPlugin for StretchLink {
             });
         let label_box = div()
             .id("stretch-label")
+            .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .opacity(close_opacity)
             .flex()
             .items_center()
@@ -1718,8 +1831,8 @@ impl MarkdownPlugin for StretchLink {
                 }).unwrap_or_else(|| gpui::StyledText::new(label.clone())),
             );
         let focus_row = row_id.clone();
-        let toggle = move |position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut App| {
-            toggle_stretch(&desktop, &session, &row_id, index, &key.to_string(), position.y, window, cx);
+        let toggle = move |cx: &mut App| {
+            toggle_stretch(&desktop, &session, &row_id, index, &key.to_string(), cx);
         };
         // Only the first word is the focusable button; later words are plain click targets.
         let link = if part == 0 {
@@ -1749,7 +1862,7 @@ impl MarkdownPlugin for StretchLink {
                 .child(label_box)
                 .when(!open, |button| button.on_hover(on_hover))
                 .on_click(move |event, window, cx| {
-                    toggle(event.position(), window, cx);
+                    toggle(cx);
                     if matches!(event, gpui::ClickEvent::Keyboard(_)) {
                         let focus = focus.clone();
                         STRETCH_FOCUS.set(Some((kept_row.clone(), key, focus.clone())));
@@ -1764,7 +1877,7 @@ impl MarkdownPlugin for StretchLink {
                 .cursor_pointer()
                 .child(label_box)
                 .on_hover(on_hover)
-                .on_click(move |event, window, cx| toggle(event.position(), window, cx))
+                .on_click(move |_, _, cx| toggle(cx))
                 .into_any_element()
         };
         Some(InlineElement::new(
@@ -1831,8 +1944,6 @@ fn toggle_stretch(
     row_id: &SharedString,
     index: usize,
     key: &str,
-    anchor: gpui::Pixels,
-    window: &mut Window,
     cx: &mut gpui::App,
 ) {
     let _ = desktop.update(cx, |app, cx| {
@@ -1865,13 +1976,16 @@ fn toggle_stretch(
             row.stretch_opened = key.parse().ok().map(|key| (key, std::time::Instant::now()));
         }
         stretch::save_open(session, row_id, key, &row.open);
-        app.list.pause_following_tail();
-        app.list.remeasure_items(index..index + 1);
-        // Web bringIntoView: only scrolls down, smoothly, to clear the 80 px top fade.
-        let dy = anchor - app.list.viewport_bounds().top() - px(80.);
-        if opening && dy > px(0.) {
-            app.glide_list_by(dy, window, cx);
+        app.hold_conversation_for_stretch();
+        if opening && let Ok(key) = key.parse() {
+            app.conversation_scroll.stretch_reveal = Some(Rc::new(StretchReveal {
+                row: row_id.clone(),
+                key,
+                block: Cell::new(None),
+                phase: Cell::new(StretchRevealPhase::AwaitingLayout),
+            }));
         }
+        app.list.remeasure_items(index..index + 1);
         cx.notify();
     });
 }
@@ -2004,6 +2118,23 @@ pub(crate) fn markdown_view(
         palette,
         scale,
     )
+    .on_link_click(|url, event, window, cx| {
+        let open = match event {
+            gpui::ClickEvent::Mouse(click) => matches!(click.up.button, MouseButton::Left | MouseButton::Middle),
+            gpui::ClickEvent::Keyboard(_) => true,
+            gpui::ClickEvent::Touch(click) => !click.long_press,
+        };
+        if !open {
+            return;
+        }
+        if let Some(root) = window.root::<gpui_component::Root>().flatten()
+            && let Ok(desktop) = root.read(cx).view().clone().downcast::<Desktop>()
+            && open_app_link(url, &desktop.downgrade(), window, cx)
+        {
+            return;
+        }
+        cx.open_url(url);
+    })
 }
 
 fn code_actions(
@@ -2015,8 +2146,84 @@ fn code_actions(
     scale: f32,
     live: bool,
 ) -> gpui::Div {
-    let (header, actions) = code_header(lang, code, session, desktop, palette, scale, live);
+    let (header, actions) = code_header(lang, code, session, desktop, palette, scale, live, None);
     header.group("code-frame").child(actions)
+}
+
+fn wraps_code(language: &str) -> bool {
+    matches!(language.to_ascii_lowercase().as_str(), "" | "text" | "txt" | "plain" | "plaintext" | "markdown" | "md")
+}
+
+fn code_width(code: &str, font: Pixels, zoom: f32) -> Pixels {
+    let columns = code.lines().map(|line| line.chars().count()).max().unwrap_or(1);
+    font * (columns as f32 * 0.6) + px(66. * zoom)
+}
+
+fn highlighted_code(source: SharedString, palette: Palette, font: Pixels, line: Pixels) -> TextView {
+    let mut style = TextViewStyle::default().code_block(
+        StyleRefinement::default()
+            .font_family(CODE_FONT)
+            .text_size(font)
+            .line_height(line)
+            .p(px(0.))
+            .border_0()
+            .bg(gpui::transparent_black()),
+    );
+    style.highlight_theme = palette.appearance.syntax_theme();
+    TextView::markdown("highlighted-code", source)
+        .style(style)
+        .code_block_actions(|_, _, _| div())
+}
+
+fn numbered_code(
+    code: &str,
+    content: AnyElement,
+    palette: Palette,
+    line_height: Pixels,
+    zoom: f32,
+) -> gpui::Div {
+    div().flex().items_start()
+        .child(
+            div().flex_none().w(CODE_GUTTER * zoom).pr(px(12. * zoom)).text_right()
+                .text_color(palette.appearance.color("--dot").unwrap_or(palette.muted))
+                .children(
+                    (1..=code.split('\n').count())
+                        .map(|n| div().h(line_height).child(n.to_string())),
+                ),
+        )
+        .child(div().flex_1().min_w_0().pr(px(18. * zoom)).child(content))
+}
+
+fn wrapped_code(
+    code: &str,
+    highlights: &[(Range<usize>, HighlightStyle)],
+    palette: Palette,
+    font_size: Pixels,
+    line_height: Pixels,
+    zoom: f32,
+) -> gpui::Div {
+    let mut start = 0;
+    div()
+        .w_full()
+        .font_family(CODE_FONT)
+        .text_size(font_size)
+        .line_height(line_height)
+        .children(code.split('\n').enumerate().map(|(index, line)| {
+            let end = start + line.len();
+            let line_highlights = highlights.iter().filter_map(|(range, style)| {
+                let lo = range.start.max(start);
+                let hi = range.end.min(end);
+                (lo < hi).then(|| (lo - start..hi - start, *style))
+            });
+            let text = gpui::StyledText::new(if line.is_empty() { " ".to_owned() } else { line.to_owned() })
+                .with_highlights(line_highlights.collect::<Vec<_>>());
+            start = end + 1;
+            div().flex().items_start().min_h(line_height)
+                .child(div().w(CODE_GUTTER * zoom).flex_none().pr(px(12. * zoom)).text_right()
+                    .text_color(palette.appearance.color("--dot").unwrap_or(palette.muted))
+                    .child((index + 1).to_string()))
+                .child(div().flex_1().min_w_0().pr(px(18. * zoom)).child(text))
+        }))
 }
 
 fn code_header(
@@ -2027,56 +2234,151 @@ fn code_header(
     palette: Palette,
     scale: f32,
     live: bool,
+    bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
 ) -> (gpui::Div, gpui::Stateful<gpui::Div>) {
     let language = lang.unwrap_or_else(|| "text".into());
-    let frame = (!live).then(|| -> SharedString {
+    let title = if language.as_str() == "text" {
+        "Code".into()
+    } else {
+        format!("{language} code").into()
+    };
+    let action_size = TypeRole::Meta.scaled(scale);
+    let line_count = code.split('\n').count();
+    let raw_code = code.clone();
+    let draft = (!live).then(|| {
         let longest = code
             .split(|c| c != '`')
             .map(str::len)
             .max()
             .unwrap_or_default();
         let fence = "`".repeat((longest + 1).max(3));
-        format!("{fence}{language}\n{code}\n{fence}").into()
+        super::DraftText {
+            session: session.to_owned(),
+            desktop: desktop.clone(),
+            text: format!("{fence}{language}\n{code}\n{fence}").into(),
+            prefix: "",
+            tooltip: "Attach this code to your message",
+            icon_only: false,
+            font_size: action_size,
+        }
     });
     let header = div()
         .flex()
         .items_center()
         .gap(px(12.))
         .text_color(palette.muted)
-        .text_size(px(12.))
-        .child(div().flex_1().font_family(CODE_FONT).child(language))
-        .children(frame.clone().map(|text| {
+        .text_size(TypeRole::Caption.scaled(scale))
+        .child(div().flex_1().font_family(CODE_FONT).child(language.clone()))
+        .children(draft.clone().map(|draft| {
             div()
                 .id("send-code")
                 .flex_none()
                 .opacity(0.)
                 .group_hover("code-frame", |style| style.opacity(1.))
                 .in_focus(|style| style.opacity(1.))
-                .child(super::DraftText {
-                    session: session.to_owned(),
-                    desktop: desktop.clone(),
-                    text,
-                    prefix: "",
-                    tooltip: "Attach this code to your message",
-                    icon_only: false,
-                })
+                .child(draft)
         }))
         .child(super::CopyButton {
             palette: Some(palette),
+            font_size: Some(action_size),
             ..copy_button("copy-code", "Copy the code", code)
         });
     let actions = div()
         .id("code-frame-actions")
         .flex()
         .items_center()
-        .children(frame.map(|source| {
-            super::reader_button("read-code", "Full screen", "Code", source, palette, scale)
+        .children(draft.map(|draft| {
+            markdown_focus_button("read-code", title, draft, palette, scale, move |window| {
+                bounds.as_ref().map(|bounds| bounds.get().size)
+                    .filter(|size| size.width > px(0.))
+                    .unwrap_or_else(|| size(
+                        px(520.).min(window.viewport_size().width),
+                        px(38.) + action_size * 1.75 * line_count.min(24) as f32,
+                    ))
+            }, Some((language, raw_code)))
                 .icon(gpui_component::IconName::Maximize)
                 .label("")
                 .size(px(22.))
                 .px_0()
         }));
     (header, actions)
+}
+
+fn markdown_focus_button(
+    id: &'static str,
+    title: SharedString,
+    draft: super::DraftText,
+    palette: Palette,
+    scale: f32,
+    inline_size: impl Fn(&Window) -> Size<Pixels> + 'static,
+    code: Option<(SharedString, SharedString)>,
+) -> Button {
+    Button::new(id)
+        .ghost()
+        .tooltip("Full screen")
+        .accessibility_label(format!("Open {title} full screen"))
+        .on_click(move |_, window, cx| {
+            let source = draft.text.clone();
+            let body_draft = draft.clone();
+            let body_code = code.clone();
+            let overlay = FocusOverlay::new(title.clone(), palette, FocusMode::Element(inline_size(window)),
+                move |stage, _, _| {
+                    let scale = scale * stage.scale;
+                    if let Some((language, code)) = body_code.as_ref() {
+                        let font = TypeRole::Meta.scaled(scale);
+                        let line = font * 1.75;
+                        let zoom = stage.scale;
+                        let wrap = wraps_code(language);
+                        let lines = if wrap {
+                            wrapped_code(code, &[], palette, font, line, zoom).into_any_element()
+                        } else {
+                            numbered_code(
+                                code,
+                                highlighted_code(source.clone(), palette, font, line).into_any_element(),
+                                palette, line, zoom,
+                            ).min_w(code_width(code, font, zoom)).into_any_element()
+                        };
+                        return div().w_full().overflow_hidden().rounded(px(10.))
+                            .border_1().border_color(palette.line).bg(palette.surface)
+                            .child(
+                                div().flex().items_center().gap(px(12.)).px(px(12. * zoom))
+                                    .min_h(px(37.5 * zoom)).border_b_1().border_color(palette.line)
+                                    .bg(palette.appearance.color("--surface2").unwrap_or(palette.surface))
+                                    .child(div().flex_1().min_w_0().truncate().font_family(CODE_FONT)
+                                        .text_size(TypeRole::Caption.scaled(scale))
+                                        .text_color(palette.muted).child(language.clone()))
+                                    .child(
+                                        div().flex_none().max_w_full().flex().flex_wrap()
+                                            .items_center().justify_end().gap(px(8.))
+                                            .child(div().flex_none().child(body_draft.clone()))
+                                            .child(div().flex_none().child(super::CopyButton {
+                                                palette: Some(palette),
+                                                font_size: Some(body_draft.font_size),
+                                                ..copy_button("copy-code", "Copy the code", code.clone())
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div().id("focus-code-body").w_full().font_family(CODE_FONT)
+                                    .text_size(font).line_height(line).py(px(8. * zoom))
+                                    .when(!wrap, |body| body.overflow_x_scroll().whitespace_nowrap())
+                                    .child(lines),
+                            )
+                            .into_any_element();
+                    }
+                    style_markdown_sized(
+                        TextView::markdown("focus-markdown-block", source.clone()),
+                        false, palette, scale, 1., Some(stage.size.width),
+                    ).code_block_actions(|_, _, _| div()).into_any_element()
+                });
+            let overlay = if code.is_none() {
+                let draft = draft.clone();
+                overlay.actions(move |_, _| div().flex_none().child(draft.clone()))
+            } else {
+                overlay
+            };
+            open_focus(overlay, window, cx);
+        })
 }
 
 /// Selection inside one unwrapped code block, gutter included. A drag that leaves the frame
@@ -2237,6 +2539,8 @@ impl RenderOnce for CodeSelect {
             .min_w(self.min_width)
             .track_focus(&focus)
             .cursor_text()
+            // Right-click reading skips code, as the web skips `.frame`.
+            .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_action({
                 let pick = pick.clone();
                 move |_: &gpui_component::input::Copy, _, cx| {
@@ -2376,38 +2680,68 @@ pub(super) fn style_markdown(
     palette: Palette,
     scale: f32,
 ) -> TextView {
-    let code_size = (13. * scale).max(12.);
+    style_markdown_frames(view, has_embedded_images, palette, scale, 1.)
+}
+
+pub(super) fn reply_heading_size(level: u8, scale: f32) -> Pixels {
+    px(match level {
+        1 => 24.,
+        2 => 21.,
+        3 => 18.,
+        _ => 16.,
+    } * scale)
+}
+
+pub(super) fn reply_heading_margin(window: &Window) -> Pixels {
+    (px(22.) - window.rem_size() * MARKDOWN_PARAGRAPH_GAP).max(px(0.))
+}
+
+pub(super) fn style_markdown_frames(
+    view: TextView,
+    has_embedded_images: bool,
+    palette: Palette,
+    scale: f32,
+    frame_opacity: f32,
+) -> TextView {
+    style_markdown_sized(view, has_embedded_images, palette, scale, frame_opacity, None)
+}
+
+fn style_markdown_sized(
+    view: TextView,
+    has_embedded_images: bool,
+    palette: Palette,
+    scale: f32,
+    frame_opacity: f32,
+    focus_width: Option<Pixels>,
+) -> TextView {
+    let code_size = TypeRole::Meta.scaled(scale);
     let mut code = StyleRefinement::default()
         .font_family(CODE_FONT)
-        .text_size(px(code_size))
-        .line_height(px(code_size * 1.75))
+        .text_size(code_size)
+        .line_height(code_size * 1.75)
         .bg(palette.surface)
         .border_1()
         .border_color(palette.line)
-        .rounded(px(10.))
-        .max_h(px(360.));
-    code.overflow.y = Some(Overflow::Scroll);
+        .opacity(frame_opacity)
+        .rounded(px(10.));
+    if focus_width.is_none() {
+        code = code.max_h(px(360.));
+        code.overflow.y = Some(Overflow::Scroll);
+    }
     code.overflow.x = Some(Overflow::Scroll);
     let mut table = StyleRefinement::default()
         .bg(palette.surface)
         .border_color(palette.line)
-        .w(px(520.))
+        .w(focus_width.unwrap_or(px(520.)))
         .max_w_full()
         // Kit scales inline code by .875; the web uses .86 of the table text.
-        .text_size(px(14. * scale * (0.86 / 0.875)))
+        .text_size(TypeRole::Ui.scaled(scale) * (0.86 / 0.875))
         .line_height(gpui::relative(1.6))
         .rounded(px(10.));
     table.overflow.x = Some(Overflow::Scroll);
     let mut style = TextViewStyle::default()
         .paragraph_gap(rems(MARKDOWN_PARAGRAPH_GAP))
-        .heading_font_size(move |level, _| {
-            px(match level {
-                1 => 24.,
-                2 => 21.,
-                3 => 18.,
-                _ => 16.,
-            } * scale)
-        })
+        .heading_font_size(move |level, _| reply_heading_size(level, scale))
         .inline_code(HighlightStyle {
             background_color: Some(palette.soft),
             ..Default::default()
@@ -2419,7 +2753,7 @@ pub(super) fn style_markdown(
                 .bg(palette.surface)
                 .text_color(palette.appearance.color("--faint").unwrap_or(palette.muted))
                 .font_weight(gpui::FontWeight::NORMAL)
-                .text_size(px(12.)),
+                .text_size(TypeRole::Caption.scaled(scale)),
         )
         .table_cell(
             StyleRefinement::default()
@@ -2449,10 +2783,14 @@ pub(super) fn style_markdown(
                 .flex()
                 .items_center()
                 .gap(px(8.))
+                .opacity(frame_opacity)
                 .text_color(palette.muted)
-                .text_size(px(12.))
+                .text_size(TypeRole::Caption.scaled(scale))
                 .child(div().child(block.lang().unwrap_or_else(|| "text".into())))
-                .child(copy_button("copy-code", "Copy the code", block.code()))
+                .child(super::CopyButton {
+                    font_size: Some(TypeRole::Meta.scaled(scale)),
+                    ..copy_button("copy-code", "Copy the code", block.code())
+                })
         });
     // The toolkit's built-in data URL decoder requires its default image source.
     if has_embedded_images {
@@ -2480,7 +2818,7 @@ pub(super) fn thumbnail_size(src: &str, max_height: f32) -> Option<(f32, f32)> {
     Some((width * scale, height * scale))
 }
 
-fn image_block(raw: &str) -> Option<(ConversationImage, String)> {
+fn image_block(raw: &str, web_url: Option<&str>) -> Option<(ConversationImage, String)> {
     if raw.contains('\n') || raw.starts_with('`') {
         return None;
     }
@@ -2492,13 +2830,7 @@ fn image_block(raw: &str) -> Option<(ConversationImage, String)> {
         } else {
             (raw.trim_matches('`'), "")
         };
-    let media = local_image_path(path)
-        .map(ConversationImage::Local)
-        .or_else(|| {
-            raw.starts_with("![")
-                .then(|| ConversationImage::remote(path))
-                .flatten()
-        })?;
+    let media = markdown_image(path, raw.starts_with("!["), web_url)?;
     let label = if label.is_empty() {
         match &media {
             ConversationImage::Local(path) => path.file_name()?.to_string_lossy().into_owned(),
@@ -2508,6 +2840,14 @@ fn image_block(raw: &str) -> Option<(ConversationImage, String)> {
         label.to_owned()
     };
     Some((media, label))
+}
+
+fn markdown_image(path: &str, embedded: bool, web_url: Option<&str>) -> Option<ConversationImage> {
+    let local = local_image_path(path).map(ConversationImage::Local);
+    if local.is_some() || !embedded {
+        return local;
+    }
+    ConversationImage::attachment(path, web_url).or_else(|| ConversationImage::remote(path))
 }
 
 pub(crate) fn local_image_path(src: &str) -> Option<PathBuf> {
@@ -2573,6 +2913,121 @@ fn decode_path(path: &str) -> Option<String> {
         }
     }
     String::from_utf8(bytes).ok()
+}
+
+pub(super) fn app_path<'a>(url: &'a str, origin: Option<&str>) -> Option<&'a str> {
+    if url.starts_with('/') && !url.starts_with("//") {
+        return Some(url);
+    }
+    let absolute = url.strip_prefix("http://")?;
+    let (authority, path) = absolute.split_at(absolute.find('/')?);
+    let (_, port) = origin?.rsplit_once(':')?;
+    let (host, url_port) = authority.rsplit_once(':')?;
+    (matches!(host, "localhost" | "127.0.0.1" | "[::1]") && url_port == port)
+        .then_some(path)
+}
+
+pub(crate) fn open_app_link(
+    url: &str,
+    desktop: &WeakEntity<Desktop>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let Some(app) = desktop.upgrade() else { return false };
+    let origin = app.read(cx).web_url();
+    let Some(route) = app_path(url, origin.as_deref()) else { return false };
+    if let Some(query) = route.strip_prefix("/?")
+        && let Some(id) = query.split('#').next().unwrap_or_default().split('&')
+            .find_map(|part| part.strip_prefix("resume="))
+            .and_then(decode_path)
+            .filter(|id| !id.is_empty())
+    {
+        app.update(cx, |app, cx| app.open_session(id, window, cx));
+        return true;
+    }
+    let Some(file) = route.strip_prefix("/files/") else { return false };
+    let (path, fragment) = file.split_once('#').unwrap_or((file, ""));
+    let Some(name) = path.split('?').next()
+        .and_then(|path| path.rsplit('/').next())
+        .and_then(decode_path)
+    else { return false };
+    let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    if is_raster(Path::new(name)) {
+        let Some(image) = ConversationImage::attachment(route, origin.as_deref()) else { return false };
+        image.open(name.into(), desktop.clone(), window, cx);
+        return true;
+    }
+    let extension = Path::new(name).extension().and_then(|ext| ext.to_str())
+        .unwrap_or_default().to_ascii_lowercase();
+    let language = match extension.as_str() {
+        "txt" | "log" | "csv" | "tsv" => "text",
+        "md" | "markdown" => "markdown",
+        "html" | "htm" | "xml" | "svg" | "css" | "json" | "toml" | "yaml" | "yml"
+        | "rs" | "js" | "jsx" | "tsx" | "ts" | "py" | "sh" | "sql" | "go" | "java"
+        | "c" | "cpp" | "h" | "rb" | "php" | "swift" => extension.as_str(),
+        "mjs" | "cjs" => "js",
+        _ => return false,
+    };
+    if let Some((_, encoded)) = path.strip_prefix("local/").and_then(|local| local.split_once('/'))
+        && let Some(path) = decode_path(encoded.split('?').next().unwrap_or_default())
+    {
+        let path = if Path::new(&path).is_absolute() { path } else { format!("/{path}") };
+        let line = fragment.strip_prefix('L').and_then(|line| line.split('-').next())
+            .and_then(|line| line.parse().ok());
+        if app.update(cx, |app, cx| app.open_file_view(&path, line, window, cx)) {
+            return true;
+        }
+    }
+    let Some(url) = browser_url(route, origin.as_deref()) else { return false };
+    let palette = app.read(cx).palette;
+    let language = language.to_owned();
+    let content = cx.new(|_| None::<Result<SharedString, ()>>);
+    let pending = content.downgrade();
+    let url = url.split('#').next().unwrap_or_default().to_owned();
+    let fetch = cx.background_executor().spawn(async move { read_file_preview(&url, &language) });
+    window.spawn(cx, async move |cx| {
+        let result = fetch.await;
+        let _ = cx.update(|window, cx| {
+            if pending.update(cx, |content, _| *content = Some(result)).is_ok() {
+                window.refresh();
+            }
+        });
+    }).detach();
+    let overlay = FocusOverlay::new(name.to_owned(), palette, FocusMode::MonoText, move |stage, _, cx| {
+        match content.read(cx) {
+            Some(Ok(source)) => {
+                let font = stage.text_size.unwrap_or(px(16.));
+                highlighted_code(source.clone(), palette, font, font * 1.5).into_any_element()
+            }
+            Some(Err(())) => div().id("file-preview-error").role(Role::Alert)
+                .child("File preview unavailable").into_any_element(),
+            None => div().id("file-preview-loading").role(Role::Status)
+                .child("Loading…").into_any_element(),
+        }
+    });
+    open_focus(overlay, window, cx);
+    true
+}
+
+fn read_file_preview(url: &str, language: &str) -> Result<SharedString, ()> {
+    const MAX_BYTES: usize = 256 * 1024;
+    let output = Command::new("curl")
+        .args(["-q", "--silent", "--fail", "--globoff", "--proto", "=http",
+            "--noproxy", "*", "--max-time", "8", "--max-filesize"])
+        .arg(MAX_BYTES.to_string())
+        .args(["--url", url])
+        .output()
+        .map_err(|_| ())?;
+    if !output.status.success() || output.stdout.len() > MAX_BYTES {
+        return Err(());
+    }
+    let text = String::from_utf8(output.stdout).map_err(|_| ())?;
+    if text.contains('\0') {
+        return Err(());
+    }
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or_default();
+    let fence = "`".repeat((longest + 1).max(3));
+    Ok(format!("{fence}{language}\n{text}\n{fence}").into())
 }
 
 pub(super) fn browser_url(url: &str, web_url: Option<&str>) -> Option<String> {

@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod clipboard;
+#[cfg(target_os = "linux")]
+mod desktop_entry;
 mod engine;
 mod external;
 mod media;
@@ -72,8 +74,17 @@ fn main() {
             shell::quit
         ])
         .setup(|app| {
+            #[cfg(target_os = "linux")]
+            if let Some(appimage) = app.env().appimage {
+                if let Err(error) = app.path().data_dir().and_then(|data_dir| {
+                    desktop_entry::install_appimage(&data_dir, std::path::Path::new(&appimage))
+                        .map_err(Into::into)
+                }) {
+                    eprintln!("Could not register AppImage window icons: {error}");
+                }
+            }
             app.manage(update::Updates::default());
-            if update::SOURCE_DIR.is_none() {
+            if update::source_dir().is_none() {
                 app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
                 app.handle().plugin(tauri_plugin_process::init())?;
             }
@@ -151,6 +162,8 @@ fn main() {
                     .log("Tray unavailable: no appindicator library");
             }
             Shell::start(app.handle().clone());
+            #[cfg(target_os = "linux")]
+            update::watch_launcher(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
