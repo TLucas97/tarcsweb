@@ -1,6 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from 'react';
 import { create } from 'zustand';
-import { currentSummary, useStore } from './store.ts';
 import { send } from './socket.ts';
 import { useFocus, closeFocus } from './Focus.tsx';
 import { useTree } from './tree.ts';
@@ -77,8 +76,8 @@ function sendToChat(text: string) {
   closeFocus();
 }
 
-function copyPath(rel: string) {
-  void navigator.clipboard?.writeText(rel).then(() => {
+function copyPath(rel: string, path: string) {
+  void navigator.clipboard?.writeText(path).then(() => {
     useUi.setState({ copied: rel });
     clearTimeout(copiedTimer);
     copiedTimer = window.setTimeout(() => useUi.setState({ copied: null }), 1400);
@@ -94,11 +93,13 @@ function menuAt(e: MouseEvent<HTMLElement>): MenuAt {
 
 function rowMenu(e: MouseEvent<HTMLElement>, rel: string, dir: boolean) {
   e.preventDefault();
-  const ref = mention(rel, dir);
+  const { viewRoot } = useTree.getState();
+  const path = viewRoot ? `${viewRoot}/${rel}` : rel;
+  const ref = mention(path, dir);
   useUi.setState({
     menu: {
       at: menuAt(e), caption: ref, target: rel,
-      items: [{ label: 'Send to chat', run: () => sendToChat(`${ref} `) }, { label: 'Copy path', run: () => copyPath(rel) }],
+      items: [{ label: 'Send to chat', run: () => sendToChat(`${ref} `) }, { label: 'Copy path', run: () => copyPath(rel, path) }],
     },
   });
 }
@@ -185,11 +186,11 @@ function FindBox() {
       return;
     }
     const id = setTimeout(() => {
-      const { sessionId, find } = useTree.getState();
+      const { sessionId, viewRoot, find } = useTree.getState();
       if (!sessionId) return;
       // The last answer stays up until the new one lands.
       useTree.setState({ find: { query: t, found: find?.found ?? null, ...(find?.found ? { stale: true as const } : {}) } });
-      send({ type: 'tree-find', sessionId, query: t });
+      send({ type: 'tree-find', sessionId, viewRoot, query: t });
     }, FIND_DEBOUNCE_MS);
     return () => clearTimeout(id);
   }, [q]);
@@ -350,7 +351,9 @@ function Code({ path, text, line }: { path: string; text: string; line: number |
 
   const quote = () => {
     const q = quoteOf(box.current!, src.current.plain);
-    return q && { ...q, ref: `${src.current.path}:L${q.from}${q.to > q.from ? `-${q.to}` : ''}` };
+    const { viewRoot } = useTree.getState();
+    const path = viewRoot ? `${viewRoot}/${src.current.path}` : src.current.path;
+    return q && { ...q, ref: `${path}:L${q.from}${q.to > q.from ? `-${q.to}` : ''}` };
   };
   const sendQuote = () => {
     const q = quote();
@@ -450,7 +453,7 @@ const RASTER = /\.(png|jpe?g|gif|webp)$/i;
 
 // Raster images are binary to the tree, so they show through the server's signed image URL instead.
 function TreeImage({ path }: { path: string }) {
-  const cwd = useStore((s) => currentSummary(s)?.cwd ?? '');
+  const cwd = useTree((s) => s.cwd);
   const [src, setSrc] = useState<string | null | undefined>(undefined);
   useEffect(() => {
     let live = true;
@@ -501,7 +504,7 @@ function Viewer() {
 export default function FilesPanel() {
   const hidden = useTree((s) => s.hidden);
   const finding = useTree((s) => !!s.find);
-  const folder = useStore((s) => baseName(currentSummary(s)?.cwd ?? ''));
+  const folder = useTree((s) => baseName(s.cwd));
   useEffect(() => () => useUi.setState({ menu: null }), []);
   return (
     <div className="ft">

@@ -35,7 +35,7 @@ import { ActiveSkills } from './activeSkills.ts';
 import { CodexAgents } from './codex/agents.ts';
 import { OpencodeAgents } from './opencode/agents.ts';
 import { ImageJobs } from './codex/images.ts';
-import { APP_TOOLS, CODE_TOOL, CODEX_TOOLS, OPENCODE_TOOLS, PLUMBING, ToolLog, VISUAL_MODE, checklistKey, describeTool, planOf, protoKey, roundKey, roundText, uploadKey } from './tools.ts';
+import { APP_TOOLS, CODE_TOOL, CODEX_TOOLS, OPENCODE_TOOLS, PLUMBING, ToolLog, VISUAL_MODE, checklistKey, describeTool, planOf, predictKey, protoKey, roundKey, roundText, uploadKey } from './tools.ts';
 import { APP_TOOL_NAMES, CODEX_ONLY, PERMISSION_ANSWER, appServer, callServer, codexInstalled, type Brokers, type ClaudeBroker, type CodexBroker, type OpenCodeBroker, type ProtoChecks, type SessionBroker } from './appTools.ts';
 import { runbar } from './runbar/index.ts';
 import { grantTools, TOOL_SERVERS, type ToolGrant } from './mcpHost.ts';
@@ -59,6 +59,8 @@ import { clockNote } from './prompt.ts';
 import { fenceOpenAfter, previewTail, shownText } from './stretch.ts';
 import { livePrompt } from './session/promptReload.ts';
 import { EventLog } from './session/eventLog.ts';
+import { WorkRoots } from './session/workRoots.ts';
+import { canMoveTranscript } from './branch.ts';
 import { CHROME, McpMenu } from './session/mcpMenu.ts';
 import { PROGRESS_NOTE, PROGRESS_TOOL, capAdd, guard } from './session/util.ts';
 import { BROWSER_HOOK_SEC, BrowserGate, agentKey } from './session/browserGate.ts';
@@ -72,6 +74,7 @@ import { Stream, type ResultMessage, type SystemMessage } from './session/stream
 import { AdvisorCalls } from './session/advisor.ts';
 import { PanelFeed } from './session/panelFeed.ts';
 import { UiReplyCheck } from './uiCheck.ts';
+import { links, type LinkHost } from './link/manager.ts';
 
 // Handoff runs well before the SDK's auto-compact, so it only counts below the model's window.
 const handoffBelow = (max: number) => {
@@ -82,6 +85,17 @@ const handoffBelow = (max: number) => {
 // context-handoff never compacts under the SDK, so the app runs the handoff itself (see session/handoff.ts).
 // The mods ship in the repo; tarcsweb carries the bundled skills (grilling, learn-app, validate-pr) and no tools.
 const WEB_MODS = [...MODS, 'tarcsweb'].map(modDir).join(':');
+// Makes a CLI that refuses to start say why in its result (startup_failure_reason), not only on stderr.
+process.env.CLAUDE_CODE_STARTUP_FAILURE_RESULTS ??= '1';
+// Plain words for the start-up failures a user can act on; the rest show Claude Code's own text.
+const STARTUP_FAILURES: Partial<Record<string, string>> = {
+  resume_target_not_found: 'Claude Code could not find this conversation to reopen. It may have been moved or deleted.',
+  consumer_terms_review_in_terminal: 'Claude Code needs you to review the updated Consumer Terms. Run claude in a terminal once, then try again.',
+  consumer_terms_accept_on_web: 'Claude Code needs you to accept the updated Consumer Terms on claude.ai, then try again.',
+  cwd_unavailable: 'Claude Code cannot read this folder. It may have been moved, deleted or renamed.',
+  session_held_by_background: 'This conversation is still running as a background session.',
+  config_file_invalid: 'A Claude Code config file is not valid JSON, so the session cannot start until it is fixed.',
+};
 
 export type { HandoffDoc, Held, UiPromptAsk };
 
@@ -359,6 +373,8 @@ export class Session {
   private cliCodex = true;
   // Whether the running CLI has the code tool (Settings → Code Mode), so forks keep the same tools.
   private cliCodeMode = false;
+  // Settings → Tutor at CLI start, so forks keep the same prompt and tools.
+  private cliTutor = true;
   private cliReasoning = false;
   private gate: BrowserGate;
   // An early interrupt can still end the turn as 'success'; this keeps it reported as stopped.
@@ -434,6 +450,7 @@ export class Session {
   private closed = false;
 
   private onChange: () => void;
+  readonly workRoots: WorkRoots;
   private settlementTimer: ReturnType<typeof setTimeout> | null = null;
   private settlementReady = false;
   private settlementSince: number | null = null;
@@ -443,7 +460,8 @@ export class Session {
   private closingBlockers: CompletionBlockers | null = null;
 
   constructor(init: SessionInit, onChange: () => void, hub: Hub) {
-    this.onChange = () => { this.syncSettlement(); onChange(); };
+    this.onChange = () => { this.syncSettlement(); onChange(); links.changed(this.id); };
+    this.workRoots = new WorkRoots(init.cwd, () => { if (!this.closed) onChange(); });
     this.hub = hub;
     this.chapters = init.chapters ?? new Chapters();
     this.tools = init.tools ?? new ToolLog(init.cwd);
@@ -577,12 +595,13 @@ export class Session {
       mapChanged: () => this.mapChanged(),
     });
     this.stream = new Stream({
-      cwd: this.cwd, tools: this.tools, intercept: (m) => !this.resumeAttempt && this.remote.intercept(m), track: (m) => this.tracker.handle(m),
+      cwd: this.cwd, tools: this.tools, workRoots: this.workRoots, intercept: (m) => !this.resumeAttempt && this.remote.intercept(m), track: (m) => this.tracker.handle(m),
       showReasoning: () => this.cliReasoning,
       lifecycle: (uuid, state) => this.onLifecycle(uuid, state), openTurn: () => this.openTurn(), cacheUsed: (c) => this.handover.cacheUsed(c), replyDelta: (id, delta) => this.replyDelta(id, delta),
       replyText: (id, text, delta, synthetic) => this.replyText(id, text, delta, synthetic), activity: (t) => this.setActivity(t), push: (e) => this.push(e),
       touch: () => this.touch(), toolSeen: (id, name, input) => this.toolSeen(id, name, input), mainToolCall: (id, name, input) => this.mainToolCall(id, name, input),
       dropLogPartials: (id) => this.events.dropPartials(id), toolResult: (id, content, isError) => this.onToolResult(id, content, isError),
+      toolRewritten: () => this.toast('A mod changed a tool result before Claude read it'),
       result: (m) => this.onResult(m), rateLimit: (info) => this.hub.rateLimit(info), system: (m) => this.onSystem(m),
       advisor: this.advisorCalls,
     });
@@ -613,7 +632,7 @@ export class Session {
     const changesId = init.codexThreadId ?? init.opencodeSessionId ?? this.id;
     this.changes = new ChangeLog(this.cwd, (card) => this.push({ type: 'changes', ...card }), (owner) => this.tracker.nameOf(owner) ?? 'Agent', changesId);
     this.codex = new CodexAgents({
-      cwd: this.cwd, mode: () => this.mode, changed: () => this.panelChanged(),
+      cwd: this.cwd, mode: () => this.mode, changed: () => this.panelChanged(), tracker: this.tracker,
       speed: () => this.codexAgentSpeed,
       edited: (owner, path, before, after, note, add, rm) => {
         this.changes.recordTexts({ id: owner, main: false }, path, before, after, note);
@@ -625,7 +644,7 @@ export class Session {
     });
     this.tracker.attach(this.codex);
     this.opencodeAgents = new OpencodeAgents({
-      cwd: this.cwd, mode: () => this.mode, changed: () => this.panelChanged(),
+      cwd: this.cwd, mode: () => this.mode, changed: () => this.panelChanged(), tracker: this.tracker,
       edited: (owner, path, before, after, note, add, rm) => {
         this.changes.recordTexts({ id: owner, main: false }, path, before, after, note);
         this.chapters.edited(displayPath(this.cwd, path), add, rm);
@@ -1636,7 +1655,7 @@ export class Session {
       // Codex has no Agent tool to build a visual in the background, so visual_mode answers here.
       // OpenCode has no image tool of the app's; without the Codex CLI its tools stay out, as on Claude tabs.
       const omit = opencode ? ['show_chart', ...CODEX_ONLY.filter((n) => n === 'generate_image' || !codexInstalled())] : ['generate_image', 'show_chart'];
-      return appServer({ ...this.brokers(claude), visualMode: undefined }, omit).instance;
+      return appServer({ ...this.brokers(claude), visualMode: undefined }, config.tutor ? omit : [...omit, 'ask_predict']).instance;
     }, [...TOOL_SERVERS, ...panel.keys()]));
   }
 
@@ -1664,6 +1683,7 @@ export class Session {
       opencode: takeBack(this.opencodeBroker),
       sessions: this.hub.sessions(this.id), browserChoice, commands: (args) => runbar.agent(this.cwd, args), ...(claude ? { claude: takeBack(claude) } : {}),
       protoChecks: this.protoChecks, visualMode: (mode, signal) => this.asks.visualMode(mode, signal),
+      link: links.broker(this.id, () => this.mode === 'bypassPermissions'),
     };
   }
 
@@ -1696,6 +1716,7 @@ export class Session {
       push: (e) => this.push(e),
       text: (id, delta) => this.replyDelta(id, delta),
       activity: (t) => this.setActivity(t),
+      workCommand: (command, cwd) => this.workRoots.command(command, cwd),
       tool: (e) => {
         this.chapters.tool();
         this.push(e);
@@ -1713,6 +1734,8 @@ export class Session {
       },
       turnEnded: (ok, subtype, text, ms, more) => this.codexTurnEnd(ok, subtype, text, ms, more),
       edited: (path, before, after, note, add, rm) => {
+        // Only applied edits widen the work roots; Claude's go through the stream's tool results.
+        this.workRoots.file(path, true);
         this.changes.recordTexts({ id: 'main', main: true }, path, before, after, note);
         this.tracker.mainFile(path, add, rm);
       },
@@ -1754,6 +1777,7 @@ export class Session {
       },
       toolConfig: () => this.codexTools().config,
       ownTool: (id, name, input) => {
+        this.workRoots.toolCall(id, name, input);
         if (!PLUMBING.has(name)) this.chapters.tool();
         if (name === OPENCODE_TOOLS.agent) {
           const o = (input ?? {}) as { description?: unknown; prompt?: unknown };
@@ -1770,12 +1794,13 @@ export class Session {
         this.touch();
       },
       ownResult: (id, content, isError) => {
+        this.workRoots.toolResult(id, isError);
         const ev = this.tools.result(id, content, isError);
         if (ev) this.push(ev);
       },
       instructions: () => {
         const base = livePrompt.codexPromptOf(config.language, connect.status?.loggedIn !== false, this.codexBrowsers().length > 0);
-        return [base, this.style === 'stretch' ? livePrompt.stretchGuide : '', this.kind === 'commander' ? livePrompt.commanderPrompt : ''].filter(Boolean).join('\n\n');
+        return [base, config.tutor ? livePrompt.tutorPrompt : livePrompt.tutorOff, this.style === 'stretch' ? livePrompt.stretchGuide : '', this.kind === 'commander' ? livePrompt.commanderPrompt : ''].filter(Boolean).join('\n\n');
       },
       reminder: () => livePrompt.codexReminderOf(config.language),
       note: () => {
@@ -1850,7 +1875,7 @@ export class Session {
       },
       instructions: () => {
         const base = livePrompt.opencodePromptOf(config.language, mcpKey(this.id), codexInstalled(), connect.status?.loggedIn !== false, this.codexBrowsers().length > 0, livePrompt.familyOf(this.model));
-        return [base, this.style === 'stretch' ? livePrompt.stretchGuide : '', this.kind === 'commander' ? livePrompt.commanderPrompt : ''].filter(Boolean).join('\n\n');
+        return [base, config.tutor ? livePrompt.tutorPrompt : livePrompt.tutorOff, this.style === 'stretch' ? livePrompt.stretchGuide : '', this.kind === 'commander' ? livePrompt.commanderPrompt : ''].filter(Boolean).join('\n\n');
       },
       turnNote: () => [livePrompt.opencodeReminderOf(config.language, this.model, this.effort), c.note()].filter(Boolean).join('\n\n'),
     };
@@ -1885,6 +1910,7 @@ export class Session {
     this.touch();
     this.hub.cliIdle();
     this.refreshBranch();
+    this.workRoots.refreshBranches();
   }
 
   // Every Claude turn end: its result, a CLI that ended mid-turn, or Force stop. before runs ahead of the
@@ -1936,6 +1962,7 @@ export class Session {
     this.armQueueCheck();
     this.hub.cliIdle();
     this.refreshBranch();
+    this.workRoots.refreshBranches();
   }
 
   // The ui check is advisory: it must never stop a turn from ending.
@@ -2012,6 +2039,9 @@ export class Session {
   }
 
   async stopTask(taskId: string) {
+    if (this.tracker.taskOf(taskId)?.external) {
+      return this.toast('Stop the agent to interrupt this command.');
+    }
     if (this.claude.has(taskId)) {
       await this.claude.stop(taskId, 'user');
       return;
@@ -2033,14 +2063,17 @@ export class Session {
     }
   }
 
-  // What a log watch reads for one background command: its live CLI tail, the SDK's output_file and the command text.
+  // Give the log watch the command's output from its own runner.
   logProbe(taskId: string): LogProbe | null {
     const proc = this.tracker.taskOf(taskId);
     if (!proc) return null;
     const q = this.q as WithTaskOutput | null;
+    const external = proc.external;
     return {
-      command: proc.command, cwd: this.cwd, ended: proc.state !== 'running', summary: proc.summary, outputFile: this.tracker.outputFile(taskId),
-      live: async () => (q?.getTaskOutput ? q.getTaskOutput(taskId) : null),
+      command: proc.command, cwd: external?.cwd ?? this.cwd, ended: proc.state !== 'running', summary: proc.summary, outputFile: proc.outputFile,
+      live: async () => external
+        ? { output: external.output, total_bytes: external.bytes, truncated: external.bytes > Buffer.byteLength(external.output) }
+        : q?.getTaskOutput?.(taskId) ?? null,
     };
   }
 
@@ -2051,6 +2084,12 @@ export class Session {
   // A turn is still being written to the transcript.
   get turnRunning() {
     return this.status === 'working' || this.turnOpen || this.handingOff;
+  }
+
+  canContinueInWorktree(path: string) {
+    if (this.kind || this.turnRunning || this.preparing || this.asks.waiting) return false;
+    if (this.provider === 'claude') return !!this.transcriptId && canMoveTranscript(path);
+    return this.provider === 'codex' && !!this.codexThreadId;
   }
 
   plainAsk(): PeerAsk | null {
@@ -2159,6 +2198,8 @@ export class Session {
     return {
       activity: this.preparing || this.activity, cost: this.cost, lastReply: this.lastReply,
       id: this.id, name: this.name, cwd: this.cwd, branch: this.branch, state: this.dockState(),
+      ...(this.workRoots.roots.length ? { workRoots: this.workRoots.roots.map((root) =>
+        this.canContinueInWorktree(root.path) ? { ...root, canContinue: true as const } : root) } : {}),
       needsYou: this.asks.waiting, background: this.tracker.agentsRunning(), lastActive: this.lastActive, doneAt: this.doneAt, mode: this.mode, model: this.model, effort: this.effort, speed: this.speed,
       codexAgentSpeed: this.codexAgentSpeed, ...(this.advisor ? { advisor: true } : {}), backgroundWork: this.tracker.workPending(),
       mcp: this.mcp.summary(), browserChoice: this.gate.choice,
@@ -2497,6 +2538,17 @@ export class Session {
     this.onceNote = text;
   }
 
+  // What this session shares over a session link, and where the link writes its divider.
+  get linkHost(): LinkHost {
+    return {
+      id: this.id, cwd: this.cwd,
+      status: () => ({ title: this.name, state: this.dockState(), line: this.preparing || this.activity }),
+      bypass: () => this.mode === 'bypassPermissions',
+      changedPaths: async () => (await this.changeIndex()).map((f) => f.path),
+      mark: (text) => this.push({ type: 'link-mark', id: `link:${randomUUID()}`, text, at: Date.now() }),
+    };
+  }
+
   private cancelResume() {
     if (!this.resumeAttempt) return false;
     void this.stopCli(false);
@@ -2696,6 +2748,7 @@ export class Session {
       if (entry.failed) this.push({ type: 'unqueued', id, unsent: true, retryable: false });
       this.releaseBootMessage(id, entry);
     }
+    links.sessionClosed(this.id);
     this.events.close();
     this.remote.wanted = false;
     this.closed = true;
@@ -2857,6 +2910,7 @@ export class Session {
   private setActivity(text: string) {
     if (text === this.activity) return;
     this.activity = text;
+    links.changed(this.id);
     this.mapChanged();
   }
 
@@ -2887,6 +2941,7 @@ export class Session {
     const ev = this.tools.call(id, name, input);
     if (ev) this.push(ev);
     if (name === APP_TOOLS.round) this.asks.choiceSeen(id, name, roundKey(input));
+    if (name === APP_TOOLS.predict) this.asks.choiceSeen(id, name, predictKey(input));
     if (name === APP_TOOLS.upload) this.asks.choiceSeen(id, name, uploadKey(input));
     // A check never waits for the user, so it must not claim the card a later call with the same page waits on.
     if (name === APP_TOOLS.prototype && (input as { check?: unknown })?.check !== true) this.asks.choiceSeen(id, name, protoKey(input));
@@ -2954,7 +3009,8 @@ export class Session {
   private promptHook: HookCallback = async (input) => {
     const own = this.resumeAttempt || input.hook_event_name !== 'UserPromptSubmit' || this.remote.ownPrompt(input.prompt);
     if (this.remote.wanted && !own) return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: PHONE_NOTE } };
-    const notes = [clockNote(), livePrompt.claudeReminderOf(this.model, this.effort), this.browserNote, this.stretchNote, this.onceNote, this.asks.takeUiFailNote()].filter(Boolean);
+    const linked = links.promptNote(this.id, (input.permission_mode ?? this.mode) === 'bypassPermissions');
+    const notes = [clockNote(), livePrompt.claudeReminderOf(this.model, this.effort), this.browserNote, this.stretchNote, this.onceNote, this.asks.takeUiFailNote(), linked].filter(Boolean);
     this.stretchNote = this.browserNote = this.onceNote = null;
     return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: notes.join('\n\n') } };
   };
@@ -3003,6 +3059,21 @@ export class Session {
   private subStartHook: HookCallback = async (input) => {
     if (input.hook_event_name !== 'SubagentStart' || !this.autoMode(input)) return {};
     return { hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: PROGRESS_NOTE.trim() } };
+  };
+
+  // A stop the user made needs no word; one from another session or the system would otherwise look like a silent halt.
+  private interruptHook: HookCallback = async (input) => {
+    if (input.hook_event_name !== 'Interrupt' || input.source === 'user') return {};
+    this.toast(input.source === 'session' ? 'Another session stopped this turn'
+      : input.reason === 'permission_denied' ? 'A denied permission stopped this turn' : 'Claude Code stopped this turn on its own');
+    return {};
+  };
+
+  // A skill's inline shell command runs with no tool row of its own, so the user sees it here.
+  private skillShellHook: HookCallback = async (input) => {
+    if (input.hook_event_name !== 'PreSkillShellCommand') return {};
+    this.toast(`${input.command_name} runs: ${oneLine(input.tool_input.command, 100)}`);
+    return {};
   };
 
   // A subagent's visual_mode card would land in the main chat, and background would spawn yet another agent.
@@ -3107,12 +3178,12 @@ export class Session {
   private baseOptions(brokers: Brokers, code: CodeBroker = NO_CODE): Options {
     const off = this.mcp.off();
     // The live CLI's browser section, so a handoff fork keeps the same prompt prefix.
-    const append = [livePrompt.visualPromptOf(this.cliCodex), this.cliBrowser, this.style === 'stretch' ? livePrompt.stretchGuide : '', this.kind === 'commander' ? livePrompt.commanderPrompt : ''].filter(Boolean).join('\n\n');
+    const append = [livePrompt.visualPromptOf(this.cliCodex), this.cliBrowser, this.cliTutor ? livePrompt.tutorPrompt : livePrompt.tutorOff, this.style === 'stretch' ? livePrompt.stretchGuide : '', this.kind === 'commander' ? livePrompt.commanderPrompt : ''].filter(Boolean).join('\n\n');
     return {
       systemPrompt: { type: 'preset', preset: 'claude_code', append },
       // A fresh server per process: an MCP server instance connects to one transport only. Charts are ```ui blocks now.
       // Without the Codex CLI its tools stay out, like their part of the prompt.
-      mcpServers: { app: appServer(this.cliCodeMode ? { ...brokers, code } : brokers, ['show_chart', ...(this.cliCodex ? [] : CODEX_ONLY)]) },
+      mcpServers: { app: appServer(this.cliCodeMode ? { ...brokers, code } : brokers, ['show_chart', ...(this.cliCodex ? [] : CODEX_ONLY), ...(this.cliTutor ? [] : ['ask_predict'])]) },
       // Part of the Agent tool's description, so forks keep the live CLI's list too.
       ...(this.cliAgents ? { agents: this.cliAgents } : {}),
       cwd: this.cwd,
@@ -3124,8 +3195,9 @@ export class Session {
       // deniedMcpServers merges from every layer, so it switches settings-loaded servers off for this process only.
       // The same layer sets Claude Code's built-in You should know mod from Settings, over the user's own choice.
       // EMIT_SESSION_STATE_EVENTS lets session_state_changed reach us (the SDK eats it otherwise), so turns the CLI starts itself show as working.
+      // autoCompactWindow keeps the full 1M window (clamped to smaller models), so the app's handoff runs before the SDK's ~400K default compacts.
       extraArgs: {
-        settings: JSON.stringify({ env: { CLAUDE_CODE_PLUGIN_DIRS: WEB_MODS, TARCSWEB: '1', CLAUDE_WEB: '1', CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' }, enabledPlugins: { 'cc-plugin-you-should-know@builtin': tuning().youShouldKnow && config.youShouldKnow }, ...(off.length ? { deniedMcpServers: off.map((serverName) => ({ serverName })) } : {}), ...(this.advisor ? { advisorModel: ADVISOR_MODEL } : {}) }),
+        settings: JSON.stringify({ autoCompactWindow: 1_000_000, env: { CLAUDE_CODE_PLUGIN_DIRS: WEB_MODS, TARCSWEB: '1', CLAUDE_WEB: '1', CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' }, enabledPlugins: { 'cc-plugin-you-should-know@builtin': tuning().youShouldKnow && config.youShouldKnow }, ...(off.length ? { deniedMcpServers: off.map((serverName) => ({ serverName })) } : {}), ...(this.advisor ? { advisorModel: ADVISOR_MODEL } : {}) }),
         ...(this.mcp.packs.includes(CHROME) ? { chrome: null } : {}),
       },
     };
@@ -3157,6 +3229,7 @@ export class Session {
     this.browserNote = null;
     this.cliCodex = codexInstalled();
     this.cliCodeMode = config.codeMode && this.kind !== 'commander';
+    this.cliTutor = config.tutor;
     this.cliReasoning = config.showReasoning;
     const base = this.baseOptions(this.brokers(), this.codeRunner);
     this.appMcp = base.mcpServers!.app;
@@ -3194,6 +3267,8 @@ export class Session {
         PermissionDenied: [{ matcher: BROWSER_TOOLS, hooks: [this.gate.doneHook] }],
         UserPromptSubmit: [{ hooks: [this.promptHook] }],
         SubagentStart: [{ hooks: [this.subStartHook] }],
+        Interrupt: [{ hooks: [this.interruptHook] }],
+        PreSkillShellCommand: [{ hooks: [this.skillShellHook] }],
       },
       permissionMode: this.mode,
       // Lets the mode menu switch to Bypass at runtime.
@@ -3441,6 +3516,11 @@ export class Session {
       this.handover.compactResult(m.subtype === 'success', this.compactError);
       return;
     }
+    if (m.subtype !== 'success' && m.startup_failure_reason) {
+      const why = m.startup_failure_reason;
+      const file = m.invalid_config_file?.path;
+      this.push({ type: 'error', message: `${STARTUP_FAILURES[why] ?? m.errors[0] ?? `Claude Code could not start (${why}).`}${file ? ` File: ${file}` : ''}` });
+    }
     const ok = m.subtype === 'success';
     const queued = this.sentBusy;
     // A turn ended after the replay went out, so the CLI has it even if no pickup event named its message.
@@ -3505,5 +3585,7 @@ export class Session {
     if (raw.subtype === 'bridge_state') this.remote.bridge(raw.state, raw.detail, raw.failure_kind);
     if (raw.subtype === 'ui_invalidate') this.surface?.invalidate();
     if (m.subtype === 'commands_changed') this.setCommands(m.commands);
+    // Warnings such as an invalid settings file left out (settings_not_in_effect) or managed hooks that failed to load.
+    if (m.subtype === 'informational' && (m.level === 'warning' || m.level === 'suggestion')) this.toast(oneLine(m.content, 240), TOAST_MS * 2);
   }
 }

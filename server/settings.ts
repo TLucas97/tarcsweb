@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { CONFIG_PATH, LANGUAGES, VOICE_NAME, config, handoffAt, normalize, obj, rawConfig, validClaimCheckers, type Raw } from './config.ts';
+import { CONFIG_PATH, LANGUAGES, VOICE_NAME, config, configuredLinkRelay, handoffAt, linkRelayOverride, normalize, obj, parseLinkRelay, rawConfig, validClaimCheckers, type Raw } from './config.ts';
 import { configuredClaimCheckers } from './claimVerify.ts';
 import { BROWSER_DEFAULTS, MODES, PERF_PROFILES, PROVIDERS, PROVIDER_EFFORTS, VISUAL_BUILDS, providerOf, type Provider, type SettingsPatch, type SettingsView } from './protocol.ts';
 import { perfForced, perfProfile, perfSaved } from './profile.ts';
@@ -12,7 +12,8 @@ const isObj = (v: unknown): v is Raw => !!v && typeof v === 'object' && !Array.i
 
 // Only what the dialog edits; voice and the ntfy server stay hand-edited in the file.
 export function checkPatch(p: unknown): string | null {
-  if (!isObj(p) || !Object.keys(p).every((k) => ['openMode', 'askEngine', 'groupAutoCleanup', 'commander', 'language', 'ntfy', 'handoffAt', 'idleHandoff', 'codeMode', 'codeHookRewrites', 'showReasoning', 'keepAwake', 'youShouldKnow', 'claimCheck', 'claimAutoCheck', 'claimCheckers', 'perf', 'browserAgents', 'defaults', 'providerDefaults', 'browserDefault', 'callVoice', 'visualBuild', 'recapRenderer', 'recapVoice'].includes(k))) return 'Unknown setting';
+  if (!isObj(p) || !Object.keys(p).every((k) => ['openMode', 'askEngine', 'groupAutoCleanup', 'commander', 'language', 'ntfy', 'linkRelay', 'handoffAt', 'idleHandoff', 'codeMode', 'codeHookRewrites', 'tutor', 'showReasoning', 'keepAwake', 'youShouldKnow', 'claimCheck', 'claimAutoCheck', 'claimCheckers', 'perf', 'browserAgents', 'defaults', 'providerDefaults', 'browserDefault', 'callVoice', 'visualBuild', 'recapRenderer', 'recapVoice'].includes(k))) return 'Unknown setting';
+  if (p.linkRelay !== undefined && p.linkRelay !== '' && !parseLinkRelay(p.linkRelay)) return 'Invalid relay URL';
   if (p.openMode !== undefined && !engines().some((e) => e.mode === p.openMode && e.available)) return 'This view engine is not available here';
   if (p.askEngine !== undefined && typeof p.askEngine !== 'boolean') return 'Unknown view engine setting';
   if (p.recapRenderer !== undefined && p.recapRenderer !== 'kokoro' && p.recapRenderer !== 'codex') return 'Unknown recap voice provider';
@@ -51,6 +52,7 @@ export function checkPatch(p: unknown): string | null {
   if (p.idleHandoff !== undefined && typeof p.idleHandoff !== 'boolean') return 'Unknown idle handoff setting';
   if (p.codeMode !== undefined && typeof p.codeMode !== 'boolean') return 'Unknown Code Mode setting';
   if (p.codeHookRewrites !== undefined && typeof p.codeHookRewrites !== 'boolean') return 'Unknown Code Mode hook setting';
+  if (p.tutor !== undefined && typeof p.tutor !== 'boolean') return 'Unknown tutor setting';
   if (p.showReasoning !== undefined && typeof p.showReasoning !== 'boolean') return 'Unknown reasoning setting';
   if (p.keepAwake !== undefined && typeof p.keepAwake !== 'boolean') return 'Unknown keep awake setting';
   if (p.perf !== undefined && !PERF_PROFILES.includes(p.perf as never)) return 'Unknown performance profile';
@@ -60,9 +62,10 @@ export function checkPatch(p: unknown): string | null {
 }
 
 export function settingsView(): SettingsView {
-  const context = { claimAutoCheck: config.claimAutoCheck, claimCheck: config.claimAutoCheck, claimCheckers: configuredClaimCheckers(), keepAwake: config.keepAwake, codeMode: config.codeMode, codeHookRewrites: config.codeHookRewrites, showReasoning: config.showReasoning };
+  const context = { claimAutoCheck: config.claimAutoCheck, claimCheck: config.claimAutoCheck, claimCheckers: configuredClaimCheckers(), keepAwake: config.keepAwake, codeMode: config.codeMode, codeHookRewrites: config.codeHookRewrites, tutor: config.tutor, showReasoning: config.showReasoning };
   return {
     groupAutoCleanup: config.groupAutoCleanup, commander: config.commander,
+    linkRelay: configuredLinkRelay() ?? undefined, linkRelayForced: !!linkRelayOverride,
     language: config.language, ntfy: config.ntfy, handoffAt: handoffAt(), idleHandoff: config.idleHandoff, youShouldKnow: config.youShouldKnow, ...context,
     perf: config.perf ?? null, perfForced: perfForced(), path: CONFIG_PATH, defaults: config.defaults, providerDefaults: config.providerDefaults, browserDefault: config.browserDefault,
     callVoice: config.callVoice, visualBuild: config.visualBuild,
@@ -74,6 +77,7 @@ export function settingsView(): SettingsView {
 type SavedPatch = SettingsPatch & { mcpDefaults?: NonNullable<typeof config.mcpDefaults>; desktopInstallDismissed?: boolean };
 function merge(raw: Raw, p: SavedPatch): Raw {
   const next: Raw = { ...raw };
+  if (p.linkRelay !== undefined) next.linkRelay = p.linkRelay.trim();
   if (p.desktopInstallDismissed !== undefined) next.desktopInstallDismissed = p.desktopInstallDismissed;
   if (p.mcpDefaults) next.mcpDefaults = p.mcpDefaults;
   if (p.language) next.language = p.language;
@@ -89,6 +93,7 @@ function merge(raw: Raw, p: SavedPatch): Raw {
   if (p.idleHandoff !== undefined) next.idleHandoff = p.idleHandoff;
   if (p.codeMode !== undefined) next.codeMode = p.codeMode;
   if (p.codeHookRewrites !== undefined) next.codeHookRewrites = p.codeHookRewrites;
+  if (p.tutor !== undefined) next.tutor = p.tutor;
   if (p.showReasoning !== undefined) next.showReasoning = p.showReasoning;
   if (p.keepAwake !== undefined) next.keepAwake = p.keepAwake;
   if (p.groupAutoCleanup !== undefined) next.groupAutoCleanup = p.groupAutoCleanup;

@@ -1,7 +1,10 @@
 use crate::{
     protocol::{ClientMessage, ServerMessage, ServerMessageTree, ServerMessageTreeFound, TreeFile},
     shell::Desktop,
-    theme::{Appearance, CODE_FONT, Palette},
+    theme::{
+        Appearance, CODE_FONT, Palette, TypeRole,
+        focus_overlay::{FocusMode, FocusOverlay, close_focus, open_focus},
+    },
 };
 use gpui::{
     AnyElement, AppContext, ClipboardItem, Context, Entity, Focusable, FontWeight, Image,
@@ -10,7 +13,7 @@ use gpui::{
     UniformListScrollHandle, Window, div, img, prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_component::{
-    Selectable as _, Sizable as _, WindowExt as _,
+    Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     diff::{Diff, DiffDecoration, DiffFile, DiffLinePosition, DiffLineRange, DiffSide, DiffState},
     input::{Input, InputEvent, InputState, Position},
@@ -20,21 +23,26 @@ use gpui_kit_assets::IconName;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::Read as _,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+const PLACEHOLDER_DELAY: Duration = Duration::from_millis(150);
 
 pub(super) struct FileBrowse {
     session: String,
     cwd: String,
+    view_root: Option<String>,
     dirs: BTreeMap<String, ServerMessageTree>,
+    pending_dirs: BTreeMap<String, Instant>,
     open: BTreeSet<String>,
     hidden: bool,
     path: Option<String>,
     line: Option<usize>,
     file: Option<Arc<TreeFile>>,
+    file_started: Option<Instant>,
     query: String,
     found: Option<(String, Result<(Vec<String>, bool), String>)>,
     debounce: Option<Task<()>>,
@@ -44,27 +52,30 @@ impl FileBrowse {
     pub(super) fn observe(&mut self, message: &ServerMessage) {
         match message {
             ServerMessage::Tree(tree) => {
-                let (session, path) = match tree {
+                let (session, path, view_root) = match tree {
                     ServerMessageTree::Case1 {
-                        session_id, path, ..
+                        session_id, path, view_root, ..
                     }
                     | ServerMessageTree::Error {
-                        session_id, path, ..
-                    } => (session_id, path),
+                        session_id, path, view_root, ..
+                    } => (session_id, path, view_root),
                 };
-                if session == &self.session && (path.is_empty() || self.open.contains(path)) {
+                if session == &self.session && view_root == &self.view_root && (path.is_empty() || self.open.contains(path)) {
+                    self.pending_dirs.remove(path);
                     self.dirs.insert(path.clone(), tree.clone());
                 }
             }
             ServerMessage::TreeFile {
                 session_id,
                 path,
+                view_root,
                 text,
                 size,
                 binary,
                 too_large,
                 error,
-            } if session_id == &self.session && self.path.as_ref() == Some(path) => {
+            } if session_id == &self.session && view_root == &self.view_root && self.path.as_ref() == Some(path) => {
+                self.file_started = None;
                 self.file = Some(Arc::new(TreeFile {
                     text: text.clone(),
                     size: *size,
@@ -77,17 +88,19 @@ impl FileBrowse {
                 ServerMessageTreeFound::Case1 {
                     session_id,
                     query,
+                    view_root,
                     paths,
                     more,
                     ..
-                } if session_id == &self.session && query == &self.query => {
+                } if session_id == &self.session && view_root == &self.view_root && query == &self.query => {
                     self.found = Some((query.clone(), Ok((paths.clone(), *more))));
                 }
                 ServerMessageTreeFound::Error {
                     session_id,
                     query,
+                    view_root,
                     error,
-                } if session_id == &self.session && query == &self.query => {
+                } if session_id == &self.session && view_root == &self.view_root && query == &self.query => {
                     self.found = Some((query.clone(), Err(error.clone())));
                 }
                 _ => {}
@@ -118,7 +131,13 @@ fn relative_path(cwd: &str, path: &str) -> Option<String> {
 
 impl Desktop {
     pub(super) fn open_file_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_file_view(None, None, window, cx);
+        self.show_file_view(None, None, self.store.selected_view_root().map(str::to_owned), window, cx);
+    }
+
+    fn file_view_relative(&self, path: &str) -> Option<(String, Option<String>)> {
+        let session = self.store.selected()?;
+        let root = self.store.selected_view_root().filter(|root| Path::new(path).is_absolute() && Path::new(path).starts_with(root));
+        relative_path(root.unwrap_or(&session.cwd), path).map(|relative| (relative, root.map(str::to_owned)))
     }
 
     /// Open a project file and optionally highlight a one-based source line.
@@ -129,22 +148,18 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(path) = self
-            .store
-            .selected()
-            .and_then(|session| relative_path(&session.cwd, path))
-        else {
+        let Some((path, view_root)) = self.file_view_relative(path) else {
             return false;
         };
         if self
             .panel_ui
             .file_browse
             .as_ref()
-            .is_some_and(|browse| self.is_selected(&browse.session))
+            .is_some_and(|browse| self.is_selected(&browse.session) && browse.view_root == view_root)
         {
             self.read_file(path, line, cx);
         } else {
-            self.show_file_view(Some(path), line, window, cx);
+            self.show_file_view(Some(path), line, view_root, window, cx);
         }
         true
     }
@@ -156,44 +171,54 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .store
-            .selected()
-            .and_then(|session| relative_path(&session.cwd, path))
-            .is_none()
-        {
+        if self.file_view_relative(path).is_none() {
             return;
         }
-        self.panel_ui.diff = None;
-        window.close_dialog(cx);
-        self.open_file_view(path, line, window, cx);
+        let desktop = cx.weak_entity();
+        let path = path.to_owned();
+        window.defer(cx, move |window, cx| {
+            close_focus(window, cx);
+            let _ = desktop.update(cx, |app, cx| app.open_file_view(&path, line, window, cx));
+        });
     }
 
     fn show_file_view(
         &mut self,
         path: Option<String>,
         line: Option<usize>,
+        view_root: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.store.selected() else {
             return;
         };
-        let cwd = session.cwd.clone();
+        let cwd = view_root.as_ref().unwrap_or(&session.cwd).clone();
+        let home = if self.store.home.is_empty() {
+            std::env::var("HOME").unwrap_or_default()
+        } else {
+            self.store.home.clone()
+        };
+        let title = cwd.strip_prefix(&home)
+            .filter(|tail| !home.is_empty() && (tail.is_empty() || tail.starts_with('/')))
+            .map_or_else(|| cwd.clone(), |tail| format!("~{tail}"));
         self.panel_ui.file_browse = Some(FileBrowse {
             session: session.id.clone(),
             cwd,
+            view_root,
             dirs: BTreeMap::new(),
+            pending_dirs: BTreeMap::new(),
             open: BTreeSet::new(),
             hidden: false,
             path: None,
             line: None,
             file: None,
+            file_started: None,
             query: String::new(),
             found: None,
             debounce: None,
         });
-        self.list_file_directory(String::new());
+        self.list_file_directory(String::new(), cx);
         if let Some(path) = path {
             self.read_file(path, line, cx);
         }
@@ -254,37 +279,56 @@ impl Desktop {
             }
         });
         let desktop = cx.weak_entity();
-        let scrim = self.chrome_scrim(0.22);
-        gpui_component::Theme::update(cx, |theme| theme.colors.overlay = scrim);
-        window.open_dialog(cx, move |dialog, window, _| {
-            let desktop = desktop.clone();
-            let cancel_view = view.clone();
-            dialog
-                .width(window.viewport_size().width - px(24.))
-                .p(px(11.))
-                .margin_top(px(12.))
-                .close_button(false)
-                .on_ok(|_, _, _| false)
-                .on_cancel(move |_, window, cx| {
+        let focus = view.read(cx).focus.clone();
+        let cancel_view = view.clone();
+        let render_view = view.clone();
+        open_focus(
+            FocusOverlay::new(title, self.palette, FocusMode::Fill, move |_, _, _| render_view.clone())
+                .footer(|_, _| div().child("Read only"))
+                .on_cancel(move |window, cx| {
                     cancel_view.update(cx, |view, cx| view.cancel_reader_layer(window, cx))
                 })
-                .child(view.clone())
-                .on_close(move |_, _, cx| {
+                .on_close(move |window, cx| {
+                    view.update(cx, |view, cx| {
+                        if let Some(Ok((_, image))) = view.image.take() {
+                            cx.drop_image(image, Some(window));
+                        }
+                    });
                     let _ = desktop.update(cx, |app, cx| {
                         app.panel_ui.file_browse = None;
                         cx.notify();
                     });
-                })
-        });
+                }),
+            window,
+            cx,
+        );
+        focus.focus(window, cx);
     }
 
-    fn list_file_directory(&mut self, path: String) {
+    fn list_file_directory(&mut self, path: String, cx: &mut Context<Self>) {
         let Some(browse) = &mut self.panel_ui.file_browse else {
             return;
         };
         browse.dirs.remove(&path);
+        let started = Instant::now();
+        browse.pending_dirs.insert(path.clone(), started);
         let session_id = browse.session.clone();
-        self.request(ClientMessage::TreeList { session_id, path });
+        let view_root = browse.view_root.clone();
+        if self.request(ClientMessage::TreeList { session_id: session_id.clone(), path: path.clone(), view_root: view_root.clone() }) {
+            cx.spawn(async move |app, cx| {
+                cx.background_executor().timer(PLACEHOLDER_DELAY).await;
+                let _ = app.update(cx, |app, cx| {
+                    if app.panel_ui.file_browse.as_ref().and_then(|browse| browse.pending_dirs.get(&path)) == Some(&started) {
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        } else if let Some(browse) = &mut self.panel_ui.file_browse {
+            browse.pending_dirs.remove(&path);
+            browse.dirs.insert(path.clone(), ServerMessageTree::Error {
+                session_id, path, view_root, error: "Not connected to the server".to_owned(),
+            });
+        }
     }
 
     fn read_file(&mut self, path: String, line: Option<usize>, cx: &mut Context<Self>) {
@@ -292,6 +336,7 @@ impl Desktop {
             return;
         };
         let session_id = browse.session.clone();
+        let view_root = browse.view_root.clone();
         let mut parents = Vec::new();
         for (end, _) in path.match_indices('/') {
             let dir = path[..end].to_owned();
@@ -302,12 +347,22 @@ impl Desktop {
         browse.path = Some(path.clone());
         browse.line = line.filter(|&line| line > 0);
         browse.file = None;
+        let started = Instant::now();
+        browse.file_started = Some(started);
         for dir in parents {
-            self.list_file_directory(dir);
+            self.list_file_directory(dir, cx);
         }
-        if !self.request(ClientMessage::TreeRead { session_id, path })
-            && let Some(browse) = &mut self.panel_ui.file_browse
-        {
+        if self.request(ClientMessage::TreeRead { session_id, path, view_root }) {
+            cx.spawn(async move |app, cx| {
+                cx.background_executor().timer(PLACEHOLDER_DELAY).await;
+                let _ = app.update(cx, |app, cx| {
+                    if app.panel_ui.file_browse.as_ref().and_then(|browse| browse.file_started) == Some(started) {
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        } else if let Some(browse) = &mut self.panel_ui.file_browse {
+            browse.file_started = None;
             browse.file = Some(Arc::new(TreeFile {
                 text: None,
                 size: 0.,
@@ -345,6 +400,7 @@ impl Desktop {
                         && !app.request(ClientMessage::TreeFind {
                             session_id,
                             query: query.clone(),
+                            view_root: browse.view_root.clone(),
                         })
                         && let Some(browse) = &mut app.panel_ui.file_browse
                     {
@@ -406,7 +462,7 @@ struct FilesView {
     reader_only: bool,
     path: String,
     loaded: Option<Arc<TreeFile>>,
-    image: Option<Result<Arc<RenderImage>, ()>>,
+    image: Option<Result<(PathBuf, Arc<RenderImage>), ()>>,
     image_task: Option<Task<()>>,
     // The tree is a flat row list; only the rows in view become elements.
     rows: Rc<[TreeRow]>,
@@ -429,6 +485,7 @@ enum TreeRow {
         depth: usize,
         text: SharedString,
     },
+    Pending { depth: usize, width: f32, visible: bool },
 }
 
 impl TreeRow {
@@ -504,6 +561,12 @@ impl FilesView {
     fn render_row(&mut self, row: &TreeRow, p: Palette, cx: &Context<Self>) -> AnyElement {
         match row {
             TreeRow::Note { depth, text } => note(p, *depth, text.clone()),
+            TreeRow::Pending { depth, width, visible } => div()
+                .h(px(26.)).pl(px(8. + *depth as f32 * 14.)).flex().items_center().gap(px(8.))
+                .opacity(if *visible { 1. } else { 0. })
+                .child(div().size(px(14.)).rounded(px(4.)).bg(p.soft))
+                .child(div().w(px(*width)).h(px(10.)).rounded(px(4.)).bg(p.soft))
+                .into_any_element(),
             TreeRow::Entry { path, dir, depth, on, dim, link, show_parent } => {
                 let focus = self.row_focus(path, cx);
                 self.row(path.clone(), *dir, *depth, *on, *dim, *link, *show_parent, focus, p, cx)
@@ -526,7 +589,7 @@ impl FilesView {
             .iter()
             .filter_map(|row| match row {
                 TreeRow::Entry { path, .. } => Some(path.as_str()),
-                TreeRow::Note { .. } => None,
+                _ => None,
             })
             .collect();
         self.row_focus
@@ -541,7 +604,7 @@ impl FilesView {
             .enumerate()
             .filter_map(|(ix, row)| match row {
                 TreeRow::Entry { path, .. } => Some((ix, path)),
-                TreeRow::Note { .. } => None,
+                _ => None,
             })
             .collect();
         let Some(at) = entries.iter().position(|(_, path)| {
@@ -573,12 +636,16 @@ impl FilesView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
-        let label = name.to_owned();
+        let tail = name.char_indices().rev().nth(11).map_or(0, |(index, _)| index);
+        let (head, tail) = name.split_at(tail);
+        let (head, tail) = (head.to_owned(), tail.to_owned());
         let icon = super::file_icons::image(name, dir, on, p.appearance != Appearance::Light);
         let parent = parent.to_owned();
         let selected = if dir { false } else { on };
         let open_path = path.clone();
-        let menu_path = path.clone();
+        let menu_path = self.desktop.read(cx).panel_ui.file_browse.as_ref()
+            .and_then(|browse| browse.view_root.as_ref())
+            .map_or_else(|| path.clone(), |root| format!("{root}/{path}"));
         let desktop = self.desktop.downgrade();
         let raw = if dir {
             format!("{menu_path}/")
@@ -630,7 +697,11 @@ impl FilesView {
                         }),
                 ),
             )
-            .child(div().min_w_0().truncate().child(label))
+            .child(div().min_w_0().flex().items_center().overflow_hidden()
+                .text_size(self.desktop.read(cx).text_scale.reading_size(TypeRole::Ui))
+                .children((!head.is_empty()).then(|| div().min_w_0().truncate().child(head)))
+                .child(div().flex_none().max_w_full().flex().justify_end().overflow_hidden()
+                    .child(div().flex_none().whitespace_nowrap().child(tail))))
             .when(link, |row| row.child(div().text_color(p.muted).child("↗")))
             .when(show_parent && !parent.is_empty(), |row| {
                 row.child(
@@ -650,7 +721,9 @@ impl FilesView {
                         };
                         if !browse.open.remove(&open_path) {
                             browse.open.insert(open_path.clone());
-                            app.list_file_directory(open_path.clone());
+                            app.list_file_directory(open_path.clone(), cx);
+                        } else {
+                            browse.pending_dirs.remove(&open_path);
                         }
                         cx.notify();
                     } else {
@@ -665,11 +738,9 @@ impl FilesView {
                 menu.label(mention.clone())
                     .item(
                         PopupMenuItem::new("Send to chat").on_click(move |_, window, cx| {
+                            close_focus(window, cx);
                             let _ = desktop.update(cx, |app, cx| {
-                                app.panel_ui.file_browse = None;
-                                window.close_dialog(cx);
                                 app.append_panel_draft(&text, window, cx);
-                                cx.notify();
                             });
                         }),
                     )
@@ -730,14 +801,16 @@ impl FilesView {
             Some(ServerMessageTree::Error { error, .. }) => {
                 rows.push(TreeRow::note(depth, error.clone()))
             }
-            None => rows.push(TreeRow::note(
-                depth,
-                if path.is_empty() {
-                    "Loading files…"
+            None => {
+                let widths: &[f32] = if path.is_empty() {
+                    &[88., 52., 40., 78., 103., 109., 97., 104.]
                 } else {
-                    "Loading…"
-                },
-            )),
+                    &[82.]
+                };
+                let visible = browse.pending_dirs.get(path)
+                    .is_some_and(|started| started.elapsed() >= PLACEHOLDER_DELAY);
+                rows.extend(widths.iter().map(|&width| TreeRow::Pending { depth, width, visible }));
+            }
         }
     }
 
@@ -755,13 +828,14 @@ impl FilesView {
             if !path.starts_with(root) {
                 return None;
             }
-            let mut file = std::fs::File::open(path).ok()?.take(32 * 1024 * 1024 + 1);
+            let mut file = std::fs::File::open(&path).ok()?.take(32 * 1024 * 1024 + 1);
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes).ok()?;
             (bytes.len() <= 32 * 1024 * 1024).then_some(())?;
             Image::from_bytes(format, bytes)
                 .to_image_data(renderer)
                 .ok()
+                .map(|image| (path, image))
         });
         self.image_task = Some(cx.spawn(async move |view, cx| {
             let result = work.await.ok_or(());
@@ -781,7 +855,9 @@ impl Render for FilesView {
         let root = div()
             .id("file-browser")
             .track_focus(&self.focus)
-            .h((window.viewport_size().height - px(64.)).max(px(180.)))
+            .size_full()
+            .min_h_0()
+            .px(px(12.))
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -806,20 +882,10 @@ impl Render for FilesView {
         };
         let path = browse.path.clone().unwrap_or_default();
         let file = browse.file.clone();
+        let show_file_placeholder = browse.file_started
+            .is_some_and(|started| started.elapsed() >= PLACEHOLDER_DELAY);
         let line = browse.line;
         let cwd = browse.cwd.clone();
-        // The server is local, so $HOME stands in until its hello names the home folder.
-        let home = Some(app.store.home.clone())
-            .filter(|home| !home.is_empty())
-            .or_else(|| std::env::var("HOME").ok())
-            .unwrap_or_default();
-        let title = if !home.is_empty() {
-            cwd.strip_prefix(&home)
-                .filter(|tail| tail.is_empty() || tail.starts_with('/'))
-                .map_or(cwd.clone(), |tail| format!("~{tail}"))
-        } else {
-            cwd.clone()
-        };
         let root_name = Path::new(&cwd)
             .file_name()
             .and_then(|part| part.to_str())
@@ -866,6 +932,7 @@ impl Render for FilesView {
         self.rows = rows.into();
         self.prune_row_focus(window);
         let hidden = browse.hidden;
+        let view_root = browse.view_root.clone();
         let format = raster_format(&path);
         let load_changed = match (&self.loaded, &file) {
             (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
@@ -876,7 +943,7 @@ impl Render for FilesView {
             self.path.clone_from(&path);
             self.loaded.clone_from(&file);
             self.image_task = None;
-            if let Some(Ok(image)) = self.image.take() {
+            if let Some(Ok((_, image))) = self.image.take() {
                 cx.drop_image(image, Some(window));
             }
             let files = file
@@ -899,7 +966,7 @@ impl Render for FilesView {
             if let Some(format) = format
                 && file.as_ref().is_some_and(|file| file.error.is_none())
             {
-                self.load_image(cwd, path.clone(), format, cx);
+                self.load_image(cwd.clone(), path.clone(), format, cx);
             }
         }
         let sidebar = pane(p)
@@ -918,7 +985,10 @@ impl Render for FilesView {
                         Button::new("tree-hidden").cursor_pointer()
                             .ghost()
                             .small()
-                            .label("Hidden")
+                            .accessibility_label("Hidden")
+                            .child(div().text_size(px(13.)).child("Hidden"))
+                            .text_color(if hidden { p.on_fill } else { p.muted })
+                            .when(hidden, |button| button.bg(p.fill))
                             .selected(hidden)
                             .tooltip("Show dotfiles, .git and node_modules")
                             .on_click(cx.listener(|view, _, _, cx| {
@@ -934,12 +1004,15 @@ impl Render for FilesView {
                         Button::new("tree-collapse").cursor_pointer()
                             .ghost()
                             .small()
-                            .label("Collapse")
+                            .accessibility_label("Collapse")
+                            .text_color(p.muted)
+                            .child(div().text_size(px(13.)).child("Collapse"))
                             .tooltip("Collapse all folders")
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.desktop.update(cx, |app, cx| {
                                     if let Some(browse) = &mut app.panel_ui.file_browse {
                                         browse.open.clear();
+                                        browse.pending_dirs.retain(|path, _| path.is_empty());
                                     }
                                     cx.notify();
                                 })
@@ -949,7 +1022,13 @@ impl Render for FilesView {
             .child(
                 div()
                     .p(px(6.))
-                    .child(Input::new(&self.query).small().cleanable(true)),
+                    .child(
+                        Input::new(&self.query)
+                            .small()
+                            .text_size(px(13.))
+                            .text_color(p.muted)
+                            .cleanable(true),
+                    ),
             )
             .child(
                 div()
@@ -1131,33 +1210,55 @@ impl Render for FilesView {
                 );
             }
             let content = match (file.as_deref(), format, self.image.as_ref()) {
-                (None, _, _) => blank(p, "Loading…"),
+                (None, _, _) => {
+                    let line = self.desktop.read(cx).text_scale.reading_size(TypeRole::Ui) * 1.6;
+                    div().id("file-loading").role(Role::Status).aria_label("Loading file")
+                        .flex().flex_col().size_full().overflow_hidden().px(px(16.)).py(px(8.))
+                        .when(show_file_placeholder, |body| body.children(
+                            [44., 41., 0., 56., 49., 25., 22., 44., 55., 51., 18., 8., 5.]
+                                .into_iter().map(|width| div().h(line).flex_none().flex().items_center()
+                                    .child(div().w(gpui::relative(width / 100.)).h(line * 0.55)
+                                        .rounded(px(4.)).bg(p.soft))),
+                        ))
+                        .into_any_element()
+                }
                 (Some(file), _, _) if file.error.is_some() => {
                     blank(p, file.error.clone().unwrap_or_default())
                 }
-                (_, Some(_), Some(Ok(image))) => {
+                (_, Some(_), Some(Ok((path_on_disk, image)))) => {
                     let image = image.clone();
-                    let zoom = image.clone();
+                    let original = path_on_disk.clone();
+                    let title = path.clone();
+                    let desktop = self.desktop.clone();
                     div()
                         .id("file-image")
                         .size_full()
                         .cursor_pointer()
-                        .p(px(12.))
+                        .relative()
+                        .overflow_hidden()
+                        .p(px(24.))
+                        .child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+                            let cols = (f32::from(bounds.size.width) / 8.).ceil() as usize;
+                            let rows = (f32::from(bounds.size.height) / 8.).ceil() as usize;
+                            for y in 0..rows {
+                                for x in (y % 2..cols).step_by(2) {
+                                    let origin = bounds.origin + gpui::point(px(x as f32 * 8.), px(y as f32 * 8.));
+                                    window.paint_quad(gpui::fill(
+                                        gpui::Bounds::new(origin, gpui::size(px(8.), px(8.))),
+                                        p.soft,
+                                    ));
+                                }
+                            }
+                        }).absolute().inset_0())
                         .child(img(image).size_full().object_fit(ObjectFit::Contain))
                         .on_click(move |_, window, cx| {
-                            let image = zoom.clone();
-                            window.open_dialog(cx, move |dialog, window, _| {
-                                let available = window.viewport_size();
-                                dialog
-                                    .width(available.width - px(40.))
-                                    .margin_top(px(18.))
-                                    .child(
-                                        img(image.clone())
-                                            .w_full()
-                                            .h(available.height - px(88.))
-                                            .object_fit(ObjectFit::Contain),
-                                    )
-                            });
+                            crate::conversation::open_conversation_image(
+                                original.clone(),
+                                title.clone().into(),
+                                desktop.downgrade(),
+                                window,
+                                cx,
+                            );
                         })
                         .into_any_element()
                 }
@@ -1174,7 +1275,8 @@ impl Render for FilesView {
                     ),
                 ),
                 _ => {
-                    let selection_path = path.clone();
+                    let selection_path = view_root.as_ref()
+                        .map_or_else(|| path.clone(), |root| format!("{root}/{path}"));
                     let desktop = self.desktop.clone();
                     let code = self.code.clone();
                     let language = Path::new(&path)
@@ -1231,11 +1333,9 @@ impl Render for FilesView {
                             };
                             let quote =
                                 format!("{reference}\n{fence}{language}\n{text}\n{fence}\n");
+                            close_focus(window, cx);
                             desktop.update(cx, |app, cx| {
-                                app.panel_ui.file_browse = None;
-                                window.close_dialog(cx);
                                 app.append_panel_draft(&quote, window, cx);
-                                cx.notify();
                             });
                         })
                         .into_any_element()
@@ -1248,44 +1348,11 @@ impl Render for FilesView {
         root.child(
             div()
                 .flex()
-                .items_center()
-                .gap(px(8.))
-                .px(px(6.))
-                .child(div().flex_1().truncate().text_color(p.muted).child(title))
-                .child(
-                    Button::new("close-files").cursor_pointer()
-                        .ghost()
-                        .small()
-                        .icon(IconName::Close)
-                        .accessibility_label("Close project files")
-                        .tooltip("Close")
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.desktop.update(cx, |app, cx| {
-                                app.panel_ui.file_browse = None;
-                                cx.notify();
-                            });
-                            if let Some(Ok(image)) = view.image.take() {
-                                cx.drop_image(image, Some(window));
-                            }
-                            window.close_dialog(cx);
-                        })),
-                ),
-        )
-        .child(
-            div()
-                .flex()
                 .flex_1()
                 .min_h_0()
                 .gap(px(12.))
                 .when(!self.reader_only, |body| body.child(sidebar))
                 .child(viewer),
-        )
-        .child(
-            div()
-                .px(px(6.))
-                .text_size(px(12.))
-                .text_color(p.muted)
-                .child("Read only"),
         )
     }
 }

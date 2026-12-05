@@ -1,5 +1,5 @@
 use crate::{
-    protocol::{ClientMessage, SeqEvent, ServerEvent},
+    protocol::{ClientMessage, SeqEvent, ServerEvent, ServerMessage, Status},
     shell::Desktop,
 };
 use gpui::{Context, FollowMode, ListOffset, Pixels, SharedString, Window, point, px};
@@ -11,6 +11,8 @@ use std::{
 const PIN_INSET: Pixels = px(80.);
 const GLIDE: Duration = Duration::from_millis(480);
 const STRETCH_GLIDE: Duration = Duration::from_millis(320);
+const STRETCH_INSET: Pixels = px(80.);
+pub(super) const BOTTOM_INSET: Pixels = px(56.);
 
 #[derive(Default)]
 pub(crate) struct ConversationScroll {
@@ -24,8 +26,14 @@ pub(crate) struct ConversationScroll {
     pub(super) history_target: Option<String>,
     pub(super) first_update: Option<SharedString>,
     pub(super) updates: usize,
+    pub(super) updates_held: bool,
     pub(super) divider: Option<SharedString>,
+    pub(super) divider_fade: Option<Instant>,
     pub(super) return_to: Option<SharedString>,
+    pub(super) navigation_entrance: std::cell::Cell<Option<(String, bool, Instant)>>,
+    pub(super) navigation_press: crate::composer::ButtonPress,
+    pub(super) outgoing_anchor: std::cell::Cell<Option<(SharedString, ListOffset)>>,
+    pub(super) start_fetched: std::cell::Cell<bool>,
     pub(super) flash: Option<(SharedString, Instant)>,
     pub(super) flash_generation: u64,
     pub(super) capture_hover: Option<SharedString>,
@@ -38,11 +46,16 @@ pub(crate) struct ConversationScroll {
     pub(crate) notice_session_opened: Option<Instant>,
     history_trim: Option<gpui::Task<()>>,
     remembered: VecDeque<(String, SharedString)>,
+    reading_position: Option<SharedString>,
+    reading_timer: Option<gpui::Task<()>>,
     last_scroll: Option<Instant>,
     divider_timer: Option<gpui::Task<()>>,
     pin_frame_pending: bool,
-    /// A smooth scroll in progress: start, total distance, distance applied so far.
-    glide: Option<(Instant, Pixels, Pixels)>,
+    pub(super) stretch_reveal: Option<std::rc::Rc<super::markdown::StretchReveal>>,
+    stretch_glide: Option<(Instant, Pixels, Pixels, Duration)>,
+    stretch_released_tail: bool,
+    // Whether the "Start of conversation" row showed last frame; it takes room from the list, so it needs hysteresis.
+    pub(super) history_top: std::cell::Cell<bool>,
 }
 
 struct SendPin {
@@ -78,14 +91,16 @@ impl ConversationScroll {
             .position(|(session, message)| session == &event.session_id && message == id)
         {
             self.sends.remove(index);
-            if *queued != Some(true) && *phone != Some(true) {
+            if *queued != Some(true) && *phone != Some(true)
+                && self.pin.as_ref().is_none_or(|pin| pin.id != *id)
+            {
                 self.pin = Some(SendPin {
                     id: id.clone(),
                     held: true,
                     glide: None,
                 });
             }
-        } else if *queued != Some(true) {
+        } else if *queued != Some(true) && self.pin.as_ref().is_none_or(|pin| pin.id != *id) {
             self.clear_pin();
         }
     }
@@ -100,11 +115,13 @@ impl ConversationScroll {
             self.remembered.retain(|(id, _)| id != session);
         }
         self.return_to = None;
+        self.reading_position = None;
     }
 
     pub(crate) fn manual_scroll(&mut self) {
         self.last_scroll = Some(Instant::now());
-        self.glide = None;
+        self.stretch_reveal = None;
+        self.stretch_glide = None;
         if let Some(pin) = &mut self.pin {
             pin.held = false;
             pin.glide = None;
@@ -113,6 +130,26 @@ impl ConversationScroll {
 }
 
 impl Desktop {
+    pub(crate) fn hold_outgoing_anchor(&self, id: &str) {
+        let anchor = self.list.logical_scroll_top();
+        let transcript_count = self.store.active.transcript.rows.len();
+        if anchor.item_ix < self.list.item_count()
+            && let Some(index) = anchor.item_ix.checked_sub(transcript_count)
+            && let Some(row) = self.outgoing_rows().nth(index)
+            && row.message.id.as_ref() == id
+        {
+            self.conversation_scroll.outgoing_anchor.set(Some((row.message.id.clone(), anchor)));
+        }
+    }
+
+    pub(crate) fn start_outgoing_pin(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
+        self.jump_to_latest();
+        if self.handoff_label().is_none() {
+            self.conversation_scroll.pin = Some(SendPin { id, held: true, glide: None });
+            self.schedule_send_pin(window, cx);
+        }
+    }
+
     pub(crate) fn schedule_history_trim(&mut self, cx: &mut Context<Self>) {
         if self.stress.is_some()
             || self.store.active.transcript.rows.len() <= 3000
@@ -159,6 +196,8 @@ impl Desktop {
                 if let Some((count, before)) = boundary {
                     app.store.active.discard_history_prefix(count, before);
                     app.list.splice(0..count, 0);
+                    // The new first row now draws the 28 px history-top slot.
+                    app.list.remeasure_items(0..1);
                     cx.notify();
                 }
             });
@@ -171,6 +210,21 @@ impl Desktop {
         }
         self.conversation_scroll.clear_return_position(self.store.current.as_deref());
         self.conversation_scroll.last_scroll = None;
+        self.conversation_scroll.first_update = None;
+        self.conversation_scroll.updates = 0;
+        self.conversation_scroll.updates_held = false;
+    }
+
+    pub(crate) fn observe_conversation_turn_start(&mut self, message: &ServerMessage) {
+        if self.opening.is_none()
+            && self.store.active.transcript.status != Status::Working
+            && let ServerMessage::Event(event) = message
+            && self.is_selected(&event.session_id)
+            && event.seq > self.store.active.last_seq
+            && matches!(event.body, ServerEvent::Status { state: Status::Working })
+        {
+            self.conversation_scroll.clear_return_position(self.store.current.as_deref());
+        }
     }
 
     pub(super) fn latest_gap(&self) -> Pixels {
@@ -200,29 +254,20 @@ impl Desktop {
     }
 
     pub(crate) fn remember_conversation_position(&mut self, next: &str) {
+        let reading = self.latest_gap() > px(24.);
         let scroll = &mut self.conversation_scroll;
         if let Some(session) = &self.store.current
-            && !self.list.is_following_tail()
-            && scroll.pin.is_none()
+            && reading
+            && let Some(row) = scroll.reading_position.take()
         {
-            let top = self.list.logical_scroll_top().item_ix;
-            let middle = self.list.viewport_bounds().center().y;
-            let rows = &self.store.active.transcript.rows;
-            let index = (top..rows.len()).find(|&index| {
-                self.list
-                    .bounds_for_item(index)
-                    .is_none_or(|bounds| bounds.bottom() >= middle)
-            });
-            if let Some(row) = index.and_then(|index| rows.get(index)) {
-                scroll.remembered.retain(|(id, _)| id != session);
-                if scroll.remembered.len() == 30 {
-                    scroll.remembered.pop_front();
-                }
-                scroll
-                    .remembered
-                    .push_back((session.clone(), row.id.clone()));
+            scroll.remembered.retain(|(id, _)| id != session);
+            if scroll.remembered.len() == 30 {
+                scroll.remembered.pop_front();
             }
+            scroll.remembered.push_back((session.clone(), row));
         }
+        scroll.reading_position = None;
+        scroll.reading_timer = None;
         scroll
             .remembered
             .retain(|(id, _)| self.store.tab_order.contains(id));
@@ -233,11 +278,17 @@ impl Desktop {
             .map(|(_, row)| row.clone());
         scroll.first_update = None;
         scroll.updates = 0;
+        scroll.updates_held = false;
         scroll.divider = None;
+        scroll.divider_fade = None;
         scroll.flash = None;
+        scroll.navigation_press = Default::default();
         scroll.divider_timer = None;
         scroll.last_scroll = None;
         scroll.reveal_after_history = None;
+        scroll.stretch_reveal = None;
+        scroll.stretch_glide = None;
+        scroll.stretch_released_tail = false;
     }
 
     pub(crate) fn observe_new_conversation_rows(&mut self, previous: usize) {
@@ -255,8 +306,10 @@ impl Desktop {
             scroll.clear_return_position(self.store.current.as_deref());
             scroll.first_update = None;
             scroll.updates = 0;
+            scroll.updates_held = false;
             scroll.last_scroll = None;
             if scroll.pin.is_none() {
+                scroll.stretch_released_tail = false;
                 self.list.set_follow_mode(FollowMode::Tail);
             }
         }
@@ -272,8 +325,10 @@ impl Desktop {
             && !scroll.pin.as_ref().is_some_and(|pin| pin.held)
         {
             scroll.divider_timer = None;
+            scroll.divider_fade = None;
             scroll.divider.get_or_insert_with(|| rows[0].id.clone());
             if let Some(wake) = first_wake {
+                scroll.updates_held |= !self.list.is_following_tail();
                 scroll.first_update.get_or_insert_with(|| wake.id.clone());
                 scroll.updates += rows.iter().filter(|row| row.wake).count();
             }
@@ -281,23 +336,31 @@ impl Desktop {
     }
 
     pub(crate) fn conversation_scrolled(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let at_end = self.latest_gap() <= px(1.);
-        let scroll = &mut self.conversation_scroll;
-        if let Some(id) = &scroll.return_to
-            && self
-                .store
-                .active
-                .transcript
-                .reveal_index(id)
-                .is_some_and(|index| {
-                    self.list.bounds_for_item(index).is_some_and(|bounds| {
-                        let viewport = self.list.viewport_bounds();
-                        bounds.top() < viewport.bottom() && bounds.bottom() > viewport.top()
-                    })
-                })
+        let viewport_height = self.list.viewport_bounds().size.height;
+        let above = if self.list.is_following_tail() {
+            self.list.max_offset_for_scrollbar().y
+        } else {
+            -self.list.scroll_px_offset_for_scrollbar().y
+        };
+        if viewport_height > px(0.)
+            && above < viewport_height * 1.5
+            && self.conversation_scroll.edge_resume.is_none_or(|until| until <= Instant::now())
+            && self.conversation_scroll.history_error.is_none_or(|failed| failed.elapsed() >= Duration::from_secs(3))
         {
-            scroll.clear_return_position(self.store.current.as_deref());
+            self.load_history_page(None, window, cx);
         }
+        let at_end = self.latest_gap() <= px(24.);
+        let scroll = &mut self.conversation_scroll;
+        if scroll.stretch_released_tail
+            && self.list.logical_scroll_top().item_ix == self.list.item_count()
+        {
+            scroll.stretch_released_tail = false;
+            self.list.set_follow_mode(FollowMode::Tail);
+        }
+        scroll.reading_timer = Some(cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor().timer(Duration::from_millis(150)).await;
+            let _ = weak.update_in(cx, |app, _, cx| app.settle_reading_position(cx));
+        }));
         if at_end && !scroll.pin.as_ref().is_some_and(|pin| pin.held) {
             if scroll.pin.is_some() {
                 scroll.clear_pin();
@@ -305,17 +368,91 @@ impl Desktop {
             }
             scroll.first_update = None;
             scroll.updates = 0;
+            scroll.updates_held = false;
             if scroll.divider.is_some() && scroll.divider_timer.is_none() {
                 scroll.divider_timer = Some(cx.spawn_in(window, async move |weak, cx| {
                     cx.background_executor().timer(Duration::from_secs(4)).await;
-                    let _ = weak.update_in(cx, |app, _, cx| {
-                        app.conversation_scroll.divider = None;
+                    let fade = weak.update_in(cx, |app, _, cx| {
+                        let animate = !app.lite_mode() && !cx.reduce_motion() && app.window_visible;
+                        if animate {
+                            app.conversation_scroll.divider_fade = Some(Instant::now());
+                        } else {
+                            app.conversation_scroll.divider = None;
+                        }
                         cx.notify();
-                    });
+                        animate
+                    }).unwrap_or(false);
+                    if fade {
+                        cx.background_executor().timer(Duration::from_millis(300)).await;
+                        let _ = weak.update_in(cx, |app, _, cx| {
+                            app.conversation_scroll.divider = None;
+                            app.conversation_scroll.divider_fade = None;
+                            cx.notify();
+                        });
+                    }
                 }));
             }
         } else {
             scroll.divider_timer = None;
+            scroll.divider_fade = None;
+        }
+    }
+
+    fn settle_reading_position(&mut self, cx: &mut Context<Self>) {
+        let at_end = self.latest_gap() <= px(24.);
+        let viewport = self.list.viewport_bounds();
+        let transcript = &self.store.active.transcript;
+        let scroll = &mut self.conversation_scroll;
+        if let Some(id) = &scroll.return_to
+            && transcript.reveal_index(id)
+                .and_then(|index| self.list.bounds_for_item(index))
+                .is_some_and(|row| row.top() < viewport.bottom() && row.bottom() > viewport.top())
+        {
+            scroll.clear_return_position(self.store.current.as_deref());
+            cx.notify();
+        }
+        let top = self.list.logical_scroll_top().item_ix;
+        scroll.reading_position = if at_end || scroll.pin.as_ref().is_some_and(|pin| pin.held) {
+            None
+        } else {
+            transcript.rows.iter().enumerate().skip(top)
+                .map_while(|(index, row)| Some((row, self.list.bounds_for_item(index)?)))
+                .find(|(_, bounds)| bounds.bottom() >= viewport.center().y)
+                .map(|(row, _)| row.id.clone())
+        };
+    }
+
+    pub(super) fn navigate_conversation_latest(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.conversation_scroll.first_update.take()
+            && let Some(index) = self.store.active.transcript.reveal_index(&id)
+        {
+            self.conversation_scroll.updates = self.conversation_scroll.updates.saturating_sub(1);
+            self.conversation_scroll.first_update = self.store.active.transcript.rows[index + 1..]
+                .iter().find(|row| row.wake).map(|row| row.id.clone());
+            self.conversation_scroll.clear_pin();
+            self.list.set_follow_mode(FollowMode::Normal);
+            if let Some(bounds) = self.list.bounds_for_item(index).filter(|_| !cx.reduce_motion() && !self.lite_mode()) {
+                let distance = bounds.top() - self.list.viewport_bounds().top() - px(56.);
+                self.conversation_scroll.stretch_glide = Some((Instant::now(), distance, px(0.), STRETCH_GLIDE));
+                self.step_stretch_glide(window, cx);
+            } else {
+                self.list.scroll_to(ListOffset { item_ix: index, offset_in_item: -px(56.) });
+            }
+            return;
+        }
+        let gap = self.latest_gap();
+        if gap > px(0.) && gap <= self.list.viewport_bounds().size.height
+            && !cx.reduce_motion() && !self.lite_mode()
+        {
+            self.conversation_scroll.clear_pin();
+            self.list.set_follow_mode(FollowMode::Normal);
+            let distance = self.list.max_offset_for_scrollbar().y + self.list.scroll_px_offset_for_scrollbar().y;
+            self.conversation_scroll.stretch_glide = Some((Instant::now(), distance.max(px(0.)), px(0.), STRETCH_GLIDE));
+            self.conversation_scroll.stretch_released_tail = true;
+            self.step_stretch_glide(window, cx);
+        } else {
+            self.jump_to_latest();
+            self.conversation_scrolled(window, cx);
         }
     }
 
@@ -326,10 +463,15 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(index) = self.store.active.transcript.reveal_index(id) else {
-            if self.store.active.older.is_some() && !self.store.active.history_loading {
+            if self.store.active.older.is_some() {
                 self.conversation_scroll.reveal_after_history = Some(id.to_owned());
-                self.load_history_page(Some(id.to_owned()), window, cx);
-                return self.store.active.history_loading;
+                if !self.store.active.history_loading {
+                    self.load_history_page(Some(id.to_owned()), window, cx);
+                }
+                if self.store.active.history_loading {
+                    return true;
+                }
+                self.conversation_scroll.reveal_after_history = None;
             }
             return false;
         };
@@ -341,13 +483,37 @@ impl Desktop {
         self.conversation_scroll.flash_generation += 1;
         self.conversation_scroll.edge_resume = Some(Instant::now() + Duration::from_millis(700));
         let height = self.list.viewport_bounds().size.height;
-        let inset = self.list.bounds_for_item(index).map_or(px(80.), |bounds| {
+        let bounds = self.list.bounds_for_item(index);
+        let inset = bounds.map_or(px(80.), |bounds| {
             ((height - bounds.size.height) * 0.5).max(px(80.))
         });
         self.list.scroll_to(ListOffset {
             item_ix: index,
             offset_in_item: -inset,
         });
+        if bounds.is_none() {
+            let generation = self.conversation_scroll.flash_generation;
+            let id = self.store.active.transcript.rows[index].id.clone();
+            let weak = cx.weak_entity();
+            window.on_next_frame(move |window, _| window.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |app, cx| {
+                    if app.conversation_scroll.flash_generation != generation
+                        || app.conversation_scroll.flash.as_ref().is_none_or(|(row, at)| {
+                            row != &id || app.conversation_scroll.last_scroll.is_some_and(|scroll| scroll > *at)
+                        })
+                    {
+                        return;
+                    }
+                    if let Some(index) = app.store.active.transcript.reveal_index(&id)
+                        && let Some(bounds) = app.list.bounds_for_item(index)
+                    {
+                        let inset = ((app.list.viewport_bounds().size.height - bounds.size.height) * 0.5).max(PIN_INSET);
+                        app.list.scroll_to(ListOffset { item_ix: index, offset_in_item: -inset });
+                        cx.notify();
+                    }
+                });
+            }));
+        }
         cx.notify();
         true
     }
@@ -398,35 +564,71 @@ impl Desktop {
             }));
     }
 
-    /// Scrolls the list by `dy` like the web's `scrollBy({behavior: 'smooth'})`; a wheel or drag cancels it.
-    pub(crate) fn glide_list_by(&mut self, dy: Pixels, window: &Window, cx: &mut Context<Self>) {
-        if cx.reduce_motion() {
-            self.scroll_list_by(dy);
+    pub(super) fn hold_conversation_for_stretch(&mut self) {
+        self.conversation_scroll.manual_scroll();
+        if self.list.is_following_tail() {
+            // A paused tail re-engages within 1 px, before the new text has been laid out.
+            self.list.set_follow_mode(FollowMode::Normal);
+            self.conversation_scroll.stretch_released_tail = true;
+        }
+        if self.list.logical_scroll_top().item_ix < self.list.item_count() {
             return;
         }
-        self.conversation_scroll.glide = Some((Instant::now(), dy, px(0.)));
-        self.step_glide(window, cx);
+        // Materialize the end sentinel at its current physical position before the row grows.
+        let visible_span = self.list.viewport_bounds().size.height
+            - self.conversation_scroll.room.max(BOTTOM_INSET);
+        self.list.scroll_by(-visible_span);
     }
 
-    fn step_glide(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some((started, total, applied)) = self.conversation_scroll.glide else {
-            return;
-        };
-        let progress = (started.elapsed().as_secs_f32() / STRETCH_GLIDE.as_secs_f32()).min(1.);
-        let reached = total * crate::theme::bezier(crate::theme::OUT, progress);
-        self.scroll_list_by(reached - applied);
-        if progress >= 1. {
-            self.conversation_scroll.glide = None;
+    pub(super) fn reveal_stretch(&mut self, top: Pixels, window: &Window, cx: &mut Context<Self>) {
+        let distance = top - self.list.viewport_bounds().top() - STRETCH_INSET;
+        if distance <= px(0.) {
             return;
         }
-        self.conversation_scroll.glide = Some((started, total, reached));
-        let weak = cx.weak_entity();
-        window.on_next_frame(move |window, cx| {
-            let _ = weak.update(cx, |app, cx| {
-                app.step_glide(window, cx);
-                cx.notify();
+        if cx.reduce_motion() {
+            self.scroll_list_by(distance);
+        } else {
+            self.conversation_scroll.stretch_glide = Some((Instant::now(), distance, px(0.), STRETCH_GLIDE));
+            self.step_stretch_glide(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn step_stretch_glide(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some((start, distance, applied, duration)) = self.conversation_scroll.stretch_glide else {
+            return;
+        };
+        let progress = if self.window_visible && !cx.reduce_motion() && !self.lite_mode() {
+            (start.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.)
+        } else {
+            1.
+        };
+        let reached = distance * crate::theme::bezier(crate::theme::OUT, progress);
+        self.scroll_list_by(reached - applied);
+        self.conversation_scroll.stretch_glide = (progress < 1.).then_some((start, distance, reached, duration));
+        if progress == 1. && self.conversation_scroll.stretch_released_tail {
+            self.conversation_scroll.stretch_released_tail = false;
+            self.list.set_follow_mode(FollowMode::Tail);
+            self.list.scroll_to_end();
+            self.conversation_scrolled(window, cx);
+        }
+        if progress < 1. {
+            let weak = cx.weak_entity();
+            let session = self.store.current.clone();
+            window.on_next_frame(move |window, cx| {
+                let _ = weak.update(cx, |app, cx| {
+                    if app.store.current == session
+                        && app
+                            .conversation_scroll
+                            .stretch_glide
+                            .is_some_and(|glide| glide.0 == start)
+                    {
+                        app.step_stretch_glide(window, cx);
+                        cx.notify();
+                    }
+                });
             });
-        });
+        }
     }
 
     pub(crate) fn schedule_send_pin(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -445,17 +647,26 @@ impl Desktop {
     }
 
     fn update_send_pin(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(pin) = &mut self.conversation_scroll.pin else {
+        let Some(pin) = &self.conversation_scroll.pin else {
             return;
         };
         let transcript = &self.store.active.transcript;
-        let Some(index) = transcript.lookup(super::Kind::User, &pin.id) else {
+        let Some(index) = transcript.lookup(super::Kind::User, &pin.id).or_else(|| {
+            self.outgoing_rows().position(|row| row.message.id.as_ref() == pin.id)
+                .map(|offset| transcript.rows.len() + offset)
+        }) else {
             self.conversation_scroll.clear_pin();
             return;
         };
         let viewport = self.list.viewport_bounds();
         let height = viewport.size.height;
-        let last = transcript.rows.len() - 1;
+        if index >= self.list.item_count() {
+            self.schedule_send_pin(window, cx);
+            return;
+        }
+        let simplify = cx.reduce_motion() || self.lite_mode() || !self.window_visible;
+        let pin = self.conversation_scroll.pin.as_mut().expect("active send pin");
+        let last = self.list.item_count() - 1;
         let anchor = self.list.bounds_for_item(index);
         let tail = self.list.bounds_for_item(last);
         let room = match (anchor, tail) {
@@ -473,7 +684,7 @@ impl Desktop {
                 item_ix: index,
                 offset_in_item: -PIN_INSET,
             };
-            if let Some(anchor) = anchor.filter(|_| !cx.reduce_motion()) {
+            if let Some(anchor) = anchor.filter(|_| !simplify) {
                 let delta = anchor.top() - viewport.top() - PIN_INSET;
                 let at = Instant::now();
                 let current = -self.list.scroll_px_offset_for_scrollbar().y;

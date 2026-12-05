@@ -1,9 +1,9 @@
 use super::pickers::Picker;
 use crate::{
-    protocol::{ClientMessage, Effort, Mode, Provider, ServerMessage},
+    protocol::{ClientMessage, CodexSpeed, Effort, Mode, Provider, ServerMessage},
     shell::Desktop,
+    theme::{CODE_FONT, TypeRole},
 };
-use crate::{protocol::CodexSpeed, theme::CODE_FONT};
 use gpui::{
     AnyElement, Context, Div, ElementId, Entity, InteractiveElement as _, IntoElement as _,
     ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, div,
@@ -14,7 +14,43 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     input::{Input, InputState},
 };
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap, time::{Duration, Instant}};
+
+#[derive(Clone, Copy)]
+struct EffortFill {
+    from: gpui::Hsla,
+    to: gpui::Hsla,
+    started: Instant,
+}
+
+impl EffortFill {
+    fn sample(self, now: Instant) -> gpui::Hsla {
+        let progress = (now.duration_since(self.started).as_secs_f32() / 0.12).min(1.);
+        self.from.blend(self.to.opacity(crate::dock::css_ease(progress)))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RowHighlight {
+    index: usize,
+    from: gpui::Bounds<gpui::Pixels>,
+    target: gpui::Bounds<gpui::Pixels>,
+    started: Instant,
+}
+
+impl RowHighlight {
+    fn sample(self, now: Instant) -> gpui::Bounds<gpui::Pixels> {
+        let t = (now.duration_since(self.started).as_secs_f32() / 0.2).min(1.);
+        let t = crate::theme::bezier(crate::theme::OUT, t);
+        gpui::Bounds::new(
+            self.from.origin + (self.target.origin - self.from.origin) * t,
+            gpui::size(
+                self.from.size.width + (self.target.size.width - self.from.size.width) * t,
+                self.from.size.height + (self.target.size.height - self.from.size.height) * t,
+            ),
+        )
+    }
+}
 
 // Stroked icon from one SVG path, like the web's inline icons.
 pub(super) fn menu_icon(view_box: u8, path: &str, stroke: f32) -> Icon {
@@ -124,8 +160,17 @@ pub(super) struct SettingsPicker {
     catalogs: BTreeMap<Provider, Catalog>,
     viewing: Option<Provider>,
     model_scroll: gpui::ScrollHandle,
+    effort_preview: Option<usize>,
+    effort_fill: [Cell<Option<EffortFill>>; EFFORTS.len()],
     // Codex agent Fast support for the current session: (installed, available).
     agent_fast: Option<(bool, bool)>,
+    pending: BTreeMap<String, PendingSettings>,
+}
+
+#[derive(Default)]
+struct PendingSettings {
+    mode: Option<(String, Mode)>,
+    model: Option<(String, String, Effort)>,
 }
 
 impl SettingsPicker {
@@ -286,43 +331,98 @@ impl Desktop {
 
     pub(super) fn reset_composer_model_cursor(&mut self) {
         self.composer_ui.settings.model_scroll.set_offset(point(px(0.), px(0.)));
+        self.composer_ui.settings.effort_preview = None;
+        for fill in &self.composer_ui.settings.effort_fill {
+            fill.set(None);
+        }
         let picker = &mut self.composer_ui.picker;
         picker.nav = false;
         picker.hovered = None;
+        picker.row_highlight.set(None);
+        picker.picked = None;
     }
 
     pub(super) fn scroll_composer_model(&self, index: usize) {
-        // Row 0 of the scroll list is the provider label.
-        self.composer_ui.settings.model_scroll.scroll_to_item(index + 1);
+        self.composer_ui.settings.model_scroll.scroll_to_item(index + 2);
     }
 
     pub(super) fn set_composer_mode(&mut self, mode: Mode) {
         if let Some(session_id) = self.store.current.clone().filter(|_| self.can_write()) {
-            self.request(ClientMessage::SetMode {
-                session_id,
-                mode,
-                req: Some(format!("composer-{}", rand::random::<u64>())),
-            });
+            let req = format!("composer-{}", rand::random::<u64>());
+            if self.request(ClientMessage::SetMode {
+                session_id: session_id.clone(),
+                mode: mode.clone(),
+                req: Some(req.clone()),
+            }) {
+                self.composer_ui.settings.pending.entry(session_id).or_default().mode = Some((req, mode));
+            }
         }
     }
 
     fn set_composer_model(&mut self, model: String, effort: Effort) {
         if let Some(session_id) = self.store.current.clone().filter(|_| self.can_write()) {
-            self.request(ClientMessage::SetModel {
-                session_id,
-                model,
-                effort,
+            let req = format!("composer-{}", rand::random::<u64>());
+            if self.request(ClientMessage::SetModel {
+                session_id: session_id.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
                 speed: None,
-                req: Some(format!("composer-{}", rand::random::<u64>())),
-            });
+                req: Some(req.clone()),
+            }) {
+                self.composer_ui.settings.pending.entry(session_id).or_default().model = Some((req, model, effort));
+            }
         }
     }
 
+    pub(super) fn observe_composer_settings(&mut self, message: &ServerMessage) {
+        self.composer_ui.settings.observe(message);
+        let pending = &mut self.composer_ui.settings.pending;
+        match message {
+            ServerMessage::SettingsResult { session_id, req, settings, .. } => {
+                let Some(change) = pending.get_mut(session_id) else { return };
+                let mode = change.mode.as_ref().is_some_and(|(id, _)| id == req);
+                let model = change.model.as_ref().is_some_and(|(id, ..)| id == req);
+                if let Some(session) = self.store.roster.iter_mut().find(|session| session.id == *session_id) {
+                    if mode {
+                        session.mode.clone_from(&settings.mode);
+                    }
+                    if model {
+                        session.model.clone_from(&settings.model);
+                        session.effort.clone_from(&settings.effort);
+                    }
+                }
+                if mode { change.mode = None; }
+                if model { change.model = None; }
+                if change.mode.is_none() && change.model.is_none() {
+                    pending.remove(session_id);
+                }
+            }
+            ServerMessage::Sessions { open, .. } => {
+                pending.retain(|id, _| open.iter().any(|session| session.id == *id));
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn displayed_composer_mode(&self) -> Option<(&Mode, bool)> {
+        let session = self.store.selected()?;
+        Some(self.composer_ui.settings.pending.get(&session.id)
+            .and_then(|pending| pending.mode.as_ref())
+            .map_or((&session.mode, false), |(_, mode)| (mode, true)))
+    }
+
+    fn displayed_composer_model(&self) -> Option<(&str, &Effort, bool)> {
+        let session = self.store.selected()?;
+        Some(self.composer_ui.settings.pending.get(&session.id)
+            .and_then(|pending| pending.model.as_ref())
+            .map_or((&session.model, &session.effort, false), |(_, model, effort)| (model, effort, true)))
+    }
+
     fn select_composer_model(&mut self, model: &Model) {
-        let Some(session) = self.store.selected() else {
+        let Some((_, effort, _)) = self.displayed_composer_model() else {
             return;
         };
-        let effort = model.compatible_effort(&session.effort);
+        let effort = model.compatible_effort(effort);
         self.set_composer_model(model.id.clone(), effort);
     }
 
@@ -359,7 +459,7 @@ impl Desktop {
     }
 
     pub(super) fn composer_effort_command(&mut self, query: &str) {
-        let Some(session) = self.store.selected() else {
+        let Some((model, _, _)) = self.displayed_composer_model() else {
             return;
         };
         if let Some(effort) = self
@@ -367,7 +467,7 @@ impl Desktop {
             .iter()
             .find(|e| effort_name(e) == query)
         {
-            self.set_composer_model(session.model.clone(), effort.clone());
+            self.set_composer_model(model.to_owned(), effort.clone());
         } else {
             self.store.notice = Some("That effort is unavailable for this model".into());
         }
@@ -377,7 +477,7 @@ impl Desktop {
         let Some(session) = self.store.selected() else {
             return &[];
         };
-        self.model_efforts(&session.provider, &session.model)
+        self.model_efforts(&session.provider, self.displayed_composer_model().map_or(&session.model, |(model, _, _)| model))
     }
 
     pub(crate) fn model_efforts(&self, provider: &Provider, model: &str) -> &[Effort] {
@@ -401,18 +501,21 @@ impl Desktop {
         let Some(session) = self.store.selected() else {
             return Vec::new();
         };
-        let name = self
-            .composer_ui
-            .settings
-            .model(&session.provider, &session.model)
+        let (current_model, current_effort, model_pending) = self.displayed_composer_model()
+            .unwrap_or((&session.model, &session.effort, false));
+        let (current_mode, mode_pending) = self.displayed_composer_mode().unwrap_or((&session.mode, false));
+        let picker = &self.composer_ui.settings;
+        let name = picker
+            .model(&session.provider, current_model)
+            .or_else(|| picker.viewing.as_ref().and_then(|provider| picker.model(provider, current_model)))
             .map(|m| m.name.clone())
-            .unwrap_or_else(|| label_model(&session.model));
+            .unwrap_or_else(|| label_model(current_model));
         let (mode, desc) = MODES
             .iter()
-            .find(|(value, _, _)| *value == session.mode)
+            .find(|(value, _, _)| value == current_mode)
             .map_or(("Mode", ""), |(_, label, desc)| (*label, *desc));
         let advisor = session.provider == Provider::Claude && session.advisor == Some(true);
-        let effort = effort_name(&session.effort);
+        let effort = effort_name(current_effort);
         let model_open = self.composer_ui.picker.opened_by(Picker::Model);
         let model = Button::new("composer-model").cursor_pointer()
             .track_focus(&self.composer_triggers.model)
@@ -431,9 +534,9 @@ impl Desktop {
                     .items_center()
                     .gap(px(4.))
                     .min_w_0()
-                    .text_size(px(14. * self.text_scale.multiplier()))
+                    .text_size(self.text_scale.reading_size(TypeRole::Ui))
                     .text_color(self.palette.faint)
-                    .child(div().max_w(px(125.)).truncate().child(name))
+                    .child(div().max_w(px(125.)).truncate().when(model_pending, |label| label.opacity(0.55)).child(name))
                     .children((!compact).then(|| format!("· {effort}")))
                     .children(advisor.then(|| {
                         div()
@@ -459,7 +562,7 @@ impl Desktop {
             }));
         let p = self.palette;
         let mode_open = self.composer_ui.picker.opened_by(Picker::Mode);
-        let color = if session.mode == Mode::BypassPermissions {
+        let color = if *current_mode == Mode::BypassPermissions {
             p.accent_text
         } else if mode_open {
             p.ink
@@ -483,7 +586,7 @@ impl Desktop {
                     .flex()
                     .items_center()
                     .gap(px(5.))
-                    .text_size(px(14. * self.text_scale.multiplier()))
+                    .text_size(self.text_scale.reading_size(TypeRole::Ui))
                     .text_color(color)
                     .group_hover("composer-mode-hover", |label| label.text_color(p.ink))
                     .child(
@@ -492,13 +595,13 @@ impl Desktop {
                             .size(px(14.)),
                     )
                     .children(
-                        (!narrow || session.mode == Mode::BypassPermissions).then_some(
-                            if mode == "Accept edits" {
+                        (!narrow || *current_mode == Mode::BypassPermissions).then(|| {
+                            div().when(mode_pending, |label| label.opacity(0.55)).child(if mode == "Accept edits" {
                                 "Edits"
                             } else {
                                 mode
-                            },
-                        ),
+                            })
+                        }),
                     ),
             )
             .disabled(!self.can_write())
@@ -507,6 +610,10 @@ impl Desktop {
             }));
         let anchors = &self.composer_triggers.anchors;
         let mode = div()
+            .id("composer-mode-state").role(gpui::Role::Group)
+            .a11y_synthetic_children(move |tree| {
+                if mode_pending { tree.parent_node().set_busy(); }
+            })
             .relative()
             .child(mode)
             .child(super::anchor_probe(anchors, |a| &a.mode))
@@ -515,6 +622,10 @@ impl Desktop {
             vec![mode]
         } else {
             let model = div()
+                .id("composer-model-state").role(gpui::Role::Group)
+                .a11y_synthetic_children(move |tree| {
+                    if model_pending { tree.parent_node().set_busy(); }
+                })
                 .relative()
                 .min_w_0()
                 .child(model)
@@ -524,16 +635,21 @@ impl Desktop {
     }
 
     pub(super) fn composer_mode_index(&self) -> Option<usize> {
-        let session = self.store.selected()?;
-        MODES.iter().position(|(mode, _, _)| *mode == session.mode)
+        let (displayed, _) = self.displayed_composer_mode()?;
+        MODES.iter().position(|(mode, _, _)| mode == displayed)
     }
 
     pub(super) fn render_composer_modes(&self, cx: &Context<Self>) -> AnyElement {
         let current = self.composer_mode_index();
         let highlight = self.composer_ui.picker.highlight(current);
+        let scroll = self.composer_ui.picker.scroll.clone();
         div()
+            .id("composer-mode-rows")
+            .relative()
+            .track_scroll(&scroll)
             .flex()
             .flex_col()
+            .child(self.render_model_highlight(scroll, highlight))
             .child(
                 div()
                     .flex()
@@ -561,11 +677,12 @@ impl Desktop {
                     *label,
                     Some((*desc).into()),
                     Some(self.composer_check_side(current == Some(index), Some(index))),
-                    highlight == Some(index),
+                    false,
                     (15., 13.),
                 )
                 .role(gpui::Role::MenuItemRadio)
                 .aria_label(*label)
+                .aria_toggled(if current == Some(index) { gpui::accesskit::Toggled::True } else { gpui::accesskit::Toggled::False })
                 .on_hover(cx.listener(move |app, on: &bool, _, cx| {
                     app.hover_composer_row(index, *on, cx)
                 }))
@@ -576,13 +693,53 @@ impl Desktop {
             .into_any_element()
     }
 
-    pub(super) fn render_composer_efforts(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let session = self.store.selected()?;
+    fn render_model_highlight(&self, scroll: gpui::ScrollHandle, index: Option<usize>) -> impl gpui::IntoElement + use<> {
+        let motion = self.composer_ui.picker.row_highlight.clone();
+        let blink = self.composer_ui.picker.picked.map(|(_, started)| started);
+        let color = self.palette.soft;
+        let lite = self.lite_mode();
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                let Some((index, child, surface)) = index.and_then(|index| {
+                    Some((index, scroll.bounds_for_item(index + 2)?, scroll.bounds_for_item(0)?))
+                }) else {
+                    motion.set(None);
+                    return;
+                };
+                let target = gpui::Bounds::new(child.origin - surface.origin, child.size);
+                let now = Instant::now();
+                let animate = !lite && !cx.reduce_motion() && window.is_visible();
+                let previous = motion.get();
+                let state = match previous {
+                    Some(old) if animate && old.index != index => {
+                        RowHighlight { index, from: old.sample(now), target, started: now }
+                    }
+                    Some(old) if animate && old.target == target && old.index == index => old,
+                    _ => RowHighlight { index, from: target, target, started: now },
+                };
+                motion.set(Some(state));
+                let moving = state.from != state.target && state.started.elapsed() < Duration::from_millis(200);
+                let blinking = animate && blink.is_some_and(|start| start.elapsed() < Duration::from_millis(90));
+                if animate && (moving || blinking) {
+                    window.request_animation_frame();
+                }
+                if !blinking {
+                    let frame = if animate && moving { state.sample(now) } else { target };
+                    let frame = gpui::Bounds::new(bounds.origin + frame.origin, frame.size);
+                    window.paint_quad(gpui::quad(frame, px(8.), color, px(0.), color, gpui::BorderStyle::Solid));
+                }
+            },
+        ).absolute().inset_0()
+    }
+
+    pub(super) fn render_composer_efforts(&self, window: &gpui::Window, cx: &Context<Self>) -> Option<AnyElement> {
+        let (_, effort, _) = self.displayed_composer_model()?;
         let desktop = cx.weak_entity();
-        self.render_model_efforts(self.composer_efforts(), &session.effort, move |effort, cx| {
+        self.render_effort_slider(self.composer_efforts(), effort, Some((window, cx)), move |effort, cx| {
             let _ = desktop.update(cx, |app, cx| {
-                if let Some(session) = app.store.selected() {
-                    app.set_composer_model(session.model.clone(), effort);
+                if let Some((model, _, _)) = app.displayed_composer_model() {
+                    app.set_composer_model(model.to_owned(), effort);
                     cx.notify();
                 }
             });
@@ -595,6 +752,16 @@ impl Desktop {
         current: &Effort,
         pick: impl Fn(Effort, &mut gpui::App) + Clone + 'static,
     ) -> Option<AnyElement> {
+        self.render_effort_slider(efforts, current, None, pick)
+    }
+
+    fn render_effort_slider(
+        &self,
+        efforts: &[Effort],
+        current: &Effort,
+        context: Option<(&gpui::Window, &Context<Self>)>,
+        pick: impl Fn(Effort, &mut gpui::App) + Clone + 'static,
+    ) -> Option<AnyElement> {
         if efforts.is_empty() {
             return None;
         }
@@ -602,7 +769,11 @@ impl Desktop {
             .iter()
             .position(|effort| effort == current)
             .unwrap_or(0);
-        let hint = match current {
+        let cx = context.map(|(_, cx)| cx);
+        let preview = cx.and(self.composer_ui.settings.effort_preview)
+            .filter(|&index| index < efforts.len());
+        let displayed = &efforts[preview.unwrap_or(at)];
+        let hint = match displayed {
             Effort::Low => "Quick answers",
             Effort::Medium => "Balanced",
             Effort::High => "Thinks it through",
@@ -613,7 +784,13 @@ impl Desktop {
         };
         let p = self.palette;
         let track = p.appearance.color("--track").unwrap_or(p.line2);
+        let dot = p.appearance.color("--dot").unwrap_or(p.line2);
+        let now = Instant::now();
+        let motion = context.filter(|(window, cx)| window.is_visible() && !cx.reduce_motion() && !self.lite_mode());
         let steps = efforts.len().saturating_sub(1).max(1) as f32;
+        let key_pick = pick.clone();
+        let left = efforts[at.saturating_sub(1)].clone();
+        let right = efforts[(at + 1).min(efforts.len() - 1)].clone();
         Some(
             div()
                 .flex()
@@ -635,7 +812,7 @@ impl Desktop {
                             div()
                                 .text_size(px(12.))
                                 .text_color(p.muted)
-                                .child(format!("{} · {hint}", effort_name(current))),
+                                .child(format!("{} · {hint}", effort_name(displayed))),
                         ),
                 )
                 .child(
@@ -643,15 +820,60 @@ impl Desktop {
                         .id("composer-effort")
                         .role(gpui::Role::Slider)
                         .aria_label("Effort")
+                        .aria_value(effort_name(current).to_owned())
                         .mx(px(10.))
                         .h(px(30.))
                         .flex()
                         .items_end()
                         .gap(px(4.))
+                        .when_some(cx, |slider, cx| {
+                            slider
+                                .track_focus(&self.composer_triggers.effort)
+                                .tab_stop(true)
+                                .rounded(px(4.))
+                                .focus_visible(|style| style.border_1().border_color(p.accent))
+                                .on_hover(cx.listener(|app, inside: &bool, _, cx| {
+                                    if !inside && app.composer_ui.settings.effort_preview.take().is_some() {
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
+                                    let next = match event.keystroke.key.as_str() {
+                                        "left" => &left,
+                                        "right" => &right,
+                                        _ => return,
+                                    };
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    key_pick(next.clone(), cx);
+                                })
+                        })
                         .children(efforts.iter().enumerate().map(|(index, effort)| {
                             let label = effort_name(effort);
                             let effort = effort.clone();
                             let pick = pick.clone();
+                            let target = match preview {
+                                Some(preview) if index <= preview => p.ink,
+                                Some(_) if index <= at => dot,
+                                None if index <= at => p.ink,
+                                _ => track,
+                            };
+                            let color = self.composer_ui.settings.effort_fill.get(index).zip(context)
+                                .map_or(target, |(slot, (window, _))| {
+                                    let previous = slot.get();
+                                    let fill = match (motion, previous) {
+                                        (Some(_), Some(old)) if old.to == target => old,
+                                        (Some(_), Some(old)) => EffortFill { from: old.sample(now), to: target, started: now },
+                                        _ => EffortFill { from: target, to: target, started: now },
+                                    };
+                                    slot.set(Some(fill));
+                                    if fill.from != target && now.duration_since(fill.started) < Duration::from_millis(120) {
+                                        window.request_animation_frame();
+                                        fill.sample(now)
+                                    } else {
+                                        target
+                                    }
+                                });
                             div()
                                 .id(("effort-option", index))
                                 .flex_1()
@@ -660,12 +882,20 @@ impl Desktop {
                                 .items_end()
                                 .cursor_pointer()
                                 .aria_label(label.to_owned())
+                                .when_some(cx, |bar, cx| {
+                                    bar.on_mouse_move(cx.listener(move |app, _, _, cx| {
+                                        if app.composer_ui.settings.effort_preview != Some(index) {
+                                            app.composer_ui.settings.effort_preview = Some(index);
+                                            cx.notify();
+                                        }
+                                    }))
+                                })
                                 .child(
                                     div()
                                         .w_full()
                                         .h(px((8. + index as f32 * 20. / steps).round()))
                                         .rounded(px(3.))
-                                        .bg(if index <= at { p.ink } else { track }),
+                                        .bg(color),
                                 )
                                 .on_click(move |_, _, cx| pick(effort.clone(), cx))
                         })),
@@ -780,7 +1010,8 @@ impl Desktop {
         };
         let provider = self.composer_ui.settings.viewing.as_ref().unwrap_or(&session.provider);
         let models: Vec<Model> = self.model_catalog(provider, query).0.cloned().collect();
-        let checked = models.iter().position(|model| model.matches(&session.model));
+        let displayed = self.displayed_composer_model().map_or(session.model.as_str(), |(model, _, _)| model);
+        let checked = models.iter().position(|model| model.matches(displayed));
         (models, checked)
     }
 
@@ -837,6 +1068,7 @@ impl Desktop {
         &self,
         query: &str,
         search: Option<&Entity<InputState>>,
+        window: &gpui::Window,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let Some(session) = self.store.selected() else {
@@ -908,9 +1140,11 @@ impl Desktop {
             .id("composer-model-list")
             .track_scroll(&settings.model_scroll)
             .overflow_y_scroll()
+            .relative()
             .min_h_0()
             .flex()
             .flex_col()
+            .child(self.render_model_highlight(settings.model_scroll.clone(), highlight))
             .child(
                 div()
                     .px(px(10.))
@@ -922,7 +1156,7 @@ impl Desktop {
                     .child(PROVIDERS.iter().find(|(option, _)| *option == provider).map_or("Models", |(_, name)| *name)),
             )
             .children(models.iter().enumerate().map(|(index, model)| {
-                self.render_model_option(model, index, checked == Some(index), highlight == Some(index), (index < 9).then_some(index))
+                self.render_model_option(model, index, checked == Some(index), false, (index < 9).then_some(index))
                 .on_hover(cx.listener(move |app, on: &bool, _, cx| {
                     app.hover_composer_row(index, *on, cx)
                 }))
@@ -1047,7 +1281,7 @@ impl Desktop {
                     .into_any_element(),
             );
         }
-        children.extend(self.render_composer_efforts(cx));
+        children.extend(self.render_composer_efforts(window, cx));
         if session.provider == Provider::Claude && provider == Provider::Claude {
             let on = session.advisor == Some(true);
             children.push(

@@ -1,9 +1,10 @@
 use super::*;
 use crate::theme::CODE_FONT;
-use gpui::{FontWeight, RenderOnce, SharedString, Window, img};
+use crate::theme::block_motion::duration::{CHECKLIST_CHECK, CHECKLIST_ITEM, CHECKLIST_TALLY};
+use gpui::{Element, FontWeight, GlobalElementId, InspectorElementId, LayoutId, RenderOnce, ScrollHandle, SharedString, Window, img, point};
 use gpui_component::Icon;
 use gpui_kit_assets::IconName;
-use std::collections::{BTreeSet, HashSet};
+use std::{cell::OnceCell, collections::{BTreeMap, BTreeSet, HashSet}, time::Instant};
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -32,13 +33,13 @@ fn state(value: Option<&Value>) -> Option<State> {
     }
 }
 
-pub(super) fn topic(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
-    let title = string(
+pub(super) fn topic(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &VisualDiagnostic) -> Option<AnyElement> {
+    let title = diagnostic.checked(string(
         data,
         &["title", "topic", "heading", "name", "text", "label"],
-    )?;
+    ), format_args!("title: Expected text"))?;
     if title.trim().is_empty() {
-        return None;
+        return diagnostic.checked(None, format_args!("title: Expected nonempty text"));
     }
     Some(
         div()
@@ -47,28 +48,19 @@ pub(super) fn topic(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> 
             .aria_label(title.clone())
             .pt(px(12.))
             .pb(px(3.))
-            .text_size(ctx.text_scale.size(crate::theme::TypeRole::Heading))
+            .text_size(ctx.text_scale.reading_size(crate::theme::TypeRole::Heading))
             .font_weight(FontWeight::SEMIBOLD)
             .child(title)
             .into_any_element(),
     )
 }
 
-pub(super) fn callout(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
-    let title = optional(data.get("title"), text)?.filter(|s| !s.is_empty());
-    let body = optional(
-        field(
-            data,
-            &[
-                "body",
-                "text",
-                "message",
-                "content",
-                "detail",
-                "description",
-            ],
-        ),
-        |value| {
+pub(super) fn callout(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &VisualDiagnostic) -> Option<AnyElement> {
+    let title = diagnostic.checked(optional(data.get("title"), text), format_args!("title: Expected text"))?
+        .filter(|s| !s.is_empty());
+    let raw_body = field(data, &["body", "text", "message", "content", "detail", "description"]);
+    let body = diagnostic.checked(
+        optional(raw_body, |value| {
             if let Some(list) = value.as_array() {
                 list.iter()
                     .map(text)
@@ -77,25 +69,15 @@ pub(super) fn callout(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement
             } else {
                 text(value)
             }
-        },
+        }),
+        format_args!("body: Expected text or an array of text"),
     )?;
     let body_is_empty = body.as_ref().is_none_or(String::is_empty);
     if title.is_none()
         && body_is_empty
-        && !field(
-            data,
-            &[
-                "body",
-                "text",
-                "message",
-                "content",
-                "detail",
-                "description",
-            ],
-        )
-        .is_some_and(Value::is_array)
+        && !raw_body.is_some_and(Value::is_array)
     {
-        return None;
+        return diagnostic.checked(None, format_args!("body: Expected nonempty text or a title"));
     }
     let p = ctx.palette;
     let (label, icon, tint, bg) = match string(data, &["tone", "kind", "variant", "level"])
@@ -148,12 +130,6 @@ pub(super) fn callout(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement
                     .flex_col()
                     .gap(px(4.))
                     .whitespace_normal()
-                    .children(title.map(|title| {
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(tint)
-                            .child(title)
-                    }))
                     .children(body.iter().flat_map(|body| {
                         body.lines()
                             .filter(|line| !line.trim().is_empty())
@@ -172,6 +148,7 @@ struct Entry {
 
 fn entries(
     data: &Value,
+    diagnostic: &VisualDiagnostic,
     keys: &[&str],
     max: usize,
     label: &[&str],
@@ -179,9 +156,10 @@ fn entries(
     checklist: bool,
     dated: bool,
 ) -> Option<Vec<Entry>> {
-    list(data, keys, 1, max)?
+    diagnostic.checked(list(data, keys, 1, max), format_args!("items: Expected 1 to {max} entries"))?
         .iter()
-        .map(|item| {
+        .enumerate()
+        .map(|(i, item)| {
             if let Some(label) = text(item) {
                 return Some(Entry {
                     label,
@@ -190,16 +168,17 @@ fn entries(
                     state: None,
                 });
             }
-            let label = string(item, label)?;
-            let note = optional(field(item, note), text)?;
+            let label = diagnostic.checked(string(item, label), format_args!("items.{i}.{}: Expected text", label[0]))?;
+            let note = diagnostic.checked(optional(field(item, note), text), format_args!("items.{i}.{}: Expected text", note[0]))?;
             let date = if dated {
-                optional(field(item, &["date", "when", "time", "at"]), text)?
+                diagnostic.checked(optional(field(item, &["date", "when", "time", "at"]), text),
+                    format_args!("items.{i}.date: Expected text"))?
             } else {
                 None
             };
             let parsed = state(field(item, &["state", "status"]));
             let state = if checklist {
-                let marked = optional(item.get("done"), |v| {
+                let marked = diagnostic.checked(optional(item.get("done"), |v| {
                     Some(match v {
                         Value::Bool(v) => *v,
                         Value::Number(v) => v.as_f64() == Some(1.),
@@ -209,7 +188,7 @@ fn entries(
                         ),
                         _ => return None,
                     })
-                })?
+                }), format_args!("items.{i}.done: Expected a status value"))?
                 .unwrap_or(false);
                 Some(match parsed {
                     Some(State::Blocked) => State::Blocked,
@@ -301,9 +280,10 @@ fn sequence_row(
         )
 }
 
-pub(super) fn timeline(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
+pub(super) fn timeline(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &VisualDiagnostic) -> Option<AnyElement> {
     let items = entries(
         data,
+        diagnostic,
         &["items", "events"],
         24,
         &["title", "event", "label", "name", "text"],
@@ -348,7 +328,7 @@ pub(super) fn timeline(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElemen
                             .w(date_width)
                             .flex_shrink_0()
                             .text_right()
-                            .text_size(ctx.text_scale.size(crate::theme::TypeRole::Meta))
+                            .text_size(ctx.text_scale.reading_size(crate::theme::TypeRole::Meta))
                             .line_height(px(20.)),
                     )
                 })
@@ -413,7 +393,7 @@ pub(super) fn timeline(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElemen
                                 .when(active, |el| el.child(tag(p, "Now", "warning"))),
                         )
                         .children(item.note.clone().map(|note| {
-                            muted(p, note).text_size(ctx.text_scale.size(crate::theme::TypeRole::Meta))
+                            muted(p, note).text_size(ctx.text_scale.reading_size(crate::theme::TypeRole::Meta))
                         })),
                 )
         })
@@ -433,9 +413,10 @@ pub(super) fn timeline(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElemen
     ))
 }
 
-pub(super) fn steps(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
+pub(super) fn steps(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &VisualDiagnostic) -> Option<AnyElement> {
     let mut items = entries(
         data,
+        diagnostic,
         &["items", "steps"],
         12,
         &["title", "label", "name", "text", "step"],
@@ -443,7 +424,8 @@ pub(super) fn steps(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> 
         false,
         false,
     )?;
-    let current = optional(field(data, &["current", "active", "now"]), text)?;
+    let current = diagnostic.checked(optional(field(data, &["current", "active", "now"]), text),
+        format_args!("current: Expected a step number or label"))?;
     if items.iter().all(|item| item.state.is_none())
         && let Some(current) = current
     {
@@ -623,7 +605,7 @@ impl RenderOnce for StepsBody {
                                     )
                                     .children(item.note.clone().map(|note| {
                                         muted(p, note)
-                                            .text_size(self.text_scale.size(crate::theme::TypeRole::Meta))
+                                            .text_size(self.text_scale.reading_size(crate::theme::TypeRole::Meta))
                                             .line_height(px(17.4 * self.text_scale.multiplier()))
                                     })),
                             )
@@ -632,9 +614,10 @@ impl RenderOnce for StepsBody {
     }
 }
 
-pub(super) fn checklist(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
+pub(super) fn checklist(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &VisualDiagnostic) -> Option<AnyElement> {
     let items = entries(
         data,
+        diagnostic,
         &["items", "checks", "tasks"],
         30,
         &["text", "title", "label", "name", "item", "task"],
@@ -652,6 +635,9 @@ pub(super) fn checklist(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyEleme
         .count();
     let len = items.len();
     let p = ctx.palette;
+    let motion = ctx.motion.as_ref().map(|motion| motion.progress.clone()).unwrap_or_default();
+    let stagger = (420. / len.max(1) as f32).min(55.);
+    let span = ((len - 1) as f32 * stagger + 260.).max(360.);
     // The web's `.ub-cl` sizes to its widest line, notes included, between 320 and 560 px.
     let width = items
         .iter()
@@ -662,24 +648,29 @@ pub(super) fn checklist(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyEleme
         .max()
         .unwrap_or(0);
     let width = (64. + width as f32 * 6.6).clamp(320., 560.);
+    let zoom = ctx.stage.map_or(1., |stage| stage.scale);
+    let text_zoom = ctx.text_scale.multiplier() * zoom;
+    let note_size = crate::theme::TypeRole::Meta.scaled(text_zoom);
     let body = div()
-        .px(px(16.))
-        .pt(px(12.))
-        .pb(px(4.))
+        .px(px(16. * zoom))
+        .pt(px(12. * zoom))
+        .pb(px(4. * zoom))
         .flex()
         .flex_col()
         .child(
-            div()
+            MotionFade {
+                body: div()
                 .flex()
                 .items_center()
-                .gap(px(12.))
-                .pb(px(10.))
+                .gap(px(12. * zoom))
+                .pb(px(10. * zoom))
                 .child(
                     div()
                         .flex()
                         .flex_none()
                         .gap(px(3.))
-                        .text_size(ctx.text_scale.size(crate::theme::TypeRole::Meta))
+                        .text_size(note_size)
+                        .line_height(note_size * 1.45)
                         .text_color(p.muted)
                         .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child(done.to_string()))
                         .child(format!("of {len} done"))
@@ -690,9 +681,18 @@ pub(super) fn checklist(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyEleme
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(48.))
-                        .child(meter(p, done as f64 / len as f64, p.ink).h(px(4.))),
+                        .min_w(px(48. * zoom))
+                        .child(ChecklistMeter {
+                            p,
+                            value: done as f64 / len as f64,
+                            height: px(4. * zoom),
+                            motion: motion.clone(),
+                            cue: Cue::new(80., span),
+                        }),
                 ),
+                motion: motion.clone(),
+                cue: Cue::new(0., CHECKLIST_TALLY),
+            },
         )
         .child(div().id("checklist-items").role(Role::List).children(
             items.into_iter().enumerate().map(|(i, item)| {
@@ -707,13 +707,14 @@ pub(super) fn checklist(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyEleme
                 };
                 let marker = div()
                     .flex_none()
-                    .size(px(16.))
-                    .mt(px(2.))
-                    .rounded(px(4.))
+                    .size(px(16. * zoom))
+                    .mt(px(2. * zoom))
+                    .rounded(px(4. * zoom))
                     .flex()
                     .justify_center()
                     .items_center()
-                    .text_size(px(12.))
+                    .text_size(px(12. * zoom))
+                    .line_height(px(16. * zoom))
                     .when(done, |el| el.bg(p.ink).text_color(p.bg).child("✓"))
                     .when(blocked, |el| {
                         el.bg(p.red.opacity(0.12))
@@ -723,14 +724,23 @@ pub(super) fn checklist(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyEleme
                             .child("−")
                     })
                     .when(!done && !blocked, |el| el.border_1().border_color(p.line2));
-                div()
+                let marker = if done || blocked {
+                    MotionFade {
+                        body: marker,
+                        motion: motion.clone(),
+                        cue: Cue::new(120. + i as f32 * stagger, CHECKLIST_CHECK),
+                    }.into_any_element()
+                } else {
+                    marker.into_any_element()
+                };
+                let body = div()
                     .id(("checklist-item", i))
                     .role(Role::ListItem)
                     .aria_label(format!("{status}: {}", item.label))
                     .flex()
                     .items_start()
-                    .gap(px(10.))
-                    .py(px(7.))
+                    .gap(px(10. * zoom))
+                    .py(px(7. * zoom))
                     .border_t_1()
                     .border_color(p.soft)
                     .child(marker)
@@ -739,24 +749,44 @@ pub(super) fn checklist(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyEleme
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(1.))
+                            .gap(px(1. * zoom))
                             .child(
                                 div()
+                                    .line_height(px(20. * text_zoom))
                                     .text_color(if done { p.muted } else { p.ink })
                                     .child(gpui_base::SelectableText::new(("checklist-label", i), item.label)),
                             )
                             .children(item.note.map(|note| {
-                                muted(p, "")
+                                div()
+                                    .text_size(note_size)
+                                    .line_height(note_size * 1.45)
                                     .text_color(if blocked { p.red } else { p.muted })
                                     .child(gpui_base::SelectableText::new(("checklist-note", i), note))
                             })),
-                    )
+                    );
+                MotionFade {
+                    body,
+                    motion: motion.clone(),
+                    cue: Cue::new(60. + i as f32 * stagger, CHECKLIST_ITEM),
+                }
             }),
         ));
-    let title = string(data, &["title"])
-        .filter(|title| !title.is_empty())
-        .unwrap_or_else(|| "Checklist".into());
-    Some(frame(p, ctx.text_scale, title, width, body, None))
+    Some(card(data, ctx, "Checklist", width, body))
+}
+
+#[derive(IntoElement)]
+struct ChecklistMeter {
+    p: Palette,
+    value: f64,
+    height: Pixels,
+    motion: MotionProgress,
+    cue: Cue,
+}
+
+impl RenderOnce for ChecklistMeter {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        meter(self.p, self.value * f64::from(self.motion.at(self.cue)), self.p.ink).h(self.height)
+    }
 }
 
 fn row_cell(p: Palette, content: impl IntoElement, highlighted: bool) -> Div {
@@ -779,17 +809,82 @@ fn row_cell(p: Palette, content: impl IntoElement, highlighted: bool) -> Div {
         .child(content)
 }
 
-pub(super) fn compare(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
-    let items = list(data, &["items"], 2, 4)?;
-    let pick = optional(data.get("pick"), strict_string)?;
+#[derive(IntoElement)]
+struct PinnedTable {
+    id: &'static str,
+    scroll: Rc<OnceCell<ScrollHandle>>,
+    body: Div,
+}
+
+impl RenderOnce for PinnedTable {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let scroll = window.use_keyed_state(self.id, cx, |_, _| ScrollHandle::new()).read(cx).clone();
+        let _ = self.scroll.set(scroll.clone());
+        div().id(self.id).overflow_x_scroll().track_scroll(&scroll).child(self.body)
+    }
+}
+
+struct PinnedKey {
+    scroll: Rc<OnceCell<ScrollHandle>>,
+    cell: AnyElement,
+}
+
+impl IntoElement for PinnedKey {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for PinnedKey {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> { None }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> { None }
+
+    fn request_layout(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        window: &mut Window, cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.cell.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        _: gpui::Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App,
+    ) {
+        let x = self.scroll.get().map_or(px(0.), |scroll| -scroll.offset().x);
+        window.with_element_offset(point(x, px(0.)), |window| self.cell.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        _: gpui::Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App,
+    ) {
+        self.cell.paint(window, cx);
+    }
+}
+
+pub(super) fn compare(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &VisualDiagnostic) -> Option<AnyElement> {
+    let items = diagnostic.checked(list(data, &["items"], 2, 4), format_args!("items: Expected 2 to 4 options"))?;
+    let pick = diagnostic.checked(optional(data.get("pick"), strict_string), format_args!("pick: Expected a string"))?;
     let options = items
         .iter()
-        .map(|item| {
-            let name = strict_string(item.get("name")?)?;
-            let tag = optional(item.get("tag"), strict_string)?;
-            let note = optional(item.get("note"), strict_string)?;
-            let facts = field(item, &["facts", "specs", "attributes", "values"])?.as_object()?;
-            facts.values().map(fact).collect::<Option<Vec<_>>>()?;
+        .enumerate()
+        .map(|(i, item)| {
+            let name = diagnostic.checked(item.get("name").and_then(strict_string), format_args!("items.{i}.name: Expected a string"))?;
+            let tag = diagnostic.checked(optional(item.get("tag"), strict_string), format_args!("items.{i}.tag: Expected a string"))?;
+            let note = diagnostic.checked(optional(item.get("note"), strict_string), format_args!("items.{i}.note: Expected a string"))?;
+            let facts = diagnostic.checked(
+                field(item, &["facts", "specs", "attributes", "values"]).and_then(Value::as_object),
+                format_args!("items.{i}.facts: Expected an object"),
+            )?;
+            for (key, value) in facts {
+                diagnostic.checked(fact(value), format_args!("items.{i}.facts.{key}: Expected text or a boolean"))?;
+            }
             Some((name, tag, note, facts))
         })
         .collect::<Option<Vec<_>>>()?;
@@ -809,15 +904,19 @@ pub(super) fn compare(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement
         * ctx.text_scale.multiplier()
         + 30.)
         .clamp(110., 170.);
-    let label_cell = |text: String| {
-        row_cell(
+    let scroll = Rc::new(OnceCell::new());
+    let label_cell = |text: String| PinnedKey {
+        scroll: scroll.clone(),
+        cell: row_cell(
             p,
-            muted(p, text).text_size(ctx.text_scale.size(crate::theme::TypeRole::Meta)),
+            muted(p, text).text_size(ctx.text_scale.reading_size(crate::theme::TypeRole::Meta)),
             false,
         )
             .flex_basis(px(label_width))
             .flex_shrink(1.)
             .min_w(px(110.))
+            .bg(p.surface)
+            .into_any_element(),
     };
     let option_widths: Vec<_> = options
         .iter()
@@ -835,10 +934,12 @@ pub(super) fn compare(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement
             (longest as f32 * 6.8 + 28.).clamp(150., 240.)
         })
         .collect();
-    let header = div().flex().child(label_cell(String::new())).children(
+    // Paint the key after the options so it covers them while scrolling.
+    let header = div().flex().flex_row_reverse().children(
         options
             .iter()
             .zip(&option_widths)
+            .rev()
             .map(|((name, badge, _, _), width)| {
                 let best = pick.as_ref() == Some(name);
                 row_cell(
@@ -854,14 +955,15 @@ pub(super) fn compare(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement
                 .flex_shrink(1.)
                 .min_w(px(150.))
             }),
-    );
+    ).child(label_cell(String::new()));
     let body = div()
         .child(header)
         .children(keys.into_iter().map(|key| {
-            div().flex().child(label_cell(key.clone())).children(
+            div().flex().flex_row_reverse().children(
                 options
                     .iter()
                     .zip(&option_widths)
+                    .rev()
                     .map(|((name, _, _, facts), width)| {
                         row_cell(
                             p,
@@ -873,14 +975,15 @@ pub(super) fn compare(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement
                         .flex_shrink(1.)
                         .min_w(px(150.))
                     }),
-            )
+            ).child(label_cell(key.clone()))
         }))
         .when(options.iter().any(|(_, _, note, _)| note.is_some()), |el| {
             el.child(
-                div().flex().child(label_cell("Notes".into())).children(
+                div().flex().flex_row_reverse().children(
                     options
                         .iter()
                         .zip(&option_widths)
+                        .rev()
                         .map(|((name, _, note, _), width)| {
                             row_cell(
                                 p,
@@ -891,20 +994,19 @@ pub(super) fn compare(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement
                             .flex_shrink(1.)
                             .min_w(px(150.))
                         }),
-                ),
+                ).child(label_cell("Notes".into())),
             )
         });
     let width = label_width + option_widths.iter().sum::<f32>();
     Some(card(
         data,
         ctx,
-        "Compare",
+        "Comparison",
         width,
-        div()
-            .id("compare-table")
-            .overflow_x_scroll()
-            // As the web's auto table layout: columns shrink toward their minimums before the card scrolls.
-            .child(body.w_full().min_w(px(label_width.min(110.) + 150. * option_widths.len() as f32))),
+        PinnedTable {
+            id: "compare-table", scroll,
+            body: body.w_full().min_w(px(110. + 150. * option_widths.len() as f32)),
+        },
     ))
 }
 
@@ -935,27 +1037,31 @@ fn kv_rows(raw: &Value) -> Option<Vec<KvRow>> {
         .collect()
 }
 
-pub(super) fn kv(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
+pub(super) fn kv(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &VisualDiagnostic) -> Option<AnyElement> {
     let mut groups = Vec::new();
     if let Some(items) = field(data, &["items", "rows", "facts", "entries", "data"]) {
-        groups.push((None, kv_rows(items)?));
+        groups.push((None, diagnostic.checked(kv_rows(items), format_args!("items: Invalid fact rows"))?));
     }
     if let Some(raw) = data.get("groups") {
         if let Some(map) = raw.as_object() {
             for (name, rows) in map {
-                groups.push((Some(name.clone()), kv_rows(rows)?));
+                groups.push((Some(name.clone()), diagnostic.checked(kv_rows(rows),
+                    format_args!("groups.{name}: Invalid fact rows"))?));
             }
         } else {
-            for group in raw.as_array()? {
+            let list = diagnostic.checked(raw.as_array(), format_args!("groups: Expected a list or object"))?;
+            for (i, group) in list.iter().enumerate() {
                 groups.push((
-                    optional(field(group, &["title", "name", "label"]), text)?,
-                    kv_rows(field(group, &["items", "rows", "facts", "entries"])?)?,
+                    diagnostic.checked(optional(field(group, &["title", "name", "label"]), text),
+                        format_args!("groups.{i}.title: Expected text"))?,
+                    diagnostic.checked(field(group, &["items", "rows", "facts", "entries"]).and_then(kv_rows),
+                        format_args!("groups.{i}.items: Invalid fact rows"))?,
                 ));
             }
         }
     }
     if !groups.iter().any(|(_, rows)| !rows.is_empty()) {
-        return None;
+        return diagnostic.checked(None, format_args!("items: Expected at least one fact"));
     }
     let p = ctx.palette;
     let body = div()
@@ -983,23 +1089,24 @@ pub(super) fn kv(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
                         )
                 }))
         }));
-    Some(card(data, ctx, "Details", 560., body))
+    Some(card(data, ctx, "Facts", 560., body))
 }
 
-pub(super) fn proscons(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
+pub(super) fn proscons(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &VisualDiagnostic) -> Option<AnyElement> {
     let items = match data.get("items") {
-        Some(_) => list(data, &["items"], 1, 4)?,
-        None if data.get("options").is_some_and(Value::is_array) => list(data, &["options"], 1, 4)?,
+        Some(_) => list(data, &["items"], 1, 4),
+        None if data.get("options").is_some_and(Value::is_array) => list(data, &["options"], 1, 4),
         None if data.get("pros").is_some() || data.get("cons").is_some() => {
-            std::slice::from_ref(data)
+            Some(std::slice::from_ref(data))
         }
-        None => return None,
+        None => None,
     };
-    let pick = optional(data.get("pick"), text)?;
-    let verdict = optional(data.get("verdict"), text)?;
+    let items = diagnostic.checked(items, format_args!("items: Expected 1 to 4 options"))?;
+    let pick = diagnostic.checked(optional(data.get("pick"), text), format_args!("pick: Expected text"))?;
+    let verdict = diagnostic.checked(optional(data.get("verdict"), text), format_args!("verdict: Expected text"))?;
     let p = ctx.palette;
-    let points = |row: &Value, key: &str| {
-        optional(row.get(key), |value| {
+    let points = |row: &Value, key: &str, index: usize| {
+        diagnostic.checked(optional(row.get(key), |value| {
             value
                 .as_array()?
                 .iter()
@@ -1012,12 +1119,16 @@ pub(super) fn proscons(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElemen
                         .map(Option::unwrap_or_default)
                 })
                 .collect::<Option<Vec<_>>>()
-        })
+        }), format_args!("items.{index}.{key}: Expected a list of points"))
         .map(Option::unwrap_or_default)
     };
     let columns =
         |title: &'static str, mark: &'static str, kind: &'static str, values: Vec<String>| {
-            div().min_w_0().flex_1().child(muted(p, title)).children(
+            div().min_w_0().flex_1().child(muted(p, title))
+                .when(values.iter().all(String::is_empty), |column| {
+                    let scale = ctx.text_scale.multiplier() * ctx.stage.map_or(1., |stage| stage.scale);
+                    column.child(div().text_size(crate::theme::TypeRole::Meta.scaled(scale)).text_color(p.faint).child("None"))
+                }).children(
                 values
                     .into_iter()
                     .filter(|p| !p.is_empty())
@@ -1034,14 +1145,16 @@ pub(super) fn proscons(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElemen
         };
     let options = items
         .iter()
-        .map(|item| {
-            item.as_object()?;
-            let name = optional(item.get("name"), text)?;
+        .enumerate()
+        .map(|(index, item)| {
+            diagnostic.checked(item.as_object(), format_args!("items.{index}: Expected an option object"))?;
+            let name = diagnostic.checked(optional(item.get("name"), text), format_args!("items.{index}.name: Expected text"))?;
             let best = name.is_some() && name == pick;
             let note = if std::ptr::eq(item, data) {
                 None
             } else {
-                optional(item.get("verdict"), text)?
+                diagnostic.checked(optional(item.get("verdict"), text),
+                    format_args!("items.{index}.verdict: Expected text"))?
             };
             Some(
                 div()
@@ -1061,8 +1174,8 @@ pub(super) fn proscons(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElemen
                         div()
                             .flex()
                             .gap(px(24.))
-                            .child(columns("Pros", "+", "good", points(item, "pros")?))
-                            .child(columns("Cons", "−", "bad", points(item, "cons")?)),
+                            .child(columns("Pros", "+", "good", points(item, "pros", index)?))
+                            .child(columns("Cons", "−", "bad", points(item, "cons", index)?)),
                     )
                     .children(note.map(|note| muted(p, note).mt(px(7.)))),
             )
@@ -1143,18 +1256,20 @@ fn nonnegative(value: &Value) -> Option<f64> {
     (n.is_finite() && n >= 0.).then_some(n)
 }
 
-pub(super) fn matrix(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
-    let weights = optional(data.get("weights"), |value| {
+pub(super) fn matrix(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &VisualDiagnostic) -> Option<AnyElement> {
+    let weights = diagnostic.checked(optional(data.get("weights"), |value| {
         value
             .as_array()?
             .iter()
             .map(nonnegative)
             .collect::<Option<Vec<_>>>()
-    })?
+    }), format_args!("weights: Expected a list of nonnegative weights"))?
     .unwrap_or_default();
-    let pick = optional(data.get("pick"), text)?;
-    let limit = optional(data.get("max"), |v| nonnegative(v).filter(|n| *n > 0.))?;
-    let criteria = list(data, &["criteria", "columns"], 1, 12)?
+    let pick = diagnostic.checked(optional(data.get("pick"), text), format_args!("pick: Expected text"))?;
+    let limit = diagnostic.checked(optional(data.get("max"), |v| nonnegative(v).filter(|n| *n > 0.)),
+        format_args!("max: Expected a positive number"))?;
+    let criteria = diagnostic.checked(list(data, &["criteria", "columns"], 1, 12),
+        format_args!("criteria: Expected 1 to 12 criteria"))?
         .iter()
         .enumerate()
         .map(|(i, c)| {
@@ -1164,26 +1279,30 @@ pub(super) fn matrix(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement>
                 return Some((name, weighted(None)));
             }
             Some((
-                text(c.get("name")?)?,
-                weighted(optional(c.get("weight"), nonnegative)?),
+                diagnostic.checked(c.get("name").and_then(text), format_args!("criteria.{i}.name: Expected text"))?,
+                weighted(diagnostic.checked(optional(c.get("weight"), nonnegative),
+                    format_args!("criteria.{i}.weight: Expected a nonnegative weight"))?),
             ))
         })
         .collect::<Option<Vec<_>>>()?;
-    let options = list(data, &["options", "items", "rows"], 1, 6)?
+    let options = diagnostic.checked(list(data, &["options", "items", "rows"], 1, 6),
+        format_args!("options: Expected 1 to 6 options"))?
         .iter()
-        .map(|option| {
-            let name = text(option.get("name")?)?;
-            let tag = optional(option.get("tag"), text)?;
-            let raw = option.get("scores")?;
+        .enumerate()
+        .map(|(i, option)| {
+            let name = diagnostic.checked(option.get("name").and_then(text), format_args!("options.{i}.name: Expected text"))?;
+            let tag = diagnostic.checked(optional(option.get("tag"), text), format_args!("options.{i}.tag: Expected text"))?;
+            let raw = diagnostic.checked(option.get("scores"), format_args!("options.{i}.scores: Expected scores"))?;
+            let parse_score = |value| diagnostic.checked(Score::parse(value), format_args!("options.{i}.scores: Invalid score"));
             let scores = if let Some(list) = raw.as_array() {
-                let all = list.iter().map(Score::parse).collect::<Option<Vec<_>>>()?;
+                let all = list.iter().map(parse_score).collect::<Option<Vec<_>>>()?;
                 let mut scores: Vec<_> = all.into_iter().take(criteria.len()).collect();
                 scores.resize_with(criteria.len(), || Score::Empty);
                 scores
             } else {
-                let obj = raw.as_object()?;
+                let obj = diagnostic.checked(raw.as_object(), format_args!("options.{i}.scores: Expected a list or object"))?;
                 for value in obj.values() {
-                    Score::parse(value)?;
+                    parse_score(value)?;
                 }
                 criteria
                     .iter()
@@ -1243,7 +1362,16 @@ pub(super) fn matrix(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement>
     let p = ctx.palette;
     let weighted = criteria.iter().any(|(_, w)| *w != 1.);
     // The web's `.ub-k` key column uses `--fs-meta`.
-    let label_size = ctx.text_scale.size(crate::theme::TypeRole::Meta);
+    let label_size = ctx.text_scale.reading_size(crate::theme::TypeRole::Meta);
+    let scroll = Rc::new(OnceCell::new());
+    let label_width = (criteria.iter().map(|(name, _)| name.chars().count()).max().unwrap_or_default()
+        as f32 * 8. * ctx.text_scale.multiplier() + 30.).clamp(110., 190.);
+    let label_cell = |content: Div| PinnedKey {
+        scroll: scroll.clone(),
+        cell: row_cell(p, content.text_size(label_size), false)
+            .flex_basis(px(label_width)).min_w(px(110.)).max_w(px(190.))
+            .bg(p.surface).into_any_element(),
+    };
     let score_cell = |label: String, n: f64, lead| {
         div()
             .flex()
@@ -1263,8 +1391,8 @@ pub(super) fn matrix(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement>
     let header =
         div()
             .flex()
-            .child(row_cell(p, div(), false))
-            .children(options.iter().enumerate().map(|(i, (name, badge, _))| {
+            .flex_row_reverse()
+            .children(options.iter().enumerate().rev().map(|(i, (name, badge, _))| {
                 row_cell(
                     p,
                     div()
@@ -1297,8 +1425,8 @@ pub(super) fn matrix(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement>
                             )
                         }),
                     best == Some(i),
-                )
-            }));
+                ).min_w(px(124.))
+            })).child(label_cell(div()));
     let rows = criteria.iter().enumerate().map(|(i, (name, weight))| {
         let row_top = options
             .iter()
@@ -1312,20 +1440,8 @@ pub(super) fn matrix(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement>
             .reduce(f64::max);
         div()
             .flex()
-            .child(row_cell(
-                p,
-                muted(
-                    p,
-                    if weighted {
-                        format!("{name} ×{weight}")
-                    } else {
-                        name.clone()
-                    },
-                )
-                .text_size(label_size),
-                false,
-            ))
-            .children(options.iter().enumerate().map(|(j, (_, _, scores))| {
+            .flex_row_reverse()
+            .children(options.iter().enumerate().rev().map(|(j, (_, _, scores))| {
                 row_cell(
                     p,
                     match &scores[i] {
@@ -1358,30 +1474,15 @@ pub(super) fn matrix(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement>
                         Score::Text(value) => div().child(value.clone()).into_any_element(),
                     },
                     best == Some(j),
-                )
-            }))
+                ).min_w(px(124.))
+            })).child(label_cell(muted(p, if weighted { format!("{name} ×{weight}") } else { name.clone() })))
     });
     let body = div().child(header).children(rows).when(show_total, |el| {
         el.child(
             div()
                 .flex()
-                .child(row_cell(
-                    p,
-                    muted(
-                        p,
-                        if weighted {
-                            "Weighted score"
-                        } else if numeric.is_some() {
-                            "Average"
-                        } else {
-                            "Overall"
-                        },
-                    )
-                    .text_size(label_size)
-                    .text_color(p.ink),
-                    false,
-                ))
-                .children(totals.iter().enumerate().map(|(j, n)| {
+                .flex_row_reverse()
+                .children(totals.iter().enumerate().rev().map(|(j, n)| {
                     row_cell(
                         p,
                         match n {
@@ -1398,20 +1499,27 @@ pub(super) fn matrix(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement>
                             None => muted(p, "—"),
                         },
                         best == Some(j),
-                    )
-                })),
+                    ).min_w(px(124.))
+                }))
+                .child(label_cell(muted(p, if weighted {
+                    "Weighted score"
+                } else if numeric.is_some() {
+                    "Average"
+                } else {
+                    "Overall"
+                }).text_color(p.ink))),
         )
     });
-    let width = 140. + options.len() as f32 * 172.;
+    let width = label_width + options.len() as f32 * 172.;
     Some(card_with_header(
         data,
         ctx,
         "Scores",
         width,
-        div()
-            .id("matrix-table")
-            .overflow_x_scroll()
-            .child(body.min_w(px(110. + options.len() as f32 * 124.))),
+        PinnedTable {
+            id: "matrix-table", scroll,
+            body: body.w_full().min_w(px(110. + options.len() as f32 * 124.)),
+        },
         weighted.then(|| muted(p, "weighted").into_any_element()),
     ))
 }
@@ -1427,23 +1535,25 @@ fn file_status(raw: Option<String>) -> Option<(&'static str, &'static str, &'sta
     })
 }
 
-pub(super) fn files(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
+pub(super) fn files(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &VisualDiagnostic) -> Option<AnyElement> {
     let p = ctx.palette;
     let mut add = 0.;
     let mut del = 0.;
     let mut rows = Vec::new();
-    for (index, item) in list(data, &["items", "files", "paths"], 0, 60)?
+    for (index, item) in diagnostic.checked(list(data, &["items", "files", "paths"], 0, 60),
+        format_args!("items: Expected a list of up to 60 files"))?
         .iter()
         .enumerate()
     {
         let (path, status, note) = if let Some(path) = text(item) {
             (path, None, None)
         } else {
-            item.as_object()?;
+            diagnostic.checked(item.as_object(), format_args!("items.{index}: Expected a path or file object"))?;
             (
-                optional(field(item, &["path", "file", "name"]), text)?.unwrap_or_default(),
-                optional(item.get("status"), text)?,
-                optional(field(item, &["note", "why"]), text)?,
+                diagnostic.checked(optional(field(item, &["path", "file", "name"]), text),
+                    format_args!("items.{index}.path: Expected text"))?.unwrap_or_default(),
+                diagnostic.checked(optional(item.get("status"), text), format_args!("items.{index}.status: Expected text"))?,
+                diagnostic.checked(optional(field(item, &["note", "why"]), text), format_args!("items.{index}.note: Expected text"))?,
             )
         };
         if path.is_empty() {
@@ -1464,6 +1574,11 @@ pub(super) fn files(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> 
         let deleted = status.is_some_and(|(_, label, _)| label == "Deleted");
         let changed = status.is_some();
         let label = line.map_or_else(|| path.clone(), |line| format!("{path}:{line}"));
+        let path_tip = if deleted { label.clone() } else { format!("Open {label}") };
+        let path_tip = match status {
+            Some((_, status, _)) => format!("{status} · {path_tip}"),
+            None => path_tip,
+        };
         let desktop = ctx.desktop.clone();
         let file = FilePath {
             desktop: desktop.clone(),
@@ -1482,11 +1597,14 @@ pub(super) fn files(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> 
                     Some((_, status, _)) => format!("{status}: {label}"),
                     None => label.clone(),
                 })
+                .focusable()
+                .tab_stop(true)
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(path_tip.clone()).build(window, cx)
+                })
                 .py(px(5.))
                 .when(!deleted, |el| {
                     el.role(Role::Button)
-                        .focusable()
-                        .tab_stop(true)
                         .cursor_pointer()
                         .hover(|el| el.bg(p.hover))
                         .on_click(move |_, window, cx| {
@@ -1527,7 +1645,7 @@ pub(super) fn files(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> 
         );
     }
     if rows.is_empty() {
-        return None;
+        return diagnostic.checked(None, format_args!("items: Expected at least one file path"));
     }
     let label = format!(
         "{} {}",
@@ -1613,21 +1731,22 @@ impl RenderOnce for FilePath {
     }
 }
 
-pub(super) fn beforeafter(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
-    let common = optional(data.get("lang"), text)?;
-    let note = optional(data.get("note"), text)?;
+pub(super) fn beforeafter(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &VisualDiagnostic) -> Option<AnyElement> {
+    let common = diagnostic.checked(optional(data.get("lang"), text), format_args!("lang: Expected text"))?;
+    let note = diagnostic.checked(optional(data.get("note"), text), format_args!("note: Expected text"))?;
     let side = |name: &str| {
-        let raw = data.get(name)?;
+        let raw = diagnostic.checked(data.get(name), format_args!("{name}: Expected text or a code object"))?;
         if let Some(content) = text(raw) {
             return Some((content, None, common.clone()));
         }
-        raw.as_object()?;
-        let code = optional(raw.get("code"), text)?;
-        let fallback = optional(raw.get("text"), text)?;
+        diagnostic.checked(raw.as_object(), format_args!("{name}: Expected text or a code object"))?;
+        let code = diagnostic.checked(optional(raw.get("code"), text), format_args!("{name}.code: Expected text"))?;
+        let fallback = diagnostic.checked(optional(raw.get("text"), text), format_args!("{name}.text: Expected text"))?;
         Some((
             code.or(fallback).unwrap_or_default(),
-            optional(raw.get("label"), text)?,
-            optional(raw.get("lang"), text)?.or_else(|| common.clone()),
+            diagnostic.checked(optional(raw.get("label"), text), format_args!("{name}.label: Expected text"))?,
+            diagnostic.checked(optional(raw.get("lang"), text), format_args!("{name}.lang: Expected text"))?
+                .or_else(|| common.clone()),
         ))
     };
     let (before, before_label, before_lang) = side("before")?;
@@ -1841,6 +1960,39 @@ struct Node {
     children: Vec<Node>,
 }
 
+const TREE_CHEVRON: f32 = 0.150;
+const TREE_CHILDREN: f32 = 0.180;
+
+struct BranchMotion {
+    started: Instant,
+    from: f32,
+}
+
+impl BranchMotion {
+    fn angle(&self, expanded: bool, now: Instant) -> f32 {
+        let elapsed = now.duration_since(self.started).as_secs_f32();
+        let at = crate::theme::bezier(crate::theme::OUT, (elapsed / TREE_CHEVRON).min(1.));
+        let to = if expanded { 90. } else { 0. };
+        self.from + (to - self.from) * at
+    }
+}
+
+#[derive(Default)]
+struct TreeBranches {
+    flipped: BTreeSet<String>,
+    motion: BTreeMap<String, BranchMotion>,
+}
+
+struct TreeRows<'a> {
+    limit: Option<usize>,
+    branches: &'a TreeBranches,
+    palette: Palette,
+    meta: Pixels,
+    now: Instant,
+    animate: bool,
+    state: gpui::Entity<TreeBranches>,
+}
+
 impl Node {
     fn leaf(raw: &str) -> Self {
         let mark = [" — ", " # "]
@@ -1945,17 +2097,24 @@ impl Node {
         &self,
         id: String,
         depth: usize,
-        limit: Option<usize>,
-        closed: &BTreeSet<String>,
-        p: Palette,
-        meta: gpui::Pixels,
-        toggle: &Rc<dyn Fn(String, &mut App)>,
+        rows: &TreeRows<'_>,
     ) -> AnyElement {
+        let p = rows.palette;
         let expanded = self
             .open
-            .unwrap_or_else(|| limit.is_none_or(|limit| depth < limit))
-            != closed.contains(&id);
+            .unwrap_or_else(|| rows.limit.is_none_or(|limit| depth < limit))
+            != rows.branches.flipped.contains(&id);
         let branch = !self.children.is_empty();
+        let duration = if expanded { TREE_CHILDREN } else { TREE_CHEVRON };
+        let motion = rows.branches.motion.get(&id).filter(|motion| {
+            rows.animate && rows.now.duration_since(motion.started).as_secs_f32() < duration
+        });
+        let angle = motion.map_or(if expanded { 90. } else { 0. }, |motion| {
+            motion.angle(expanded, rows.now)
+        });
+        let children_at = motion.map_or(1., |motion| {
+            rows.now.duration_since(motion.started).as_secs_f32() / TREE_CHILDREN
+        });
         let name = self.name.clone();
         let icon = crate::panels::file_icons::image(
             &name,
@@ -1967,6 +2126,11 @@ impl Node {
             "{}{name}",
             if self.directory { "Folder: " } else { "File: " }
         );
+        let status_name = self.status.map(|(_, label, _)| label);
+        let label = match status_name {
+            Some(status) => format!("{label}, {status}"),
+            None => label,
+        };
         // The web's `.ub-tr-tx`: name and note wrap as a baseline row with a 10 px column gap.
         let heading = div()
             .min_w_0()
@@ -1980,12 +2144,19 @@ impl Node {
             .children(
                 self.note
                     .clone()
-                    .map(|note| muted(p, note).text_size(meta).flex_1().min_w_0()),
+                    .map(|note| muted(p, note).text_size(rows.meta).flex_1().min_w_0()),
             );
         let row = div()
             .id(SharedString::from(id.clone()))
             .role(if branch { Role::Button } else { Role::ListItem })
             .aria_label(label)
+            .when(branch || status_name.is_some(), |row| row.focusable().tab_stop(true))
+            .when_some(status_name, |row, status| {
+                row.tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(status).build(window, cx)
+                })
+            })
+            .relative()
             .flex()
             .items_start()
             .gap(px(6.))
@@ -1998,20 +2169,59 @@ impl Node {
             .child(
                 div()
                     .w(px(14.))
+                    .h(px(16.))
+                    .mt(px(2.))
                     .flex_shrink_0()
-                    .text_color(color(p, "--faint", p.muted))
-                    .children(branch.then_some(if expanded { "⌄" } else { "›" })),
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(p.faint)
+                    .children(branch.then(|| {
+                        Icon::new(IconName::ChevronRight)
+                            .size(px(10.))
+                            .transform(gpui::Transformation::rotate(gpui::radians(angle.to_radians())))
+                    })),
             )
             .children(icon.map(|icon| img(icon).size(px(16.)).mt(px(2.)).flex_none()))
             .child(heading)
             .children(self.status.map(|(short, _, kind)| tag(p, short, kind)))
+            .when(motion.is_some(), |row| {
+                row.child(canvas(|bounds, window, _| {
+                    let visible = bounds.intersect(&window.content_mask().bounds).size;
+                    if visible.width > px(0.) && visible.height > px(0.) {
+                        window.request_animation_frame();
+                    }
+                }, |_, _, _, _| {}).absolute().inset_0())
+            })
             .when(branch, |el| {
-                let toggle = toggle.clone();
+                let state = rows.state.clone();
                 let key = id.clone();
+                let animate = rows.animate;
                 el.aria_expanded(expanded)
                     .cursor_pointer()
                     .hover(|el| el.bg(p.hover))
-                    .on_click(move |_, _, cx| toggle(key.clone(), cx))
+                    .on_click(move |_, window, cx| {
+                        state.update(cx, |branches, cx| {
+                            if !branches.flipped.remove(&key) {
+                                branches.flipped.insert(key.clone());
+                            }
+                            let now = Instant::now();
+                            branches.motion.retain(|_, motion| {
+                                now.duration_since(motion.started).as_secs_f32() < TREE_CHILDREN
+                            });
+                            if animate {
+                                let from = branches.motion.get(&key)
+                                    .map_or(if expanded { 90. } else { 0. }, |motion| {
+                                        motion.angle(expanded, now)
+                                    });
+                                branches.motion.insert(key.clone(), BranchMotion { started: now, from });
+                            } else {
+                                branches.motion.remove(&key);
+                            }
+                            cx.notify();
+                        });
+                        window.refresh();
+                    })
             });
         div()
             .child(row)
@@ -2019,6 +2229,8 @@ impl Node {
                 el.child(
                     div()
                         .relative()
+                        .top(px(-4.) * (1. - crate::theme::bezier(crate::theme::OUT, children_at)))
+                        .opacity(crate::theme::bezier([0.25, 0.1, 0.25, 1.], children_at))
                         .pl(px(16.))
                         .child(
                             div()
@@ -2030,7 +2242,7 @@ impl Node {
                                 .bg(p.line2),
                         )
                         .children(self.children.iter().enumerate().map(|(i, node)| {
-                            node.render(format!("{id}/{i}"), depth + 1, limit, closed, p, meta, toggle)
+                            node.render(format!("{id}/{i}"), depth + 1, rows)
                         })),
                 )
             })
@@ -2038,18 +2250,19 @@ impl Node {
     }
 }
 
-pub(super) fn tree(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
-    let root = optional(data.get("root"), text)?.filter(|value| !value.is_empty());
-    optional(data.get("paths"), |value| {
+pub(super) fn tree(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &VisualDiagnostic) -> Option<AnyElement> {
+    let root = diagnostic.checked(optional(data.get("root"), text), format_args!("root: Expected text"))?
+        .filter(|value| !value.is_empty());
+    diagnostic.checked(optional(data.get("paths"), |value| {
         value
             .as_array()?
             .iter()
             .map(text)
             .collect::<Option<Vec<_>>>()
-    })?;
-    let limit = optional(data.get("depth"), |v| {
+    }), format_args!("paths: Expected a list of paths"))?;
+    let limit = diagnostic.checked(optional(data.get("depth"), |v| {
         nonnegative(v).filter(|n| n.fract() == 0.)
-    })?
+    }), format_args!("depth: Expected a nonnegative whole number"))?
     .map(|n| n as usize);
     let mut nodes = ["items", "nodes", "tree", "paths"]
         .into_iter()
@@ -2063,7 +2276,7 @@ pub(super) fn tree(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
         nodes = vec![root];
     }
     if nodes.is_empty() {
-        return None;
+        return diagnostic.checked(None, format_args!("nodes: Expected at least one tree node"));
     }
     Some(card(
         data,
@@ -2074,7 +2287,8 @@ pub(super) fn tree(data: &Value, ctx: &BlockContext<'_>) -> Option<AnyElement> {
             nodes,
             limit,
             palette: ctx.palette,
-            meta: ctx.text_scale.size(crate::theme::TypeRole::Meta),
+            meta: ctx.text_scale.reading_size(crate::theme::TypeRole::Meta),
+            desktop: ctx.desktop.clone(),
         },
     ))
 }
@@ -2085,21 +2299,22 @@ struct TreeBody {
     limit: Option<usize>,
     palette: Palette,
     meta: gpui::Pixels,
+    desktop: WeakEntity<Desktop>,
 }
 
 impl RenderOnce for TreeBody {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state("tree-branches", cx, |_, _| BTreeSet::<String>::new());
-        let closed = state.read(cx);
-        let handle = state.clone();
-        let toggle: Rc<dyn Fn(String, &mut App)> = Rc::new(move |id, cx| {
-            handle.update(cx, |closed, cx| {
-                if !closed.remove(&id) {
-                    closed.insert(id);
-                }
-                cx.notify();
-            });
-        });
+        let state = window.use_keyed_state("tree-branches", cx, |_, _| TreeBranches::default());
+        let lite = self.desktop.upgrade().is_some_and(|desktop| desktop.read(cx).lite_mode());
+        let rows = TreeRows {
+            limit: self.limit,
+            branches: state.read(cx),
+            palette: self.palette,
+            meta: self.meta,
+            now: Instant::now(),
+            animate: window.is_visible() && !cx.reduce_motion() && !lite,
+            state: state.clone(),
+        };
         div()
             .id("tree-list")
             .role(Role::List)
@@ -2108,7 +2323,7 @@ impl RenderOnce for TreeBody {
             .pb(px(10.))
             .pl(px(8.))
             .children(self.nodes.iter().enumerate().map(|(i, node)| {
-                node.render(i.to_string(), 0, self.limit, closed, self.palette, self.meta, &toggle)
+                node.render(i.to_string(), 0, &rows)
             }))
     }
 }

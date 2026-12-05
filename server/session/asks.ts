@@ -65,6 +65,7 @@ type ChoiceWait = { id: string | null; tool: string; question: string; summary: 
 // "Waiting for you to run pnpm test": the live line for a pending permission.
 export function waitingText(a: Ask) {
   if (a.tool === APP_TOOLS.round) return 'Waiting for your answers';
+  if (a.tool === APP_TOOLS.predict) return 'Waiting for your answer';
   if (a.tool === APP_TOOLS.upload) return 'Waiting for your files';
   if (a.tool === APP_TOOLS.prototype) return 'Waiting for you to try the prototype';
   if (a.tool === APP_TOOLS.checklist) return 'Waiting for you to pick from the checklist';
@@ -219,12 +220,12 @@ export class Asks {
     return { choice: BROWSER_CHOICES[picks?.[0]?.option ?? -1] ?? null, said };
   }
 
-  // ask_round handler: waits for the round's submit in the UI, the abort signal, or an interrupt.
-  askRound: RoundBroker = (round, signal, toolUseId) => {
+  // ask_round handler (ask_predict's too, by tool): waits for the round's submit in the UI, the abort signal, or an interrupt.
+  askRound: RoundBroker = (round, signal, toolUseId, tool = APP_TOOLS.round) => {
     const counts = round.questions.map((q) => q.options.length);
     const fits = (p: AskPick) => 'picks' in p && p.picks.length === counts.length && p.picks.every((a, i) => a.option === null || a.option < counts[i]);
     const summary = oneLine(round.title || round.questions.map((q) => q.title).join(' · '), 120);
-    return this.waitFor(APP_TOOLS.round, roundKey(round), summary, fits, signal, toolUseId) as Promise<RoundSent | null>;
+    return this.waitFor(tool, roundKey(round), summary, fits, signal, toolUseId) as Promise<RoundSent | null>;
   };
 
   // ask_upload handler: same wait, settled by the card's send or cancel.

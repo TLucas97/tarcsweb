@@ -1,9 +1,11 @@
-import { useState, type KeyboardEvent } from 'react';
+import { useEffect, useState, type KeyboardEvent } from 'react';
 import { ROUND_CANCELLED, type RichDetail, type RoundKind, type RoundPick, type RoundSpec } from '../../server/protocol.ts';
 import { pickChoiceLocal, useSession, type RichItem } from './store.ts';
 import { send } from './socket.ts';
 import { SendTextBtn } from './SendToChat.tsx';
 import { autosizeRef } from './autosize.ts';
+import { compose, useFit, useStartTheme } from './frameDoc.ts';
+import { watchFar, watchNear } from './near.ts';
 
 const EMPTY: RoundPick = { option: null, note: '' };
 const HINT: Record<Exclude<RoundKind, 'choice'>, string> = { text: 'Type your answer', number: 'A number', path: 'A path' };
@@ -26,6 +28,28 @@ function roundText(spec: RoundSpec, picks: RoundPick[], extra: string) {
   return `${spec.title ? `Round "${spec.title}"` : 'Round'}, my answers:\n${lines.join('\n')}${extra ? `\n\nAnything else: ${extra}` : ''}`;
 }
 
+const ownBox = (el: HTMLDivElement) => el;
+
+// ask_predict's static picture, fit to the card's width and themed like a render_ui frame; loaded near the viewport only.
+function RoundVisual({ v, title }: { v: NonNullable<RoundSpec['visual']>; title: string }) {
+  const [ref, k] = useFit(v.width, ownBox);
+  const theme = useStartTheme(true);
+  const [near, setNear] = useState(false);
+  useEffect(() => (near ? watchFar(ref.current!, () => setNear(false)) : watchNear(ref.current!, () => setNear(true))), [near, ref]);
+  return (
+    <div className="rnd-vis" ref={ref}>
+      <div className="vbox" style={{ width: v.width * k, height: v.height * k }}>
+        {near && (
+          <iframe
+            className="live-vis" sandbox="allow-scripts" tabIndex={-1} title={title} srcDoc={compose(v.html, title, false, '', theme)}
+            data-themed="" width={v.width} height={v.height} style={k < 1 ? { transform: `scale(${k})`, transformOrigin: '0 0' } : undefined}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
 // The submitted round as one line per question; history keeps only this form.
 function RoundDone({ id, spec, picks, extra, fresh, error }: { id: string; spec: RoundSpec; picks: RoundPick[] | null; extra: string; fresh: boolean; error: string | null }) {
   if (error) {
@@ -40,12 +64,14 @@ function RoundDone({ id, spec, picks, extra, fresh, error }: { id: string; spec:
     return (
       <div className={`say old aqd rnd-done${fresh ? ' in' : ''}`} data-id={id}>
         <div className="rnd-t">{spec.title}<span className="pick-none">{spec.title ? ' · ' : ''}Closed to reply in chat</span></div>
+        {spec.visual?.html && <RoundVisual v={spec.visual} title={spec.title || spec.questions[0]?.title || 'Picture'} />}
       </div>
     );
   }
   return (
     <div className={`say old aqd rnd-done${fresh ? ' in' : ''}`} data-id={id}>
       {(spec.title || !picks) && <div className="rnd-t">{spec.title}{!picks && <span className="pick-none">{spec.title ? ' · ' : ''}Round cancelled</span>}</div>}
+      {spec.visual?.html && <RoundVisual v={spec.visual} title={spec.title || spec.questions[0]?.title || 'Picture'} />}
       {spec.questions.map((q, i) => {
         const p = picks?.[i] ?? EMPTY;
         const label = p.option !== null ? q.options[p.option]?.label : null;
@@ -123,6 +149,7 @@ export function Round({ item }: { item: RichItem }) {
   return (
     <form className={`frame choice aq rnd${total > 1 ? ' wide' : ''}`} data-id={item.id} onSubmit={(e) => (e.preventDefault(), submit())} onKeyDown={onKey}>
       <div className="fh"><span className="n">{spec.title || (total === 1 ? '1 question' : `${total} questions`)}</span></div>
+      {spec.visual?.html && <RoundVisual v={spec.visual} title={spec.title || spec.questions[0]?.title || 'Picture'} />}
       <div className="rnd-qs">
         {spec.questions.map((q, i) => {
           const p = picks[i];

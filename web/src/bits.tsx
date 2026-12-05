@@ -288,7 +288,8 @@ export const CopyIcon = () => (
 );
 
 // Copies on click and says so in place for a moment. text may be read at click time.
-export function CopyBtn({ text, what = 'message', label = true }: { text: string | (() => string); what?: string; label?: boolean }) {
+// label: false hides the word, a string replaces "Copy".
+export function CopyBtn({ text, what = 'message', label = true }: { text: string | (() => string); what?: string; label?: boolean | string }) {
   const [done, setDone] = useState(false);
   const timer = useRef(0);
   const copy = () =>
@@ -300,7 +301,7 @@ export function CopyBtn({ text, what = 'message', label = true }: { text: string
   return (
     <button type="button" className={`cpb${done ? ' done' : ''}`} aria-label={done ? 'Copied' : `Copy ${what}`} title={`Copy ${what}`} onClick={copy}>
       {done ? <Check /> : <CopyIcon />}
-      {label && <span>{done ? 'Copied' : 'Copy'}</span>}
+      {label && <span>{done ? 'Copied' : typeof label === 'string' ? label : 'Copy'}</span>}
     </button>
   );
 }
@@ -361,6 +362,7 @@ export const SlashIcon = icon('M3.4 1.9h7.2a1.5 1.5 0 0 1 1.5 1.5v7.2a1.5 1.5 0 
 export const PlugIcon = icon('M5 1.8v2.6M9 1.8v2.6M3.4 4.4h7.2v2.1a3.6 3.6 0 0 1-7.2 0zM7 10.1v2.1');
 export const GaugeIcon = icon('M2.3 10.2a4.9 4.9 0 1 1 9.4 0M7 8.6l2.3-2.6');
 // The side card's rail and the GitHub pane.
+export const ProcsIcon = icon('M2.2 2.8h9.6v8.4H2.2zM4.4 5.6 6 7 4.4 8.4M7.4 8.6h2.2');
 export const FilesIcon = icon('M3.4 1.8h4.8l2.4 2.4v8H3.4zM8 1.8v2.6h2.6');
 export const PrIcon = icon('M4.8 2.9a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM4.8 11.1a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM11.8 11.1a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM3.5 4.2v5.6M10.5 9.8V5.6a1.4 1.4 0 0 0-1.4-1.4H7M8.3 2.9 7 4.2l1.3 1.3');
 export const IssueIcon = icon('M12 7A5 5 0 1 1 2 7a5 5 0 0 1 10 0zM7.6 7a.6.6 0 1 1-1.2 0 .6.6 0 0 1 1.2 0z');

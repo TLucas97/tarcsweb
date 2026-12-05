@@ -521,6 +521,10 @@ pub struct MachineFacts {
 pub struct SettingsView {
     #[serde(rename = "groupAutoCleanup")]
     pub group_auto_cleanup: bool,
+    #[serde(rename = "linkRelay", skip_serializing_if = "Option::is_none")]
+    pub link_relay: Option<String>,
+    #[serde(rename = "linkRelayForced", skip_serializing_if = "Option::is_none")]
+    pub link_relay_forced: Option<bool>,
     #[serde(rename = "commander", skip_serializing_if = "Option::is_none")]
     pub commander: Option<bool>,
     #[serde(rename = "language")]
@@ -543,6 +547,8 @@ pub struct SettingsView {
     pub code_mode: Option<bool>,
     #[serde(rename = "codeHookRewrites", skip_serializing_if = "Option::is_none")]
     pub code_hook_rewrites: Option<bool>,
+    #[serde(rename = "tutor", skip_serializing_if = "Option::is_none")]
+    pub tutor: Option<bool>,
     #[serde(rename = "showReasoning", skip_serializing_if = "Option::is_none")]
     pub show_reasoning: Option<bool>,
     #[serde(rename = "keepAwake", skip_serializing_if = "Option::is_none")]
@@ -683,6 +689,8 @@ pub enum ShellInfoVoiceHelperReason {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SettingsPatch {
+    #[serde(rename = "linkRelay", skip_serializing_if = "Option::is_none")]
+    pub link_relay: Option<String>,
     #[serde(rename = "showReasoning", skip_serializing_if = "Option::is_none")]
     pub show_reasoning: Option<bool>,
     #[serde(rename = "providerDefaults", skip_serializing_if = "Option::is_none")]
@@ -707,6 +715,8 @@ pub struct SettingsPatch {
     pub code_mode: Option<bool>,
     #[serde(rename = "codeHookRewrites", skip_serializing_if = "Option::is_none")]
     pub code_hook_rewrites: Option<bool>,
+    #[serde(rename = "tutor", skip_serializing_if = "Option::is_none")]
+    pub tutor: Option<bool>,
     #[serde(rename = "keepAwake", skip_serializing_if = "Option::is_none")]
     pub keep_awake: Option<bool>,
     #[serde(rename = "youShouldKnow", skip_serializing_if = "Option::is_none")]
@@ -1004,6 +1014,18 @@ pub struct RoundSpec {
     pub title: String,
     #[serde(rename = "questions")]
     pub questions: Vec<RoundQuestion>,
+    #[serde(rename = "visual", skip_serializing_if = "Option::is_none")]
+    pub visual: Option<RoundSpecVisual>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RoundSpecVisual {
+    #[serde(rename = "html")]
+    pub html: String,
+    #[serde(rename = "width")]
+    pub width: f64,
+    #[serde(rename = "height")]
+    pub height: f64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1772,6 +1794,15 @@ pub enum OwnEvent {
         #[serde(rename = "note")]
         note: CmdrNote,
     },
+    #[serde(rename = "link-mark")]
+    LinkMark {
+        #[serde(rename = "id")]
+        id: String,
+        #[serde(rename = "text")]
+        text: String,
+        #[serde(rename = "at")]
+        at: f64,
+    },
     #[serde(untagged)]
     Unknown(Value),
 }
@@ -2274,6 +2305,13 @@ pub enum ServerEvent {
         #[serde(rename = "note")]
         note: CmdrNote,
     },
+    #[serde(rename = "link-mark")]
+    LinkMark {
+        #[serde(rename = "id")]
+        id: String,
+        #[serde(rename = "text")]
+        text: String,
+    },
     #[serde(rename = "cmdr-relay")]
     CmdrRelay {
         #[serde(rename = "id")]
@@ -2722,6 +2760,34 @@ pub struct ProcRow {
     pub exit: Option<f64>,
     #[serde(rename = "tool", skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    #[serde(rename = "ms", skip_serializing_if = "Option::is_none")]
+    pub ms: Option<f64>,
+    #[serde(rename = "owner", skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ProcRowOwner>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ProcRowOwner {
+    #[serde(rename = "kind")]
+    pub kind: ProcRowOwnerKind,
+    #[serde(rename = "id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "label")]
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum ProcRowOwnerKind {
+    #[serde(rename = "main")]
+    Main,
+    #[serde(rename = "agent")]
+    Agent,
+    #[serde(rename = "codex")]
+    Codex,
+    #[serde(rename = "opencode")]
+    Opencode,
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -3652,6 +3718,18 @@ pub struct GroupState {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WorkRoot {
+    #[serde(rename = "path")]
+    pub path: String,
+    #[serde(rename = "branch", deserialize_with = "Option::deserialize")]
+    pub branch: Option<String>,
+    #[serde(rename = "at")]
+    pub at: f64,
+    #[serde(rename = "canContinue", skip_serializing_if = "Option::is_none")]
+    pub can_continue: Option<LiteralBool<true>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionSummary {
     #[serde(rename = "mode")]
     pub mode: Mode,
@@ -3690,6 +3768,8 @@ pub struct SessionSummary {
     pub cwd: String,
     #[serde(rename = "branch", deserialize_with = "Option::deserialize")]
     pub branch: Option<String>,
+    #[serde(rename = "workRoots", skip_serializing_if = "Option::is_none")]
+    pub work_roots: Option<Vec<WorkRoot>>,
     #[serde(rename = "state")]
     pub state: DockState,
     #[serde(rename = "needsYou")]
@@ -3809,6 +3889,182 @@ pub enum RemoteStateState {
     On,
     #[serde(rename = "error")]
     Error,
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LinkPeer {
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "title")]
+    pub title: String,
+    #[serde(rename = "state")]
+    pub state: LinkPeerState,
+    #[serde(rename = "line", deserialize_with = "Option::deserialize")]
+    pub line: Option<String>,
+    #[serde(rename = "lastSeen")]
+    pub last_seen: f64,
+    #[serde(rename = "sameRepo")]
+    pub same_repo: bool,
+    #[serde(rename = "branch", deserialize_with = "Option::deserialize")]
+    pub branch: Option<String>,
+    #[serde(rename = "files")]
+    pub files: Vec<String>,
+    #[serde(rename = "overlap")]
+    pub overlap: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum LinkPeerState {
+    #[serde(rename = "working")]
+    Working,
+    #[serde(rename = "waiting")]
+    Waiting,
+    #[serde(rename = "idle")]
+    Idle,
+    #[serde(rename = "offline")]
+    Offline,
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LinkFeedItem {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "at")]
+    pub at: f64,
+    #[serde(rename = "from")]
+    pub from: LinkFeedItemFrom,
+    #[serde(rename = "author")]
+    pub author: LinkFeedItemAuthor,
+    #[serde(rename = "kind")]
+    pub kind: LinkFeedItemKind,
+    #[serde(rename = "text")]
+    pub text: String,
+    #[serde(rename = "held", skip_serializing_if = "Option::is_none")]
+    pub held: Option<LiteralBool<true>>,
+    #[serde(rename = "delivered", skip_serializing_if = "Option::is_none")]
+    pub delivered: Option<LiteralBool<true>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum LinkFeedItemFrom {
+    #[serde(rename = "me")]
+    Me,
+    #[serde(rename = "peer")]
+    Peer,
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum LinkFeedItemAuthor {
+    #[serde(rename = "user")]
+    User,
+    #[serde(rename = "agent")]
+    Agent,
+    #[serde(rename = "app")]
+    App,
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum LinkFeedItemKind {
+    #[serde(rename = "note")]
+    Note,
+    #[serde(rename = "waiting")]
+    Waiting,
+    #[serde(rename = "tests")]
+    Tests,
+    #[serde(rename = "event")]
+    Event,
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum LinkState {
+    Case1 {
+        #[serde(rename = "phase")]
+        phase: LinkStateCase1Phase,
+        #[serde(rename = "code")]
+        code: String,
+        #[serde(rename = "relay", skip_serializing_if = "Option::is_none")]
+        relay: Option<String>,
+        #[serde(rename = "expiresAt")]
+        expires_at: f64,
+        #[serde(rename = "request", deserialize_with = "Option::deserialize")]
+        request: Option<LinkStateCase1Request>,
+    },
+    Error {
+        #[serde(rename = "phase")]
+        phase: LinkStateErrorPhase,
+        #[serde(rename = "code")]
+        code: String,
+        #[serde(rename = "status")]
+        status: LinkStateErrorStatus,
+        #[serde(rename = "sas", deserialize_with = "Option::deserialize")]
+        sas: Option<Vec<String>>,
+        #[serde(rename = "error", skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    Case3 {
+        #[serde(rename = "phase")]
+        phase: LinkStateCase3Phase,
+        #[serde(rename = "peer")]
+        peer: LinkPeer,
+        #[serde(rename = "sas")]
+        sas: Vec<String>,
+        #[serde(rename = "feed")]
+        feed: Vec<LinkFeedItem>,
+    },
+    Unknown(Value),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum LinkStateCase1Phase {
+    #[serde(rename = "inviting")]
+    Inviting,
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LinkStateCase1Request {
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "sas")]
+    pub sas: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum LinkStateErrorPhase {
+    #[serde(rename = "joining")]
+    Joining,
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum LinkStateErrorStatus {
+    #[serde(rename = "connecting")]
+    Connecting,
+    #[serde(rename = "waiting-approval")]
+    WaitingApproval,
+    #[serde(rename = "failed")]
+    Failed,
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum LinkStateCase3Phase {
+    #[serde(rename = "linked")]
+    Linked,
     #[serde(untagged)]
     Unknown(String),
 }
@@ -4165,22 +4421,60 @@ pub enum DesktopInstallMessageType {
     Unknown(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub enum DesktopPart {
+    #[serde(rename = "server")]
+    Server,
+    #[serde(rename = "web")]
+    Web,
+    #[serde(rename = "tauri")]
+    Tauri,
+    #[serde(rename = "native")]
+    Native,
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DesktopPartVersion {
+    #[serde(rename = "commit")]
+    pub commit: String,
+    #[serde(rename = "dirty")]
+    pub dirty: bool,
+    #[serde(rename = "builtAt")]
+    pub built_at: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DesktopShellBuild {
     #[serde(rename = "version")]
     pub version: String,
-    #[serde(rename = "commit", deserialize_with = "Option::deserialize")]
-    pub commit: Option<String>,
-    #[serde(rename = "dirty")]
-    pub dirty: bool,
+    #[serde(rename = "kind")]
+    pub kind: DesktopShellBuildKind,
     #[serde(rename = "canRebuild")]
     pub can_rebuild: bool,
+    #[serde(rename = "parts")]
+    pub parts: BTreeMap<DesktopPart, DesktopPartVersion>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum DesktopShellBuildKind {
+    #[serde(rename = "source")]
+    Source,
+    #[serde(rename = "release")]
+    Release,
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DesktopShellStatus {
     #[serde(rename = "phase")]
     pub phase: DesktopShellStatusPhase,
+    #[serde(rename = "version", skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(rename = "progress", skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
     #[serde(rename = "message", skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(rename = "logPath", skip_serializing_if = "Option::is_none")]
@@ -4191,8 +4485,18 @@ pub struct DesktopShellStatus {
 pub enum DesktopShellStatusPhase {
     #[serde(rename = "idle")]
     Idle,
+    #[serde(rename = "checking")]
+    Checking,
+    #[serde(rename = "available")]
+    Available,
+    #[serde(rename = "latest")]
+    Latest,
     #[serde(rename = "building")]
     Building,
+    #[serde(rename = "downloading")]
+    Downloading,
+    #[serde(rename = "installing")]
+    Installing,
     #[serde(rename = "restarting")]
     Restarting,
     #[serde(rename = "failed")]
@@ -4222,6 +4526,29 @@ pub enum DesktopShellMessageType {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(remote = "Self", tag = "type")]
 pub enum ServerMessage {
+    #[serde(rename = "link")]
+    Link {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "link", deserialize_with = "Option::deserialize")]
+        link: Option<LinkState>,
+    },
+    #[serde(rename = "desktop-install")]
+    DesktopInstall {
+        #[serde(rename = "state")]
+        state: DesktopInstallState,
+        #[serde(rename = "dismissed")]
+        dismissed: bool,
+    },
+    #[serde(rename = "desktop-shell")]
+    DesktopShell {
+        #[serde(rename = "build")]
+        build: DesktopShellBuild,
+        #[serde(rename = "status")]
+        status: DesktopShellStatus,
+    },
+    #[serde(rename = "desktop-shell-unavailable")]
+    DesktopShellUnavailable,
     #[serde(rename = "voice-audio")]
     VoiceAudio(ServerMessageVoiceAudio),
     #[serde(rename = "run-folder")]
@@ -4323,6 +4650,8 @@ pub enum ServerMessage {
         browser_key: String,
         #[serde(rename = "protocol", skip_serializing_if = "Option::is_none")]
         protocol: Option<f64>,
+        #[serde(rename = "nativeCall", skip_serializing_if = "Option::is_none")]
+        native_call: Option<LiteralBool<true>>,
     },
     #[serde(rename = "sessions")]
     Sessions {
@@ -4938,6 +5267,8 @@ pub enum ServerMessage {
         session_id: String,
         #[serde(rename = "path")]
         path: String,
+        #[serde(rename = "viewRoot", skip_serializing_if = "Option::is_none")]
+        view_root: Option<String>,
         #[serde(rename = "text", deserialize_with = "Option::deserialize")]
         text: Option<String>,
         #[serde(rename = "size")]
@@ -5287,6 +5618,8 @@ pub enum ServerMessageTree {
         session_id: String,
         #[serde(rename = "path")]
         path: String,
+        #[serde(rename = "viewRoot", skip_serializing_if = "Option::is_none")]
+        view_root: Option<String>,
         #[serde(rename = "entries")]
         entries: Vec<TreeEntry>,
         #[serde(rename = "more")]
@@ -5297,6 +5630,8 @@ pub enum ServerMessageTree {
         session_id: String,
         #[serde(rename = "path")]
         path: String,
+        #[serde(rename = "viewRoot", skip_serializing_if = "Option::is_none")]
+        view_root: Option<String>,
         #[serde(rename = "error")]
         error: String,
     },
@@ -5310,6 +5645,8 @@ pub enum ServerMessageTreeFound {
         session_id: String,
         #[serde(rename = "query")]
         query: String,
+        #[serde(rename = "viewRoot", skip_serializing_if = "Option::is_none")]
+        view_root: Option<String>,
         #[serde(rename = "paths")]
         paths: Vec<String>,
         #[serde(rename = "more")]
@@ -5322,6 +5659,8 @@ pub enum ServerMessageTreeFound {
         session_id: String,
         #[serde(rename = "query")]
         query: String,
+        #[serde(rename = "viewRoot", skip_serializing_if = "Option::is_none")]
+        view_root: Option<String>,
         #[serde(rename = "error")]
         error: String,
     },
@@ -6213,8 +6552,14 @@ pub enum ClientMessage {
     DesktopInstallStart,
     #[serde(rename = "desktop-install-dismiss")]
     DesktopInstallDismiss,
+    #[serde(rename = "desktop-shell-status")]
+    DesktopShellStatus,
     #[serde(rename = "desktop-shell-rebuild")]
     DesktopShellRebuild,
+    #[serde(rename = "desktop-shell-check-update")]
+    DesktopShellCheckUpdate,
+    #[serde(rename = "desktop-shell-install-update")]
+    DesktopShellInstallUpdate,
     #[serde(rename = "voice-capabilities")]
     VoiceCapabilities {
         #[serde(rename = "native")]
@@ -6372,6 +6717,8 @@ pub enum ClientMessage {
         after_seq: i64,
         #[serde(rename = "serverId", skip_serializing_if = "Option::is_none")]
         server_id: Option<String>,
+        #[serde(rename = "nativeCall", skip_serializing_if = "Option::is_none")]
+        native_call: Option<LiteralBool<true>>,
     },
     #[serde(rename = "ping")]
     Ping,
@@ -6481,6 +6828,46 @@ pub enum ClientMessage {
         session_id: String,
         #[serde(rename = "on")]
         on: bool,
+    },
+    #[serde(rename = "link-invite")]
+    LinkInvite {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    },
+    #[serde(rename = "link-close")]
+    LinkClose {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    },
+    #[serde(rename = "link-join")]
+    LinkJoin {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "code")]
+        code: String,
+        #[serde(rename = "relay", skip_serializing_if = "Option::is_none")]
+        relay: Option<String>,
+    },
+    #[serde(rename = "link-answer")]
+    LinkAnswer {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "accept")]
+        accept: bool,
+    },
+    #[serde(rename = "link-note")]
+    LinkNote {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "text")]
+        text: String,
+    },
+    #[serde(rename = "link-forward")]
+    LinkForward {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "itemId")]
+        item_id: String,
     },
     #[serde(rename = "list-past")]
     ListPast {
@@ -6705,6 +7092,13 @@ pub enum ClientMessage {
         item: String,
         #[serde(rename = "worktree", skip_serializing_if = "Option::is_none")]
         worktree: Option<LiteralBool<true>>,
+    },
+    #[serde(rename = "continue-in-worktree")]
+    ContinueInWorktree {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "viewRoot")]
+        view_root: String,
     },
     #[serde(rename = "list-dirs")]
     ListDirs {
@@ -6966,6 +7360,8 @@ pub enum ClientMessage {
     TreeList {
         #[serde(rename = "sessionId")]
         session_id: String,
+        #[serde(rename = "viewRoot", skip_serializing_if = "Option::is_none")]
+        view_root: Option<String>,
         #[serde(rename = "path")]
         path: String,
     },
@@ -6973,6 +7369,8 @@ pub enum ClientMessage {
     TreeRead {
         #[serde(rename = "sessionId")]
         session_id: String,
+        #[serde(rename = "viewRoot", skip_serializing_if = "Option::is_none")]
+        view_root: Option<String>,
         #[serde(rename = "path")]
         path: String,
     },
@@ -6980,6 +7378,8 @@ pub enum ClientMessage {
     TreeFind {
         #[serde(rename = "sessionId")]
         session_id: String,
+        #[serde(rename = "viewRoot", skip_serializing_if = "Option::is_none")]
+        view_root: Option<String>,
         #[serde(rename = "query")]
         query: String,
     },

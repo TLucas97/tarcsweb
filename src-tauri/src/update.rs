@@ -7,14 +7,69 @@ use std::sync::{
 use tauri::{Emitter, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-pub const SOURCE_DIR: Option<&str> = option_env!("TARCSWEB_SOURCE_DIR");
+pub fn source_install() -> Option<std::path::PathBuf> {
+    if cfg!(target_os = "linux") {
+        let install = std::path::PathBuf::from(std::env::var_os("TARCSWEB_INSTALL")?);
+        let executable = std::env::current_exe().ok()?;
+        return (install.join("tauri/tarcsweb").canonicalize().ok()? == executable)
+            .then_some(install);
+    }
+    None
+}
 
-// The checkout a rebuild would use: only Linux AppImages built from a local source tree.
-pub fn rebuild_source() -> Option<&'static str> {
-    SOURCE_DIR.filter(|dir| {
-        cfg!(target_os = "linux") && std::path::Path::new(dir).is_dir()
-            && std::env::var_os("APPIMAGE").is_some_and(|p| !p.is_empty())
+pub fn source_dir() -> Option<std::path::PathBuf> {
+    source_install()?;
+    std::env::var_os("TARCSWEB_SOURCE_DIR").map(Into::into)
+}
+
+pub fn rebuild_source() -> Option<std::path::PathBuf> {
+    source_dir().filter(|path| {
+        path.is_dir() && std::env::var_os("TARCSWEB_LAUNCH_SOCKET").is_some()
     })
+}
+
+fn startup_failure() -> Option<Value> {
+    source_install()?;
+    let path = std::env::var_os("TARCSWEB_BUILD_STATUS")?;
+    let value: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (value["phase"] == "failed").then_some(value)
+}
+
+pub fn report_startup_failure(app: &tauri::AppHandle) {
+    if let Some(status) = startup_failure() {
+        app.state::<Updates>().report(app, status);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn watch_launcher(app: tauri::AppHandle) {
+    use std::io::BufRead;
+    if source_install().is_none() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut restarting = false;
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+            if let Some(status) = message.get("status") {
+                restarting = status["phase"] == "restarting";
+                app.state::<Updates>().report(&app, status.clone());
+            }
+            match message["command"].as_str() {
+                Some("quit") => break,
+                Some("focus") => {
+                    let _ = app.state::<Shell>().launch(&app);
+                }
+                _ => {}
+            }
+        }
+        if restarting {
+            app.state::<Shell>().stop_for_restart(&app);
+            app.exit(0);
+        } else {
+            Shell::quit(app);
+        }
+    });
 }
 
 #[derive(Default)]
@@ -32,21 +87,6 @@ pub struct Updates {
 }
 
 impl Updates {
-    #[cfg(target_os = "linux")]
-    fn build_command(program: &str) -> Result<std::process::Command, String> {
-        let mut command = std::process::Command::new(program);
-        Shell::clean_appimage_env(&mut command)?;
-        let current = command.get_envs().find(|(key, _)| *key == "PATH")
-            .map(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
-            .unwrap_or_else(|| std::env::var_os("PATH"))
-            .unwrap_or_default();
-        let paths = option_env!("TARCSWEB_BUILD_PATH").into_iter()
-            .flat_map(std::env::split_paths)
-            .chain(std::env::split_paths(&current));
-        command.env("PATH", std::env::join_paths(paths).map_err(|e| e.to_string())?);
-        Ok(command)
-    }
-
     fn claim(&self) -> Result<(), String> {
         self.busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -89,128 +129,26 @@ impl Updates {
         }
         self.busy.store(false, Ordering::Release);
     }
-
-    #[cfg(target_os = "linux")]
-    fn rebuild(&self, app: &tauri::AppHandle) -> Result<(), String> {
-        use std::{
-            fs::{self, File, OpenOptions},
-            io::{BufRead, BufReader},
-            os::unix::{fs::PermissionsExt, process::CommandExt},
-            path::PathBuf,
-            process::{Command, Stdio},
-            time::Duration,
-        };
-        let source = SOURCE_DIR.filter(|dir| std::path::Path::new(dir).is_dir())
-            .ok_or("The source checkout is unavailable")?;
-        let image = PathBuf::from(std::env::var_os("APPIMAGE")
-            .filter(|path| !path.is_empty()).ok_or("Rebuilding requires an AppImage")?);
-        let log_path = app.path().app_log_dir().map_err(|e| e.to_string())?.join("rebuild.log");
-        let result = (|| -> Result<(), String> {
-            let file = File::create(&log_path).map_err(|e| e.to_string())?;
-            let mut probe = Self::build_command("patchelf")?;
-            if !probe.arg("--version").stdout(Stdio::null()).stderr(Stdio::null())
-                .status().is_ok_and(|s| s.success()) {
-                return Err("Install patchelf first using your system package manager (Arch: sudo pacman -S patchelf)".into());
-            }
-            let mut rustc = Self::build_command("rustc")?;
-            let output = rustc.arg("-vV").output().map_err(|e| format!("Could not run rustc: {e}"))?;
-            let version = String::from_utf8_lossy(&output.stdout);
-            let target = version.lines().find_map(|line| line.strip_prefix("host: "))
-                .filter(|_| output.status.success()).ok_or("Could not determine the Rust host target")?;
-            let mut command = Self::build_command("node")?;
-            command.current_dir(source).args(["scripts/tauri/build.mjs", target, "--bundles", "appimage"])
-                .env("NO_STRIP", "true").stdin(Stdio::null())
-                .stdout(file.try_clone().map_err(|e| e.to_string())?).stderr(file);
-            let mut tree = crate::process::ProcessTree::spawn(&mut command)
-                .map_err(|e| format!("Could not start rebuild: {e}"))?;
-            let mut reader = BufReader::new(File::open(&log_path).map_err(|e| e.to_string())?);
-            let mut line = String::new();
-            loop {
-                let mut last = None;
-                while reader.read_line(&mut line).map_err(|e| e.to_string())? != 0 {
-                    last = Some(line.trim().chars().take(1000).collect::<String>());
-                    line.clear();
-                }
-                if let Some(last) = last {
-                    self.report(app, json!({"phase":"building", "message":last, "logPath":log_path}));
-                }
-                if let Some(status) = tree.child.try_wait().map_err(|e| e.to_string())? {
-                    if !status.success() {
-                        return Err(format!("Rebuild exited with {status}"));
-                    }
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(400));
-            }
-            let output = PathBuf::from(source).join("src-tauri/target").join(target)
-                .join("release/bundle/appimage");
-            let images = fs::read_dir(output).map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
-                .into_iter().map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|e| e == "AppImage")).collect::<Vec<_>>();
-            if images.len() != 1 {
-                return Err("Expected exactly one rebuilt AppImage".into());
-            }
-            let temporary = image.with_file_name(format!(".tarcsweb-update-{}", std::process::id()));
-            let replacement = (|| -> Result<(), String> {
-                let mut destination = OpenOptions::new().write(true).create_new(true)
-                    .open(&temporary).map_err(|e| e.to_string())?;
-                let mut source = File::open(&images[0]).map_err(|e| e.to_string())?;
-                std::io::copy(&mut source, &mut destination).map_err(|e| e.to_string())?;
-                destination.set_permissions(fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-                destination.sync_all().map_err(|e| e.to_string())?;
-                fs::rename(&temporary, &image).map_err(|e| e.to_string())
-            })();
-            if replacement.is_err() {
-                let _ = fs::remove_file(&temporary);
-            }
-            replacement?;
-            self.report(app, json!({ "phase": "restarting", "logPath": log_path }));
-            let mut relaunch = Command::new(&image);
-            Shell::clean_appimage_env(&mut relaunch)?;
-            let shell = app.state::<Shell>();
-            shell.stop();
-            // Replace this process so the new instance cannot race the old instance's lock.
-            let error = relaunch.exec();
-            shell.resume(app.clone());
-            Err(format!("AppImage replaced, but restart failed: {error}"))
-        })();
-        result.map_err(|error| {
-            use std::io::Write;
-            if let Ok(mut log) = OpenOptions::new().append(true).open(&log_path) {
-                let _ = writeln!(log, "{error}");
-            }
-            format!("{error}. Log: {}", log_path.display())
-        })
-    }
 }
 
 #[tauri::command]
-pub async fn desktop_info(app: tauri::AppHandle) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let source = SOURCE_DIR.map(std::path::Path::new);
-        let mut commit = None;
-        let mut dirty = false;
-        if let Some(dir) = source.filter(|p| p.is_dir()) {
-            let git = |args: &[&str]| {
-                let mut command = std::process::Command::new("git");
-                #[cfg(target_os = "linux")]
-                Shell::clean_appimage_env(&mut command)?;
-                let output = command.current_dir(dir).args(args).output().map_err(|e| e.to_string())?;
-                if !output.status.success() {
-                    return Err("Could not read checkout commit".to_string());
-                }
-                Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-            };
-            commit = git(&["rev-parse", "--short", "HEAD"]).ok();
-            dirty = git(&["status", "--porcelain"]).is_ok_and(|s| !s.is_empty());
-        }
-        Ok(json!({ "version": app.package_info().version.to_string(),
-            "kind": if SOURCE_DIR.is_some() { "source" } else { "release" },
-            "sourceDir": SOURCE_DIR, "commit": commit, "dirty": dirty,
-            "canRebuild": cfg!(target_os = "linux") && source.is_some_and(|p| p.is_dir())
-                && std::env::var_os("APPIMAGE").is_some_and(|p| !p.is_empty()) }))
-    }).await.map_err(|e| e.to_string())?
+pub fn desktop_info(app: tauri::AppHandle) -> Value {
+    let source = source_dir();
+    let versions_path = source_install().map(|dir| dir.join("versions.json"))
+        .or_else(|| app.path().resource_dir().ok().map(|dir| dir.join("app/versions.json")));
+    let parts = versions_path
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or_default();
+    let shell = &parts["tauri"];
+    let commit = shell["commit"].as_str().map(|commit| commit.chars().take(12).collect::<String>());
+    json!({
+        "version": app.package_info().version.to_string(),
+        "kind": if source_install().is_some() { "source" } else { "release" },
+        "sourceDir": source, "commit": commit,
+        "dirty": shell["dirty"].as_bool().unwrap_or(false),
+        "parts": parts, "canRebuild": rebuild_source().is_some(),
+    })
 }
 
 #[tauri::command]
@@ -223,14 +161,30 @@ pub async fn rebuild(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = app;
-        Err("Source rebuild is supported only on Linux AppImage".into())
+        Err("Source rebuild is supported only on Linux".into())
     }
     #[cfg(target_os = "linux")]
     tauri::async_runtime::spawn_blocking(move || {
+        use std::{io::{BufRead, BufReader, Write}, os::unix::net::UnixStream};
         let updates = app.state::<Updates>();
         updates.claim()?;
-        updates.report(&app, json!({ "phase": "building" }));
-        let result = updates.rebuild(&app);
+        let result = (|| {
+            rebuild_source().ok_or("Launch tarcsweb from the source launcher to rebuild")?;
+            let socket = std::env::var_os("TARCSWEB_LAUNCH_SOCKET").ok_or("Launcher unavailable")?;
+            let mut stream = UnixStream::connect(socket).map_err(|e| e.to_string())?;
+            stream.write_all(b"rebuild\n").map_err(|e| e.to_string())?;
+            for line in BufReader::new(stream).lines() {
+                let status: Value = serde_json::from_str(&line.map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+                if status["phase"] == "failed" {
+                    return Err(status["message"].as_str().unwrap_or("Rebuild failed").to_owned());
+                }
+                if status["phase"] == "restarting" {
+                    return Ok(());
+                }
+            }
+            Err("Launcher closed the rebuild request".into())
+        })();
         updates.finish(&app, &result);
         result
     }).await.map_err(|e| e.to_string())?
@@ -238,7 +192,7 @@ pub async fn rebuild(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn check_update(app: tauri::AppHandle) -> Result<(), String> {
-    if SOURCE_DIR.is_some() {
+    if source_install().is_some() {
         return Err("Source builds cannot use release updates".into());
     }
     let updates = app.state::<Updates>();
@@ -247,7 +201,7 @@ pub async fn check_update(app: tauri::AppHandle) -> Result<(), String> {
     let result = async {
         let handle = app.clone();
         let update = app.updater_builder().on_before_exit(move || {
-            handle.state::<Shell>().stop();
+            handle.state::<Shell>().stop_for_restart(&handle);
             handle.cleanup_before_exit();
         }).build().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string())?;
         let status = match &update {
@@ -264,7 +218,7 @@ pub async fn check_update(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
-    if SOURCE_DIR.is_some() {
+    if source_install().is_some() {
         return Err("Source builds cannot use release updates".into());
     }
     let updates = app.state::<Updates>();
@@ -289,9 +243,32 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn prepare_restart(app: tauri::AppHandle) -> Result<(), String> {
-    if SOURCE_DIR.is_some() {
+    if source_install().is_some() {
         return Err("Source builds cannot use release updates".into());
     }
-    tauri::async_runtime::spawn_blocking(move || app.state::<Shell>().stop())
+    tauri::async_runtime::spawn_blocking(move || app.state::<Shell>().stop_for_restart(&app))
         .await.map_err(|e| e.to_string())
+}
+
+pub async fn run_server_update(app: tauri::AppHandle, install: bool) {
+    let result = if install {
+        async {
+            install_update(app.clone()).await?;
+            prepare_restart(app.clone()).await?;
+            app.request_restart();
+            Ok(())
+        }
+        .await
+    } else {
+        check_update(app.clone()).await
+    };
+    if let Err(error) = result {
+        let updates = app.state::<Updates>();
+        let reported = updates.status.lock().is_ok_and(|status| {
+            status["phase"] == "failed" && status["message"].as_str() == Some(error.as_str())
+        });
+        if !reported {
+            updates.report(&app, json!({ "phase": "failed", "message": error }));
+        }
+    }
 }

@@ -1,4 +1,4 @@
-use super::{DockLayout, DraggedTab, basename, chrome_icon, path_icon};
+use super::{DockLayout, basename, chrome_icon, path_icon};
 use crate::{
     protocol::{DockState, SessionSummary},
     shell::Desktop,
@@ -6,7 +6,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, AppContext, Bounds, Context, ElementId, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Role, ScrollHandle,
+    IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Render, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px, relative,
 };
 use gpui_component::{
@@ -14,7 +14,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit_assets::IconName;
-use std::{cell::Cell, collections::HashMap, rc::Rc};
+use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc, time::Instant};
 
 #[derive(Default)]
 pub(super) struct Arrange {
@@ -30,6 +30,143 @@ pub(super) struct ArrangeMenu {
     focus: FocusHandle,
     rows: HashMap<String, FocusHandle>,
     scroll: ScrollHandle,
+    reorder: ReorderPreview,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ReorderPreview(Rc<RefCell<ReorderState>>);
+
+#[derive(Default)]
+struct ReorderState {
+    bounds: Bounds<Pixels>,
+    rows: HashMap<String, (bool, Bounds<Pixels>)>,
+    source: Option<String>,
+    insertion: Option<(Pixels, Pixels, Pixels)>,
+    shifts: HashMap<String, (Pixels, Pixels, Instant)>,
+}
+
+impl ReorderState {
+    fn target(&self, source: &str, at: Point<Pixels>) -> Option<(&str, Bounds<Pixels>, bool)> {
+        let (group, _) = self.rows.get(source)?;
+        if !self.bounds.contains(&at) {
+            return None;
+        }
+        self.rows.iter()
+            .find(|(id, (candidate, bounds))| id.as_str() != source && candidate == group && bounds.contains(&at))
+            .map(|(id, (_, bounds))| (id.as_str(), *bounds, at.y >= bounds.center().y))
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ReorderDrag {
+    pub id: String,
+    title: SharedString,
+    pub(super) preview: ReorderPreview,
+    palette: crate::theme::Palette,
+}
+
+impl ReorderPreview {
+    pub(super) fn drag(&self, id: String, title: SharedString, palette: crate::theme::Palette) -> ReorderDrag {
+        ReorderDrag { id, title, preview: self.clone(), palette }
+    }
+
+    pub(super) fn measure(&self, bounds: Bounds<Pixels>) {
+        self.0.borrow_mut().bounds = bounds;
+    }
+
+    pub(super) fn row_bounds(&self, id: &str, group: bool, mut bounds: Bounds<Pixels>, offset: Pixels) {
+        bounds.origin.y -= offset;
+        let mut state = self.0.borrow_mut();
+        if let Some(entry) = state.rows.get_mut(id) {
+            *entry = (group, bounds);
+        } else {
+            state.rows.insert(id.to_owned(), (group, bounds));
+        }
+    }
+
+    pub(super) fn target(&self, drag: &ReorderDrag, at: Point<Pixels>) -> Option<(String, bool)> {
+        if !Rc::ptr_eq(&self.0, &drag.preview.0) {
+            return None;
+        }
+        self.0.borrow().target(&drag.id, at).map(|(id, _, after)| (id.to_owned(), after))
+    }
+
+    pub(super) fn update(&self, drag: &ReorderDrag, at: Point<Pixels>) -> bool {
+        if !Rc::ptr_eq(&self.0, &drag.preview.0) {
+            return false;
+        }
+        let mut state = self.0.borrow_mut();
+        let Some(&(_, source)) = state.rows.get(&drag.id) else { return false; };
+        let insertion = state.target(&drag.id, at).map(|(_, target, after)| {
+            let edge = if after { target.bottom() } else { target.top() };
+            (source.center().y, edge, source.size.height + px(2.))
+        });
+        if state.source.as_ref() == Some(&drag.id) && state.insertion == insertion {
+            return false;
+        }
+        if state.source.as_ref() != Some(&drag.id) {
+            state.source = Some(drag.id.clone());
+        }
+        state.insertion = insertion;
+        true
+    }
+
+    pub(super) fn clear_if_idle(&self, cx: &gpui::App) {
+        if !cx.has_active_drag() {
+            let mut state = self.0.borrow_mut();
+            if state.source.take().is_some() {
+                state.insertion = None;
+                state.shifts.clear();
+            }
+        }
+    }
+
+    pub(super) fn retain_rows(&self, keep: impl Fn(&str) -> bool) {
+        self.0.borrow_mut().rows.retain(|id, _| keep(id));
+    }
+
+    pub(super) fn shift(&self, id: &str, group: bool, motion: bool, window: &Window) -> Pixels {
+        let mut state = self.0.borrow_mut();
+        let target = state.insertion.and_then(|(source, edge, step)| {
+            let (row_group, bounds) = state.rows.get(id)?;
+            let row = bounds.center().y;
+            (*row_group == group && state.source.as_ref()
+                .and_then(|source| state.rows.get(source)).is_some_and(|(source_group, _)| source_group == row_group))
+                .then_some(if source < row && row < edge { -step } else if edge < row && row < source { step } else { px(0.) })
+        }).unwrap_or(px(0.));
+        if !motion || target == px(0.) && !state.shifts.contains_key(id) {
+            return target;
+        }
+        let sample = |from: Pixels, to: Pixels, start: Instant| {
+            from + (to - from) * super::css_out((start.elapsed().as_secs_f32() / 0.15).min(1.))
+        };
+        if !state.shifts.contains_key(id) {
+            state.shifts.insert(id.to_owned(), (px(0.), target, Instant::now()));
+        }
+        let shift = state.shifts.get_mut(id).expect("measured drag row");
+        if shift.1 != target {
+            *shift = (sample(shift.0, shift.1, shift.2), target, Instant::now());
+        }
+        if shift.2.elapsed().as_millis() < 150 {
+            window.request_animation_frame();
+        }
+        sample(shift.0, shift.1, shift.2)
+    }
+
+    pub(super) fn is_source(&self, id: &str) -> bool {
+        self.0.borrow().source.as_deref() == Some(id)
+    }
+}
+
+impl Render for ReorderDrag {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let state = self.preview.0.borrow();
+        div().px(px(10.)).h(px(34.)).flex().items_center().truncate().rounded(px(8.))
+            .max_w(px(360.)).bg(self.palette.soft).text_color(self.palette.ink)
+            .shadow(vec![gpui::BoxShadow::new(px(0.), px(6.), gpui::black().opacity(0.28)).blur_radius(px(9.))])
+            .opacity(if state.bounds.contains(&window.mouse_position()) { 1. } else { 0.45 })
+            .child(self.title.clone())
+    }
 }
 
 impl Desktop {
@@ -163,6 +300,7 @@ impl Desktop {
             focus,
             rows,
             scroll: ScrollHandle::new(),
+            reorder: ReorderPreview::default(),
         });
         cx.notify();
     }
@@ -192,6 +330,9 @@ impl Desktop {
                 .or_insert_with(|| cx.focus_handle());
         }
         let menu = self.dock_motion.arrange.open.as_ref()?;
+        let reorder = menu.reorder.clone();
+        reorder.clear_if_idle(cx);
+        reorder.retain_rows(|id| menu.rows.contains_key(id) && !self.panel_ui.pinned.iter().any(|pin| pin == id));
         let p = self.palette;
         let viewport = window.viewport_size();
         let edge = px(12.);
@@ -227,6 +368,24 @@ impl Desktop {
                     .spread_radius(px(-18.)),
             ])
             .occlude()
+            .child({
+                let measure = reorder.clone();
+                gpui::canvas(move |bounds, _, _| measure.measure(bounds), |_, _, _, _| {}).absolute().inset_0()
+            })
+            .on_drag_move(cx.listener({
+                let reorder = reorder.clone();
+                move |_, event: &gpui::DragMoveEvent<ReorderDrag>, _, cx| {
+                    if reorder.update(event.drag(cx), event.event.position) {
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_drop(cx.listener(move |app, drag: &ReorderDrag, window, cx| {
+                if let Some((id, after)) = reorder.target(drag, window.mouse_position()) {
+                    app.place_tab(&drag.id, &id, Some(after));
+                    cx.notify();
+                }
+            }))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(
                 cx.listener(|app, event: &gpui::MouseDownEvent, window, cx| {
@@ -264,7 +423,7 @@ impl Desktop {
                     .children(
                         tabs.iter()
                             .enumerate()
-                            .map(|(index, tab)| self.arrange_row(tab, index, menu, cx)),
+                            .map(|(index, tab)| self.arrange_row(tab, index, menu, window, cx)),
                     )
                     .when(tabs.is_empty(), |pop| {
                         pop.child(
@@ -296,6 +455,7 @@ impl Desktop {
         tab: &SessionSummary,
         index: usize,
         menu: &ArrangeMenu,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let p = self.palette;
@@ -305,10 +465,10 @@ impl Desktop {
         let busy = tab.background || matches!(tab.state, DockState::Working | DockState::Waiting);
         let id = tab.id.clone();
         let key_id = id.clone();
-        let destination = id.clone();
-        let target = Rc::new(Cell::new(Bounds::default()));
-        let measured = target.clone();
-        let after = move |position: Point<Pixels>| position.y >= target.get().center().y;
+        let reorder = menu.reorder.clone();
+        let motion = !self.lite_mode() && !cx.reduce_motion() && window.is_visible();
+        let shift = reorder.shift(&id, false, motion, window);
+        let held = reorder.is_source(&id);
         let tooltip = if pinned {
             format!("{} · Pinned, stays on top", tab.name)
         } else {
@@ -325,6 +485,8 @@ impl Desktop {
             .when_some(menu.rows.get(&id), |row, focus| row.track_focus(focus))
             .group("arrange-row")
             .relative()
+            .top(shift)
+            .when(held, |row| row.opacity(0.))
             .flex()
             .items_center()
             .h(px(34.))
@@ -484,35 +646,16 @@ impl Desktop {
                 }
                 cx.stop_propagation();
             }))
-            .child(
-                gpui::canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {})
-                    .absolute()
-                    .inset_0(),
-            )
             .when(movable, |row| {
-                let hover_id = destination.clone();
-                let hover_after = after.clone();
+                let id = tab.id.clone();
+                let drag = reorder.drag(id.clone(), tab.name.clone().into(), p);
                 row.cursor_grab()
-                    .on_drag(
-                        DraggedTab {
-                            id: destination.clone(),
-                            title: tab.name.clone().into(),
-                        },
-                        |drag, _, _, cx| cx.new(|_| drag.clone()),
-                    )
-                    .drag_over::<DraggedTab>(move |s, drag, window, _| {
-                        if drag.id == hover_id {
-                            s
-                        } else if hover_after(window.mouse_position()) {
-                            s.border_b_2().border_color(p.accent)
-                        } else {
-                            s.border_t_2().border_color(p.accent)
-                        }
+                    .child(gpui::canvas(move |bounds, _, _| reorder.row_bounds(&id, false, bounds, shift),
+                        |_, _, _, _| {}).absolute().inset_0())
+                    .on_drag(drag, |drag, _, window, cx| {
+                        drag.preview.update(drag, window.mouse_position());
+                        cx.new(|_| drag.clone())
                     })
-                    .on_drop(cx.listener(move |app, drag: &DraggedTab, window, cx| {
-                        app.place_tab(&drag.id, &destination, Some(after(window.mouse_position())));
-                        cx.notify();
-                    }))
             })
     }
 }

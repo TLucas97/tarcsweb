@@ -130,6 +130,8 @@ export type MachineFacts = {
 // handoffAt is the threshold in effect, null when off. perf is the saved choice, null when never chosen; perfForced means CW_PROFILE overrides it.
 export type SettingsView = {
   groupAutoCleanup: boolean;
+  linkRelay?: string;
+  linkRelayForced?: boolean;
   // The commander session is available; absent from older servers.
   commander?: boolean;
   language: ConfigLanguage; ntfy: { topic: string; server: string } | null; handoffAt: number | null; youShouldKnow: boolean;
@@ -143,6 +145,8 @@ export type SettingsView = {
   codeMode?: boolean;
   // Hooks may swap a command for another inside code programs (false: they still block, but the command runs as written).
   codeHookRewrites?: boolean;
+  // The tarcs-tutor prompt and ask_predict tool are on; absent from older servers.
+  tutor?: boolean;
   showReasoning?: boolean;
   // Screen and sleep held while sessions work; absent from older servers.
   keepAwake?: boolean;
@@ -176,11 +180,12 @@ export type ShellInfo = { kind: 'tauri' | 'service'; os: 'linux' | 'mac' | 'wind
 // Only the keys being changed; ntfy true makes a random topic, false clears it. handoffAt false turns it off.
 // defaults never saves Bypass; providerDefaults does, from Settings › New sessions. callVoice null goes back to Codex's default.
 export type SettingsPatch = {
+  linkRelay?: string;
   showReasoning?: boolean;
   providerDefaults?: Partial<ProviderDefaults>;
   claimAutoCheck?: boolean;
   claimCheckers?: ClaimChecker[];
-  groupAutoCleanup?: boolean; commander?: boolean; language?: ConfigLanguage; ntfy?: boolean; handoffAt?: number | false; idleHandoff?: boolean; codeMode?: boolean; codeHookRewrites?: boolean; keepAwake?: boolean; youShouldKnow?: boolean; claimCheck?: boolean; perf?: PerfProfile; browserAgents?: boolean; defaults?: Settings;
+  groupAutoCleanup?: boolean; commander?: boolean; language?: ConfigLanguage; ntfy?: boolean; handoffAt?: number | false; idleHandoff?: boolean; codeMode?: boolean; codeHookRewrites?: boolean; tutor?: boolean; keepAwake?: boolean; youShouldKnow?: boolean; claimCheck?: boolean; perf?: PerfProfile; browserAgents?: boolean; defaults?: Settings;
   browserDefault?: BrowserDefault; callVoice?: CallVoice | null; visualBuild?: VisualBuild;
   recapRenderer?: 'kokoro' | 'codex'; recapVoice?: CallVoice | null;
   openMode?: OpenMode; askEngine?: boolean;
@@ -228,7 +233,11 @@ export type RoundKind = 'choice' | 'text' | 'number' | 'path';
 export type RoundQuestion = {
   title: string; setup: string; options: { label: string; description: string }[]; recommended: number | null; why: string; kind?: RoundKind; placeholder?: string; suggested?: string;
 };
-export type RoundSpec = { title: string; questions: RoundQuestion[] };
+export type RoundSpec = {
+  title: string; questions: RoundQuestion[];
+  // ask_predict's static picture of the situation, drawn above the questions.
+  visual?: { html: string; width: number; height: number };
+};
 // One ask_round answer: a picked option, a note, both, or neither (unanswered).
 export type RoundPick = { option: number | null; note: string };
 // ask_round's error when the round was cancelled; any other error is a rejected call the card shows.
@@ -377,7 +386,9 @@ type OwnEvent =
   | { type: 'advisor'; id: string; state: AdvisorState; since: number; model?: string; error?: string; text?: string; usage?: AdvisorUsage; billing?: AdvisorBilling }
   // The commander's own rows, drawn by the app and never sent to its model. Sent again with the same id while
   // consecutive notes of one kind collapse into it.
-  | { type: 'cmdr-note'; id: string; note: CmdrNote };
+  | { type: 'cmdr-note'; id: string; note: CmdrNote }
+  // A session-link milestone drawn as a divider line ("Ana unlinked · 17:52"); never sent to a model.
+  | { type: 'link-mark'; id: string; text: string; at: number };
 
 // The commander's conversation only: another session's card, drawn there as it is in its own tab. id is
 // "<sessionId>:<the card's id there>" and event is that session's own event. cmdr-relay-end: the ask stopped waiting unanswered.
@@ -548,7 +559,8 @@ export type AgentRow = {
 export type ProcState = 'running' | 'done' | 'failed' | 'stopped';
 // exit is read from the notification summary text; the SDK has no numeric exit code field.
 // label: the Bash tool's short description, when the call had one. tool: the Bash call's id, so its row in the conversation can follow the job.
-export type ProcRow = { id: string; command: string; label: string | null; state: ProcState; startedAt: number; endedAt: number | null; summary: string | null; exit: number | null; tool?: string };
+// ms: how long the command ran as Claude Code measured it, foreground time included; absent until it ends or from older CLIs.
+export type ProcRow = { id: string; command: string; label: string | null; state: ProcState; startedAt: number; endedAt: number | null; summary: string | null; exit: number | null; tool?: string; ms?: number; owner?: { kind: 'main' | 'agent' | 'codex' | 'opencode'; id?: string; label: string } };
 export type Panel = { active: boolean; agents: AgentRow[]; procs: ProcRow[] };
 // On the wire: full on subscribe, then only changed rows; an order lists every row id and comes only when the ids changed.
 export type PanelPatch = { active: boolean; full: boolean; agents: AgentRow[]; procs: ProcRow[]; agentOrder?: string[]; procOrder?: string[] };
@@ -695,6 +707,7 @@ export type SessionKind = 'commander';
 export type GroupMember = { id: string; savedId: string | null; name: string; cwd: string; provider: Provider; worktree: { path: string; repo: string; branch: string; sourceCwd?: string } | null };
 export type SessionGroup = { id: string; main: GroupMember; children: GroupMember[]; entries: { seq: number; author: string; text: string; at: number }[]; revision: number; read: number; touchedAt: number };
 export type GroupState = Omit<SessionGroup, 'entries'> & { unread: number; cleanupAt: number | null; cleanupNotice: boolean };
+export type WorkRoot = { path: string; branch: string | null; at: number; canContinue?: true };
 export type SessionSummary = Settings & {
   group?: { id: string; mainId: string };
   // Absent for a normal session. The commander has its own dock entry and stays out of folder lists.
@@ -708,6 +721,7 @@ export type SessionSummary = Settings & {
   spoken?: string;
   cwd: string;
   branch: string | null;
+  workRoots?: WorkRoot[];
   state: DockState;
   needsYou: boolean;
   // Background agents still running after the turn ended.
@@ -751,6 +765,42 @@ export type QuitWork = {
 
 // Remote Control: the session continues on claude.ai/code or the Claude app. url is its page there, once known.
 export type RemoteState = { state: 'connecting' | 'on' | 'error'; url: string | null; error?: string };
+
+// Session link: two tarcsweb sessions on different machines share status and notes through an end-to-end encrypted relay.
+// sas: the 4 emojis both sides derive from the shared key; they match only when nobody sits in the middle.
+export type LinkPeer = {
+  name: string;
+  title: string;
+  state: 'working' | 'waiting' | 'idle' | 'offline';
+  line: string | null;
+  // ms; when the peer was last connected, for "Last seen".
+  lastSeen: number;
+  // Both sessions are in the same git repository; branch and files are only exchanged then.
+  sameRepo: boolean;
+  branch: string | null;
+  // Repo-relative paths the peer's session changed (capped at 50); overlap: the ones this session changed too.
+  files: string[];
+  overlap: string[];
+};
+// author 'app': the app wrote it (Linked, Unlinked). held: an incoming note waiting for "Send to my agent" (bypass sessions).
+// delivered: an incoming note already handed to this session's agent.
+export type LinkFeedItem = {
+  id: string;
+  at: number;
+  from: 'me' | 'peer';
+  author: 'user' | 'agent' | 'app';
+  kind: 'note' | 'waiting' | 'tests' | 'event';
+  text: string;
+  held?: true;
+  delivered?: true;
+};
+export type LinkState =
+  // The host shows code until expiresAt (ms). request: a guest passed the code check and waits for Accept.
+  | { phase: 'inviting'; code: string; relay?: string; expiresAt: number; request: { name: string; sas: string[] } | null }
+  // status failed carries the one error copy the UI shows.
+  | { phase: 'joining'; code: string; status: 'connecting' | 'waiting-approval' | 'failed'; sas: string[] | null; error?: string }
+  // feed: newest first, capped at 50.
+  | { phase: 'linked'; peer: LinkPeer; sas: string[]; feed: LinkFeedItem[] };
 
 // One optional MCP set from ~/.claude/mcp; state is the worst status of its servers once known.
 export type McpPack = { key: string; on: boolean; state?: 'connected' | 'pending' | 'failed' | 'needs-auth'; error?: string };
@@ -806,8 +856,21 @@ export type DesktopInstallState = {
 
 export type DesktopInstallMessage = { type: 'desktop-install'; state: DesktopInstallState; dismissed: boolean };
 // The desktop app hosting this server, for a Chrome window it opened; status mirrors the shell's update events.
-export type DesktopShellBuild = { version: string; commit: string | null; dirty: boolean; canRebuild: boolean };
-export type DesktopShellStatus = { phase: 'idle' | 'building' | 'restarting' | 'failed'; message?: string; logPath?: string };
+export type DesktopPart = 'server' | 'web' | 'tauri' | 'native';
+export type DesktopPartVersion = { commit: string; dirty: boolean; builtAt: string };
+export type DesktopShellBuild = {
+  version: string;
+  kind: 'source' | 'release';
+  canRebuild: boolean;
+  parts: Partial<Record<DesktopPart, DesktopPartVersion>>;
+};
+export type DesktopShellStatus = {
+  phase: 'idle' | 'checking' | 'available' | 'latest' | 'building' | 'downloading' | 'installing' | 'restarting' | 'failed';
+  version?: string;
+  progress?: number;
+  message?: string;
+  logPath?: string;
+};
 export type DesktopShellMessage = { type: 'desktop-shell'; build: DesktopShellBuild; status: DesktopShellStatus };
 
 // GitHub pane of the side card, for the session's folder. Data comes from the user's own `gh` login and local git.
@@ -868,6 +931,11 @@ export type GhAction =
   | { kind: 'delete-branch'; branch: string };
 
 export type ServerMessage =
+  // A session's link changed; null when it has none. Sent to every client on change and after hello.
+  | { type: 'link'; sessionId: string; link: LinkState | null }
+  | DesktopInstallMessage
+  | DesktopShellMessage
+  | { type: 'desktop-shell-unavailable' }
   | VoiceAudioMessage
   | SeqEvent
   // Project commands (runbar/types.ts).
@@ -884,7 +952,7 @@ export type ServerMessage =
   | { type: 'history-found'; sessionId: string; query: string; hits: FindHit[]; more: boolean; error?: string }
   // Reply to a subscribe, sent before the replay. A new serverId means every log restarted.
   // defaults: the settings a new session starts with, from the user's config. protocol: the server's PROTOCOL_VERSION.
-  | { type: 'hello'; serverId: string; reset: boolean; sessionId: string | null; found: boolean; defaults: Settings; browserKey: string; protocol?: number }
+  | { type: 'hello'; serverId: string; reset: boolean; sessionId: string | null; found: boolean; defaults: Settings; browserKey: string; protocol?: number; nativeCall?: true }
   // commander: the Commander's power switch is on.
   | { type: 'sessions'; open: SessionSummary[]; commander?: boolean }
   | { type: 'groups'; groups: GroupState[] }
@@ -995,18 +1063,18 @@ export type ServerMessage =
   // Answers this client's mcp-auth or mcp-reconnect.
   | ({ type: 'mcp-auth'; sessionId: string; server: string } & McpAuthReply)
   // The file tree: one folder or one file of the session folder; path is relative to it, '' for the root.
-  | ({ type: 'tree'; sessionId: string; path: string } & ({ entries: TreeEntry[]; more: number } | { error: string }))
-  | ({ type: 'tree-file'; sessionId: string; path: string } & TreeFile)
+  | ({ type: 'tree'; sessionId: string; path: string; viewRoot?: string } & ({ entries: TreeEntry[]; more: number } | { error: string }))
+  | ({ type: 'tree-file'; sessionId: string; path: string; viewRoot?: string } & TreeFile)
   // Answer to tree-find: the best matching file paths; more means some were left out. git: the list follows .gitignore.
-  | ({ type: 'tree-found'; sessionId: string; query: string } & ({ paths: string[]; more: boolean; git: boolean } | { error: string }))
+  | ({ type: 'tree-found'; sessionId: string; query: string; viewRoot?: string } & ({ paths: string[]; more: boolean; git: boolean } | { error: string }))
   | { type: 'changes-detail'; sessionId: string; id: string; path: string; diff: FileDiff | null }
   // Answers to gh-load, gh-list and gh-action; an action answer carries the fresh state when it ran.
-  | { type: 'gh-state'; sessionId: string; state: GhState }
-  | ({ type: 'gh-list'; sessionId: string } & (GhList | { kind: GhList['kind']; error: string }))
+  | { type: 'gh-state'; sessionId: string; viewRoot?: string; state: GhState }
+  | ({ type: 'gh-list'; sessionId: string; viewRoot?: string } & (GhList | { kind: GhList['kind']; error: string }))
   // opened: the new tab's id after open-branch or open-pr.
-  | { type: 'gh-done'; sessionId: string; req: string; error: string | null; url?: string; state?: GhState; opened?: string }
+  | { type: 'gh-done'; sessionId: string; viewRoot?: string; req: string; error: string | null; url?: string; state?: GhState; opened?: string }
   // key and req echo the request's; diff is null with error set when git could not give one.
-  | { type: 'gh-diff'; sessionId: string; key: string; req: string; diff: FileDiff | null; error?: string }
+  | { type: 'gh-diff'; sessionId: string; viewRoot?: string; key: string; req: string; diff: FileDiff | null; error?: string }
   // Answer to changes-revert and changes-undo; undo is the token that takes this revert back (null after an undo or an error).
   | { type: 'changes-reverted'; sessionId: string; req: string; error: string | null; undo: string | null }
   | { type: 'changes-indexed'; sessionId: string; req: string; files: ChangeIndexFile[] }
@@ -1156,7 +1224,8 @@ export const PAGE_THEMES = ['light', 'dark', 'carbon'] as const;
 export type PageThemeName = (typeof PAGE_THEMES)[number];
 
 export type ClientMessage =
-  | { type: 'desktop-install-status' | 'desktop-install-start' | 'desktop-install-dismiss' | 'desktop-shell-rebuild' }
+  | { type: 'desktop-install-status' | 'desktop-install-start' | 'desktop-install-dismiss' }
+  | { type: 'desktop-shell-status' | 'desktop-shell-rebuild' | 'desktop-shell-check-update' | 'desktop-shell-install-update' }
   | { type: 'voice-capabilities'; native: boolean }
   | { type: 'voice-audio-offer'; id: string; sdp: string }
   | { type: 'voice-audio-ready'; id: string }
@@ -1168,7 +1237,7 @@ export type ClientMessage =
   | { type: 'group-message'; sessionId: string; target: string; text: string }
   | { type: 'group-read'; sessionId: string }
   | { type: 'group-keep' | 'group-delete'; groupId: string }
-  | { type: 'hello'; sessionId: string | null; afterSeq: number; serverId?: string }
+  | { type: 'hello'; sessionId: string | null; afterSeq: number; serverId?: string; nativeCall?: true }
   // App-level heartbeat: the server answers pong, so the client notices a link the browser still thinks is open.
   | { type: 'ping' }
   // Every session this client peeks at besides the one on screen; replaces the previous set.
@@ -1194,6 +1263,13 @@ export type ClientMessage =
   | { type: 'handoff-dismiss'; sessionId: string }
   // Turns Remote Control on or off; a refusal comes back as a notice.
   | { type: 'remote-control'; sessionId: string; on: boolean }
+  // Session link. invite: new code (replaces an open invite). close: cancels an invite or join, or unlinks.
+  // answer: the host's Accept/Decline on a request. forward: hands a held note to this session's agent.
+  | { type: 'link-invite' | 'link-close'; sessionId: string }
+  | { type: 'link-join'; sessionId: string; code: string; relay?: string }
+  | { type: 'link-answer'; sessionId: string; accept: boolean }
+  | { type: 'link-note'; sessionId: string; text: string }
+  | { type: 'link-forward'; sessionId: string; itemId: string }
   // fresh: the user is looking at the list (Ctrl+K, Start), so stale Codex rows may boot the app-server to refresh.
   | { type: 'list-past'; fresh?: boolean }
   | { type: 'find-dirs'; query: string }
@@ -1242,6 +1318,7 @@ export type ClientMessage =
   | { type: 'delete'; id: string; worktree?: true }
   // A new tab forked from this one through item (a user turn or a reply), optionally in its own git worktree.
   | { type: 'branch'; sessionId: string; item: string; worktree?: true }
+  | { type: 'continue-in-worktree'; sessionId: string; viewRoot: string }
   | { type: 'list-dirs'; path: string }
   | { type: 'stop-task'; sessionId: string; taskId: string }
   | { type: 'agent-message'; sessionId: string; agentId: string; text: string }
@@ -1270,11 +1347,11 @@ export type ClientMessage =
   | { type: 'image-stop'; sessionId: string; id: string }
   | { type: 'changes-load'; sessionId: string; id: string; path: string }
   // GitHub pane: load on open (fresh skips the cache), lists on demand, actions answered by gh-done with the same req.
-  | { type: 'gh-load'; sessionId: string; fresh?: boolean }
-  | { type: 'gh-list'; sessionId: string; kind: GhList['kind'] }
-  | { type: 'gh-action'; sessionId: string; req: string; action: GhAction }
+  | { type: 'gh-load'; sessionId: string; viewRoot?: string; fresh?: boolean }
+  | { type: 'gh-list'; sessionId: string; viewRoot?: string; kind: GhList['kind'] }
+  | { type: 'gh-action'; sessionId: string; viewRoot?: string; req: string; action: GhAction }
   // req tells a late answer from the newest one for the same key.
-  | { type: 'gh-diff'; sessionId: string; key: string; req: string; spec: GhDiffSpec }
+  | { type: 'gh-diff'; sessionId: string; viewRoot?: string; key: string; req: string; spec: GhDiffSpec }
   // Puts a card's file back as it was before the turn, or only one hunk (its index in changes-detail); refused mid-turn.
   | { type: 'changes-revert'; sessionId: string; id: string; path: string; hunk?: number; req: string }
   // Takes a revert back by the undo token changes-reverted gave.
@@ -1300,9 +1377,9 @@ export type ClientMessage =
   | { type: 'history-find'; sessionId: string; query: string }
   // The user started typing: the server starts that session's CLI so the first reply skips its boot.
   | { type: 'warm'; sessionId: string; style?: ReplyStyle }
-  | { type: 'tree-list' | 'tree-read'; sessionId: string; path: string }
+  | { type: 'tree-list' | 'tree-read'; sessionId: string; viewRoot?: string; path: string }
   // Go to file: paths of the session folder matching query.
-  | { type: 'tree-find'; sessionId: string; query: string }
+  | { type: 'tree-find'; sessionId: string; viewRoot?: string; query: string }
   // The composer's @ menu and file picker: find searches the session folder's files and folders; list reads one folder
   // anywhere (relative paths start at the session folder, "~" is home). req pairs the answer with its ask.
   | { type: 'mention-find'; sessionId: string; query: string; req: string }

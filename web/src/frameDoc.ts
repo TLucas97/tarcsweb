@@ -76,9 +76,9 @@ export function canvasPage(doc: string, title: string, width: number, height: nu
     + `f.style.transform='translate(-50%,-50%) scale('+k+')'};addEventListener('resize',fit);fit()</script></body></html>`;
 }
 
-// Scale that fits a fixed canvas into the conversation column.
+// Scale that fits a fixed canvas into the conversation column, or into the box `host` picks.
 export const colOf = (el: HTMLDivElement) => el.closest('.col');
-export function useFit(width: number) {
-  const [ref, cw] = useWidth(colOf);
+export function useFit(width: number, host: (el: HTMLDivElement) => Element | null = colOf) {
+  const [ref, cw] = useWidth(host);
   return [ref, cw > 0 ? Math.min(1, (cw - 2) / width) : 1] as const;
 }

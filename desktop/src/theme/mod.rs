@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub(crate) mod carbon;
+
 use gpui::{App, AssetSource, Hsla, IntoElement, Pixels, RenderOnce, Styled, Window, px, rgb, rgba};
 use gpui_component::{
     Theme, ThemeMode,
@@ -59,7 +61,7 @@ pub const EASE_IN_OUT: [f32; 4] = [0.42, 0.0, 0.58, 1.0];
 pub const EMPHASIZED: [f32; 4] = [0.4, 0.0, 0.2, 1.0];
 pub const GAP: f32 = 12.;
 
-gpui_kit_assets::icon_assets!(ConversationAssets, [GitBranch, Volume2, ArrowDownToLine, FileDiff]);
+gpui_kit_assets::icon_assets!(ConversationAssets, [GitBranch, Volume2, ArrowDownToLine, FileDiff, Square, Loader]);
 
 #[derive(IntoElement)]
 pub(crate) struct ConversationIcon(pub gpui_kit_assets::IconName, pub Pixels);
@@ -282,6 +284,7 @@ pub enum TextScale {
 }
 
 impl TextScale {
+    /// The web applies this scale to reading surfaces and the composer.
     pub fn multiplier(self) -> f32 {
         match self {
             Self::Small => 0.82,
@@ -291,25 +294,24 @@ impl TextScale {
         }
     }
 
-    /// How far this setting is from the default size.
+    /// The web leaves the surrounding interface at a fixed scale.
     pub fn shell_ratio(self) -> f32 {
-        self.multiplier() / Self::Medium.multiplier()
+        1.
     }
 
-    /// A fixed shell size (sidebar rows) that keeps its web px value at the default text size and scales from there.
+    /// Keep explicit shell sizes in their original pixels.
     pub fn shell(self, base: f32) -> Pixels {
         px(base * self.shell_ratio())
     }
 
     pub fn size(self, role: TypeRole) -> Pixels {
-        let scale = self.multiplier();
-        px(match role {
-            TypeRole::Caption => (12. * scale).max(12.),
-            TypeRole::Meta => (13. * scale).max(12.),
-            TypeRole::Ui => (14. * scale).max(12.),
-            TypeRole::Body => 15. * scale,
-            TypeRole::Heading => 17. * scale,
-        })
+        // Keep the Native's default role sizes as the fixed interface sizes.
+        role.scaled(Self::Medium.multiplier())
+    }
+
+    /// Match the web type roles inside the conversation and composer.
+    pub fn reading_size(self, role: TypeRole) -> Pixels {
+        role.scaled(self.multiplier())
     }
 }
 
@@ -319,6 +321,18 @@ pub enum TypeRole {
     Ui,
     Body,
     Heading,
+}
+
+impl TypeRole {
+    pub(crate) fn scaled(self, scale: f32) -> Pixels {
+        px(match self {
+            Self::Caption => (12. * scale).max(12.),
+            Self::Meta => (13. * scale).max(12.),
+            Self::Ui => (14. * scale).max(12.),
+            Self::Body => 15. * scale,
+            Self::Heading => 17. * scale,
+        })
+    }
 }
 
 /// The embedded faces of a family. GPUI matches weights against individual faces on Linux, hence the instances.
@@ -407,6 +421,12 @@ fn family_faces(family: &str) -> &'static [&'static [u8]] {
         _ => &[],
     }
 }
+
+#[allow(dead_code)] // Wave 2 wires the block renderers.
+pub(crate) mod block_motion;
+pub(crate) mod dialog;
+#[allow(dead_code)] // Wave 2 mounts the layer and migrates its callers.
+pub(crate) mod focus_overlay;
 
 static LOADED_FAMILIES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -556,9 +576,20 @@ impl Palette {
             theme.primary_foreground = self.on_fill;
             theme.secondary_hover = self.hover;
             theme.ring = self.accent;
+            // The kit's 3px outer band gets clipped by dialog bodies; a tinted 1px edge matches the web.
+            theme.focus_ring = false;
             theme.link = self.accent_text;
             theme.selection = self.selection;
             theme.caret = self.accent;
+            // Stock popovers (pickers nested in dialogs, dropdown menus) take the web `.pop` surface, not the kit's near-black.
+            theme.popover = self.surface;
+            theme.popover_foreground = self.ink;
+            // The web `--scrim` behind every compact dialog; the kit default is a lighter 20%.
+            theme.overlay = match self.appearance {
+                Appearance::Light => Hsla::from(gpui::rgb(0x2b2a27)).opacity(0.10),
+                Appearance::Dark => gpui::black().opacity(0.35),
+                Appearance::Carbon => gpui::black().opacity(0.55),
+            };
         });
     }
 }

@@ -22,6 +22,7 @@ export const APP_TOOLS = {
   upload: 'mcp__app__ask_upload',
   prototype: 'mcp__app__ask_prototype',
   checklist: 'mcp__app__ask_checklist',
+  predict: 'mcp__app__ask_predict',
 } as const;
 // A removed tool that old transcripts still call; its card still draws from them.
 export const LEGACY_CHOICE = 'mcp__app__ask_choice';
@@ -91,6 +92,8 @@ const OWN_WORDS = 'The user answered in their own words: ';
 
 // ask_round's handler finds its tool_use by the question titles, ask_upload's by its prompt, ask_prototype's by its page, ask_checklist's by its labels.
 export const roundKey = (input: unknown) => arr(obj(input).questions).map((q) => str(obj(q).title)).join('\n');
+// ask_predict's one question is its round's only title, so this equals roundKey of the round its handler builds.
+export const predictKey = (input: unknown) => str(obj(input).question);
 export const uploadKey = (input: unknown) => str(obj(input).prompt);
 // A page is its html, or the path of the file that holds it.
 const protoSource = (o: Obj) => str(o.html) || str(o.path);
@@ -116,7 +119,7 @@ export const roundKindOf = (k: unknown): RoundKind => (ROUND_KINDS.includes(k as
 type RoundInput = { questions: { title: string; options: { label: string }[]; kind?: string }[] };
 const UNANSWERED = 'unanswered — ask again in a later turn if it still matters';
 // Only a free message came back: the model used to answer it in thinking and reopen the same card.
-const ROUND_TALK = 'No question was answered: the user wrote a message instead. Treat it as a chat message: answer it in prose and end your turn. Do not call ask_round again in this turn.';
+const ROUND_TALK = 'No question was answered: the user wrote a message instead. Treat it as a chat message: answer it in prose and end your turn. Do not call ask_round or ask_predict again in this turn.';
 const ROUND_LINE = /^Q(\d+) .*?: (?:option (\d+) ".*?"(?: — note: (.*))?|own words: (.*)|value: (.*)|unanswered — .*)$/;
 const flat = (s: string) => s.replace(/\s+/g, ' ').trim();
 
@@ -259,6 +262,7 @@ export function summarizeFor(cwd: string, name: string, input: unknown): string 
   if (name === APP_TOOLS.image) return oneLine(str(o.caption) || displayPath(cwd, str(o.path)));
   if (name === APP_TOOLS.round) return oneLine(str(o.title) || arr(o.questions).map((q) => str(obj(q).title)).join(' · '));
   if (name === APP_TOOLS.prototype) return oneLine(str(o.title) || str(o.question) || 'Prototype');
+  if (name === APP_TOOLS.predict) return oneLine(str(o.title) || str(o.question));
   if (name === APP_TOOLS.checklist) return oneLine(str(o.title) || arr(o.items).map((x) => str(obj(x).label)).join(' · '));
   if (name === APP_TOOLS.chart || name === APP_TOOLS.table || name === APP_TOOLS.plan) return oneLine(str(o.title));
   if (name === CODEX_TOOLS.message || name === CLAUDE_TOOLS.message || name === OPENCODE_TOOLS.message) return oneLine(str(o.message));
@@ -289,6 +293,7 @@ const NAMED: Record<string, string> = {
   [LEGACY_CHOICE]: 'Asking you a question', [APP_TOOLS.round]: 'Asking you a few questions', [VISUAL_TOOL]: 'Drawing a visual', [REPLAY_TOOL]: 'Opening a replay',
   [APP_TOOLS.image]: 'Showing an image', [APP_TOOLS.url]: 'Opening a page in the Browser panel', [APP_TOOLS.upload]: 'Asking you for files',
   [APP_TOOLS.prototype]: 'Asking you to try a prototype', [APP_TOOLS.checklist]: 'Asking you to pick from a checklist',
+  [APP_TOOLS.predict]: 'Asking you to predict what happens',
   TodoWrite: 'Updating the plan', ExitPlanMode: 'Presenting a plan', AskUserQuestion: 'Asking you a question',
   BashOutput: 'Reading process output', KillShell: 'Stopping a process', TaskStop: 'Stopping a process',
   [CODEX_TOOLS.message]: 'Messaging a Codex agent', [CODEX_TOOLS.stop]: 'Stopping a Codex agent', [CODEX_TOOLS.image]: 'Generating an image',
@@ -561,6 +566,12 @@ function richDetail(name: string, o: Obj, partial: boolean): RichDetail | null {
       return { kind: 'choice', choice: choiceSpec(o) };
     case APP_TOOLS.round:
       return { kind: 'round', round: roundSpec(o) };
+    case APP_TOOLS.predict: {
+      // One question, typed when it has no options; the picture is sized and wrapped like a render_ui frame.
+      const question = { title: o.question, setup: o.setup, options: o.options, kind: arr(o.options).length ? 'choice' : 'text' };
+      const { html, width, height } = visualDetail(o, partial);
+      return { kind: 'round', round: { ...roundSpec({ title: o.title, questions: [question] }), visual: { html, width, height } } };
+    }
     case APP_TOOLS.checklist:
       return { kind: 'checklist', checklist: checklistSpec(o) };
     case APP_TOOLS.image:
@@ -755,7 +766,7 @@ export class ToolLog {
       ev.choice = n && !isError ? Number(n[1]) - 1 : null;
       if (!isError && text.startsWith(OWN_WORDS)) ev.answer = text.slice(OWN_WORDS.length);
     }
-    if (name === APP_TOOLS.round) {
+    if (name === APP_TOOLS.round || name === APP_TOOLS.predict) {
       ev.round = isError ? null : roundPicks(text);
       if (!isError && roundExtra(text)) ev.roundExtra = roundExtra(text);
     }

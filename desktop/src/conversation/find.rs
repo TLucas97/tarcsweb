@@ -11,7 +11,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
+    Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     text::{RangeHighlight, TextView, TextViewState},
@@ -52,11 +52,18 @@ pub(crate) struct ConversationFind {
 #[derive(Default)]
 struct TranscriptSelection {
     start: Option<Point<Pixels>>,
+    reading: Option<ReadingDrag>,
     code: Option<CodeSelection>,
     spot: Option<SelectionSpot>,
     note: Option<Entity<TextareaState>>,
     status: Option<&'static str>,
     timer: Option<Task<()>>,
+}
+
+struct ReadingDrag {
+    leaves: Entity<super::reading::ReadingLeaves>,
+    anchor: usize,
+    range: Option<Range<usize>>,
 }
 
 type CodeSelection = Box<dyn Fn(&Window) -> Option<SelectionSpot>>;
@@ -423,7 +430,7 @@ impl Desktop {
                 .bg(p.soft)
                 .child(text.to_owned())
         };
-        let scale = self.text_scale.multiplier();
+        let scale = self.text_scale.shell_ratio();
         for (index, turn) in panel.turns.iter().enumerate() {
             let result: String = turn.text.chars().take(10_000).collect();
             body = body.child(
@@ -436,11 +443,12 @@ impl Desktop {
                     .child(super::markdown_view("explain-markdown", result, p, scale))
                     .children(panel.drawings.get(&index).map(|drawing| {
                         let drawing = drawing.clone();
-                        div()
-                            .id("explain-drawing")
-                            .role(Role::Button)
-                            .aria_label("Open explanation drawing")
-                            .cursor_pointer()
+                        let desktop = cx.weak_entity();
+                        super::images::ViewerTrigger(
+                            ("explain-drawing", index).into(),
+                            super::action("explain-drawing", "Open explanation drawing")
+                            .w_full()
+                            .h_auto()
                             .child(
                                 gpui::img(drawing.clone())
                                     .w_full()
@@ -448,14 +456,9 @@ impl Desktop {
                                     .rounded(px(8.)),
                             )
                             .on_click(move |_, window, cx| {
-                                let drawing = drawing.clone();
-                                window.open_dialog(cx, move |dialog, _, _| {
-                                    dialog
-                                        .title("Drawing for this explanation")
-                                        .w(px(760.))
-                                        .child(gpui::img(drawing.clone()).w_full().max_h(px(520.)))
-                                });
-                            })
+                                super::images::open_drawing(drawing.clone(), desktop.clone(), window, cx);
+                            }),
+                        )
                     })),
             );
         }
@@ -642,6 +645,12 @@ impl Desktop {
         if release.is_some() && selection.start.is_none() && selection.code.is_none() {
             return;
         }
+        if let Some((reading, end)) = selection.reading.as_mut().zip(release)
+            && let Some(cursor) = reading.leaves.read(cx).index_at(end)
+            && cursor != reading.anchor
+        {
+            reading.range = Some(reading.anchor.min(cursor)..reading.anchor.max(cursor));
+        }
         let delay = if release.is_some() { 0 } else { 150 };
         selection.timer = Some(cx.spawn_in(window, async move |app, cx| {
             cx.background_executor()
@@ -658,7 +667,13 @@ impl Desktop {
                     if (release.is_some() || view.focus_handle().is_focused(window))
                         && !view.is_selecting()
                     {
-                        let raw = view.selected_text();
+                        // Kit treats custom blocks as atomic when serializing a selection.
+                        let raw = selection
+                            .reading
+                            .as_ref()
+                            .and_then(|reading| reading.range.clone())
+                            .and_then(|range| view.rendered_text().as_str().get(range).map(str::to_owned))
+                            .unwrap_or_else(|| view.selected_text());
                         if !raw.trim().is_empty() {
                             let bounds = view.bounds();
                             let line = px(12. * app.text_scale.multiplier());
@@ -1604,6 +1619,7 @@ impl BlockFind {
 #[derive(Default)]
 struct PaintedMark {
     mark: Option<TextMark>,
+    read_fill: Option<gpui::Hsla>,
     ranges: Vec<Range<usize>>,
     tints: Vec<(Range<usize>, f32)>,
     supplied: SharedString,
@@ -1735,7 +1751,7 @@ fn inject_match(
 
 #[derive(IntoElement)]
 pub(super) struct MessageText<
-    F: FnOnce(TextView, &App, &gpui_component::text::RenderedText) -> TextView + 'static,
+    F: FnOnce(TextView, &App, &gpui_component::text::RenderedText, Option<f32>) -> TextView + 'static,
 > {
     pub(super) source: SharedString,
     pub(super) tint_source: Vec<(usize, Range<usize>)>,
@@ -1749,12 +1765,13 @@ pub(super) struct MessageText<
     pub(super) view: F,
 }
 
-impl<F: FnOnce(TextView, &App, &gpui_component::text::RenderedText) -> TextView + 'static>
+impl<F: FnOnce(TextView, &App, &gpui_component::text::RenderedText, Option<f32>) -> TextView + 'static>
     RenderOnce for MessageText<F>
 {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let accessible = window.is_a11y_active();
         let selection_desktop = self.desktop.clone();
+        let read_row = self.row.clone();
         let probe = matches!(&self.mark, Some(TextMark::Find { selected: Some(_), .. }))
             .then(|| (self.desktop.clone(), self.row.clone()));
         let state = window.use_keyed_state("message-text", cx, |_, cx| {
@@ -1777,16 +1794,26 @@ impl<F: FnOnce(TextView, &App, &gpui_component::text::RenderedText) -> TextView 
                 None,
             ),
             Some(TextMark::Read { word }) => {
-                let mut words = document.as_str().split_whitespace();
-                let range = words.nth(*word).map(|text| {
-                    let start = text.as_ptr() as usize - document.as_str().as_ptr() as usize;
-                    start..start + text.len()
+                let words = window.use_keyed_state("reading-words", cx, |_, _| {
+                    super::reading::ReadingWords::default()
                 });
-                let exhausted = range
-                    .is_none()
+                let (range, exhausted) = words.update(cx, |words, _| {
+                    words.prepare(&document);
+                    let ranges = words.ranges();
+                    (
+                        ranges.get(*word).or_else(|| ranges.last()).cloned(),
+                        *word >= ranges.len(),
+                    )
+                });
+                let exhausted = exhausted
                     .then_some(*word)
                     .filter(|_| document.source() == self.source.as_ref());
-                (range.into_iter().collect(), Some(0), Some(*word), exhausted)
+                (
+                    range.into_iter().collect(),
+                    Some(0),
+                    exhausted.is_none().then_some(*word),
+                    exhausted,
+                )
             }
             None => (Vec::new(), None, None, None),
         };
@@ -1830,6 +1857,38 @@ impl<F: FnOnce(TextView, &App, &gpui_component::text::RenderedText) -> TextView 
                 )
             },
         );
+        let read_fill =
+            matches!(self.mark, Some(TextMark::Read { .. })).then(|| coral.opacity(0.13));
+        let (full_screen, reading_progress, reading_style) = read_fill
+            .and_then(|fill| {
+                let desktop = self.desktop.upgrade()?;
+                let app = desktop.read(cx);
+                let palette = app.palette;
+                let (started, full_screen) = app.reading_paint_state();
+                let progress = super::reading::ReadingPaint::progress(started, window, cx);
+                let paint = ranges.first().and_then(|word| {
+                    let dot = palette.appearance.color("--dot")?;
+                    Some((word.clone(), palette, dot, fill, app.text_scale.multiplier()))
+                });
+                Some((full_screen, Some(progress), paint))
+            })
+            .unwrap_or_default();
+        let reading_paint = reading_style.map(|(word, palette, dot, fill, scale)| {
+            let leaves = window.use_keyed_state("reading-leaves", cx, |_, _| {
+                super::reading::ReadingLeaves::default()
+            });
+            leaves.read(cx).clear();
+            super::reading::ReadingPaint {
+                document: document.clone(),
+                word,
+                ink: palette.ink,
+                dim: super::reading::ReadingPaint::dim(palette.ink, dot, reading_progress.unwrap_or(1.)),
+                fill,
+                soft: palette.soft,
+                scale,
+                leaves,
+            }
+        });
         let previous = painted.read(cx);
         let supplied = previous.supplied.clone();
         let injected = match &self.mark {
@@ -1870,6 +1929,7 @@ impl<F: FnOnce(TextView, &App, &gpui_component::text::RenderedText) -> TextView 
                     .is_some_and(|at| at.elapsed() < Duration::from_millis(1200))
         });
         let changed = previous.mark != self.mark
+            || previous.read_fill != read_fill
             || previous.ranges != ranges
             || previous.tints != tints
             || (self.mark.is_some() && previous.document.as_ref() != Some(&document));
@@ -1901,7 +1961,7 @@ impl<F: FnOnce(TextView, &App, &gpui_component::text::RenderedText) -> TextView 
                                         RangeHighlight::new(
                                             range.clone(),
                                             if selected == Some(index) {
-                                                selected_fill
+                                                read_fill.unwrap_or(selected_fill)
                                             } else {
                                                 coral.opacity(0.26)
                                             },
@@ -1927,6 +1987,7 @@ impl<F: FnOnce(TextView, &App, &gpui_component::text::RenderedText) -> TextView 
                             previous.revealed_at = Some(Instant::now());
                         }
                         previous.mark = search;
+                        previous.read_fill = read_fill;
                         previous.ranges = ranges;
                         previous.tints = tints;
                         previous.document = Some(marked_document);
@@ -1954,7 +2015,11 @@ impl<F: FnOnce(TextView, &App, &gpui_component::text::RenderedText) -> TextView 
                 });
             });
         }
-        let view = (self.view)(TextView::new(&state), cx, &document);
+        let mut view = (self.view)(TextView::new(&state), cx, &document, reading_progress);
+        let leaves = reading_paint.as_ref().map(|paint| paint.leaves.clone());
+        if let Some(paint) = reading_paint {
+            view = paint.view(view);
+        }
         let view = match probe {
             Some((desktop, row)) => FindProbe {
                 child: view.into_any_element(),
@@ -1967,17 +2032,70 @@ impl<F: FnOnce(TextView, &App, &gpui_component::text::RenderedText) -> TextView 
         };
         let selection = state.downgrade();
         let desktop = selection_desktop;
-        let surface = div().id("message-text-surface").on_mouse_down(
-            gpui::MouseButton::Left,
-            move |event, _, cx| {
+        let read_text = selection.clone();
+        let read_desktop = desktop.clone();
+        let copy_desktop = desktop.clone();
+        let copy_text = selection.clone();
+        let surface = div()
+            .id("message-text-surface")
+            .relative()
+            .when(full_screen, |surface| surface.w_full())
+            .on_mouse_down(gpui::MouseButton::Left, move |event, _, cx| {
+                let reading = leaves.as_ref().and_then(|leaves| {
+                    Some(ReadingDrag {
+                        anchor: leaves.read(cx).index_at(event.position)?,
+                        leaves: leaves.clone(),
+                        range: None,
+                    })
+                });
                 let _ = desktop.update(cx, |app, _| {
                     app.conversation_find.source_selection = Some(selection.clone());
                     app.conversation_find.selection.start = Some(event.position);
+                    app.conversation_find.selection.reading = reading;
                 });
-            },
-        );
+            })
+            .when(reading_progress.is_some(), |surface| {
+                let select_all_desktop = copy_desktop.clone();
+                surface
+                    .capture_action(move |_: &gpui_component::input::SelectAll, _, cx| {
+                        let _ = select_all_desktop.update(cx, |app, _| {
+                            app.conversation_find.selection.reading = None;
+                        });
+                        cx.propagate();
+                    })
+                    .capture_action(move |_: &gpui_component::input::Copy, window, cx| {
+                        let raw = copy_desktop.upgrade().and_then(|desktop| {
+                            let drag = desktop.read(cx).conversation_find.selection.reading.as_ref()?;
+                            let range = drag.range.clone()?;
+                            let state = copy_text.upgrade()?;
+                            state.read(cx).rendered_text().as_str().get(range).map(str::to_owned)
+                        });
+                        if let Some(raw) = raw
+                            && gpui_base::TextSelection::has_selection(window, cx)
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(raw.trim().to_owned()));
+                            cx.stop_propagation();
+                        }
+                    })
+            })
+            // Markdown links consume the right-button release before it reaches the reply.
+            .on_mouse_up(gpui::MouseButton::Right, move |event, window, cx| {
+                if !event.modifiers.shift {
+                    super::reading::read_from_click(
+                        read_desktop.clone(),
+                        read_text.clone(),
+                        read_row.clone(),
+                        event.position,
+                        window,
+                        cx,
+                    );
+                }
+            });
         if !accessible {
-            return surface.mr(-self.hang).child(view).into_any_element();
+            return surface
+                .mr(-self.hang)
+                .child(view)
+                .into_any_element();
         }
         surface
             .mr(-self.hang)

@@ -3,11 +3,13 @@
 //! Any other frame renders every part, so nothing outside the clock can go stale.
 
 use super::Desktop;
+use crate::theme::{Appearance, carbon::CarbonBackground};
 use gpui::{
-    AnyElement, AppContext as _, Context, DispatchPhase, Entity, IntoElement, KeyDownEvent, ModifiersChangedEvent,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollEvent, SharedString, Size,
-    Refineable as _, StyleRefinement, Styled, Subscription, WeakEntity, Window, canvas, div, prelude::FluentBuilder,
-    px,
+    AnyElement, App, AppContext as _, Bounds, Context, DispatchPhase, Entity, Hsla, IntoElement, KeyDownEvent,
+    ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    Render, ScrollEvent, SharedString, Size, Refineable as _, StyleRefinement, Styled, Subscription, Task,
+    WeakEntity, Window, canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::FluentBuilder,
+    px, size,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -79,18 +81,70 @@ pub(crate) struct Parts {
     used: RefCell<std::collections::HashSet<SharedString>>,
     pending: RefCell<Vec<SharedString>>,
     grid: Entity<Grid>,
+    pub(crate) carbon: CarbonBackground,
     _observer: Subscription,
 }
 
 /// Glow redraws at most this often while the pointer moves.
 const GRID_FRAME: Duration = Duration::from_millis(33);
+const GRID_CELL: usize = 32;
+const GRID_RADIUS: f32 = 180.;
+const STREAK_LENGTH: f32 = 48.;
+
+#[derive(Clone, Copy)]
+struct GridStreak {
+    start: Point<Pixels>,
+    born: Instant,
+    across: bool,
+    distance: f32,
+    duration: Duration,
+}
+
+impl GridStreak {
+    fn new(now: Instant, viewport: Size<Pixels>) -> Self {
+        let across = rand::random_bool(0.5);
+        let length = (GRID_CELL * rand::random_range(5..15)) as f32;
+        let direction = if rand::random_bool(0.5) { 1. } else { -1. };
+        let cell = GRID_CELL as f32;
+        let grid_line = |extent: Pixels| px((rand::random::<f32>() * f32::from(extent) / cell).floor() * cell);
+        Self {
+            start: point(grid_line(viewport.width), grid_line(viewport.height)),
+            born: now,
+            across,
+            distance: length * direction,
+            duration: Duration::from_secs_f32(length * 0.009),
+        }
+    }
+
+    fn paint(self, bounds: Bounds<Pixels>, now: Instant, accent: Hsla, window: &mut Window) {
+        let time = (now.duration_since(self.born).as_secs_f32() / self.duration.as_secs_f32()).min(1.);
+        let travel = time * time * (3. - 2. * time);
+        let opacity = (time / 0.15).min(1.).min((1. - time) / 0.25);
+        let shift = px(travel * self.distance - STREAK_LENGTH / 2.);
+        let (offset, size, angle) = if self.across {
+            (point(shift, px(0.)), size(px(STREAK_LENGTH), px(1.)), 90.)
+        } else {
+            (point(px(0.), shift), size(px(1.), px(STREAK_LENGTH)), 180.)
+        };
+        let angle = if self.distance > 0. { angle } else { (angle + 180.) % 360. };
+        window.paint_quad(fill(Bounds::new(bounds.origin + self.start + offset, size), linear_gradient(
+            angle, linear_color_stop(accent.opacity(0.), 0.), linear_color_stop(accent.opacity(0.9 * opacity), 1.),
+        )));
+    }
+}
 
 /// The background grid in its own view, so a glow frame re-renders it while every part replays.
 pub(crate) struct Grid {
+    desktop: WeakEntity<Desktop>,
     palette: crate::theme::Palette,
     light: bool,
     last: Rc<Cell<Option<Instant>>>,
     trailing: Rc<Cell<bool>>,
+    lamp: Point<Pixels>,
+    glow: f32,
+    streaks: [Option<GridStreak>; 4],
+    streak_timer: Option<Task<()>>,
+    streak_due: bool,
 }
 
 impl Grid {
@@ -98,12 +152,155 @@ impl Grid {
         crate::dock::mark_clock_frame(window, cx);
         cx.notify(view);
     }
+
+    fn motion_allowed(&self, window: &Window, cx: &App) -> bool {
+        self.light && window.is_window_active() && window.is_visible() && !cx.reduce_motion()
+            && self.desktop.read_with(cx, |app, _| {
+                app.window_visible && !app.lite_mode() && !app.panel_ui.preferences.plain_background
+                    && app.store.active.transcript.status != crate::protocol::Status::Working
+            }).unwrap_or(false)
+    }
+
+    fn paint_lamp(bounds: Bounds<Pixels>, center: Point<Pixels>, glow: Hsla, window: &mut Window) {
+        let radius = GRID_RADIUS;
+        let core = 0.35 * radius;
+        let center = center - bounds.origin;
+        for (vertical, fixed, along, extent) in [
+            (true, center.x, center.y, bounds.size.width),
+            (false, center.y, center.x, bounds.size.height),
+        ] {
+            let start = ((f32::from(fixed) - radius).max(0.) / GRID_CELL as f32).ceil() as usize;
+            let end = (f32::from(fixed) + radius).min(f32::from(extent));
+            for line in (start * GRID_CELL..end.max(0.) as usize).step_by(GRID_CELL) {
+                let distance = (line as f32 - f32::from(fixed)).abs();
+                let outer = (radius * radius - distance * distance).max(0.).sqrt();
+                let inner = (core * core - distance * distance).max(0.).sqrt();
+                let peak = glow.opacity(((radius - distance) / (radius - core)).clamp(0., 1.));
+                let clear = glow.opacity(0.);
+                let segments = [(-outer, -inner, clear, peak), (-inner, inner, peak, peak), (inner, outer, peak, clear)];
+                for (from, to, a, b) in segments {
+                    if to - from < 1. {
+                        continue;
+                    }
+                    let at = along + px(from);
+                    let length = px(to - from);
+                    let (origin, size, angle) = if vertical {
+                        (point(px(line as f32), at), size(px(1.), length), 180.)
+                    } else {
+                        (point(at, px(line as f32)), size(length, px(1.)), 90.)
+                    };
+                    window.paint_quad(fill(Bounds::new(bounds.origin + origin, size), linear_gradient(
+                        angle, linear_color_stop(a, 0.), linear_color_stop(b, 1.),
+                    )));
+                }
+            }
+        }
+    }
+
+    fn carbon_lines() -> impl IntoElement {
+        canvas(|_, _, _| (), |bounds, (), window, _| {
+            // Match Dark's line contrast against Carbon's near-black background.
+            let color = Hsla::from(gpui::rgb(0xc8d7e6)).opacity(0.036);
+            let axes = [
+                (bounds.size.width, point(px(1.), px(0.)), size(px(1.), bounds.size.height)),
+                (bounds.size.height, point(px(0.), px(1.)), size(bounds.size.width, px(1.))),
+            ];
+            for (extent, axis, line_size) in axes {
+                for offset in (0..f32::from(extent) as usize).step_by(GRID_CELL) {
+                    let line = Bounds::new(bounds.origin + axis * offset as f32, line_size);
+                    window.paint_quad(fill(line, color));
+                }
+            }
+        }).absolute().inset_0()
+    }
 }
 
 impl Render for Grid {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity_id();
         let (last, trailing) = (self.last.clone(), self.trailing.clone());
+        let active = self.motion_allowed(window, cx);
+        let carbon = self.palette.appearance == Appearance::Carbon;
+        let now = Instant::now();
+        if active {
+            for streak in &mut self.streaks {
+                if streak.is_some_and(|streak| now.duration_since(streak.born) >= streak.duration) {
+                    *streak = None;
+                }
+            }
+            if carbon {
+                self.streak_timer = None;
+                self.streak_due = false;
+                self.streaks = [None; 4];
+            }
+            if std::mem::take(&mut self.streak_due)
+                && let Some(slot) = self.streaks.iter_mut().find(|streak| streak.is_none())
+            {
+                *slot = Some(GridStreak::new(now, window.viewport_size()));
+            }
+            if !carbon && self.streak_timer.is_none() {
+                let grid = cx.weak_entity();
+                self.streak_timer = Some(window.spawn(cx, async move |cx| {
+                    let pause = Duration::from_millis(rand::random_range(500..1900));
+                    cx.background_executor().timer(pause).await;
+                    cx.update(|window, cx| {
+                        let _ = grid.update(cx, |grid, cx| {
+                            grid.streak_timer = None;
+                            if grid.motion_allowed(window, cx) {
+                                grid.streak_due = true;
+                                Self::redraw(view, window, cx);
+                            }
+                        });
+                    }).ok();
+                }));
+            }
+
+            let elapsed = last.replace(Some(now)).map_or(GRID_FRAME, |last| now.duration_since(last));
+            let frames = (elapsed.as_secs_f32() * 60.).clamp(0., 4.);
+            let cursor = window.mouse_position();
+            let inside = window.is_window_hovered() && Bounds::new(point(px(0.), px(0.)), window.viewport_size()).contains(&cursor);
+            if inside {
+                self.lamp = if self.glow < 0.02 { cursor } else { self.lamp + (cursor - self.lamp) * (1. - 0.8_f32.powf(frames)) };
+            }
+            let target = f32::from(inside);
+            self.glow += (target - self.glow) * (1. - 0.9_f32.powf(frames));
+            let remaining = if inside { cursor - self.lamp } else { point(px(0.), px(0.)) };
+            let settled = f32::from(remaining.x.abs() + remaining.y.abs()) < 0.3 && (target - self.glow).abs() < 0.005;
+            if settled {
+                self.glow = target;
+                if inside {
+                    self.lamp = cursor;
+                }
+            }
+            if !settled || self.streaks.iter().any(Option::is_some) {
+                crate::dock::pulse_step(window, cx, GRID_FRAME.as_millis() as u64);
+            }
+        } else {
+            self.glow = 0.;
+            self.streak_timer = None;
+            self.streak_due = false;
+            self.streaks = [None; 4];
+            last.set(None);
+        }
+
+        let lamp = self.lamp;
+        let accent = self.palette.accent;
+        let lit = match self.palette.appearance {
+            Appearance::Light => 0.13,
+            Appearance::Dark => 0.08,
+            Appearance::Carbon => 0.085,
+        };
+        let glow = self.glow;
+        let streaks = self.streaks;
+        let effects = canvas(|_, _, _| (), move |bounds, _, window, _| {
+            if glow > 0. {
+                Self::paint_lamp(bounds, lamp, accent.opacity(lit * glow), window);
+            }
+            for streak in streaks.into_iter().flatten() {
+                streak.paint(bounds, now, accent, window);
+            }
+        }).absolute().inset_0();
+        let grid = cx.weak_entity();
         let follow = canvas(|_, _, _| (), move |_, _, window, _| {
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture || trailing.get() {
@@ -111,24 +308,28 @@ impl Render for Grid {
                 }
                 let wait = last.get().map_or(Duration::ZERO, |at| GRID_FRAME.saturating_sub(at.elapsed()));
                 if wait.is_zero() {
-                    last.set(Some(Instant::now()));
                     Grid::redraw(view, window, cx);
                     return;
                 }
                 // One trailing frame lands the glow where the pointer stopped.
                 trailing.set(true);
-                let (last, trailing) = (last.clone(), trailing.clone());
+                let trailing = trailing.clone();
+                let grid = grid.clone();
                 window.spawn(cx, async move |cx| {
                     cx.background_executor().timer(wait).await;
                     trailing.set(false);
-                    last.set(Some(Instant::now()));
-                    cx.update(|window, cx| Grid::redraw(view, window, cx)).ok();
+                    cx.update(|window, cx| {
+                        if grid.read_with(cx, |grid, cx| grid.motion_allowed(window, cx)).unwrap_or(false) {
+                            Grid::redraw(view, window, cx);
+                        }
+                    }).ok();
                 }).detach();
             });
         });
-        div().absolute().top_0().left_0().size_full()
-            .child(crate::panels::background_grid(self.palette, 32, self.light))
-            .when(self.light, |grid| grid.child(follow.absolute().size(px(0.))))
+        div().absolute().top_0().left_0().size_full().overflow_hidden()
+            .when(carbon, |grid| grid.child(Self::carbon_lines()))
+            .when(!carbon, |grid| grid.child(crate::panels::background_grid(self.palette, GRID_CELL)))
+            .when(active, |grid| grid.child(effects).child(follow.absolute().size(px(0.))))
     }
 }
 
@@ -138,14 +339,22 @@ impl Parts {
         let dirty = Rc::new(Cell::new(true));
         let views: Rc<RefCell<Vec<gpui::EntityId>>> = Rc::default();
         let (flag, notify) = (dirty.clone(), views.clone());
+        let desktop = cx.weak_entity();
         let grid = cx.new(|_| Grid {
+            desktop,
             palette: crate::theme::Palette::new(crate::theme::Appearance::Dark),
             light: false,
             last: Rc::default(),
             trailing: Rc::default(),
+            lamp: Point::default(),
+            glow: 0.,
+            streaks: [None; 4],
+            streak_timer: None,
+            streak_due: false,
         });
         Self {
             grid,
+            carbon: CarbonBackground::default(),
             map: HashMap::new(),
             reuse: false,
             reuse_fill: false,

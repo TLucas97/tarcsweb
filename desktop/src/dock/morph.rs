@@ -1,11 +1,12 @@
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Element, ElementId, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, Pixels, Window,
+    IntoElement, LayoutId, Pixels, ScrollHandle, Window, point, px,
 };
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
+    time::Instant,
 };
 
 const MORPH_MS: f32 = 420.;
@@ -19,6 +20,80 @@ pub(crate) enum DockItem {
     All,
     Mode,
     Title,
+}
+
+pub(super) struct SidebarShift {
+    pub id: ElementId,
+    pub child: AnyElement,
+    pub scroll: ScrollHandle,
+    pub lite: bool,
+}
+
+#[derive(Default)]
+struct SidebarPosition {
+    top: Option<Pixels>,
+    travel: Option<(Instant, Pixels, f32)>,
+}
+
+impl IntoElement for SidebarShift {
+    type Element = Self;
+
+    fn into_element(self) -> Self { self }
+}
+
+impl Element for SidebarShift {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> { Some(self.id.clone()) }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) {
+        let viewport = self.scroll.bounds();
+        let top = bounds.top() - viewport.top() - self.scroll.offset().y;
+        let state = window.use_keyed_state("sidebar-shift", cx, |_, _| SidebarPosition::default());
+        let animate = !self.lite && !cx.reduce_motion() && window.is_visible()
+            && bounds.bottom() > viewport.top() - px(120.)
+            && bounds.top() < viewport.bottom() + px(120.);
+        let travel = state.update(cx, |state, _| {
+            let previous = state.top.replace(top);
+            if !animate {
+                state.travel = None;
+                return px(0.);
+            }
+            let sample = |(started, distance, duration): (Instant, Pixels, f32)| {
+                distance * (1. - super::css_out((started.elapsed().as_secs_f32() / duration).min(1.)))
+            };
+            match previous {
+                Some(previous) if (previous - top).abs() > px(1.) => {
+                    let remaining = state.travel.map_or(px(0.), sample);
+                    state.travel = Some((Instant::now(), previous - top + remaining, 0.28));
+                }
+                None => state.travel = Some((Instant::now(), px(-4.), 0.20)),
+                _ => {}
+            }
+            let travel = state.travel.map_or(px(0.), sample);
+            if travel.abs() < px(0.25) {
+                state.travel = None;
+                px(0.)
+            } else {
+                travel
+            }
+        });
+        if travel != px(0.) {
+            window.request_animation_frame();
+        }
+        window.with_element_offset(point(px(0.), travel), |window| self.child.prepaint(window, cx));
+    }
+
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
+        self.child.paint(window, cx);
+    }
 }
 
 type ItemBounds = HashMap<DockItem, Bounds<Pixels>>;

@@ -1,10 +1,11 @@
 use crate::{
     protocol::{ClientMessage, CodexLoginFlow, CodexLoginStateState, LoginStateState},
     shell::Desktop,
+    theme::{CODE_FONT, dialog as kit},
 };
 use gpui::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Styled,
-    WeakEntity, Window, div, prelude::FluentBuilder, px,
+    AnyElement, AppContext, ClipboardItem, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
+    Role, StatefulInteractiveElement, Styled, WeakEntity, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{
     Disableable as _, Sizable as _,
@@ -17,8 +18,97 @@ use super::settings::{
     panes::{card, hint, skeleton},
 };
 
+impl Desktop {
+    pub(crate) fn render_connect_gate(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let claude = self.panel_ui.connect.as_ref()?;
+        let codex = self.panel_ui.codex.as_ref()?;
+        if claude.logged_in || codex.signed_in || self.stress.is_some() || !self.store.connected()
+            || self.panel_ui.opencode.as_ref().is_some_and(|status| status.connected)
+        {
+            return None;
+        }
+        let p = self.palette;
+        let checking = self.panel_ui.checking_claude || self.panel_ui.checking_codex;
+        let connected = self.store.connected();
+        let provider = |title: &'static str, cli: &'static str, installed: bool, command: &'static str, sign_in: ClientMessage| {
+            div().flex().flex_col().gap(px(8.))
+                .child(div().px(px(4.)).text_color(p.muted).text_size(px(13.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+                .child(div().flex().flex_col().rounded(px(13.)).p(px(4.)).bg(p.surface).border_1().border_color(p.line)
+                    .child(self.connect_step(1, cli, installed, if installed {
+                        div().text_size(px(13.)).text_color(p.muted).child("Installed").into_any_element()
+                    } else {
+                        div().flex().items_center().gap(px(8.)).pl(px(11.)).pr(px(4.)).py(px(4.))
+                            .mt(px(4.)).rounded(px(8.)).bg(p.soft)
+                            .child(div().id((ElementId::from("install-command"), gpui::SharedString::from(title)))
+                                .min_w_0().flex_1().whitespace_nowrap().overflow_x_scroll()
+                                .text_size(px(14.)).font_family(CODE_FONT).child(command))
+                            .child(Button::new((ElementId::from("copy-command"), gpui::SharedString::from(title))).cursor_pointer().ghost().small()
+                                .icon(gpui_kit_assets::IconName::Copy).tooltip("Copy command").accessibility_label("Copy command")
+                                .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(command.to_owned()))))
+                            .into_any_element()
+                    }))
+                    .child(div().border_t_1().border_color(p.soft).child(self.connect_step(2, "Sign in", false,
+                        if installed {
+                            Button::new((ElementId::from("provider-sign-in"), gpui::SharedString::from(title))).cursor_pointer().small().primary()
+                                .label("Sign in").disabled(!connected)
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    if app.store.connected() {
+                                        app.request(sign_in.clone());
+                                        app.panel_ui.settings_pane.set(super::settings::Pane::Account);
+                                        app.open_settings(window, cx);
+                                    }
+                                }))
+                                .into_any_element()
+                        } else {
+                            div().text_size(px(13.)).text_color(p.muted).child("Not signed in").into_any_element()
+                        },
+                    ))))
+        };
+        let error = claude.error.as_ref().or(codex.error.as_ref());
+        Some(div().id("connect-account").role(Role::Group).aria_label("Connect an account")
+            .absolute().inset_0().occlude().overflow_y_scroll().bg(p.bg)
+            .flex().flex_col().items_center().px(px(16.)).py(px(32.))
+            .child(div().w_full().max_w(px(520.)).flex_none().my_auto().flex().flex_col().gap(px(20.))
+                .child(div().id("connect-account-title").role(Role::Heading)
+                    .text_size(px(22.)).line_height(px(29.)).font_weight(gpui::FontWeight::SEMIBOLD).child("Connect an account"))
+                .child(provider("Claude", "Install the claude CLI", claude.cli.is_some(),
+                    "curl -fsSL https://claude.ai/install.sh | bash", ClientMessage::LoginStart))
+                .child(provider("Codex", "Install the codex CLI", codex.installed,
+                    "npm install -g @openai/codex", ClientMessage::CodexLoginStart { flow: CodexLoginFlow::Browser }))
+                .child(div().flex().flex_wrap().items_center().gap(px(12.))
+                    .child(Button::new("check-accounts").cursor_pointer().small().outline().h(px(30.))
+                        .loading(checking).disabled(checking || !connected)
+                        .label(if checking { "Checking…" } else { "Check again" })
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.panel_ui.checking_claude = app.request(ClientMessage::ConnectCheck);
+                            app.panel_ui.checking_codex = app.request(ClientMessage::CodexCheck);
+                            cx.notify();
+                        })))
+                    .children(error.map(|error| div().id("check-accounts-result").role(Role::Status)
+                        .text_size(px(13.)).text_color(p.red).child(format!("Couldn't check: {error}"))))))
+            .into_any_element())
+    }
+
+    fn connect_step(&self, number: usize, title: &'static str, done: bool, detail: AnyElement) -> impl IntoElement {
+        let p = self.palette;
+        div().flex().gap(px(12.)).p(px(12.))
+            .child(div().flex_none().size(px(22.)).rounded_full().flex().items_center().justify_center()
+                .border_1().border_color(if done { gpui::transparent_black() } else { p.line })
+                .text_size(px(11.)).text_color(p.muted)
+                .when(done, |step| step.bg(p.appearance.color("--greenT").unwrap_or(p.soft))
+                    .text_color(p.appearance.color("--green").unwrap_or(p.accent))
+                    .child(crate::dock::chrome_icon(gpui_kit_assets::IconName::Check).size(px(12.))))
+                .children((!done).then(|| number.to_string())))
+            .child(div().flex_1().min_w_0().flex().flex_col().items_start().gap(px(3.))
+                .child(div().line_height(px(22.)).text_size(px(15.)).font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if done { p.muted } else { p.ink }).child(title))
+                .child(div().w_full().min_w_0().child(detail)))
+    }
+}
+
 impl SettingsDialog {
-    pub(super) fn accounts(&self, app: &Desktop, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn accounts(&self, app: &Desktop, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let desktop = self.desktop.downgrade();
         let enabled = app.store.connected() && app.stress.is_none();
         let claude = app.panel_ui.connect.as_ref();
@@ -64,6 +154,31 @@ impl SettingsDialog {
                 let verifying =
                     claude_login.is_some_and(|state| state.state == LoginStateState::Verifying);
                 let code = self.login_code.clone();
+                let invalid = claude_login.is_some_and(|login| login.error.is_some());
+                let code_label = "Claude sign-in code";
+                let input = if verifying {
+                    // The kit field has no disabled option.
+                    div()
+                        .h(px(34.))
+                        .px(px(10.))
+                        .rounded(px(8.))
+                        .bg(p.soft)
+                        .border_1()
+                        .border_color(if invalid { p.red } else { p.soft.opacity(0.) })
+                        .flex()
+                        .items_center()
+                        .child(
+                            Input::new(&code)
+                                .appearance(false)
+                                .disabled(true)
+                                .p_0()
+                                .w_full()
+                                .text_size(px(14.))
+                                .aria_label(code_label),
+                        )
+                } else {
+                    kit::field(&code, code_label, invalid, p, window, cx)
+                };
                 let submit = desktop.clone();
                 claude_card = claude_card
                     .children(
@@ -76,13 +191,7 @@ impl SettingsDialog {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child(
-                                div().flex_1().child(
-                                    Input::new(&code)
-                                        .aria_label("Claude sign-in code")
-                                        .disabled(verifying),
-                                ),
-                            )
+                            .child(div().flex_1().min_w_0().font_family(CODE_FONT).child(input))
                             .child(
                                 Button::new("submit-claude-code").cursor_pointer()
                                     .small()

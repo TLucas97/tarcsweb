@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { cp, mkdir, readFile, readdir, rm, writeFile, copyFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, readdir, rm, stat, writeFile, copyFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { run } from './run.mjs';
+import { snapshot } from './versions.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const target = process.argv[2];
@@ -19,7 +20,13 @@ if (!platforms[target]) throw new Error('Pass a supported Rust target triple');
 const stage = join(root, 'src-tauri', 'resources', 'app');
 const scratch = join(root, 'src-tauri', '.sdk-download');
 const options = { cwd: root, stdio: 'inherit' };
-run('npx', ['--no-install', 'vite', 'build', '--outDir', join(root, 'dist')], options);
+const viteArgs = ['build', '--outDir', join(root, 'dist')];
+if (process.platform === 'win32') {
+  // Skip the launcher that resolves Vite's entry point outside the checkout on Windows.
+  execFileSync(process.execPath, [join(root, 'node_modules', 'vite', 'bin', 'vite.js'), ...viteArgs], options);
+} else {
+  run('npx', ['--no-install', 'vite', ...viteArgs], options);
+}
 await rm(stage, { recursive: true, force: true });
 try {
   // A separate install never touches the repo's node_modules; hoisted gives real folders, no links, on every OS.
@@ -35,6 +42,13 @@ try {
   await cp(join(root, 'mods'), join(stage, 'mods'), { recursive: true });
   await cp(join(root, 'dist'), join(stage, 'dist'), { recursive: true });
   await copyFile(join(root, 'package.json'), join(stage, 'package.json'));
+  const suffix = platforms[target].startsWith('win32-') ? '.exe' : '';
+  const native = await stat(join(root, 'src-tauri', 'binaries', `tarcsweb-desktop-${target}${suffix}`));
+  const builtAt = new Date().toISOString();
+  const versions = Object.fromEntries(Object.entries(snapshot(root)).map(([part, { version }]) => [
+    part, { ...version, builtAt: part === 'native' ? native.mtime.toISOString() : builtAt },
+  ]));
+  await writeFile(join(stage, 'versions.json'), JSON.stringify(versions, null, 2));
   const manifest = JSON.parse(await readFile(join(stage, 'node_modules/@anthropic-ai/claude-agent-sdk/package.json'), 'utf8'));
   const name = `@anthropic-ai/claude-agent-sdk-${platforms[target]}`;
   const version = manifest.optionalDependencies[name];

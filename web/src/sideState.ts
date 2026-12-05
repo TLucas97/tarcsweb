@@ -1,18 +1,18 @@
 import { create } from 'zustand';
 import { pref } from './bits.tsx';
 
-export type SideTab = 'tasks' | 'agents' | 'files' | 'call' | 'github';
+export type SideTab = 'tasks' | 'agents' | 'procs' | 'files' | 'call' | 'github';
 
 // Kept separate so the card and its panels share counts without an import cycle.
 type Side = {
-  sessionId: string | null; tab: SideTab; min: boolean; full: boolean; stepsDone: number; stepsTotal: number;
-  agents: number; agentState: 'idle' | 'running' | 'waiting' | 'failed' | 'done'; files: number;
+  sessionId: string | null; tab: SideTab; min: boolean; full: boolean;
+  agents: number; agentState: 'idle' | 'running' | 'waiting' | 'failed' | 'done'; files: number; procs: number;
 };
 
 export const MIN_KEY = 'side.min.sessions';
 const TAB_KEY = 'side.tab';
 // Tabs that come and go with their source (a call) are never saved as the last tab.
-const SAVED: readonly SideTab[] = ['tasks', 'agents', 'files', 'github'];
+const SAVED: readonly SideTab[] = ['tasks', 'agents', 'procs', 'files', 'github'];
 
 export function savedTab(): SideTab {
   const t = pref.get<string>(TAB_KEY, 'tasks');
@@ -24,11 +24,10 @@ export const useSide = create<Side>(() => ({
   tab: savedTab(),
   min: false,
   full: false,
-  stepsDone: 0,
-  stepsTotal: 0,
   agents: 0,
   agentState: 'idle',
   files: 0,
+  procs: 0,
 }));
 
 export function setMin(min: boolean) {

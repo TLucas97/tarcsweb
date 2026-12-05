@@ -4,7 +4,7 @@ use crate::{
     dock::{basename, chrome_icon, chrome_led, folder_path},
     protocol::{ClientMessage, DockState, Provider},
     shell::Desktop,
-    theme::{CODE_FONT, TypeRole},
+    theme::{CODE_FONT, TypeRole, dialog as kit, dialog::KitDisabled as _},
 };
 use gpui::{
     AppContext, Context, Entity, Focusable, HighlightStyle, InteractiveElement, IntoElement,
@@ -14,7 +14,7 @@ use gpui::{
 use gpui_component::{
     Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    input::{Enter, Input, InputEvent, InputState},
+    input::{Enter, Input, InputEvent, InputState, TextareaState},
     menu::ContextMenuExt as _,
 };
 use gpui_kit_assets::IconName;
@@ -26,6 +26,7 @@ use icu_properties::{
 use std::{
     cell::Cell,
     collections::HashSet,
+    path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -58,6 +59,14 @@ enum Row {
         nested: bool,
     },
     Start(String),
+    // A folder the handoff can go to (web transfer mode rows).
+    Pick {
+        path: String,
+        name: String,
+        branch: Option<String>,
+        count: usize,
+        section: Option<&'static str>,
+    },
     BackToStart,
     New,
     Ai(String),
@@ -89,9 +98,28 @@ struct SessionSwitcher {
     waiting_for_ai: bool,
     // The session being renamed in its row, as the web palette does.
     editing: Option<(String, String, Entity<InputState>)>,
+    transfer: Option<Transfer>,
+}
+
+// Web "Take to a new session": the folder picker plus a focus field for the handoff.
+struct Transfer {
+    from: String,
+    folder: Option<String>,
+    focus: Entity<TextareaState>,
 }
 
 impl Desktop {
+    pub(crate) fn open_handoff_palette(
+        &mut self,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.roster.iter().any(|session| session.id == session_id) {
+            self.launch_session_switcher(String::new(), None, true, Some(session_id), window, cx);
+        }
+    }
+
     pub(super) fn open_session_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_session_switcher(String::new(), window, cx);
     }
@@ -102,7 +130,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.launch_session_switcher(query, None, false, window, cx);
+        self.launch_session_switcher(query, None, false, None, window, cx);
     }
 
     pub(crate) fn open_folder_switcher(
@@ -111,11 +139,11 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.launch_session_switcher(String::new(), Some(folder), false, window, cx);
+        self.launch_session_switcher(String::new(), Some(folder), false, None, window, cx);
     }
 
     pub(crate) fn open_all_folders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.launch_session_switcher(String::new(), None, true, window, cx);
+        self.launch_session_switcher(String::new(), None, true, None, window, cx);
     }
 
     fn launch_session_switcher(
@@ -123,6 +151,7 @@ impl Desktop {
         query: String,
         folder: Option<String>,
         folder_picker: bool,
+        transfer: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -146,6 +175,8 @@ impl Desktop {
             InputState::new(window, cx)
                 .placeholder(if let Some(folder) = &folder {
                     format!("Search sessions in {}…", basename(folder))
+                } else if transfer.is_some() {
+                    "Pick a folder, or type a path…".to_owned()
                 } else if folder_picker {
                     "Choose a folder…".to_owned()
                 } else {
@@ -161,7 +192,19 @@ impl Desktop {
             .iter()
             .cloned()
             .collect();
+        let transfer = transfer.map(|from| Transfer {
+            from,
+            folder: None,
+            focus: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(2, 6)
+                    .placeholder("For example, take the deploy work there")
+            }),
+        });
         let view = cx.new(|cx: &mut Context<SessionSwitcher>| {
+            if let Some(transfer) = &transfer {
+                cx.observe(&transfer.focus, |_, _, cx| cx.notify()).detach();
+            }
             cx.observe(&desktop, |view, desktop, cx| {
                 let app = desktop.read(cx);
                 if view.waiting_for_ai
@@ -176,6 +219,7 @@ impl Desktop {
                     view.scroll.scroll_to_item(0);
                 }
                 if view.search.is_none()
+                    && view.transfer.is_none()
                     && app.panel_ui.search.as_ref().is_some_and(|search| {
                         search.query == view.query && search.cwd == view.page && search.indexing
                     })
@@ -234,6 +278,7 @@ impl Desktop {
                 search: None,
                 waiting_for_ai: false,
                 editing: None,
+                transfer,
             };
             view.schedule_search(Duration::from_millis(180), cx);
             view
@@ -322,11 +367,17 @@ impl SessionSwitcher {
     }
 
     fn schedule_search(&mut self, delay: Duration, cx: &mut Context<Self>) {
-        self.search = self.offers_ai().then(|| {
-            let request = ClientMessage::Search {
+        let request = if self.transfer.is_some() {
+            // Web folder mode searches folders under home once typing pauses.
+            (self.query.chars().count() >= 2 && !self.query.contains('/'))
+                .then(|| ClientMessage::FindDirs { query: self.query.clone() })
+        } else {
+            self.offers_ai().then(|| ClientMessage::Search {
                 query: self.query.clone(),
                 cwd: self.page.clone(),
-            };
+            })
+        };
+        self.search = request.map(|request| {
             let timer = cx.background_executor().timer(delay);
             cx.spawn(async move |view, cx| {
                 timer.await;
@@ -338,6 +389,145 @@ impl SessionSwitcher {
         });
     }
 
+    fn transfer_ready(&self, cx: &gpui::App) -> bool {
+        self.transfer.as_ref().is_some_and(|transfer| {
+            let instruction = transfer.focus.read(cx).text().to_string();
+            let instruction = instruction.trim();
+            transfer.folder.as_ref().is_some_and(|path| {
+                Path::new(path).is_absolute() && path.encode_utf16().count() <= 4_096
+            }) && !instruction.is_empty()
+                && instruction.encode_utf16().count() <= 16_000
+        })
+    }
+
+    fn send_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.transfer_ready(cx) {
+            return;
+        }
+        let Some(transfer) = &self.transfer else { return };
+        let id = transfer.from.clone();
+        let folder = transfer.folder.clone().unwrap_or_default();
+        let instruction = transfer.focus.read(cx).text().to_string().trim().to_owned();
+        let sent = self.desktop.update(cx, |app, cx| {
+            let sent = app.request(ClientMessage::RequestSession {
+                session_id: id.clone(),
+                folder,
+                instruction,
+            });
+            if sent {
+                app.select(id, window, cx);
+            }
+            cx.notify();
+            sent
+        });
+        if sent {
+            window.close_dialog(cx);
+        }
+    }
+
+    // Web `useRows` folder mode at its root, with `picking` set.
+    fn transfer_rows(&self, app: &Desktop, tier: &dyn Fn(&str) -> usize) -> Vec<Row> {
+        let home = app.store.home.as_str();
+        let query = fold(&self.query);
+        let tokens: Vec<_> = query.split_whitespace().collect();
+        let has = |text: &str| {
+            let text = fold(text);
+            tokens.iter().all(|word| text.contains(word))
+        };
+        let open: HashSet<&str> = app.store.roster.iter().map(|s| s.id.as_str()).collect();
+        let live = || {
+            app.store
+                .past
+                .iter()
+                .filter(|s| !s.archived && !open.contains(s.id.as_str()))
+        };
+        let count = |path: &str| {
+            app.store.roster.iter().filter(|s| s.cwd == path).count()
+                + live().filter(|s| s.cwd == path).count()
+        };
+        let pick = |path: &str, name: &str, branch: Option<String>, section| Row::Pick {
+            path: path.to_owned(),
+            name: name.to_owned(),
+            branch,
+            count: count(path),
+            section,
+        };
+        let query_path = Path::new(&self.query);
+        if query_path.is_absolute() {
+            return vec![pick(&self.query, basename(&self.query), None, None)];
+        }
+        if Path::new(home).is_absolute() && query_path.strip_prefix("~").is_ok() {
+            let path = format!("{home}{}", &self.query[1..]);
+            return vec![pick(&path, basename(&path), None, None)];
+        }
+        let mut recent: Vec<_> = app
+            .store
+            .folders
+            .iter()
+            .filter(|folder| has(&path_label(&folder.path, home)))
+            .collect();
+        recent.sort_by_key(|folder| tier(basename(&folder.path)));
+        let mut rows: Vec<Row> = recent
+            .into_iter()
+            .enumerate()
+            .map(|(i, folder)| {
+                let name = basename(&folder.path);
+                pick(&folder.path, name, folder.branch.clone(), (i == 0).then_some("Recent folders"))
+            })
+            .collect();
+        if !tokens.is_empty() {
+            let mut seen: HashSet<String> = app.store.folders.iter().map(|f| f.path.clone()).collect();
+            let mut with_sessions: Vec<&str> = app
+                .store
+                .roster
+                .iter()
+                .map(|s| s.cwd.as_str())
+                .chain(live().map(|s| s.cwd.as_str()))
+                .filter(|cwd| !cwd.is_empty() && has(&path_label(cwd, home)) && seen.insert((*cwd).to_owned()))
+                .collect();
+            with_sessions.sort_by_key(|cwd| tier(basename(cwd)));
+            rows.extend(with_sessions.into_iter().enumerate().map(|(i, cwd)| {
+                pick(cwd, basename(cwd), None, (i == 0).then_some("Folders with sessions"))
+            }));
+            let hits: Vec<_> = app
+                .panel_ui
+                .found_folders
+                .iter()
+                .filter(|(found, _)| *found == self.query)
+                .flat_map(|(_, dirs)| dirs)
+                .filter(|dir| !seen.contains(&dir.path))
+                .collect();
+            // A folder named exactly what was typed is the likely target, so it goes first.
+            let (exact, rest): (Vec<_>, Vec<_>) = hits.into_iter().partition(|dir| fold(&dir.name) == query);
+            let best = exact.into_iter().enumerate().map(|(i, dir)| {
+                pick(&dir.path, &dir.name, dir.branch.clone(), (i == 0).then_some("Best match"))
+            });
+            rows.splice(0..0, best.collect::<Vec<_>>());
+            rows.extend(rest.into_iter().enumerate().map(|(i, dir)| {
+                pick(&dir.path, &dir.name, dir.branch.clone(), (i == 0).then_some("Found in home"))
+            }));
+        }
+        let computer = Path::new(home)
+            .ancestors()
+            .last()
+            .filter(|path| path.is_absolute())
+            .and_then(Path::to_str)
+            .unwrap_or("/");
+        let roots = [(home, "Home"), (computer, "Computer")];
+        let roots: Vec<_> = roots
+            .into_iter()
+            .filter(|(path, name)| Path::new(path).is_absolute() && has(&format!("{name} {path}")))
+            .collect();
+        rows.extend(roots.into_iter().enumerate().map(|(i, (path, name))| Row::Pick {
+            path: path.to_owned(),
+            name: name.to_owned(),
+            branch: None,
+            count: 0,
+            section: (i == 0).then_some("Browse"),
+        }));
+        rows
+    }
+
     fn rows(&self, app: &Desktop) -> Vec<Row> {
         let mut seen = HashSet::new();
         let query = fold(&self.query);
@@ -346,13 +536,6 @@ impl SessionSwitcher {
             let text = fold(&format!("{name} {} {folder}", branch.unwrap_or("")));
             tokens.iter().all(|word| text.contains(word))
         };
-        if self.folder_picker {
-            return app.store.roster.iter().map(|session| session.cwd.as_str())
-                .chain(app.store.folders.iter().map(|folder| folder.path.as_str()))
-                .chain(app.store.past.iter().filter(|session| !session.archived).map(|session| session.cwd.as_str()))
-                .filter(|path| seen.insert(*path) && matches(basename(path), None, path))
-                .take(120).map(|path| Row::Start(path.to_owned())).collect();
-        }
         let tier = |name: &str| {
             let name = fold(name);
             if tokens.iter().all(|token| {
@@ -370,6 +553,16 @@ impl SessionSwitcher {
                 2
             }
         };
+        if self.transfer.is_some() {
+            return self.transfer_rows(app, &tier);
+        }
+        if self.folder_picker {
+            return app.store.roster.iter().map(|session| session.cwd.as_str())
+                .chain(app.store.folders.iter().map(|folder| folder.path.as_str()))
+                .chain(app.store.past.iter().filter(|session| !session.archived).map(|session| session.cwd.as_str()))
+                .filter(|path| seen.insert(*path) && matches(basename(path), None, path))
+                .take(120).map(|path| Row::Start(path.to_owned())).collect();
+        }
         let ai = app
             .panel_ui
             .ai_search
@@ -611,7 +804,7 @@ impl SessionSwitcher {
         let query = self.query.clone();
         window.close_dialog(cx);
         self.desktop.update(cx, |app, cx| {
-            app.launch_session_switcher(query, None, true, window, cx);
+            app.launch_session_switcher(query, None, true, None, window, cx);
         });
     }
 
@@ -698,6 +891,12 @@ impl SessionSwitcher {
             Row::Ai(_) => self.ask_ai(cx),
             Row::New => self.new_session(window, cx),
             Row::AiHeading => {}
+            Row::Pick { path, .. } => {
+                if let Some(transfer) = &mut self.transfer {
+                    transfer.folder = Some(path);
+                    cx.notify();
+                }
+            }
             Row::Folder { path, .. } => self.open_folder(path, window, cx),
             Row::BackToStart => {
                 window.close_dialog(cx);
@@ -771,7 +970,12 @@ impl SessionSwitcher {
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editing.is_some() {
+        if self.editing.is_some()
+            || self
+                .transfer
+                .as_ref()
+                .is_some_and(|transfer| transfer.focus.focus_handle(cx).is_focused(window))
+        {
             return;
         }
         let key = event.keystroke.key.as_str();
@@ -844,7 +1048,8 @@ impl SessionSwitcher {
 }
 
 impl Render for SessionSwitcher {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let transfer_ready = self.transfer_ready(cx);
         let app = self.desktop.read(cx);
         let p = app.palette;
         let rows = self.rows(app);
@@ -942,21 +1147,35 @@ impl Render for SessionSwitcher {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .px(px(12.))
-                    .py(px(9.))
+                    .gap(px(10.))
+                    .pl(px(16.))
+                    .pr(px(10.))
+                    .py(px(10.))
                     .border_b_1()
-                    .border_color(p.line)
+                    .border_color(p.soft)
+                    .when(self.transfer.is_some(), |bar| {
+                        // Web `.crumb`: meta text, muted on soft, 6px corners, 2px 8px.
+                        bar.child(
+                            div()
+                                .flex_none()
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(6.))
+                                .bg(p.soft)
+                                .text_size(meta_size)
+                                .text_color(p.muted)
+                                .child("Take to a new session"),
+                        )
+                    })
                     .child(
-                        Input::new(&self.input)
-                            .appearance(false)
-                            .large()
-                            .text_size(app.text_scale.size(TypeRole::Heading))
+                        Styled::h(Input::new(&self.input).appearance(false), px(36.))
+                            .p_0()
+                            .text_size(px(16.))
                             .flex_1()
                             .min_w_0()
                             .aria_label(if self.folder_picker { "Search folders" } else { "Search sessions" }),
                     )
-                    .when(self.folder_picker, |bar| bar.child(
+                    .when(self.folder_picker && self.transfer.is_none(), |bar| bar.child(
                         Button::new("browse-folders").cursor_pointer().ghost().small().label("Browse…")
                             .disabled(!writable)
                             .on_click(cx.listener(|view, _, window, cx| {
@@ -1054,6 +1273,60 @@ impl Render for SessionSwitcher {
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     ),
             )
+            .children(self.transfer.as_ref().map(|transfer| {
+                // Web `.pal-transfer`: 10px gaps, 12px 16px padding, soft bottom edge.
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .py(px(12.))
+                    .border_b_1()
+                    .border_color(p.soft)
+                    .child(kit::labeled(
+                        "Focus for the new session",
+                        kit::text_area(&transfer.focus, "Focus for the new session", false, p, window, cx)
+                            .min_h(px(64.))
+                            .max_h(px(160.)),
+                        p,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .min_w_0()
+                            .text_size(meta_size)
+                            .text_color(p.muted)
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.))
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .children(transfer.folder.as_ref().map(|_| "Folder"))
+                                    .children(transfer.folder.as_ref().map(|folder| {
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(CODE_FONT)
+                                            .text_color(p.ink)
+                                            .child(path_label(folder, &home))
+                                    })),
+                            )
+                            .child(
+                                kit::primary_button("handoff-open", "Write handoff and open session", p, cx)
+                                    .flex_none()
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .kit_disabled(!transfer_ready)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.send_transfer(window, cx)
+                                    })),
+                            ),
+                    )
+            }))
             .children(self.page.as_ref().map(|page| {
                 div()
                     .flex()
@@ -1088,7 +1361,8 @@ impl Render for SessionSwitcher {
                         || "Sessions".to_owned(),
                         |folder| format!("Sessions in {}", basename(folder)),
                     ))
-                    .max_h(px(457.))
+                    // Web `.pal` caps at 560px, so the transfer form takes its height from the list.
+                    .max_h(px(if self.transfer.is_some() { 303. } else { 457. }))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .px(px(8.))
@@ -1133,6 +1407,9 @@ impl Render for SessionSwitcher {
                                 format!("{}, {status}", entry.name)
                             }
                             Row::Start(path) => format!("New session in {}", basename(path)),
+                            Row::Pick { path, name, count, .. } => {
+                                format!("{name}, {}, {count} sessions", path_label(path, &home))
+                            }
                             Row::BackToStart => "Back to Start".to_owned(),
                             Row::New => "New session".to_owned(),
                             Row::Ai(label) => label.clone(),
@@ -1172,6 +1449,10 @@ impl Render for SessionSwitcher {
                             }));
                         let color_path = match &row {
                             Row::Folder { path, .. } => Some(path.clone()),
+                            _ => None,
+                        };
+                        let section = match &row {
+                            Row::Pick { section, .. } => *section,
                             _ => None,
                         };
                         let line = match row {
@@ -1322,6 +1603,10 @@ impl Render for SessionSwitcher {
                                 let renaming = self.editing.as_ref().filter(|(id, _, _)| *id == entry.id);
                                 let spacer = renaming.is_none();
                                 line.when(nested, |line| line.pl(px(40.)).min_h(px(36.)))
+                                    .when((self.grouped || self.page.is_some()) && !self.archived, |line| {
+                                        // Keep the same 20px arrow slot and 8px gap as the folder row.
+                                        line.pr(px(40.))
+                                    })
                                     .when(entry.snippet.is_some(), |line| {
                                         line.flex_wrap().py(px(5.))
                                     })
@@ -1338,7 +1623,6 @@ impl Render for SessionSwitcher {
                                             .min_w_0()
                                             .truncate()
                                             .text_size(ui_size)
-                                            .when(selected, |title| title.text_color(p.muted))
                                             .font_weight(gpui::FontWeight::NORMAL)
                                             .child(entry.name.clone())
                                             .into_any_element(),
@@ -1368,7 +1652,7 @@ impl Render for SessionSwitcher {
                                         )
                                     })
                                     .when(spacer, |line| line.child(div().flex_1()))
-                                    .when((current || !selected) && !side.is_empty(), |line| {
+                                    .when(!selected && !side.is_empty(), |line| {
                                         line.child(
                                             div()
                                                 .flex_none()
@@ -1452,6 +1736,64 @@ impl Render for SessionSwitcher {
                             Row::Start(path) => line
                                 .child(chrome_icon(IconName::Plus))
                                 .child(format!("New session in {}", basename(&path))),
+                            Row::Pick { path, name, branch, count, section } => {
+                                let tint = app.folder_color(&path).unwrap_or(p.muted);
+                                let again = Row::Pick { path: path.clone(), name: name.clone(), branch: branch.clone(), count, section };
+                                line.child(chrome_icon(IconName::Folder).text_color(tint))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(app.text_scale.size(TypeRole::Body) / 0.9)
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(CODE_FONT)
+                                            .text_size(meta_size)
+                                            .text_color(p.muted)
+                                            .child(path_label(&path, &home)),
+                                    )
+                                    .children(branch.map(|branch| {
+                                        div()
+                                            .flex_none()
+                                            .max_w(px(160.))
+                                            .truncate()
+                                            .font_family(CODE_FONT)
+                                            .text_size(meta_size)
+                                            .text_color(muted)
+                                            .child(branch)
+                                    }))
+                                    .when(count > 0, |line| {
+                                        line.child(div().flex_none().text_size(meta_size).text_color(muted).child(
+                                            format!("{count} session{}", if count == 1 { "" } else { "s" }),
+                                        ))
+                                    })
+                                    .when(selected && count > 0, |line| {
+                                        line.child(
+                                            Button::new(("pick-new", i)).cursor_pointer()
+                                                .xsmall()
+                                                .ghost()
+                                                .h(px(26.))
+                                                .px(px(9.))
+                                                .rounded(px(7.))
+                                                .bg(p.surface)
+                                                .border_1()
+                                                .border_color(p.line)
+                                                .text_size(meta_size)
+                                                .text_color(p.muted)
+                                                .icon(IconName::Plus)
+                                                .label("New")
+                                                .on_click(cx.listener(move |view, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    view.run(again.clone(), RowAction::Open, None, window, cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(selected, |line| line.child(kbd("↵")))
+                            }
                             Row::BackToStart => line
                                 .child(chrome_icon(IconName::ChevronLeft))
                                 .child("Back to Start"),
@@ -1484,7 +1826,13 @@ impl Render for SessionSwitcher {
                         } else {
                             line.into_any_element()
                         };
-                        if earlier == Some(i) {
+                        if let Some(section) = section {
+                            // Web `.pg3`: caption, faint, 10px 12px 4px.
+                            div().child(div().id(("pick-heading", i)).role(Role::Heading)
+                                .px(px(12.)).pt(px(10.)).pb(px(4.))
+                                .text_size(caption_size).text_color(muted).child(section))
+                                .child(line).into_any_element()
+                        } else if earlier == Some(i) {
                             div().child(div().id("earlier-heading").role(Role::Heading)
                                 .px(px(12.)).pt(px(8.)).pb(px(4.))
                                 .text_size(caption_size).text_color(muted).child("Earlier"))
@@ -1530,22 +1878,28 @@ impl Render for SessionSwitcher {
                     .text_color(p.muted)
                     .text_size(meta_size)
                     .children(
-                        [
-                            ("↵", "open"),
-                            ("alt W", "close"),
-                            ("alt R", "rename"),
-                            (
-                                "alt A",
-                                if self.archived {
-                                    "unarchive"
-                                } else {
-                                    "archive"
-                                },
-                            ),
-                            ("alt ⌫", "delete"),
-                        ]
+                        if self.transfer.is_some() {
+                            vec![("↑↓", "pick"), ("↵", "start"), ("esc", "close")]
+                        } else {
+                            [
+                                ("↵", "open"),
+                                ("alt W", "close"),
+                                ("alt R", "rename"),
+                                (
+                                    "alt A",
+                                    if self.archived {
+                                        "unarchive"
+                                    } else {
+                                        "archive"
+                                    },
+                                ),
+                                ("alt ⌫", "delete"),
+                            ]
+                            .into_iter()
+                            .filter(|(_, label)| !self.folder_picker || *label == "open")
+                            .collect()
+                        }
                         .into_iter()
-                        .filter(|(_, label)| !self.folder_picker || *label == "open")
                         .map(|(key, label)| {
                             div()
                                 .flex()

@@ -3,7 +3,9 @@ use crate::protocol::{
     BrowserDefault, ClaimChecker, CodexSpeed, Effort, Mode, Provider, Settings,
     SettingsViewRecapRenderer, VisualBuild,
 };
+use crate::theme::dialog as kit;
 use gpui::{Div, FontWeight};
+use gpui_component::Selectable as _;
 
 impl Pane {
     pub(super) fn subtitle(self) -> Option<&'static str> {
@@ -48,7 +50,7 @@ pub(in crate::panels) fn card(app: &Desktop) -> Div {
 
 pub(in crate::panels) fn hint(app: &Desktop, text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(setting_meta_size(app))
+        .text_size(setting_meta_size())
         .line_height(px(19.))
         .max_w_full()
         .whitespace_normal()
@@ -127,6 +129,8 @@ fn segmented<T: PartialEq + Clone + 'static>(
                         .px(px(12.))
                         .rounded(px(7.))
                         .text_color(if selected { p.ink } else { p.muted })
+                        // `selected` skips the ghost hover, so the active pill stays under the pointer like the web.
+                        .selected(selected)
                         .when(selected, |button| {
                             button.bg(p.surface).border_1().border_color(p.line)
                         })
@@ -587,7 +591,7 @@ impl SettingsDialog {
             .px(px(27.))
             .border_t_1()
             .border_color(app.palette.soft)
-            .text_size(setting_meta_size(app))
+            .text_size(setting_meta_size())
             .text_color(app.palette.muted)
             .child(match label {
                 Some(label) => div().min_w_0().flex().items_baseline().gap(px(4.))
@@ -723,7 +727,8 @@ impl SettingsDialog {
                     s.and_then(|s| s.code_hook_rewrites).unwrap_or(true))))
                 .child(toggle("Show Claude's reasoning", "showReasoning",
                     "Show Claude’s reasoning summaries in the conversation. Claude starts or stops requesting summaries in new sessions or after Reload on a tab.",
-                    s.and_then(|s| s.show_reasoning).unwrap_or(true))))
+                    s.and_then(|s| s.show_reasoning).unwrap_or(true)))
+                .child(toggle("Tutor", "tutor", "", s.and_then(|s| s.tutor).unwrap_or(true))))
             .child(card(app)
                 .child(toggle("Side notes (You should know)", "youShouldKnow",
                     "A side agent reads the session and adds heads-up notes about things you or Claude might miss. It uses your plan's usage. Applies to new sessions, or after Reload on a tab.", s.is_none_or(|s| s.you_should_know)))
@@ -925,6 +930,7 @@ impl SettingsDialog {
                     "Every new session runs all tools without asking. Each tab can still switch to another mode.",
                 ),
             ];
+            let palette = app.palette;
             let save = {
                 let provider = provider.clone();
                 let desktop = desktop.clone();
@@ -938,23 +944,22 @@ impl SettingsDialog {
                 .child(segmented(app, "settings-mode", &defaults.mode, modes.into_iter().map(|(value, label, _)| (value, label)),
                     enabled, { let save = save.clone(); let defaults = defaults.clone();
                     move |mode, window, cx| {
+                        if mode == defaults.mode {
+                            return;
+                        }
                         if mode != Mode::BypassPermissions {
                             return save(Settings { mode, ..defaults.clone() }, cx);
                         }
                         // Bypass runs every tool unasked, so it takes an explicit yes.
                         let (save, defaults) = (save.clone(), defaults.clone());
-                        gpui_component::WindowExt::open_alert_dialog(window, cx, move |dialog, _, _| {
-                            let (save, defaults) = (save.clone(), defaults.clone());
-                            dialog
-                                .title("Use Bypass for new sessions?")
-                                .description("Every new session runs all tools without asking. Each tab can still switch to another mode.")
-                                .confirm()
-                                .ok_text("Use Bypass")
-                                .on_ok(move |_, _, cx| {
-                                    save(Settings { mode: Mode::BypassPermissions, ..defaults.clone() }, cx);
-                                    true
-                                })
-                        });
+                        kit::confirm(
+                            window, cx, palette,
+                            "Use Bypass for new sessions?",
+                            Some("Every new session runs all tools without asking. Each tab can still switch to another mode.".into()),
+                            "Use Bypass",
+                            false,
+                            move |_, cx| save(Settings { mode: Mode::BypassPermissions, ..defaults.clone() }, cx),
+                        );
                     } })));
             let mut models: Vec<_> = catalog
                 .iter()

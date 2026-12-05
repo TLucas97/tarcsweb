@@ -17,7 +17,7 @@ pub(crate) fn is_paste(key: &Keystroke) -> bool {
 pub(crate) fn key_input(key: &Keystroke, down: bool) -> KeyInput {
     let m = key.modifiers;
     let (name, code, key_code) = browser_key(&key.key);
-    let printable = key.key_char.as_deref().filter(|text| text.len() <= 8);
+    let printable = key.key_char.as_deref().filter(|text| !text.chars().any(char::is_control));
     let text = if down && !m.control && !m.platform {
         if name == "Enter" {
             "\r"

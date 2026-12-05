@@ -2,10 +2,10 @@ use super::{ChromeMenu, DockItem, basename, chrome_icon, folder_path};
 use crate::{
     protocol::{ClientMessage, DockState, PastSession, SearchHit, SessionKind, SessionSummary},
     shell::Desktop,
-    theme::TypeRole,
+    theme::{GAP, TypeRole},
 };
 use gpui::{
-    AnyElement, App, AppContext, Context, DismissEvent, ElementId, Entity, Focusable, Hsla,
+    AnyElement, App, AppContext, Context, CursorStyle, DismissEvent, ElementId, Entity, Focusable, Hsla,
     InteractiveElement, IntoElement, ParentElement, Pixels, Point, RenderOnce, Role,
     StatefulInteractiveElement, Styled, Window, div, point,
     prelude::FluentBuilder, px, rgb,
@@ -40,8 +40,136 @@ const SIDEBAR_DEFAULT: f32 = 300.;
 const SIDEBAR_MIN: f32 = 240.;
 const SIDEBAR_MAX: f32 = 480.;
 const SIDEBAR_INSET: f32 = 6.;
+
+#[derive(Default)]
+pub(super) struct RailMarker {
+    target: Option<(String, String, Pixels)>,
+    transition: Option<(Pixels, Instant)>,
+}
+
+impl RailMarker {
+    fn position(&mut self, id: &str, folder: &str, y: Pixels, motion: bool, window: &Window) -> Pixels {
+        let sample = |from: Pixels, target: Pixels, started: Instant| {
+            let progress = (started.elapsed().as_secs_f32() / 0.32).min(1.);
+            from + (target - from) * crate::theme::bezier([0.16, 1., 0.3, 1.], progress)
+        };
+        match self.target.as_mut() {
+            Some((current, _, old_y)) if current == id => {
+                if let Some((from, _)) = &mut self.transition {
+                    *from += y - *old_y;
+                }
+                *old_y = y;
+            }
+            Some((_, previous_folder, old_y)) if previous_folder == folder && motion => {
+                let from = self.transition.map_or(*old_y, |(from, started)| sample(from, *old_y, started));
+                self.transition = Some((from, Instant::now()));
+                self.target = Some((id.to_owned(), folder.to_owned(), y));
+            }
+            _ => {
+                self.transition = None;
+                self.target = Some((id.to_owned(), folder.to_owned(), y));
+            }
+        }
+        if motion
+            && let Some((from, started)) = self.transition
+            && started.elapsed() < Duration::from_millis(320)
+        {
+            window.request_animation_frame();
+            return sample(from, y, started);
+        }
+        self.transition = None;
+        y
+    }
+}
+// The Work card's dragged width, rail included (web: cardDrag.ts).
+const CARD_MIN: f32 = 400.;
+const CARD_MAX: f32 = 800.;
+const CARD_MAX_SHARE: f32 = 0.5;
+const CARD_MIN_HEIGHT: Pixels = px(300.);
 const RAIL_EDGE: f32 = 52.;
 const DRAG_SLOP: f32 = 3.;
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+pub(crate) struct CardPlacement {
+    pub(crate) top: Pixels,
+    pub(crate) height: Pixels,
+}
+
+impl CardPlacement {
+    fn min_height(bottom: Pixels) -> Pixels {
+        CARD_MIN_HEIGHT.min(bottom - px(GAP))
+    }
+
+    pub(crate) fn clamp(self, bottom: Pixels) -> Self {
+        let height = self.height.clamp(Self::min_height(bottom), bottom - px(GAP));
+        let top = self.top.clamp(px(GAP), (bottom - height).max(px(GAP)));
+        Self { top, height }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardEdge {
+    Left,
+    Top,
+    Bottom,
+    TopLeft,
+    BottomLeft,
+}
+
+impl CardEdge {
+    pub(crate) fn resizes_width(self) -> bool {
+        matches!(self, Self::Left | Self::TopLeft | Self::BottomLeft)
+    }
+
+    fn cursor(self) -> CursorStyle {
+        match self {
+            Self::Left => CursorStyle::ResizeColumn,
+            Self::Top | Self::Bottom => CursorStyle::ResizeUpDown,
+            Self::TopLeft => CursorStyle::ResizeUpLeftDownRight,
+            Self::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CardDrag {
+    pub(crate) edge: CardEdge,
+    start: Point<Pixels>,
+    pointer: Point<Pixels>,
+    width: Pixels,
+    placement: CardPlacement,
+}
+
+impl CardDrag {
+    pub(crate) fn width(self, viewport: Pixels) -> Pixels {
+        if !self.edge.resizes_width() || self.pointer.x == self.start.x {
+            return self.width;
+        }
+        let max = (viewport * CARD_MAX_SHARE).min(px(CARD_MAX)).max(px(CARD_MIN));
+        (self.width + self.start.x - self.pointer.x).clamp(px(CARD_MIN), max).round()
+    }
+
+    pub(crate) fn placement(self, bottom: Pixels) -> CardPlacement {
+        if self.edge == CardEdge::Left || self.pointer.y == self.start.y {
+            return self.placement.clamp(bottom);
+        }
+        let delta = self.pointer.y - self.start.y;
+        let min_height = CardPlacement::min_height(bottom);
+        let CardPlacement { top, height } = self.placement;
+        match self.edge {
+            CardEdge::Top | CardEdge::TopLeft => {
+                let anchor = (top + height).clamp(px(GAP) + min_height, bottom);
+                let top = (top + delta).clamp(px(GAP), (anchor - min_height).max(px(GAP)));
+                CardPlacement { top, height: anchor - top }
+            }
+            _ => {
+                let top = top.clamp(px(GAP), (bottom - min_height).max(px(GAP)));
+                let height = (height + delta).clamp(min_height, (bottom - top).max(min_height));
+                CardPlacement { top, height }
+            }
+        }
+    }
+}
 
 pub(crate) struct SidebarDragPreview {
     pub(crate) layout: DockLayout,
@@ -398,6 +526,138 @@ impl Desktop {
         (layout, px(width), preview, Some(handle))
     }
 
+    // Use window-level listeners so the pointer can leave the grip during a resize.
+    pub(crate) fn render_card_edge(
+        &self,
+        edge: CardEdge,
+        viewport: Pixels,
+        width: Pixels,
+        placement: CardPlacement,
+        bottom: Pixels,
+        corners: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let held = self.panel_ui.card_drag.is_some_and(|drag| drag.edge == edge);
+        let palette = self.palette;
+        let cursor = edge.cursor();
+        let (id, label, handle, grip) = match edge {
+            CardEdge::Left => (
+                "card-resize-handle",
+                "Resize work card width",
+                div().left_0().top(px(12.)).bottom(px(12.)).w(px(8.)).pl(px(2.)),
+                div().w(px(3.)).h(px(32.)),
+            ),
+            CardEdge::Top | CardEdge::Bottom => {
+                let id = if edge == CardEdge::Top { "card-resize-top" } else { "card-resize-bottom" };
+                let handle = div()
+                    .left(px(if corners { 12. } else { 0. }))
+                    .right(px(12.))
+                    .h(px(8.))
+                    .justify_center()
+                    .when(edge == CardEdge::Top, |handle| handle.top_0())
+                    .when(edge == CardEdge::Bottom, |handle| handle.bottom_0());
+                (id, "Resize work card height", handle, div().w(px(32.)).h(px(3.)))
+            }
+            CardEdge::TopLeft | CardEdge::BottomLeft => {
+                let id = if edge == CardEdge::TopLeft { "card-resize-top-left" } else { "card-resize-bottom-left" };
+                let handle = div()
+                    .left_0()
+                    .size(px(12.))
+                    .justify_center()
+                    .when(edge == CardEdge::TopLeft, |handle| handle.top_0())
+                    .when(edge == CardEdge::BottomLeft, |handle| handle.bottom_0());
+                (id, "Resize work card width and height", handle, div().size(px(5.)))
+            }
+        };
+        handle
+            .id(id)
+            .role(Role::Splitter)
+            .aria_label(label)
+            .group(id)
+            .absolute()
+            .flex()
+            .items_center()
+            .occlude()
+            .cursor(cursor)
+            .child(grip.rounded(px(2.))
+                .when(held, |grip| grip.bg(palette.faint))
+                .when(!held, |grip| grip.group_hover(id, |grip| grip.bg(palette.line2))))
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |app, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                window.prevent_default();
+                if event.click_count == 2 {
+                    app.panel_ui.card_drag = None;
+                    if edge.resizes_width() {
+                        app.panel_ui.preferences.card_width = None;
+                    }
+                    if edge != CardEdge::Left {
+                        app.panel_ui.preferences.card_placement = None;
+                    }
+                    app.save_native_preferences();
+                } else {
+                    app.panel_ui.card_drag = Some(CardDrag {
+                        edge,
+                        start: event.position,
+                        pointer: event.position,
+                        width,
+                        placement,
+                    });
+                }
+                cx.notify();
+            }))
+            .when(held, |handle| {
+                let move_pointer = cx.listener(move |app, event: &gpui::MouseMoveEvent, _, cx| {
+                    let Some(drag) = app.panel_ui.card_drag.as_mut() else { return };
+                    cx.stop_propagation();
+                    if event.pressed_button != Some(gpui::MouseButton::Left) {
+                        app.panel_ui.card_drag = None;
+                        cx.notify();
+                    } else {
+                        let previous = *drag;
+                        drag.pointer = event.position;
+                        if drag.width(viewport) != previous.width(viewport)
+                            || drag.placement(bottom) != previous.placement(bottom)
+                        {
+                            cx.notify();
+                        }
+                    }
+                });
+                let release_pointer = cx.listener(move |app, event: &gpui::MouseUpEvent, _, cx| {
+                    let Some(mut drag) = app.panel_ui.card_drag.take() else { return };
+                    cx.stop_propagation();
+                    drag.pointer = event.position;
+                    let width = drag.width(viewport);
+                    let placement = drag.placement(bottom);
+                    let width_changed = width != drag.width;
+                    let placement_changed = drag.edge != CardEdge::Left && placement != drag.placement.clamp(bottom);
+                    if width_changed {
+                        app.panel_ui.preferences.card_width = Some(f32::from(width) as u16);
+                    }
+                    if placement_changed {
+                        app.panel_ui.preferences.card_placement = Some(placement);
+                    }
+                    if width_changed || placement_changed {
+                        app.save_native_preferences();
+                    }
+                    cx.notify();
+                });
+                handle.child(gpui::canvas(|_, _, _| (), move |_, _, window, _| {
+                    window.set_window_cursor_style(cursor);
+                    window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                        if phase == gpui::DispatchPhase::Capture {
+                            move_pointer(event, window, cx);
+                        }
+                    });
+                    window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                        if phase == gpui::DispatchPhase::Capture && event.button == gpui::MouseButton::Left {
+                            release_pointer(event, window, cx);
+                        }
+                    });
+                }).absolute().inset_0())
+            })
+            .into_any_element()
+    }
+
     pub(crate) fn dock_layout(&self, width: Pixels) -> DockLayout {
         if width < px(720.)
             || self
@@ -417,6 +677,8 @@ impl Desktop {
             self.panel_ui.preferences.dock_side_large = layout == DockLayout::Sidebar;
         }
         self.dock_open = false;
+        *self.dock_motion.rail_marker.borrow_mut() = RailMarker::default();
+        self.dock_motion.rail_hover = None;
         self.save_native_preferences();
         cx.notify();
     }
@@ -553,7 +815,7 @@ impl Desktop {
                     .flex_1()
                     .text_size(px(12.))
                     .text_color(p.muted)
-                    .child("Colour"),
+                    .child("Robot colour"),
             )
             .children(
                 COLORS
@@ -941,6 +1203,7 @@ impl Desktop {
             .collect();
         recent.sort_by(|a, b| b.last_modified.total_cmp(&a.last_modified));
         let scroll = self.sidebar_scroll.clone();
+        let recent_limit = self.dock_motion.sidebar_recent_limit.clone();
         let list_opacity = self.dock_flight_to(false).map_or(1., super::DockFlight::list_opacity);
         let numbered = self.numbered_tabs();
         let numbered = &numbered[..numbered.len().min(9)];
@@ -1065,15 +1328,39 @@ impl Desktop {
                                 .on_click(cx.listener(move |app, _, window, cx| app.open_session(id.clone(), window, cx)))
                         }))
                 })
+                .when(query.is_empty() && active_folder.is_some() && !self.store.past_loaded, |list| {
+                    list.child(div().id("sidebar-recent-loading").role(Role::Status)
+                        .aria_label("Loading recent sessions").flex().flex_col().gap(px(2.))
+                        .children((0..3).map(|index| {
+                            div().flex().items_center().h(px(32.)).gap(px(10.)).px(px(8.))
+                                .child(div().size(px(14.)).rounded_full().bg(p.soft))
+                                .child(div().w(gpui::relative(0.64 - index as f32 * 0.10))
+                                    .h(px(8.)).rounded(px(4.)).bg(p.soft))
+                        })))
+                })
                 .when(!recent.is_empty(), |list| {
-                    let recent: Vec<PastSession> = recent.into_iter().take(16).cloned().collect();
+                    let limit = recent_limit.get().max(6);
+                    let measure = scroll.clone();
+                    let recent: Vec<PastSession> = recent.into_iter().take(limit).cloned().collect();
                     let part = {
                         let recent = recent.clone();
                         self.parts.place("side-recent", crate::shell::part::Fit::Measured, move |app, _, cx| {
                             app.sidebar_recent_section(&recent, cx)
                         })
                     };
-                    list.child(part.unwrap_or_else(|| self.sidebar_recent_section(&recent, cx)))
+                    list.child(gpui::canvas(move |bounds, window, _| {
+                        let remaining = measure.bounds().bottom() - bounds.top() + measure.offset().y;
+                        let limit = ((f32::from(remaining) - 44. - 34.) / 34.).floor().clamp(6., 30.) as usize;
+                        if recent_limit.replace(limit) != limit {
+                            window.request_animation_frame();
+                        }
+                    }, |_, _, _, _| {}).h_0().flex_none())
+                    .child(super::morph::SidebarShift {
+                        id: "sidebar-recent-motion".into(),
+                        child: part.unwrap_or_else(|| self.sidebar_recent_section(&recent, cx)),
+                        scroll: scroll.clone(),
+                        lite: self.lite_mode(),
+                    })
                 })),
                 )
                 .child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
@@ -1225,6 +1512,22 @@ impl Desktop {
         }
     }
 
+    pub(super) fn sidebar_row_colors(&self, session: &SessionSummary) -> (Option<Hsla>, Hsla) {
+        let p = self.palette;
+        if self.is_selected(&session.id) {
+            let track = p.appearance.color("--track").unwrap_or(p.soft);
+            return (Some(track), track);
+        }
+        let tint = if session.needs_you || session.state == DockState::Waiting {
+            Some(p.appearance.color("--coral-wash").unwrap_or_else(|| p.surface.blend(p.amber.opacity(0.10))))
+        } else if session.state == DockState::Done {
+            Some(p.appearance.color("--greenT").unwrap_or_else(|| p.surface.blend(p.accent.opacity(0.10))))
+        } else {
+            None
+        };
+        (tint, tint.map_or(p.soft, |tint| tint.blend(p.ink.opacity(0.06))))
+    }
+
     pub(super) fn sidebar_session_row(
         &self,
         session: &SessionSummary,
@@ -1238,7 +1541,9 @@ impl Desktop {
         let needs = session.needs_you || session.state == DockState::Waiting;
         let unread = !selected && !needs && session.state == DockState::Done;
         let green = p.appearance.color("--green").unwrap_or(p.muted);
-        let wash = p.appearance.color("--greenT").unwrap_or(green.opacity(0.10));
+        let (rest, hover) = self.sidebar_row_colors(session);
+        let menu_open = self.dock_motion.tab_menu_id() == Some(id.as_str());
+        let fill = if menu_open { Some(hover) } else { rest };
         let status = match session.state {
             _ if needs => "needs you".to_owned(),
             DockState::Working => "working".to_owned(),
@@ -1257,32 +1562,55 @@ impl Desktop {
         let ts = |size: f32| self.text_scale.shell(size);
         let line = |height: f32| px(height * self.text_scale.shell_ratio().max(1.));
         let row_id = id.clone();
+        let editing = self.dock_motion.rename.as_ref()
+            .filter(|rename| rename.id == id && rename.spot == super::menu::RenameSpot::Row)
+            .map(|rename| rename.input.clone());
+        // Web `input.dp-nm`: 22px, surface, radius 5, a 1px line2 ring, 4px sides pulled out by -4px.
+        let title = match editing {
+            Some(input) => {
+                let scroll_input = input.clone();
+                div().flex_1().min_w_0().flex().mx(px(-4.))
+                    .when(input.read(cx).line_height().is_none(), |field| {
+                        field.on_children_prepainted(move |_, window, _| {
+                            let input = scroll_input.clone();
+                            window.on_next_frame(move |window, cx| {
+                                if input.focus_handle(cx).is_focused(window) {
+                                    input.update(cx, |input, cx| {
+                                        if input.selected_range() == (0..input.value().len()) {
+                                            // The input clamps to its right edge after layout.
+                                            input.set_scroll_offset(point(px(-1_000_000.), px(0.)), cx);
+                                        }
+                                    });
+                                }
+                            });
+                        })
+                    })
+                    .child(super::menu::RenameField {
+                        input, font_size: ts(14.), bold: false, min: px(0.), max: px(0.), pad: px(4.), fill: Some(p.surface),
+                        radius: px(5.), shadow: vec![super::menu::rename_ring(p.line2, 1.)], height: Some(px(22.)), grow: true,
+                        desktop: cx.weak_entity(),
+                    }).into_any_element()
+            }
+            None => div().flex_1().min_w_0().truncate().text_size(ts(14.))
+                .child(session.name.clone()).into_any_element(),
+        };
         let row = div().id((ElementId::from("sidebar-session"), gpui::SharedString::from(id.clone()))).role(Role::Button)
+            .group("session-tile-row")
             .aria_label(format!("{}, {status}", session.name)).aria_selected(selected).focusable().tab_stop(true)
             .relative().flex().items_start().gap(px(10.)).px(px(8.)).py(px(7.)).rounded(px(8.))
-            .cursor_pointer().when(!selected, |row| row.hover(|row| {
-                row.bg(if unread { wash.blend(p.ink.opacity(0.06)) } else { p.soft })
-            }))
-            .when(selected, |row| row.bg(p.appearance.color("--track").unwrap_or(p.soft))
+            .cursor_pointer()
+            .when_some(fill, |row, fill| row.bg(fill))
+            .when(!selected, |row| row.group_hover("session-picker-item", |row| row.bg(hover)))
+            .focus_visible(|row| row.shadow(vec![super::menu::rename_ring(p.accent, 1.)]))
+            .when(selected, |row| row
                 .child(div().absolute().left(px(-4.)).top(px(12.)).w(px(3.)).h(px(16.)).rounded(px(2.)).bg(p.ink)))
-            .when(!selected && needs, |row| row.bg(p.amber.opacity(0.10)))
-            .when(unread, |row| row.bg(wash))
             .child(div().w(px(20.)).flex_none().flex().flex_col().items_center()
-                .child(div().relative().size(px(20.)).flex().items_center().justify_center()
-                    .child(self.status_dot(session))
-                    .when(unread, |tile| tile.child(
-                        div().absolute().right_0().bottom_0().size(px(10.)).rounded_full()
-                            .bg(green).text_color(p.surface).flex().items_center().justify_center()
-                            .child(chrome_icon(IconName::Check).size(px(7.))),
-                    )))
+                .child(self.session_tile(session, fill.unwrap_or(p.surface), hover))
                 .children(number.map(|number| div().h(line(number_line)).line_height(line(number_line)).text_size(ts(11.)).text_color(p.faint).child((number + 1).to_string()))))
             .child(div().flex_1().min_w_0().flex().flex_col()
                 .child(div().flex().items_center().gap(px(6.)).h(line(20.))
-                    .child(div().id("sidebar-title").flex_1().min_w_0().truncate().text_size(ts(14.))
-                        .group_hover("session-picker-item", |title| title.text_overflow(gpui::TextOverflow::Truncate("".into())))
-                        .child(session.name.clone()))
-                    .child(div().id("sidebar-status").max_w(px(105.)).truncate().flex_none()
-                        .group_hover("session-picker-item", |status| status.absolute().opacity(0.))
+                    .child(title)
+                    .child(div().max_w(px(105.)).truncate().flex_none()
                         .text_size(ts(13.)).text_color(if needs { p.accent_text } else if unread { green } else if session.background || session.state == DockState::Working { p.muted } else { p.faint })
                         .child(status)))
                 .children(place.then(|| {
@@ -1295,7 +1623,13 @@ impl Desktop {
                 .children(preview.map(|reply| {
                     div().h(line(18.)).line_height(line(18.)).truncate().text_size(ts(13.)).text_color(p.faint).child(reply)
                 })))
-            .on_click(cx.listener(move |app, event, window, cx| app.select_clicked(id.clone(), event, window, cx)));
+            .on_click(cx.listener(move |app, event, window, cx| {
+                // A click inside the name field stays with it, as the web input stops it.
+                if app.dock_motion.rename.as_ref().is_some_and(|rename| rename.id == id && rename.spot == super::menu::RenameSpot::Row) {
+                    return;
+                }
+                app.select_clicked(id.clone(), event, window, cx);
+            }));
         Self::sidebar_context_trigger(row, row_id, |app| {
             app.side_dock_bounds.frame().map(|bounds| bounds.right())
         }, cx)
@@ -1311,7 +1645,52 @@ impl Desktop {
         let row_id = id.clone();
         let children = self.store.groups.iter().find(|group| group.main.id == id)
             .map_or(0, |group| group.children.len());
+        let hover_id = id.clone();
+        let tip = (self.dock_motion.rail_hover.as_deref() == Some(id.as_str())).then(|| {
+            let color = self.session_color(session);
+            let tip = div().flex().flex_col().max_w(px(340.)).gap(px(2.)).px(px(12.)).py(px(7.))
+                .bg(p.surface).border_1().border_color(p.line).rounded(px(10.)).shadow_md()
+                .child(div().flex().items_center().gap(px(8.)).min_w_0().text_size(px(14.))
+                    .child(div().min_w_0().truncate().font_weight(gpui::FontWeight::MEDIUM).child(name.clone()))
+                    .children(selected.then(|| div().flex_none().px(px(6.)).rounded(px(5.))
+                        .bg(p.fill).text_color(p.on_fill).text_size(px(11.)).child("viewing"))))
+                .child(div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(p.muted)
+                    .child(div().size(px(10.)).flex_none().rounded(px(3.)).bg(color))
+                    .child(div().truncate().child(folder.to_owned()))
+                    .child(div().flex_none().text_color(if session.needs_you { p.accent_text } else { p.muted }).child(status.to_owned()))
+                    .children((children > 0).then(|| div().flex_none().child(format!("· {children} sub-sessions")))));
+            let tip = if self.lite_mode() || cx.reduce_motion() {
+                tip.into_any_element()
+            } else {
+                use gpui::AnimationExt as _;
+                tip.with_animation("rail-tip-in", gpui::Animation::new(Duration::from_millis(180)),
+                    |tip, progress| tip.relative().left(px(-4. * (1. - super::css_out(progress))))
+                        .opacity((progress * 1.5).min(1.))
+                ).into_any_element()
+            };
+            div().absolute().left(gpui::relative(1.)).ml(px(10.)).top_0().child(
+                gpui::deferred(gpui::anchored().snap_to_window_with_margin(px(12.)).child(tip)).with_priority(2),
+            )
+        });
+        let editing = self.dock_motion.rename.as_ref()
+            .filter(|rename| rename.id == id && rename.spot == super::menu::RenameSpot::Row)
+            .map(|rename| rename.input.clone());
+        let tile_background = if selected && editing.is_none() {
+            p.appearance.color("--track").unwrap_or(p.soft)
+        } else {
+            p.surface
+        };
         let row = div().id((ElementId::from("rail-row"), gpui::SharedString::from(id.clone())))
+        .group("session-tile-row")
+        .relative()
+        .on_hover(cx.listener(move |app, hovered, _, cx| {
+            if *hovered {
+                app.dock_motion.rail_hover = Some(hover_id.clone());
+            } else if app.dock_motion.rail_hover.as_ref() == Some(&hover_id) {
+                app.dock_motion.rail_hover = None;
+            }
+            cx.notify();
+        }))
         .child(Button::new((
             ElementId::from("rail-tile"),
             gpui::SharedString::from(id.clone()),
@@ -1321,35 +1700,50 @@ impl Desktop {
         .size(px(36.))
         .toggled(selected)
         .when(selected, |tile| tile.bg(p.appearance.color("--track").unwrap_or(p.soft)))
-        .tooltip(format!("{name} · {folder} · {status}"))
+        // Web `.tab.editing`: surface, a 1px line2 ring over a 4px coral 12% halo.
+        .when(editing.is_some(), |tile| tile.bg(p.surface).shadow(vec![
+            super::menu::rename_ring(p.accent.opacity(0.12), 4.), super::menu::rename_ring(p.line2, 1.),
+        ]))
         .accessibility_label(format!("{name}, {folder}, {status}"))
-        .child(
-            div()
-                .relative()
-                .size(px(22.)).flex().items_center().justify_center()
-                .child(self.status_dot(session))
-                .when(
-                    !session.needs_you && session.state == DockState::Done,
-                    |tile| {
-                        tile.child(
-                            div()
-                                .absolute()
-                                .bottom_0()
-                                .right_0()
-                                .text_size(px(9.))
-                                .text_color(p.ink)
-                                .child("✓"),
-                        )
-                    },
-                ),
-        )
+        .child(self.session_tile(session, tile_background, if selected { tile_background } else { p.soft }))
         .on_click(cx.listener(move |app, event, window, cx| {
             app.select_clicked(id.clone(), event, window, cx);
             app.dock_open = false;
             cx.notify();
         })))
-        .when(selected, |row| row.relative().child(div().absolute().left(px(-4.)).top(px(9.))
-            .w(px(3.)).h(px(18.)).rounded(px(2.)).bg(p.ink)))
+        .children(tip)
+        .children(selected.then(|| {
+            let marker = self.dock_motion.rail_marker.clone();
+            let id = row_id.clone();
+            let folder = folder_path(session).to_owned();
+            let lite = self.lite_mode();
+            gpui::canvas(move |mut bounds, window, cx| {
+                bounds.origin.y = marker.borrow_mut().position(&id, &folder, bounds.top(),
+                    !lite && !cx.reduce_motion() && window.is_visible(), window);
+                bounds
+            }, move |_, bounds, window, _| {
+                let mut quad = gpui::fill(bounds, p.ink);
+                quad.corner_radii = px(2.).into();
+                window.paint_quad(quad);
+            }).absolute().left(px(-4.)).top(px(9.)).w(px(3.)).h(px(18.))
+        }))
+        // Web `.tabs.rail .tab.editing input.nm`: a card 14px right of the tile, centred, 32px high, 180px to 280px.
+        .when_some(editing, |row, input| row.relative().child(div().absolute().top_0().left_0().child(
+            gpui::deferred(gpui::anchored().offset(point(px(36. + 14.), px((36. - 32.) / 2.)))
+                .snap_to_window_with_margin(px(12.))
+                .child(div().occlude().text_color(p.ink).child(super::menu::RenameField {
+                    input, font_size: px(14.), bold: false, min: px(180.), max: px(280.), pad: px(10.),
+                    fill: Some(p.surface), radius: px(9.),
+                    shadow: vec![
+                        gpui::BoxShadow {
+                            color: gpui::black().opacity(0.35), offset: point(px(0.), px(10.)),
+                            blur_radius: px(28.), spread_radius: px(-12.), inset: false,
+                        },
+                        super::menu::rename_ring(p.line, 1.),
+                    ],
+                    height: Some(px(32.)), grow: false, desktop: cx.weak_entity(),
+                }))),
+        )))
         .when(children > 0, |row| row.relative().child(
             Button::new("expand-subsessions").cursor_pointer().ghost().xsmall().absolute().right_0().bottom_0()
                 .h(px(16.)).min_w(px(16.)).px(px(3.)).rounded_full()

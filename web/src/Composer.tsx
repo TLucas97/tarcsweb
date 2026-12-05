@@ -9,7 +9,7 @@ import { openText } from './Focus.tsx';
 import { Markdown, typedMarkdown } from './Markdown.tsx';
 import { readFiles, type Pending } from './attach.ts';
 import { loadParked, park, type Paste } from './pending.ts';
-import { KeysIcon, MidCut, pref } from './bits.tsx';
+import { ExpandIcon, KeysIcon, MidCut, pref, springEasing, trapTab, useEscape } from './bits.tsx';
 import { Led } from './led.tsx';
 import { openImage } from './openImage.ts';
 import type { Attachment, TextLink, Upload } from '../../server/protocol.ts';
@@ -61,6 +61,7 @@ function lineWidth(text: string, font: string) {
 
 const MORPH_MS = 260;
 const MORPH_EASE = 'cubic-bezier(.23,1,.32,1)';
+const FOCUS_EASE = springEasing(535).easing;
 
 // Pill ↔ card with the dock's clip-and-fade slide; the robot's strip and the heads-ups ride the moving top edge.
 // Returns a stop that snaps everything to the end state.
@@ -320,7 +321,7 @@ function fullOf(u: Upload) {
 
 // A sent or waiting file: images show their picture, other files their name and type.
 // onDraw: a composer image opens the annotator instead of the viewer.
-export function FileChip({ file, num, onRemove, onDraw }: { file: Attachment; num?: number; onRemove?: () => void; onDraw?: () => void }) {
+export function FileChip({ file, num, onRemove, onDraw, largePreview }: { file: Attachment; num?: number; onRemove?: () => void; onDraw?: () => void; largePreview?: boolean }) {
   // The chip's width before the picture loads; matches `.fchip.img img` (composer) and `.me .fchip.img img` (sent).
   const size = sizeOf(file.src);
   const [h, maxW] = onRemove ? [54, 160] : [120, 280];
@@ -334,7 +335,7 @@ export function FileChip({ file, num, onRemove, onDraw }: { file: Attachment; nu
       {shown
         ? onDraw
           ? <img
-              src={shown} alt={file.name} style={width ? { width } : undefined} loading="lazy" decoding="async" onLoad={() => keepImage(shown)} role="button" tabIndex={0}
+              src={shown} alt={file.name} style={width && !largePreview ? { width } : undefined} loading="lazy" decoding="async" onLoad={() => keepImage(shown)} role="button" tabIndex={0}
               aria-label={`Draw on ${file.name}`} title="Draw on this image" onClick={onDraw}
               onKeyDown={(e) => {
                 if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -428,6 +429,107 @@ export function Composer() {
   const formRef = useRef<HTMLFormElement>(null);
   const formEl = useLayoutVars(formRef);
   const promptRef = useRef<HTMLTextAreaElement>(null);
+  const [focusMode, setFocusMode] = useState<'compact' | 'expanded' | 'dismissed'>('compact');
+  const focusFrame = useRef(0);
+  const focusSurface = useRef<HTMLSpanElement>(null);
+  const focusAnimation = useRef<(() => void) | null>(null);
+  const expanded = focusMode === 'expanded';
+  const exitFocus = () => {
+    setFocusMode('dismissed');
+    promptRef.current?.focus({ preventScroll: true });
+  };
+  useEffect(() => () => cancelAnimationFrame(focusFrame.current), []);
+
+  useLayoutEffect(() => {
+    const form = formRef.current!;
+    if (focusMode === 'compact' && !form.dataset.focus) return;
+    const wasExpanded = form.dataset.focus === 'expanded';
+    const surface = focusSurface.current!;
+    const animate = wasExpanded !== expanded && !heavy() && !!promptRef.current?.value;
+    // A reversal starts at the painted height, including an in-flight pill morph.
+    const fromHeight = !animate ? 0 : focusAnimation.current ? surface.getBoundingClientRect().height : snapBar(form).box.height;
+    const toggle = form.querySelector<HTMLElement>('.cmp-expand');
+    const fromTop = animate ? toggle?.getBoundingClientRect().top : undefined;
+    const content = animate ? [...form.querySelectorAll<HTMLElement>(':scope > :is(.pastes,textarea,.lk-mirror)')] : [];
+    const opacities = focusAnimation.current ? content.map((el) => getComputedStyle(el).opacity) : [];
+    focusAnimation.current?.();
+    if (wasExpanded !== expanded) stopBar(form);
+    if (focusMode === 'compact') delete form.dataset.focus;
+    else form.dataset.focus = focusMode;
+    if (!animate) return;
+
+    const height = form.getBoundingClientRect().height;
+    if (!height || !fromHeight) return;
+    form.dataset.focusMoving = '';
+    const timing = { duration: expanded ? 400 : 205, delay: expanded ? 0 : 35, easing: FOCUS_EASE, fill: 'backwards' as const };
+    const animations = [surface.animate([{ transform: `scaleY(${fromHeight / height})` }, { transform: 'none' }], timing)];
+    if (toggle && fromTop !== undefined) {
+      const y = fromTop - toggle.getBoundingClientRect().top;
+      animations.push(toggle.animate([{ transform: `translateY(${y}px)` }, { transform: 'none' }], timing));
+    }
+    for (const [i, el] of content.entries()) {
+      animations.push(el.animate(expanded
+        ? [{ opacity: opacities[i] ?? .15 }, { opacity: 1 }]
+        : [{ opacity: opacities[i] ?? 1 }, { opacity: .55, offset: .2 }, { opacity: 1 }], {
+        duration: expanded ? 170 : 145, delay: expanded && !opacities.length ? 155 : 0, fill: 'backwards', easing: 'ease-out',
+      }));
+    }
+    const stop = () => {
+      if (focusAnimation.current !== stop) return;
+      focusAnimation.current = null;
+      for (const animation of animations) animation.cancel();
+      delete form.dataset.focusMoving;
+    };
+    focusAnimation.current = stop;
+    void animations[0].finished.then(stop, stop);
+  }, [focusMode, expanded]);
+
+  useLayoutEffect(() => {
+    if (!expanded) return;
+    const form = formRef.current!;
+    const root = form.parentElement!;
+    const disabled = new Set<HTMLElement>();
+    const disableBackground = () => {
+      for (const el of disabled) {
+        if (el.parentElement === root) continue;
+        el.inert = false;
+        disabled.delete(el);
+      }
+      for (const el of root.children) {
+        if (!(el instanceof HTMLElement) || el.inert || el.matches('.input,.cmp-scrim,.iv,[popover],dialog,.cn,.wt,.boot')) continue;
+        el.inert = true;
+        disabled.add(el);
+      }
+    };
+    disableBackground();
+    const observer = new MutationObserver(disableBackground);
+    observer.observe(root, { childList: true });
+    if (!form.contains(document.activeElement)) promptRef.current?.focus({ preventScroll: true });
+    return () => {
+      observer.disconnect();
+      for (const el of disabled) el.inert = false;
+    };
+  }, [expanded]);
+  useEffect(() => {
+    const off = onPerf(() => heavy() && focusAnimation.current?.());
+    return () => {
+      off();
+      focusAnimation.current?.();
+    };
+  }, []);
+
+  const fitFocus = () => {
+    const form = formRef.current;
+    const t = promptRef.current;
+    if (!form || !t) return;
+    const overflows = form.dataset.shape === 'card' && !!t.value.trim()
+      && t.scrollHeight > parseFloat(getComputedStyle(form).getPropertyValue('--prompt-compact-max'));
+    setFocusMode((mode) => overflows ? mode === 'compact' ? 'expanded' : mode : 'compact');
+  };
+  const scheduleFocusFit = () => {
+    cancelAnimationFrame(focusFrame.current);
+    focusFrame.current = requestAnimationFrame(fitFocus);
+  };
   const [pastes, setPastes] = useState<Paste[]>([]);
   const [files, setFiles] = useState<Pending[]>([]);
   // The tray image open in the annotator; src is fixed at open, so saving does not reload the editor under itself.
@@ -487,6 +589,7 @@ export function Composer() {
   useEffect(() => {
     fontRef.current = '';
     fitLine();
+    scheduleFocusFit();
   }, [fontPrefs]);
   // The mode Shift+Tab picked, read out by screen readers.
   const [modeNote, setModeNote] = useState('');
@@ -498,6 +601,8 @@ export function Composer() {
   const claudeOk = useClaudeReady();
   const voiceInput = voicePref && voiceCap && claudeOk;
   const dictPhase = useDictation().phase;
+  // In Tauri, Escape cancels a held take before it closes the composer.
+  useEscape(expanded && !(inTauri() && (dictPhase === 'waiting' || dictPhase === 'listening')), exitFocus);
   const skills = skillsBy[skillKey] ?? draftSkills.get(skillKey) ?? NO_SKILLS;
   const toggleSkill = (r: SkillRef) =>
     setSkills(skillKey, skills.some((s) => s.path === r.path) ? skills.filter((s) => s.path !== r.path) : [...skills, r]);
@@ -625,6 +730,7 @@ export function Composer() {
       fontRef.current = '';
       if (form.dataset.shape === 'pill') pillGap.current[pillTier(form.clientWidth)] = form.clientWidth - ta.clientWidth;
       fitLine();
+      scheduleFocusFit();
     });
     ro.observe(t);
     ro.observe(formRef.current!);
@@ -737,6 +843,8 @@ export function Composer() {
     setTyped(!!t.value.trim());
     fitLine();
     grow(t);
+    if (!t.value.trim()) setFocusMode('compact');
+    scheduleFocusFit();
   };
 
   // The + menu's own popover tells when it opens or closes; beforetoggle so the card lands in the same frame.
@@ -787,6 +895,7 @@ export function Composer() {
     putLinks(current ? draftLinks.get(current) ?? [] : []);
     recall.current = { i: null, draft: '' };
     setNote(null);
+    setFocusMode('compact');
     sync();
     paint();
     t.focus({ preventScroll: true });
@@ -1139,7 +1248,7 @@ export function Composer() {
   };
 
   // A pill while one line of text fits and nothing else needs room; the slash and @ panels sit above either shape.
-  const open = long || files.length > 0 || pastes.length > 0 || skills.length > 0 || !!note || dictPhase !== 'idle' || !!hold || plusOpen || uploading;
+  const open = expanded || long || files.length > 0 || pastes.length > 0 || skills.length > 0 || !!note || dictPhase !== 'idle' || !!hold || plusOpen || uploading;
   // A picker closed without files ends the pending upload; React has no cancel prop for file inputs.
   useEffect(() => {
     const pick = pickRef.current!;
@@ -1163,7 +1272,7 @@ export function Composer() {
     if (was === shape) return;
     // The first paint takes its shape as is; the mirror's observer places it.
     if (!was) return void (form.dataset.shape = shape);
-    const first = painted.current && !heavy() ? snapBar(form) : null;
+    const first = painted.current && !heavy() && !focusAnimation.current ? snapBar(form) : null;
     morphStop.current?.();
     stopBar(form);
     form.dataset.shape = shape;
@@ -1177,14 +1286,36 @@ export function Composer() {
   useAutosize(promptRef);
   const stop = working && !hold && !typed && !pastes.length && !files.length && !skills.length;
   return (
+    <>
+    <div className="cmp-scrim" data-open={expanded || undefined} aria-hidden="true" onClick={exitFocus} />
     <form
       className={`input rise${dragging ? ' drop' : ''}${hold ? ' held' : ''}`} ref={formEl} onSubmit={submit} data-dict={voiceInput && dictPhase !== 'idle' ? dictPhase : undefined}
+      role={expanded ? 'dialog' : undefined} aria-modal={expanded || undefined} aria-label={expanded ? 'Composer focus mode' : undefined}
+      onKeyDown={(e) => {
+        if (expanded && e.key === 'Tab' && !e.defaultPrevented && e.currentTarget.contains(e.target as Node)) trapTab(e);
+      }}
       onPointerDown={(e) => {
         if (!(e.target as Element).matches('.input, .input>.tools, .input>.pastes')) return;
         e.preventDefault();
         promptRef.current!.focus();
       }}
     >
+      <span className="cmp-surface" ref={focusSurface} aria-hidden="true" />
+      {focusMode !== 'compact' && (
+        <button
+          type="button" className="min cmp-expand" aria-expanded={expanded}
+          aria-label={expanded ? 'Exit focus mode' : 'Expand composer'} title={expanded ? 'Exit focus mode (Esc)' : 'Expand composer'}
+          onClick={() => {
+            if (expanded) exitFocus();
+            else {
+              setFocusMode('expanded');
+              promptRef.current?.focus({ preventScroll: true });
+            }
+          }}
+        >
+          <ExpandIcon out={expanded} />
+        </button>
+      )}
       {(pastes.length > 0 || files.length > 0 || skills.length > 0) && (
         <div className="pastes">
           {skills.map((s) => (
@@ -1193,6 +1324,7 @@ export function Composer() {
           {files.map((f, i) => (
             <FileChip
               key={f.key} num={i + 1} file={{ name: f.upload.name, kind: f.upload.kind, ...(f.thumb ? { thumb: f.thumb, src: fullOf(f.upload) } : {}) }}
+              largePreview={expanded}
               onRemove={() => { setFiles(files.filter((x) => x !== f)); promptRef.current!.focus(); }}
               onDraw={f.upload.kind === 'image' ? () => setDrawing({ key: f.key, src: fullOf(f.upload), name: f.upload.name }) : undefined}
             />
@@ -1274,5 +1406,6 @@ export function Composer() {
         document.body,
       )}
     </form>
+    </>
   );
 }

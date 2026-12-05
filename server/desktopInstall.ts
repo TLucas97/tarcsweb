@@ -9,10 +9,12 @@ import { saveSettings } from './settings.ts';
 import { isWslHost } from './machine.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { REBUILD_SOURCE, shellAuthorized, shellSend } from './shell.ts';
-import type { DesktopInstallState, DesktopInstallMessage, DesktopShellBuild, DesktopShellMessage, DesktopShellStatus } from './protocol.ts';
+import type { DesktopInstallState, DesktopInstallMessage, DesktopPart, DesktopShellBuild, DesktopShellMessage, DesktopShellStatus } from './protocol.ts';
 
 const run = promisify(execFile);
-const REBUILD_IDLE_MS = 10 * 60_000;
+const PARTS: DesktopPart[] = ['server', 'web', 'tauri', 'native'];
+const pending = (phase: DesktopShellStatus['phase']) =>
+  phase === 'checking' || phase === 'building' || phase === 'downloading' || phase === 'installing' || phase === 'restarting';
 type Asset = { name: string; size: number; browser_download_url: string; digest?: string | null };
 type Release = { assets: Asset[] };
 type Platform = NonNullable<DesktopInstallState['platform']>;
@@ -23,11 +25,10 @@ export class DesktopInstall {
   private listeners = new Set<(m: DesktopInstallMessage | DesktopShellMessage) => void>();
   private release: { until: number; value: Promise<Release> } | null = null;
   private busy = false;
-  // Inside the desktop app: its build and the rebuild status the shell last reported.
   private shellBuild: DesktopShellBuild | null = null;
   private shellStatus: DesktopShellStatus = { phase: 'idle' };
   private shellSeq = 0;
-  private rebuildTimer: NodeJS.Timeout | undefined;
+  private shellTimer: NodeJS.Timeout | undefined;
 
   private powershell(command: string) {
     return run('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], { timeout: 10_000 });
@@ -44,30 +45,42 @@ export class DesktopInstall {
   }
 
   private setShellStatus(status: DesktopShellStatus) {
-    clearTimeout(this.rebuildTimer);
-    this.rebuildTimer = status.phase === 'building' ? setTimeout(() => {
-      this.setShellStatus({ phase: 'failed', message: 'No rebuild status received. Check the desktop app or try again.' });
-    }, REBUILD_IDLE_MS).unref() : undefined;
+    clearTimeout(this.shellTimer);
+    this.shellTimer = pending(status.phase) && status.phase !== 'restarting' ? setTimeout(() => {
+      this.setShellStatus({ phase: 'failed', message: 'The desktop app did not respond.' });
+    }, status.phase === 'checking' ? 60_000 : 10 * 60_000).unref() : undefined;
     this.shellStatus = status;
     this.emitShell();
   }
 
-  // A Chrome window the desktop app opened gets the shell's build in place of the install offer.
   async shellInfo() {
-    const git = (args: string[]) => run('git', args, { cwd: REBUILD_SOURCE!, timeout: 5000 }).then((r) => r.stdout.trim(), () => null);
-    const [commit, porcelain] = REBUILD_SOURCE ? await Promise.all([git(['rev-parse', '--short', 'HEAD']), git(['status', '--porcelain'])]) : [null, null];
-    this.shellBuild = { version: process.env.CW_APP_VERSION || '', commit, dirty: !!porcelain, canRebuild: !!REBUILD_SOURCE };
+    const install = process.env.CW_DESKTOP_SOURCE_INSTALL;
+    const path = join(install || (REBUILD_SOURCE ? join(process.cwd(), '..') : process.cwd()), 'versions.json');
+    const manifest = await readFile(path, 'utf8').then((data) => JSON.parse(data), () => null).catch(() => null);
+    const parts: DesktopShellBuild['parts'] = {};
+    for (const part of PARTS) {
+      const record = manifest?.[part];
+      if (typeof record?.commit === 'string' && typeof record.dirty === 'boolean' && typeof record.builtAt === 'string') {
+        parts[part] = { commit: record.commit, dirty: record.dirty, builtAt: record.builtAt };
+      }
+    }
+    this.shellBuild = {
+      version: process.env.CW_APP_VERSION || '', kind: install || REBUILD_SOURCE ? 'source' : 'release',
+      canRebuild: !!REBUILD_SOURCE, parts,
+    };
     this.emitShell();
   }
 
-  shellRebuild() {
-    if (!REBUILD_SOURCE || this.shellStatus.phase === 'building' || this.shellStatus.phase === 'restarting') return;
-    this.shellSeq = 0;
-    this.setShellStatus({ phase: 'building' });
-    shellSend({ cmd: 'rebuild' });
+  shellAction(cmd: 'rebuild' | 'check-update' | 'install-update') {
+    const build = this.shellBuild;
+    if (!build || pending(this.shellStatus.phase)) return;
+    if (cmd === 'rebuild' ? !build.canRebuild : build.kind !== 'release') return;
+    if (cmd === 'install-update' && this.shellStatus.phase !== 'available') return;
+    this.setShellStatus({ phase: cmd === 'rebuild' ? 'building' : cmd === 'check-update' ? 'checking' : 'downloading' });
+    shellSend({ cmd });
   }
 
-  // The shell posts each update event here so a Chrome window sees the rebuild's progress and errors.
+  // The shell reports progress here even when it has no webview open.
   async serveShellUpdate(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
     if ((req.url ?? '').split('?')[0] !== '/api/shell/update') return false;
     if (!shellAuthorized(req) || req.method !== 'POST') {
@@ -82,10 +95,14 @@ export class DesktopInstall {
         return true;
       }
     }
-    let s: { phase?: unknown; message?: unknown; logPath?: unknown; seq?: unknown };
+    let s: { phase?: unknown; message?: unknown; logPath?: unknown; seq?: unknown; version?: unknown; progress?: unknown };
     try {
       s = JSON.parse(body);
     } catch {
+      res.writeHead(400).end();
+      return true;
+    }
+    if (!s || typeof s !== 'object') {
       res.writeHead(400).end();
       return true;
     }
@@ -93,8 +110,16 @@ export class DesktopInstall {
     const seq = Number.isSafeInteger(s.seq) ? s.seq as number : null;
     const stale = seq !== null && seq !== 1 && seq <= this.shellSeq;
     if (seq !== null && !stale) this.shellSeq = seq;
-    if (!stale && (s.phase === 'building' || s.phase === 'restarting' || s.phase === 'failed')) {
-      this.setShellStatus({ phase: s.phase, ...(typeof s.message === 'string' ? { message: s.message } : {}), ...(typeof s.logPath === 'string' ? { logPath: s.logPath } : {}) });
+    const { phase, version, progress, message, logPath } = s;
+    if (!stale && (phase === 'idle' || phase === 'checking' || phase === 'available' || phase === 'latest' || phase === 'building'
+      || phase === 'downloading' || phase === 'installing' || phase === 'restarting' || phase === 'failed')) {
+      this.setShellStatus({
+        phase,
+        ...(typeof version === 'string' ? { version } : {}),
+        ...(typeof progress === 'number' ? { progress } : {}),
+        ...(typeof message === 'string' ? { message } : {}),
+        ...(typeof logPath === 'string' ? { logPath } : {}),
+      });
     }
     res.writeHead(200, { 'Content-Type': 'application/json' }).end('{}');
     return true;

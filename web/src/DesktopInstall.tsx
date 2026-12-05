@@ -1,39 +1,48 @@
 import { useEffect, useState, type CSSProperties } from 'react';
 import { create } from 'zustand';
-import type { DesktopInstallState, DesktopShellMessage } from '../../server/protocol.ts';
-import { inTauri, invoke, errorText, listenDesktopUpdate, installDesktopUpdate, type DesktopBuild, type DesktopUpdate } from './tauri.ts';
+import type { ClientMessage, DesktopInstallState, DesktopPart, DesktopShellBuild, DesktopShellMessage, DesktopShellStatus, ServerMessage } from '../../server/protocol.ts';
+import { errorText, inTauri, installDesktopUpdate, invoke, listenDesktopUpdate } from './tauri.ts';
 import { useLayoutVars } from './layoutVars.ts';
 import { updateNoticeKind, useUpdate } from './releases.ts';
 
-// shell: set when the server runs inside the desktop app, so this Chrome window offers its rebuild instead of an install.
-const useDesktop = create<{ state: DesktopInstallState; dismissed: boolean; dismissing: boolean; shell: Omit<DesktopShellMessage, 'type'> | null }>(() => ({
-  state: { phase: 'checking' }, dismissed: true, dismissing: false, shell: null,
+type ShellBuild = DesktopShellBuild | {
+  version: string;
+  kind?: DesktopShellBuild['kind'];
+  canRebuild: boolean;
+  commit: string | null;
+  dirty: boolean;
+};
+type ShellMessage = Omit<DesktopShellMessage, 'build'> & { build: ShellBuild };
+
+const useDesktop = create<{ state: DesktopInstallState; dismissed: boolean; dismissing: boolean; shell: ShellMessage | null; connected: boolean; attached: boolean }>(() => ({
+  state: { phase: 'checking' }, dismissed: true, dismissing: false, shell: null, connected: false, attached: false,
 }));
 let socket: WebSocket | null = null;
 let users = 0;
 let retry = 0;
 
 function connect() {
-  if (socket || !users || inTauri()) return;
+  if (socket || !users) return;
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?desktop-install=1`);
   socket = ws;
-  ws.onopen = () => ws.send(JSON.stringify({ type: 'desktop-install-status' }));
+  ws.onopen = () => ws.send(JSON.stringify({ type: inTauri() ? 'desktop-shell-status' : 'desktop-install-status' } satisfies ClientMessage));
   ws.onmessage = (event) => {
-    const message = JSON.parse(event.data);
+    const message: ServerMessage | ShellMessage = JSON.parse(event.data);
     if (message.type === 'desktop-install') useDesktop.setState({ state: message.state, dismissed: message.dismissed, dismissing: false });
-    if (message.type === 'desktop-shell') useDesktop.setState({ shell: { build: message.build, status: message.status } });
+    if (message.type === 'desktop-shell') useDesktop.setState({ shell: message, connected: true, attached: false });
+    if (message.type === 'desktop-shell-unavailable') useDesktop.setState({ shell: null, attached: true });
   };
   ws.onclose = () => {
     if (socket !== ws) return;
     socket = null;
-    useDesktop.setState({ state: { phase: 'failed', message: 'The connection closed. Check that tarcsweb is running and try again.' }, dismissing: false });
+    useDesktop.setState({ state: { phase: 'failed', message: 'The connection closed. Check that tarcsweb is running and try again.' }, dismissing: false, connected: false });
     if (users) retry = window.setTimeout(connect, 3000);
   };
 }
 
-function useDesktopInstall() {
+function useDesktopInstall(enabled = true) {
   useEffect(() => {
-    if (inTauri()) return;
+    if (!enabled) return;
     users++;
     connect();
     return () => {
@@ -42,8 +51,9 @@ function useDesktopInstall() {
       const ws = socket;
       socket = null;
       ws?.close();
+      useDesktop.setState({ connected: false });
     };
-  }, []);
+  }, [enabled]);
   return useDesktop();
 }
 
@@ -56,7 +66,7 @@ function start() {
     return;
   }
   useDesktop.setState({ state: { phase: 'downloading', progress: 0 } });
-  socket.send(JSON.stringify({ type: 'desktop-install-start' }));
+  socket.send(JSON.stringify({ type: 'desktop-install-start' } satisfies ClientMessage));
 }
 
 function dismiss() {
@@ -66,7 +76,7 @@ function dismiss() {
     return;
   }
   useDesktop.setState({ dismissing: true });
-  socket.send(JSON.stringify({ type: 'desktop-install-dismiss' }));
+  socket.send(JSON.stringify({ type: 'desktop-install-dismiss' } satisfies ClientMessage));
 }
 
 const buttonStyle: CSSProperties = { width: 200, maxWidth: '100%', fontVariantNumeric: 'tabular-nums' };
@@ -92,65 +102,40 @@ function InstallFeedback({ state }: { state: DesktopInstallState }) {
   </p>;
 }
 
-function rebuildFromChrome() {
-  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'desktop-shell-rebuild' }));
-}
+const parts: [DesktopPart, string][] = [['server', 'Server'], ['web', 'Web'], ['tauri', 'Tauri'], ['native', 'Native']];
 
-// The Tauri window's rebuild section, for a Chrome window the desktop app opened; the shell does the build.
-function ShellRebuildSection({ shell }: { shell: NonNullable<ReturnType<typeof useDesktop.getState>['shell']> }) {
-  const { build, status } = shell;
-  const pending = status.phase === 'building' || status.phase === 'restarting';
-  const label = status.phase === 'building' ? 'Rebuilding…' : status.phase === 'restarting' ? 'Restarting…'
-    : status.phase === 'failed' ? 'Try again' : 'Rebuild from source';
-  return <div className="set-f">
-    <div className="set-card" aria-live="polite" aria-atomic="true">
-      <p className="set-hint">{build.version ? `Version ${build.version}` : 'Desktop app'}</p>
-      {build.canRebuild && <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-        <button type="button" className="set-btn" style={buttonStyle} disabled={pending} aria-busy={pending} onClick={rebuildFromChrome}>{label}</button>
-        <span className="set-hint">{build.commit ?? 'Commit unavailable'}{build.dirty ? ' with local changes' : ''}</span>
-      </div>}
-      {status.phase === 'restarting' && <p className="set-hint">The desktop app is restarting with the new build.</p>}
-      {status.message && <p className={status.phase === 'failed' ? 'set-err' : 'set-hint'} style={{ overflowWrap: 'anywhere' }}>{status.message}</p>}
-      {status.logPath && <p className="set-hint" style={{ overflowWrap: 'anywhere' }}>Log: {status.logPath}</p>}
-    </div>
+function DesktopVersions({ build }: { build: ShellBuild }) {
+  // Older servers send only commit/dirty; current ones (and Tauri's desktop_info) send parts.
+  if (!('parts' in build && build.parts) && 'commit' in build) return <p className="set-hint">
+    {build.commit ? <code title={build.commit}>{build.commit.slice(0, 12)}</code> : 'Commit unavailable'}{build.dirty && ' · Modified'}
+  </p>;
+  const versions: DesktopShellBuild['parts'] = build.parts ?? {};
+  const records = Object.values(versions);
+  const mismatch = records.some((part) => part.commit !== records[0].commit || part.dirty !== records[0].dirty);
+  return <div className="set-desktop-versions">
+    {mismatch && <p className="set-err">Versions differ</p>}
+    <table aria-label="Component versions">
+      <thead><tr><th scope="col">Component</th><th scope="col">Commit</th><th scope="col">Built (UTC)</th></tr></thead>
+      <tbody>{parts.map(([id, name]) => {
+        const part = versions[id];
+        return <tr key={id}>
+          <th scope="row">{name}</th>
+          <td>{part ? <><code title={part.commit}>{part.commit.slice(0, 12)}</code>{part.dirty && ' · Modified'}</> : 'Unknown'}</td>
+          <td>{part && <time dateTime={part.builtAt}>{part.builtAt.slice(0, 16).replace('T', ' ')}</time>}</td>
+        </tr>;
+      })}</tbody>
+    </table>
   </div>;
 }
 
-export function DesktopInstallSection() {
-  const { state, shell } = useDesktopInstall();
-  if (inTauri()) return <DesktopUpdateSection />;
-  if (shell) return <ShellRebuildSection shell={shell} />;
-  return <div className="set-f" data-desktop-install={state.phase}>
-    <div className="set-card" aria-live="polite" aria-atomic="true">
-      {state.phase !== 'unavailable' && <InstallButton state={state} />}
-      <InstallFeedback state={state} />
-    </div>
-  </div>;
-}
+type DesktopAction = 'rebuild' | 'check-update' | 'install-update';
 
-const useDesktopUpdate = create<{ build: DesktopBuild | null; status: DesktopUpdate }>(() => ({
-  build: null, status: { phase: 'idle' },
-}));
-
-function DesktopUpdateSection() {
-  const { build, status } = useDesktopUpdate();
-  useEffect(() => {
-    let active = true;
-    let unlisten: (() => void) | undefined;
-    void listenDesktopUpdate((status) => useDesktopUpdate.setState({ status })).then((stop) => {
-      if (!active) stop();
-      else unlisten = stop;
-    });
-    void Promise.all([invoke<DesktopBuild>('desktop_info'), invoke<DesktopUpdate | null>('update_status')])
-      .then(([build, status]) => {
-        if (active) useDesktopUpdate.setState({ build, status: status ?? { phase: 'idle' } });
-      }).catch((error) => {
-        if (active) useDesktopUpdate.setState({ status: { phase: 'failed', message: errorText(error, 'Could not read desktop build information') } });
-      });
-    return () => { active = false; unlisten?.(); };
-  }, []);
+function DesktopUpdateSection({ build, status, connected, run }: {
+  build: ShellBuild; status: DesktopShellStatus; connected: boolean; run: (action: DesktopAction) => void;
+}) {
+  const source = build.kind === 'source' || (build.kind === undefined && build.canRebuild);
   const pending = ['checking', 'building', 'downloading', 'installing', 'restarting'].includes(status.phase);
-  const source = build?.kind === 'source';
+  const action = source ? 'rebuild' : status.phase === 'available' ? 'install-update' : 'check-update';
   const label = status.phase === 'checking' ? 'Checking…'
     : status.phase === 'building' ? 'Rebuilding…'
       : status.phase === 'downloading' ? `Downloading…${status.progress == null ? '' : ` ${status.progress}%`}`
@@ -159,38 +144,73 @@ function DesktopUpdateSection() {
             : status.phase === 'available' ? 'Update and restart'
               : status.phase === 'failed' ? 'Try again'
                 : source ? 'Rebuild from source' : 'Check for updates';
-  const run = async () => {
-    if (!build || pending) return;
-    const install = status.phase === 'available';
-    useDesktopUpdate.setState({ status: { phase: source ? 'building' : install ? 'downloading' : 'checking' } });
-    try {
-      if (source) {
-        const current = await invoke<DesktopBuild>('desktop_info');
-        useDesktopUpdate.setState({ build: current });
-        await invoke('rebuild');
-      } else if (install) await installDesktopUpdate();
-      else await invoke('check_update');
-    } catch (error) {
-      useDesktopUpdate.setState({ status: { phase: 'failed', message: errorText(error, 'Could not update the desktop app') } });
-    }
-  };
+  const feedback = !connected && status.phase !== 'restarting' ? 'Disconnected'
+    : status.phase === 'available' ? `Version ${status.version} available`
+      : status.phase === 'latest' ? 'Up to date'
+        : status.phase === 'failed' ? status.message || (source ? 'Rebuild failed' : 'Update failed') : undefined;
   return <div className="set-f">
+    <div className="set-card">
+      <p className="set-hint">{build.version ? `Version ${build.version}` : 'Desktop app'}</p>
+      {(source ? build.canRebuild : build.kind === 'release') && <button
+        type="button" className="set-btn" style={buttonStyle} disabled={pending || !connected} aria-busy={pending}
+        onClick={() => run(action)}
+      >{label}</button>}
+      <div role="status" hidden={!feedback} className={status.phase === 'failed' || !connected ? 'set-err' : 'set-hint'}>
+        {feedback}
+      </div>
+      <DesktopVersions build={build} />
+    </div>
+  </div>;
+}
+
+function AttachedDesktopUpdateSection() {
+  const [build, setBuild] = useState<ShellBuild | null>(null);
+  const [status, setStatus] = useState<DesktopShellStatus>({ phase: 'idle' });
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listenDesktopUpdate((event) => {
+      if (active) setStatus({ ...event, progress: event.progress ?? undefined });
+    }).then((stop) => {
+      if (active) unlisten = stop;
+      else stop();
+    });
+    void Promise.all([invoke<ShellBuild>('desktop_info'), invoke<DesktopShellStatus | null>('update_status')])
+      .then(([info, current]) => {
+        if (!active) return;
+        setBuild(info);
+        setStatus(current ?? { phase: 'idle' });
+      }).catch(() => {
+        if (active) setStatus({ phase: 'failed' });
+      });
+    return () => { active = false; unlisten?.(); };
+  }, []);
+  if (!build) return <p className="set-hint" role="status">{status.phase === 'failed' ? 'Desktop information unavailable' : 'Loading…'}</p>;
+  const run = (action: DesktopAction) => {
+    setStatus({ phase: action === 'rebuild' ? 'building' : action === 'install-update' ? 'downloading' : 'checking' });
+    const request = action === 'install-update' ? installDesktopUpdate() : invoke(action === 'rebuild' ? 'rebuild' : 'check_update');
+    void request.catch((error) => setStatus({ phase: 'failed', message: errorText(error, 'Update failed') }));
+  };
+  return <DesktopUpdateSection build={build} status={status} connected run={run} />;
+}
+
+export function DesktopInstallSection() {
+  const { state, shell, connected, attached } = useDesktopInstall();
+  if (shell) return <DesktopUpdateSection build={shell.build} status={shell.status} connected={connected} run={(action) => {
+    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: `desktop-shell-${action}` } satisfies ClientMessage));
+  }} />;
+  if (inTauri() && attached) return <AttachedDesktopUpdateSection />;
+  if (inTauri()) return <p className="set-hint" role="status">{state.phase === 'failed' ? 'Disconnected' : 'Loading…'}</p>;
+  return <div className="set-f" data-desktop-install={state.phase}>
     <div className="set-card" aria-live="polite" aria-atomic="true">
-      <p className="set-hint">{build ? `Version ${build.version}` : 'Desktop app'}</p>
-      {build && (!source || build.canRebuild) && <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-        <button type="button" className="set-btn" style={buttonStyle} disabled={pending} aria-busy={pending} onClick={() => void run()}>{label}</button>
-        {source && <span className="set-hint">{build.commit ?? 'Commit unavailable'}{build.dirty ? ' with local changes' : ''}</span>}
-      </div>}
-      {status.phase === 'available' && <p className="set-hint">Version {status.version} is available.</p>}
-      {status.phase === 'latest' && <p className="set-hint">You have the latest version</p>}
-      {status.message && <p className={status.phase === 'failed' ? 'set-err' : 'set-hint'} style={{ overflowWrap: 'anywhere' }}>{status.message}</p>}
-      {status.logPath && <p className="set-hint" style={{ overflowWrap: 'anywhere' }}>Log: {status.logPath}</p>}
+      {state.phase !== 'unavailable' && <InstallButton state={state} />}
+      <InstallFeedback state={state} />
     </div>
   </div>;
 }
 
 export function DesktopInstallNotice() {
-  const { state, dismissed, dismissing } = useDesktopInstall();
+  const { state, dismissed, dismissing } = useDesktopInstall(!inTauri());
   const updateVisible = useUpdate((s) => updateNoticeKind(s) !== null);
   const [offered, setOffered] = useState(false);
   const notice = useLayoutVars<HTMLElement>();

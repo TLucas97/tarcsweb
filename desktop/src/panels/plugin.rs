@@ -397,11 +397,16 @@ impl Desktop {
                 let label = string("label").unwrap_or(href).to_owned();
                 if href.starts_with("https://") || href.starts_with("http://") {
                     let href = href.to_owned();
+                    let desktop = cx.weak_entity();
                     Button::new(format!("plugin-link-{path:?}")).cursor_pointer()
                         .link()
                         .small()
                         .label(label)
-                        .on_click(move |_, _, cx| cx.open_url(&href))
+                        .on_click(move |_, window, cx| {
+                            if !crate::conversation::open_app_link(&href, &desktop, window, cx) {
+                                cx.open_url(&href);
+                            }
+                        })
                         .into_any_element()
                 } else {
                     div().child(label).into_any_element()
@@ -415,9 +420,15 @@ impl Desktop {
                         string("text").unwrap_or_default().to_owned(),
                     )
                     .image_source(|_| gpui::ImageSource::Custom(Arc::new(|_, _| None)))
-                    .on_link_click(|url, _, _, cx| {
-                        if url.starts_with("https://") || url.starts_with("http://") {
-                            cx.open_url(url);
+                    .on_link_click({
+                        let desktop = cx.weak_entity();
+                        move |url, event, window, cx| {
+                            if !event.is_right_click()
+                                && !crate::conversation::open_app_link(url, &desktop, window, cx)
+                                && (url.starts_with("https://") || url.starts_with("http://"))
+                            {
+                                cx.open_url(url);
+                            }
                         }
                     }),
                 )

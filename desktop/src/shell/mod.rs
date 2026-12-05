@@ -12,7 +12,7 @@ pub(crate) use sound::{SoundBus, WorkSound};
 
 use crate::{
     conversation::{ConversationFind, ConversationReading, ConversationScroll},
-    dock::DockLayout,
+    dock::{CardEdge, CardPlacement, DockLayout},
     panels::PanelState,
     protocol::{
         ClientMessage, DockState, PerfProfile, SeqEvent, ServerEvent, ServerMessage,
@@ -21,6 +21,7 @@ use crate::{
     server::{self, Incoming, ServerRuntime},
     state::{ConnectionState, SessionState, Store},
     theme::{Appearance, GAP, Palette, TextScale, TypeRole},
+    theme::focus_overlay::{FocusLayer, FocusMode, FocusOverlay, close_focus, focus_open, install_focus_layer, open_focus},
 };
 use async_channel::Sender;
 use gpui::{
@@ -70,7 +71,7 @@ pub struct Desktop {
     pub(crate) plugin_notice_open: bool,
     pub(crate) plugin_attachment: Option<crate::conversation::PluginAttachment>,
     pub(crate) conversation_focus: FocusHandle,
-    pub(crate) panel_tabs_focus: [FocusHandle; 5],
+    pub(crate) panel_tabs_focus: [FocusHandle; 6],
     pub(crate) panel_toggle_focus: FocusHandle,
     pub(crate) composer: Entity<TextareaState>,
     pub(crate) composer_ui: crate::composer::ComposerState,
@@ -91,6 +92,8 @@ pub struct Desktop {
     pub(crate) title_row_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<Pixels>>>>,
     pub(crate) panel: crate::panels::PanelId,
     pub(crate) call_active: bool,
+    pub(crate) call: Option<crate::call::NativeCall>,
+    pub(crate) call_transport: crate::call::CallTransport,
     pub(crate) panel_ui: PanelState,
     pub(crate) github: crate::panels::github::GithubPane,
     pub(crate) opening: Option<Instant>,
@@ -117,9 +120,15 @@ pub struct Desktop {
     window_title: String,
     desktop_notices: attention::DesktopNotices,
     heads_up: heads_up::HeadsUpState,
+    bottom_row_height: std::rc::Rc<std::cell::Cell<Option<Pixels>>>,
+    focus_layer: Entity<FocusLayer>,
+    focus_lite: bool,
+    work_focus: Option<FocusHandle>,
+    work_restored: Option<Instant>,
     notice_last: Option<SharedString>,
     notice_info: Option<SharedString>,
     notice_timer: Option<Task<()>>,
+    pub(crate) offline_replay: bool,
     toast_deadline: Option<f64>,
     toast_timer: Option<Task<()>>,
     toast_paused_since: Option<f64>,
@@ -128,8 +137,6 @@ pub struct Desktop {
     show_all_toasts: bool,
     debug_toast_until: Option<f64>,
     pub(crate) parts: part::Parts,
-    // The open replay viewer, over everything (web: the .rp modal dialog).
-    pub(crate) replay: Option<gpui::AnyView>,
 }
 
 impl Desktop {
@@ -209,35 +216,29 @@ impl Desktop {
         let list = ListState::new(0, ListAlignment::Bottom, px(360.));
         list.set_follow_mode(FollowMode::Tail);
         let weak = cx.weak_entity();
-        list.set_scroll_handler(move |scroll, window, cx| {
-            let near_top = scroll.visible_range.start < 3 && !scroll.is_following_tail;
+        list.set_scroll_handler(move |_, window, cx| {
             let weak = weak.clone();
             window.defer(cx, move |window, cx| {
                 let _ = weak.update(cx, |app, cx| {
                     app.conversation_scroll.manual_scroll();
                     app.conversation_scrolled(window, cx);
                     app.schedule_history_trim(cx);
-                    if near_top
-                        && app
-                            .conversation_scroll
-                            .edge_resume
-                            .is_none_or(|until| until <= Instant::now())
-                        && app
-                            .conversation_scroll
-                            .history_error
-                            .is_none_or(|failed| failed.elapsed() >= Duration::from_secs(3))
-                    {
-                        app.load_history_page(None, window, cx);
-                    }
                     cx.notify();
                 });
             });
         });
-        let outbound = Self::connect(runtime.clone(), window, cx);
+        let offline_replay = Self::offline_replay_requested();
+        let mut store = Store::default();
+        let outbound = if offline_replay {
+            store.connection = ConnectionState::Disconnected;
+            async_channel::bounded(1).0
+        } else {
+            Self::connect(runtime.clone(), window, cx)
+        };
         let probe = config.map(|config| stress::start(config, window, cx));
 
         Self {
-            store: Store::default(),
+            store,
             palette,
             text_scale: panel_ui.preferences.text_scale(),
             list,
@@ -272,6 +273,8 @@ impl Desktop {
                 }),
             panel,
             call_active: false,
+            call: None,
+            call_transport: Default::default(),
             panel_ui,
             github: Default::default(),
             opening: None,
@@ -282,7 +285,7 @@ impl Desktop {
             snapshot_number: 0,
             open_on_connect,
             first_paint: None,
-            reconnect_allowed: true,
+            reconnect_allowed: !offline_replay,
             reconnect_attempt: 0,
             reconnect_timer: None,
             pending_open: None,
@@ -298,9 +301,15 @@ impl Desktop {
             window_title: String::new(),
             desktop_notices: attention::DesktopNotices::default(),
             heads_up: heads_up::HeadsUpState::default(),
+            bottom_row_height: Default::default(),
+            focus_layer: install_focus_layer(cx),
+            focus_lite: false,
+            work_focus: None,
+            work_restored: None,
             notice_last: None,
             notice_info: None,
             notice_timer: None,
+            offline_replay,
             toast_deadline: None,
             toast_timer: None,
             toast_paused_since: None,
@@ -309,7 +318,6 @@ impl Desktop {
             show_all_toasts: false,
             debug_toast_until: None,
             parts: part::Parts::new(cx),
-            replay: None,
         }
     }
 
@@ -346,7 +354,7 @@ impl Desktop {
     }
 
     fn reconnect(&mut self, window: &Window, cx: &Context<Self>) {
-        if matches!(self.store.connection, ConnectionState::Disconnected) {
+        if !self.offline_replay && matches!(self.store.connection, ConnectionState::Disconnected) {
             self.reconnect_timer = None;
             self.reconnect_allowed = true;
             self.store.connection = ConnectionState::Connecting;
@@ -370,6 +378,9 @@ impl Desktop {
     }
 
     pub(crate) fn request(&mut self, mut message: ClientMessage) -> bool {
+        if self.offline_replay {
+            return false;
+        }
         // Behave mode drops writes before they leave and reports them as sent, like the web filter.
         if !behave::allows(&message, &self.store) {
             return true;
@@ -379,6 +390,7 @@ impl Desktop {
             ClientMessage::Open { .. }
                 | ClientMessage::Resume { .. }
                 | ClientMessage::Branch { .. }
+                | ClientMessage::ContinueInWorktree { .. }
                 | ClientMessage::CommanderOpen { .. }
         );
         if opening
@@ -440,6 +452,7 @@ impl Desktop {
 
     fn perform_selection(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.remember_conversation_position(&id);
+        self.reset_link_ui(window, cx);
         self.start_visible = false;
         self.stop_conversation_reading();
         self.plugin_notice_open = false;
@@ -452,6 +465,7 @@ impl Desktop {
         self.toast_pause_ms = 0.;
         self.toast_leaving.clear();
         self.panel_ui.expanded = false;
+        self.panel_ui.work_sheet = false;
         self.panel_ui.panel_hidden_changed = None;
         self.panel_ui.hidden = self.panel_ui.preferences.minimized_sessions.contains(&id);
         if self.stress.is_none() && self.panel_ui.preferences.last_session.as_ref() != Some(&id) {
@@ -484,6 +498,7 @@ impl Desktop {
         self.opening = None;
         self.first_paint = None;
         self.panel_ui.expanded = false;
+        self.panel_ui.work_sheet = false;
         self.panel_ui.history_target = None;
         self.plugin_notice_open = false;
         self.heads_up.reset_viewport();
@@ -495,9 +510,10 @@ impl Desktop {
     }
 
     pub(crate) fn can_write(&self) -> bool {
+        // The silent recap uses the normal reply button while request() blocks server actions.
         self.stress.is_none()
             && self.pending_switch.is_none()
-            && self.store.connected()
+            && (self.store.connected() || self.capture_has_session() && self.store.voice_on)
             && self.store.selected().is_some()
     }
 
@@ -572,7 +588,7 @@ impl Desktop {
         }
         if self.store.notice != self.notice_last {
             self.notice_last.clone_from(&self.store.notice);
-            self.notice_timer = self.store.notice.clone().map(|notice| {
+            self.notice_timer = self.store.notice.clone().filter(|_| !self.offline_replay).map(|notice| {
                 let timer = cx.background_executor().timer(Duration::from_secs(6));
                 cx.spawn(async move |weak, cx| {
                     timer.await;
@@ -609,6 +625,8 @@ impl Desktop {
                 self.reconnect_attempt = 0;
                 self.reconnect_timer = None;
                 self.store.notice = None;
+                // The server resends live links after hello, so a removal missed while away cannot linger.
+                self.store.links.clear();
                 self.store.connection = ConnectionState::Connected {
                     port: endpoint.port,
                     web_port: endpoint.web_port,
@@ -632,7 +650,8 @@ impl Desktop {
                 return;
             }
             Incoming::Closed => {
-                self.call_active = false;
+                self.panel_ui.stop_account_checks();
+                self.call_disconnected(cx);
                 self.outbound.close();
                 self.heads_up.clear_answers();
                 self.pending_switch = None;
@@ -694,15 +713,13 @@ impl Desktop {
             cx.notify();
             return;
         }
-        if let ServerMessage::Call { state, .. } = &message {
-            self.call_active = matches!(state,
-                crate::protocol::CallState::Connecting | crate::protocol::CallState::Live
-                    | crate::protocol::CallState::Reconnecting);
-        }
+        self.observe_call(&message, cx);
+        self.observe_call_panel(&message, cx);
         self.observe_audio(&message, window, cx);
         self.panel_ui
             .observe(&message, self.store.current.as_deref());
         self.github_observe(&message, cx);
+        self.observe_link(&message, window, cx);
         if self.observe_composer_message(&message, window, cx) {
             return;
         }
@@ -739,7 +756,13 @@ impl Desktop {
                     }
                     self.store.tab_order = order;
                 }
+                let selected_roots: Vec<_> = self.store.view_roots.keys().cloned().collect();
                 self.store.replace_roster(open);
+                for id in selected_roots {
+                    if self.store.view_root(&id).is_none() {
+                        self.github_root_changed(&id, cx);
+                    }
+                }
                 let open: std::collections::HashSet<String> = self.store.roster.iter().map(|s| s.id.clone()).collect();
                 crate::blocks::forget_closed_replays(|id| open.contains(id), cx);
                 self.dock_tab_focus.retain(|id, _| self.store.tab_order.contains(id));
@@ -831,6 +854,7 @@ impl Desktop {
                     self.capture_conversation_row(window, cx);
                     self.capture_conversation_find(window, cx);
                     self.capture_composer_menu(window, cx);
+                    self.capture_link_fixture(window, cx);
                     self.first_paint = Some(stress::OpeningPaint::new(
                         started,
                         self.store.active.loaded_events,
@@ -860,6 +884,10 @@ impl Desktop {
                 self.list.splice(0..0, added);
                 for index in changed {
                     self.list.remeasure_items(index + added..index + added + 1);
+                }
+                // The former first row drew the 28 px history-top slot; its cached height is stale now.
+                if added > 0 {
+                    self.list.remeasure_items(added..added + 1);
                 }
                 self.complete_find_history(true, window, cx);
                 if self.conversation_scroll.capture_history {
@@ -993,7 +1021,55 @@ impl Desktop {
         }
     }
 
-    fn render_toasts(&mut self, viewport: gpui::Pixels, cx: &Context<Self>) -> impl IntoElement {
+    fn connection_notice_top(&self, viewport: Pixels) -> Pixels {
+        self.title_row_bounds.get()
+            .map_or(px(if viewport >= px(1600.) { 48. } else { 86. }), |bounds| bounds.bottom() + px(8.))
+    }
+
+    fn show_connection_status(&self) -> bool {
+        !self.store.connected() && !self.capture_has_session()
+    }
+
+    pub(crate) fn connection_notice_bottom(&self, viewport: Pixels) -> Option<Pixels> {
+        (self.store.notice.is_some() || self.show_connection_status())
+            .then(|| self.connection_notice_top(viewport) + px(CONNECTION_NOTICE_HEIGHT))
+    }
+
+    fn render_connection_notice(&self, viewport: Pixels, top: Pixels, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let disconnected = self.show_connection_status();
+        let notice = self.store.notice.clone().or_else(|| {
+            disconnected.then(|| {
+                if !self.reconnect_allowed {
+                    "Disconnected from the local server.".into()
+                } else if self.store.connection_generation == 0 && self.reconnect_attempt == 0 {
+                    "Connecting…".into()
+                } else {
+                    "Reconnecting…".into()
+                }
+            })
+        })?;
+        let info = self.store.notice.is_none() || self.notice_info.as_ref() == Some(&notice);
+        let tooltip = notice.clone();
+        let p = self.palette;
+        Some(div().absolute().top(top).left_0().right_0().flex().justify_center()
+            .child(div().id("connection-notice").role(if info { Role::Status } else { Role::Alert })
+                .aria_label(notice.clone()).h(px(CONNECTION_NOTICE_HEIGHT)).max_w((viewport * 0.60).min(px(560.)))
+                .min_w_0().px(px(8.)).rounded(px(6.)).bg(p.soft).flex().items_center().gap(px(6.))
+                .text_color(if info { p.muted } else { p.red }).text_size(self.text_scale.size(TypeRole::Meta))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
+                .child(div().min_w_0().truncate().child(notice))
+                .children((!self.offline_replay && matches!(self.store.connection, ConnectionState::Disconnected)).then(|| {
+                    Button::new("reconnect").cursor_pointer().ghost().h(px(22.)).px(px(6.))
+                        .label("Retry").tooltip("Retry connection")
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.reconnect(window, cx);
+                            cx.notify();
+                        }))
+                })))
+            .into_any_element())
+    }
+
+    fn render_toasts(&mut self, top: Pixels, cx: &Context<Self>) -> impl IntoElement {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1065,16 +1141,10 @@ impl Desktop {
         }
         let toasts = self.store.current.clone();
         let palette = self.palette;
-        let top = match (viewport < px(1600.), self.store.notice.is_some()) {
-            (true, true) => 116.,
-            (true, false) => 86.,
-            (false, true) => 78.,
-            (false, false) => 52.,
-        };
         div()
             .id("toast-slot")
             .absolute()
-            .top(px(top))
+            .top(top)
             .left(px(16.))
             .right(px(16.))
             .flex()
@@ -1086,6 +1156,9 @@ impl Desktop {
                 slot.child(
                     Button::new("more-toasts").cursor_pointer()
                         .ghost()
+                        .h(px(24.)).px(px(10.)).rounded_full()
+                        .bg(palette.fill).text_color(palette.on_fill)
+                        .text_size(self.text_scale.size(TypeRole::Meta))
                         .label(format!("+{hidden} more"))
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.show_all_toasts = true;
@@ -1096,6 +1169,7 @@ impl Desktop {
             .children(visible.into_iter().skip(hidden).map(|(toast, until)| {
                 let session = toasts.clone();
                 let id = toast.id.clone();
+                let tooltip = toast.text.clone();
                 let toast_row = div()
                     .id(format!("toast-{}", toast.id))
                     .role(Role::Status)
@@ -1122,7 +1196,10 @@ impl Desktop {
                     .items_center()
                     .gap(px(10.))
                     .max_w(px(560.))
-                    .child(div().min_w_0().font_weight(gpui::FontWeight::NORMAL).whitespace_normal().child(toast.text))
+                    .child(div().id("toast-text").min_w_0().font_weight(gpui::FontWeight::NORMAL)
+                        .whitespace_normal().line_clamp(3).text_ellipsis()
+                        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
+                        .child(toast.text))
                     .child(
                         Button::new(SharedString::from(format!("dismiss-toast-{}", toast.id))).cursor_pointer()
                             .ghost()
@@ -1188,25 +1265,6 @@ impl Desktop {
                     toast_row.into_any_element()
                 }
             }))
-            .children(self.store.notice.iter().cloned().map(|notice| {
-                let info = self.notice_info.as_ref() == Some(&notice);
-                div()
-                    .id("connection-notice")
-                    .role(if info { Role::Status } else { Role::Alert })
-                    .aria_label(notice.clone())
-                    .bg(self.palette.surface)
-                    .rounded(px(10.))
-                    .px(px(12.))
-                    .py(px(7.))
-                    .border_1()
-                    .border_color(self.palette.line)
-                    .text_color(if info {
-                        self.palette.muted
-                    } else {
-                        self.palette.red
-                    })
-                    .child(notice)
-            }))
     }
 
     pub(crate) fn capture_debug_toast(&mut self) {
@@ -1239,6 +1297,7 @@ impl Desktop {
 }
 
 const MIN_COLUMN: f32 = 360.;
+const CONNECTION_NOTICE_HEIGHT: f32 = 24.;
 
 #[derive(Clone, Copy)]
 struct ColumnInsets {
@@ -1277,10 +1336,14 @@ impl ColumnInsets {
         } else {
             (left, right)
         };
+        // Beside the sidebar the capped column centres on the window, so resizing the sidebar leaves it put until it would touch.
         let cap = |left, right| {
             let excess = (viewport - left - right - px(1080.)).max(px(0.));
-            let center = if layout == DockLayout::Sidebar { excess / 2. } else { px(0.) };
-            (left + center, right + excess - center)
+            if layout != DockLayout::Sidebar {
+                return (left, right + excess);
+            }
+            let column_left = ((viewport - px(1080.)) / 2.).clamp(left, left + excess);
+            (column_left, right + excess - (column_left - left))
         };
         let (left, right) = cap(left, right);
         let (composer_left, composer_right) = if narrow { (px(12.), px(12.)) } else { (left, right) };
@@ -1377,9 +1440,82 @@ impl Desktop {
 }
 
 impl Desktop {
-    fn title_part(&self, max_width: gpui::Pixels, cx: &Context<Self>) -> gpui::AnyElement {
-        self.parts.place("title", part::Fit::Measured, move |app, _, cx| app.render_title_row(max_width, cx).into_any_element())
-            .unwrap_or_else(|| self.render_title_row(max_width, cx).into_any_element())
+    fn sync_shell_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lite = self.lite_mode();
+        if self.focus_lite != lite {
+            self.focus_lite = lite;
+            self.focus_layer.update(cx, |layer, cx| {
+                layer.set_lite(lite);
+                cx.notify();
+            });
+        }
+        let expanded = self.panel_ui.expanded && self.store.selected().is_some();
+        if let Some(handle) = &self.work_focus {
+            if !expanded && handle.contains_focused(window, cx) {
+                close_focus(window, cx);
+            }
+            return;
+        }
+        if !expanded {
+            return;
+        }
+        let desktop = cx.weak_entity();
+        let restore = desktop.clone();
+        let overlay = FocusOverlay::new("Work", self.palette, FocusMode::Fill, move |_, _, cx| {
+            desktop.update(cx, |app, cx| {
+                div().size_full().child(app.render_panel(cx)).into_any_element()
+            })
+                .unwrap_or_else(|_| gpui::Empty.into_any_element())
+        })
+        .work()
+        .on_close(move |window, cx| {
+            window.defer(cx, move |window, cx| {
+                let _ = restore.update(cx, |app, cx| {
+                    app.work_focus = None;
+                    app.panel_ui.expanded = false;
+                    app.panel_ui.agent_search = None;
+                    if window.viewport_size().width < px(1024.) {
+                        app.set_side_panel_hidden(!app.panel_ui.work_sheet, window, cx);
+                    } else {
+                        app.work_restored = Some(Instant::now());
+                        if window.focused(cx).is_none() {
+                            app.panel_tab_focus(app.panel).focus(window, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        });
+        open_focus(overlay, window, cx);
+        self.work_focus = window.focused(cx);
+    }
+
+    pub(crate) fn bottom_obstruction(&self, window: &Window) -> Pixels {
+        self.bottom_row_height.get().unwrap_or_else(|| {
+            let working = if window.viewport_size().width >= px(720.) && self.store.selected().is_some() {
+                self.working_strip_height()
+            } else {
+                px(0.)
+            };
+            self.composer_triggers.composer_height() + self.heads_up.flow_height() + working + px(GAP + 3.)
+        })
+    }
+
+    pub(crate) fn heads_up_room(&self, window: &Window) -> Pixels {
+        let viewport = window.viewport_size();
+        let header = self.title_row_bounds.get().map_or(px(82.), |bounds| bounds.bottom());
+        let strip = if viewport.width >= px(720.) && self.store.selected().is_some() {
+            self.working_strip_height()
+        } else {
+            px(0.)
+        };
+        (viewport.height - header - self.composer_triggers.composer_height()
+            - strip - px(GAP + 3. + 30. + 48.)).max(px(40.))
+    }
+
+    fn title_part(&self, max_width: Pixels, viewport: Pixels, cx: &Context<Self>) -> gpui::AnyElement {
+        self.parts.place("title", part::Fit::Measured, move |app, _, cx| app.render_title_row(max_width, viewport, cx).into_any_element())
+            .unwrap_or_else(|| self.render_title_row(max_width, viewport, cx).into_any_element())
     }
 }
 
@@ -1389,21 +1525,26 @@ impl Render for Desktop {
         self.parts.begin_frame(window, cx);
         self.watch_project_commands();
         self.watch_changed_files(cx);
-        self.select_capture_view(window, cx);
         self.capture_replay(window, cx);
+        self.select_capture_view(window, cx);
         self.sync_expanded_agent(window, cx);
+        self.sync_shell_focus(window, cx);
         self.sync_window_feedback(window, cx);
         self.sync_audio(cx);
         let palette = self.palette;
         let heads_ups = self.render_action_heads_ups(window, cx);
-        // The transcript's padded tail runs 30 px behind the working-line slot; a heads-up adds its height plus 8 px (`--hh`).
-        let transcript_overlap = if window.viewport_size().width >= px(720.) && self.store.selected().is_some() {
-            px(if heads_ups.is_some() { 52. } else { 30. })
-        } else {
+        // The padded list tail runs behind the working slot (30) or the heads-up row (44, the web's 54 px tail).
+        // A footer card (handoff, group notes) sits below that padding, so it ends above the heads-up instead.
+        let transcript_overlap = if window.viewport_size().width < px(720.) || self.store.selected().is_none() {
             px(0.)
+        } else if heads_ups.is_none() {
+            px(30.)
+        } else if self.has_footer_card() || self.heads_up_capture_open() || self.plugin_notice_open {
+            px(0.)
+        } else {
+            px(44.)
         };
-        let show_grid = !self.panel_ui.preferences.plain_background
-            && palette.appearance != crate::theme::Appearance::Carbon;
+        let show_grid = !self.panel_ui.preferences.plain_background;
         let light_grid = show_grid
             && window.is_window_active()
             && self.window_visible
@@ -1426,6 +1567,9 @@ impl Render for Desktop {
         let viewport_height = window.viewport_size().height;
         let content_width = viewport - layout_width;
         let center_title = viewport >= px(1600.);
+        let notice_top = self.connection_notice_top(viewport);
+        let connection_notice = self.render_connection_notice(viewport, notice_top, cx);
+        let toast_top = self.connection_notice_bottom(viewport).map_or(notice_top, |bottom| bottom + px(6.));
         let title_inset = match dock_layout {
             DockLayout::Top => self.top_dock_bounds.frame().map_or(px(0.), |frame| frame.right() + px(16.)),
             DockLayout::Rail => px(0.),
@@ -1438,14 +1582,28 @@ impl Render for Desktop {
         let card_width = if commander {
             (viewport * 0.22).clamp(px(380.), px(420.))
         } else {
-            (viewport * 0.34).clamp(px(440.), px(600.))
+            // Rail included: the width dragged on its edge, else the large sidebar's widest (dock/appearance.rs SIDEBAR_MAX).
+            self.panel_ui.preferences.card_width.map_or_else(
+                || (viewport * 0.4).clamp(px(240.), px(480.)),
+                |width| px(f32::from(width)).min(viewport * 0.5),
+            ) - crate::panels::RAIL_WIDTH
         };
         let side_width = card_width + crate::panels::RAIL_WIDTH;
+        // While the edge is held only the card resizes; the column moves once on release, as on the web.
         let browser_width = (viewport * 0.24).clamp(px(320.), px(460.));
+        let expanded = self.panel_ui.expanded && self.store.selected().is_some();
+        let has_panel = self.store.selected().is_some()
+            && (!self.store.active.transcript.rows.is_empty()
+                || commander
+                || expanded
+                || self.call.is_some());
+        // A minimized Work card gives its room back to the column; a docked browser keeps it.
+        let card_room = (has_panel && !self.panel_ui.hidden)
+            || (self.browser_open() && !self.panel_ui.browser_full);
         let mut target = ColumnInsets::for_dock(dock_layout, layout_width, viewport, Some(side_width), browser_width);
         // Below a 360 px column the open Work card folds to its pill instead of crushing the composer.
         let cramped = viewport - target.left - target.right < px(MIN_COLUMN);
-        if cramped {
+        if cramped || !card_room {
             target = ColumnInsets::for_dock(dock_layout, layout_width, viewport, None, browser_width);
         }
         let (insets, sidebar_progress, rail_opacity) =
@@ -1501,27 +1659,49 @@ impl Render for Desktop {
             })
         .max(px(100.));
         let marker = stress::paint_marker(self);
-        let expanded = self.panel_ui.expanded && self.store.selected().is_some();
         let browser_open = self.browser_open();
         let browser_full = self.panel_ui.browser_full && browser_open;
         let browser_docked =
             browser_open && !browser_full && content_width >= px(1024.) && !expanded;
         let (conversation_opacity, reveal) = self.switch_progress(window, cx);
-        let has_panel = self.store.selected().is_some()
-            && (!self.store.active.transcript.rows.is_empty()
-                || commander
-                || expanded);
         let wide = viewport >= px(1024.);
+        if wide && self.panel_ui.work_sheet {
+            self.panel_ui.work_sheet = false;
+            self.panel_ui.hidden = self.store.current.as_ref().is_some_and(|id| {
+                self.panel_ui.preferences.minimized_sessions.contains(id)
+            });
+            self.github_sync(cx);
+        }
+        let work_sheet = !wide && self.panel_ui.work_sheet && !expanded && !browser_full;
         let panel_fits = wide && !cramped && !expanded && (!browser_open || browser_docked);
         let show_panel = has_panel && !self.panel_ui.hidden && panel_fits;
+        if !show_panel {
+            self.panel_ui.card_drag = None;
+        }
+        let card_drag = self.panel_ui.card_drag;
+        let live_side_width = card_drag.filter(|drag| !commander && drag.edge.resizes_width())
+            .map_or(side_width, |drag| drag.width(viewport));
         let panel_transition = self
             .panel_ui
             .panel_hidden_changed
-            .filter(|_| !cx.reduce_motion())
+            .filter(|_| !cx.reduce_motion() && !self.lite_mode() && window.is_visible())
             .map(|started| started.elapsed().as_secs_f32() * 1000.);
         let elapsed = panel_transition.unwrap_or(f32::INFINITY);
+        let restore_opacity = if let Some(restored) = self.work_restored.take()
+            && show_panel && window.is_visible() && !cx.reduce_motion() && !self.lite_mode()
+        {
+            let progress = restored.elapsed().as_secs_f32() * 1000.
+                / crate::theme::focus_overlay::WORK_RESTORE_FADE_MS;
+            if progress < 1. {
+                self.work_restored = Some(restored);
+                window.request_animation_frame();
+            }
+            crate::dock::css_ease(progress.min(1.))
+        } else {
+            1.
+        };
         let panel_enter = if show_panel {
-            crate::dock::css_ease((elapsed / 200.).min(1.))
+            crate::dock::css_ease((elapsed / 200.).min(1.)) * restore_opacity
         } else {
             0.
         };
@@ -1531,7 +1711,9 @@ impl Render for Desktop {
             0.
         };
         let pill_enter = crate::dock::css_ease(((elapsed - 60.) / 200.).clamp(0., 1.));
-        let pill_travel = 8. * (1. - crate::dock::css_out(((elapsed - 60.) / 240.).clamp(0., 1.)));
+        let pill_progress = crate::dock::css_out(((elapsed - 60.) / 240.).clamp(0., 1.));
+        let pill_travel = 8. * (1. - pill_progress);
+        let pill_scale = 0.96 + 0.04 * pill_progress;
         let panel_leaving =
             has_panel && self.panel_ui.hidden && elapsed < 160. && panel_fits;
         if elapsed < 300. {
@@ -1542,26 +1724,32 @@ impl Render for Desktop {
         let composer_width = (viewport - insets.composer_left - insets.composer_right)
             .max(px(1.));
         let composer_left = insets.composer_left;
-        let mini_panel = has_panel && !show_panel && !expanded;
-        // The web gates the pill on the window width, so a side dock does not hide it.
-        let project_commands = (!expanded && viewport >= px(1024.))
-            .then(|| self.render_project_commands(viewport_height, cx))
-            .flatten();
+        let mini_panel = (has_panel || self.call_active) && !show_panel && !expanded && !work_sheet;
+        let pill_leaving = show_panel && elapsed < 160.;
         let composer_height = self.composer_triggers.composer_height();
+        let project_commands = (!expanded && !browser_full)
+            .then(|| self.render_project_commands(window, composer_height, cx))
+            .flatten();
         let mut work_bottom = composer_height + px(2. * GAP);
-        if project_commands.is_some() {
+        if project_commands.is_some() && viewport >= px(720.) {
             work_bottom = work_bottom.max(px(GAP + crate::dock::runbar::PILL_CLEARANCE));
         }
         let work_room = (viewport_height - px(GAP) - work_bottom).max(px(0.));
-        let (work_top, work_height) = if browser_docked {
-            (px(GAP), ((work_room - px(GAP)) / 2.).clamp(px(0.), px(520.)))
+        let split = ((work_room - px(GAP)) / 2.).max(px(0.));
+        let (placement, work_limit) = if browser_docked {
+            // Leave room for the browser controls and its page.
+            let room = (work_room - px(GAP) - split.min(px(200.))).max(px(0.));
+            (CardPlacement { top: px(GAP), height: split.min(px(520.)) }, px(GAP) + room)
         } else {
-            let height = work_room.min(px(760.));
-            (px(GAP) + (work_room - height) / 2., height)
+            let height = work_room.min(px(570.));
+            (CardPlacement { top: px(GAP) + (work_room - height) / 2., height }, px(GAP) + work_room)
         };
-        let (browser_top, browser_bottom) = if browser_full {
-            (px(GAP), px(GAP))
-        } else if browser_docked {
+        let placement = self.panel_ui.preferences.card_placement
+            .unwrap_or(placement).clamp(work_limit);
+        let CardPlacement { top: work_top, height: work_height } = card_drag
+            .filter(|drag| drag.edge != CardEdge::Left)
+            .map_or(placement, |drag| drag.placement(work_limit));
+        let (browser_top, browser_bottom) = if browser_docked {
             let top = if show_panel || panel_leaving {
                 work_top + work_height + px(GAP)
             } else {
@@ -1574,12 +1762,31 @@ impl Render for Desktop {
         let mut timing = frame_timing(render_started, self.parts.mode());
         let first_mark = timing.as_mut().map(|(first, _)| std::mem::replace(first, gpui::Empty.into_any_element()));
         let root = Self::window_key_context(cx)
-            .capture_action(cx.listener(|app, _: &Interrupt, _, cx| {
-                if app.dismiss_folder_color(cx) {
+            .when(self.composer_focus_open(), |root| root.key_context("ComposerFocus"))
+            .capture_action(cx.listener(|app, _: &Interrupt, window, cx| {
+                if !modal_open(window, cx) && !app.call_full_open(cx) && app.dismiss_folder_color(cx) {
                     cx.stop_propagation();
                 }
             }))
             .capture_key_down(cx.listener(|app, event: &gpui::KeyDownEvent, window, cx| {
+                if modal_open(window, cx) || app.call_full_open(cx) {
+                    return;
+                }
+                if app.composer_focus_open() {
+                    let key = &event.keystroke;
+                    let mods = key.modifiers;
+                    if key.key == "escape" {
+                        window.dispatch_action(Box::new(Interrupt), cx);
+                    } else if !(mods.control && key.key == "tab"
+                        || (mods.alt || mods.control)
+                            && matches!(key.key.as_bytes(), [b'[' | b']' | b'`' | b'1'..=b'9']))
+                    {
+                        return;
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape"
                     && (app.close_arrange(window, cx) || app.dismiss_usage_on_escape(window, cx))
                 {
@@ -1618,8 +1825,9 @@ impl Render for Desktop {
             .flex()
             .flex_col()
             .on_scroll(cx.listener(|app, event: &gpui::ScrollEvent, window, cx| {
-                if event.position.x <= px(GAP)
-                    || event.position.x >= window.viewport_size().width - px(GAP)
+                if !modal_open(window, cx) && !app.composer_focus_open()
+                    && (event.position.x <= px(GAP)
+                        || event.position.x >= window.viewport_size().width - px(GAP))
                 {
                     app.scroll_conversation_gutter(event, window, cx);
                 }
@@ -1647,6 +1855,9 @@ impl Render for Desktop {
             .font_family(self.panel_ui.preferences.app_font())
             .text_color(palette.ink)
             .children(first_mark)
+            .when(palette.appearance == crate::theme::Appearance::Carbon, |root| {
+                root.child(self.parts.carbon.layer())
+            })
             .when(show_grid, |root| root.child(self.parts.grid(palette, light_grid, cx)))
             .child(
                 div()
@@ -1685,7 +1896,7 @@ impl Render for Desktop {
                                                 false,
                                                 crate::dock::DockItem::Title,
                                                 div().relative().left(side_title_x).top(px(1.)).min_w_0()
-                                                    .child(self.title_part(title_max_width, cx)),
+                                                    .child(self.title_part(title_max_width, viewport, cx)),
                                             )))
                                     })
                                     .child(
@@ -1697,41 +1908,6 @@ impl Render for Desktop {
                                                 actions.relative().top(px(-4.))
                                             })
                                             .ml_auto()
-                                            .when(!self.store.connected(), |actions| {
-                                                // Before the first connection there is nothing to reconnect to, so name the cause instead.
-                                                let never = self.store.connection_generation == 0;
-                                                let unreachable = never && self.reconnect_attempt > 0;
-                                                actions.when(unreachable, |actions| actions.child(
-                                                    div()
-                                                        .id("server-unreachable")
-                                                        .role(Role::Status)
-                                                        .aria_label("Can't reach the local server")
-                                                        .flex()
-                                                        .items_center()
-                                                        .px(px(4.))
-                                                        .text_size(self.text_scale.size(TypeRole::Meta))
-                                                        .text_color(palette.muted)
-                                                        .child("Can't reach the local server"),
-                                                ))
-                                                .child(
-                                                    Button::new("reconnect").cursor_pointer()
-                                                        .ghost()
-                                                        .label(if unreachable || !self.reconnect_allowed {
-                                                            if never { "Retry" } else { "Reconnect" }
-                                                        } else if self.reconnect_attempt > 0 {
-                                                            "Reconnecting…"
-                                                        } else {
-                                                            "Connecting…"
-                                                        })
-                                                        .tooltip("Retry connection")
-                                                        .on_click(cx.listener(
-                                                            |app, _, window, cx| {
-                                                                app.reconnect(window, cx);
-                                                                cx.notify();
-                                                            },
-                                                        )),
-                                                )
-                                            })
                                             .child(self.parts.place("header-actions", part::Fit::Measured, |app, _, cx| {
                                                 app.render_header_actions(cx).into_any_element()
                                             }).unwrap_or_else(|| self.render_header_actions(cx).into_any_element())),
@@ -1748,7 +1924,7 @@ impl Render for Desktop {
                                         root.child(self.place_dock_control(
                                             true,
                                             crate::dock::DockItem::Title,
-                                            row.relative().top(px(2.)).child(self.title_part(title_max_width, cx)),
+                                            row.relative().top(px(2.)).child(self.title_part(title_max_width, viewport, cx)),
                                         ))
                                     }
                                 },
@@ -1766,7 +1942,7 @@ impl Render for Desktop {
                                         .child(self.place_dock_control(
                                             dock_layout == DockLayout::Top,
                                             crate::dock::DockItem::Title,
-                                            div().flex_none().max_w_full().child(self.title_part(title_max_width, cx)),
+                                            div().flex_none().max_w_full().child(self.title_part(title_max_width, viewport, cx)),
                                         )),
                                 ),
                             )
@@ -1839,6 +2015,7 @@ impl Render for Desktop {
                                 let wide = window.viewport_size().width >= px(720.);
                                 let working = (wide && self.store.selected().is_some())
                                     .then(|| self.render_working_slot(cx));
+                                let bottom_row_height = self.bottom_row_height.clone();
                                 div()
                                     .flex_none()
                                     .w(composer_width)
@@ -1848,12 +2025,20 @@ impl Render for Desktop {
                                     .pt(px(3.))
                                     .font_family(self.panel_ui.preferences.message_font())
                                     .text_size(self.text_scale.size(TypeRole::Body))
+                                    .child(gpui::canvas(
+                                        move |bounds, window, _| {
+                                            if bottom_row_height.replace(Some(bounds.size.height)) != Some(bounds.size.height) {
+                                                window.request_animation_frame();
+                                            }
+                                        },
+                                        |_, _, _, _| {},
+                                    ).absolute().inset_0())
                                     .children(heads_ups)
                                     .children(self.render_prompt_suggestion(cx))
                                     .children(working)
                                     .child({
                                         // Keep picker text on the same pixel grid as its trigger on pulse and input frames.
-                                        let fit = if self.has_open_composer_picker() {
+                                        let fit = if self.has_open_composer_picker() || self.composer_focus_layered() {
                                             part::Fit::Live
                                         } else {
                                             part::Fit::Measured
@@ -1871,33 +2056,58 @@ impl Render for Desktop {
                                 let opacity = if show_panel { panel_enter } else {
                                     1. - crate::dock::css_ease((elapsed / 140.).min(1.))
                                 };
+                                let tuck = 0.03 * if show_panel {
+                                    1. - crate::dock::css_out((elapsed / 240.).min(1.))
+                                } else {
+                                    crate::dock::css_out((elapsed / 160.).min(1.))
+                                };
                                 root.child(
                                     div()
                                         .absolute()
-                                        .top(work_top)
-                                        .h(work_height)
+                                        .top(work_top + work_height * tuck * 0.5)
+                                        .h(work_height * (1. - tuck))
                                         .right(px(GAP - travel))
                                         .opacity(opacity)
-                                        .w(side_width)
-                                        .child(self.render_panel(cx)),
+                                        .w(live_side_width * (1. - tuck))
+                                        .child(self.render_panel(cx))
+                                        .when(show_panel && work_height > px(0.), |card| {
+                                            let mut handle = |edge| {
+                                                self.render_card_edge(edge, viewport, live_side_width,
+                                                    CardPlacement { top: work_top, height: work_height },
+                                                    work_limit, !commander, cx)
+                                            };
+                                            card.child(handle(CardEdge::Top))
+                                                .child(handle(CardEdge::Bottom))
+                                                .when(!commander, |card| {
+                                                    card.child(handle(CardEdge::Left))
+                                                        .child(handle(CardEdge::TopLeft))
+                                                        .child(handle(CardEdge::BottomLeft))
+                                                })
+                                        }),
                                 )
                             })
                             .children(project_commands)
-                            .when(mini_panel && !browser_full, |root| {
+                            .when((mini_panel || pill_leaving) && !browser_full, |root| {
+                                let (travel, opacity, scale) = if pill_leaving {
+                                    let t = crate::dock::css_out(elapsed / 160.);
+                                    (8. * t, 1. - crate::dock::css_ease((elapsed / 140.).min(1.)), 1. - 0.04 * t)
+                                } else {
+                                    (pill_travel, pill_enter, pill_scale)
+                                };
                                 root.child(
                                     div()
                                         .absolute()
-                                        .right(px(GAP - pill_travel))
-                                        .opacity(pill_enter)
+                                        .right(px(GAP - travel))
+                                        .opacity(opacity)
                                         .when(wide && !browser_docked, |mini| {
                                             mini.top(gpui::relative(0.5)).mt(px(-52.))
                                         })
                                         .when(!wide, |mini| mini.top(px(58.)))
                                         .when(browser_docked, |mini| mini.top(px(GAP)))
-                                        .child(self.render_work_pill(panel_fits, cx)),
+                                        .child(self.render_work_pill(!wide || panel_fits, scale, pill_leaving, cx)),
                                 )
                             })
-                            .when(browser_open, |root| {
+                            .when(browser_open && !browser_full, |root| {
                                 root.child(
                                     div()
                                         .absolute()
@@ -1905,13 +2115,10 @@ impl Render for Desktop {
                                         .min_h_0()
                                         .top(browser_top)
                                         .bottom(browser_bottom)
-                                        .when(browser_full, |body| body.left(px(GAP)))
-                                        .when(!browser_full, |body| {
-                                            body.w(if browser_docked {
-                                                browser_width
-                                            } else {
-                                                px(640.).min(content_width - px(2. * GAP))
-                                            })
+                                        .w(if browser_docked {
+                                            browser_width
+                                        } else {
+                                            px(640.).min(content_width - px(2. * GAP))
                                         })
                                         .children(self.render_browser()),
                                 )
@@ -1943,42 +2150,35 @@ impl Render for Desktop {
             .children(sidebar_handle)
             .children(motion_marker)
             .children(self.render_click_ripple())
-            .when(expanded, |root| {
-                root.child(
-                    div()
-                        .id("panel-scrim")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .bg(self.chrome_scrim(0.22))
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.panel_ui.expanded = false;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .inset(px(GAP))
-                        .occlude()
-                        .child(self.render_panel(cx)),
-                )
-            })
             .children(self.render_chrome_menu(window, cx))
             .children(self.render_arrange(window, cx))
-            .child(self.render_toasts(window.viewport_size().width, cx))
+            .children(connection_notice)
+            .child(self.render_toasts(toast_top, cx))
+            .when(work_sheet, |root| {
+                let height = (viewport_height - composer_height - px(3. * GAP)).clamp(px(0.), px(640.));
+                root.child(div().id("work-sheet-scrim").absolute().inset_0().occlude()
+                    .bg(self.chrome_scrim(0.22))
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.set_side_panel_hidden(true, window, cx);
+                        cx.notify();
+                    })))
+                    .child(div().id("work-sheet").absolute().top(px(GAP)).right(px(GAP))
+                        .w((viewport - px(2. * GAP)).clamp(px(0.), px(480.))).h(height)
+                        .occlude().child(self.render_panel(cx)))
+            })
             .children(self.render_find(window.viewport_size().width < px(720.), cx))
             .children(self.render_settings_scrim(window, cx))
-            .children(self.replay.clone())
+            .children(self.render_connect_gate(cx))
+            .child(self.focus_layer.clone())
+            .children(self.render_call_panel(window, cx))
             .children(marker)
             .child(self.parts.watch_input());
         root.children(timing.map(|(_, last)| last))
     }
 }
 
-// A gpui-component dialog or the replay viewer is open: shortcuts for the conversation and sessions stay off.
 pub(crate) fn modal_open(window: &mut Window, cx: &mut gpui::App) -> bool {
-    window.has_active_dialog(cx) || crate::blocks::replay_open(cx)
+    window.has_active_dialog(cx) || focus_open(cx)
 }
 
 /// `TARCSWEB_GPUI_FRAME_TIMING=file` logs, per frame, ms from render start to the end of layout, prepaint and paint.

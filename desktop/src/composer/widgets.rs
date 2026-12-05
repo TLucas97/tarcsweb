@@ -30,6 +30,9 @@ pub(super) struct Widgets {
     mcp_live: bool,
     mcp_phase: Option<McpPhase>,
     mcp_error: Option<String>,
+    mcp_applying: BTreeMap<String, bool>,
+    mcp_applied: bool,
+    mcp_scroll: gpui::ScrollHandle,
     mcp_auth: BTreeMap<String, AuthState>,
     usage_open: BTreeSet<String>,
     usage_nested: BTreeSet<String>,
@@ -48,6 +51,99 @@ enum AuthState {
 enum UsageDetail {
     Loading,
     Ready(Option<Vec<ContextDetail>>),
+}
+
+#[derive(gpui::IntoElement)]
+struct SkillOverflow {
+    rows: Vec<(String, Option<String>, bool)>,
+    p: Palette,
+    lite: bool,
+}
+
+#[derive(gpui::IntoElement)]
+struct McpHoverRow {
+    row: gpui::Stateful<gpui::Div>,
+    index: usize,
+    fill: Hsla,
+    lite: bool,
+}
+
+impl gpui::RenderOnce for McpHoverRow {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl gpui::IntoElement {
+        let state = window.use_keyed_state(("mcp-hover", self.index), cx, |_, _| {
+            std::cell::Cell::new((false, None::<std::time::Instant>))
+        });
+        let (hovered, changed) = state.read(cx).get();
+        let elapsed = changed.map_or(1., |at| (at.elapsed().as_secs_f32() / 0.12).min(1.));
+        let animate = !self.lite && !cx.reduce_motion() && window.is_visible() && elapsed < 1.;
+        let progress = if animate { crate::dock::css_ease(elapsed) } else { 1. };
+        self.row
+            .bg(self.fill.opacity(if hovered { progress } else { 1. - progress }))
+            .on_hover(move |hovered, window, cx| {
+                state.read(cx).set((*hovered, Some(std::time::Instant::now())));
+                window.refresh();
+            })
+            .children(animate.then(|| gpui::canvas(|_, _, _| (), |bounds, _, window, _| {
+                if bounds.intersects(&window.content_mask().bounds) {
+                    window.request_animation_frame();
+                }
+            }).absolute().inset_0()))
+    }
+}
+
+impl gpui::RenderOnce for SkillOverflow {
+    fn render(mut self, window: &mut Window, cx: &mut gpui::App) -> impl gpui::IntoElement {
+        use gpui::AnimationExt as _;
+        let p = self.p;
+        let focus = window.use_keyed_state("skill-overflow-focus", cx, |_, cx| cx.focus_handle().tab_stop(true))
+            .read(cx).clone();
+        let bounds = window.use_keyed_state("skill-overflow-bounds", cx, |_, _| {
+            std::rc::Rc::new(std::cell::Cell::new(None::<gpui::Bounds<gpui::Pixels>>))
+        }).read(cx).clone();
+        let open = focus.is_focused(window) && window.last_input_was_keyboard()
+            || bounds.get().is_some_and(|b| b.contains(&window.mouse_position()));
+        let record = bounds.clone();
+        let count = self.rows.len();
+        let tip = bounds.get().filter(|_| open).map(|bounds| {
+            self.rows.sort_by_key(|(_, _, lost)| *lost);
+            let width = px(300.).min((window.viewport_size().width - px(16.)).max(px(0.)));
+            let card = div().id("skill-overflow-tip").role(gpui::Role::Tooltip)
+                .w(width).px(px(12.)).py(px(10.)).rounded(px(10.))
+                .border_1().border_color(p.line).bg(p.surface).shadow_md()
+                .flex().flex_col().gap(px(6.)).text_size(px(12.))
+                .children(self.rows.into_iter().map(|(name, desc, lost)| {
+                    div().flex().flex_col()
+                        .child(div().font_weight(gpui::FontWeight::SEMIBOLD)
+                            .when(lost, |line| line.text_color(p.faint).line_through())
+                            .child(name))
+                        .children(if lost { Some("Dropped by the last compaction.".to_owned()) } else { desc }.map(|text| {
+                            div().line_clamp(2).text_ellipsis().text_color(p.muted).child(text)
+                        }))
+                }));
+            let card = if self.lite || cx.reduce_motion() {
+                card.into_any_element()
+            } else {
+                card.with_animation("skill-overflow-in", gpui::Animation::new(Duration::from_millis(120)), |card, t| {
+                    card.relative().top(px(4. * (1. - crate::dock::css_out(t)))).opacity(t)
+                }).into_any_element()
+            };
+            gpui::deferred(gpui::anchored().anchor(gpui::Anchor::BottomRight)
+                .attach(bounds, gpui::Anchor::TopRight).offset(point(px(0.), px(-8.)))
+                .child(card)).with_priority(2)
+        });
+        div().id("composer-skill-overflow")
+            .track_focus(&focus)
+            .aria_label(format!("{count} more skills"))
+            .relative().flex().items_center().h(px(22.)).px(px(7.))
+            .rounded(px(6.)).border_1().border_color(p.line)
+            .focus_visible(|badge| badge.border_color(p.accent))
+            .text_size(px(11.)).text_color(if open { p.ink } else { p.muted })
+            .on_hover(|_, window, _| window.refresh())
+            .child(gpui::canvas(move |bounds, _, _| record.set(Some(bounds)), |_, _, _, _| {})
+                .absolute().inset_0())
+            .child(format!("+{count}"))
+            .children(tip)
+    }
 }
 
 fn mcp_source(group: &McpGroup) -> &str {
@@ -174,6 +270,15 @@ impl Desktop {
             widgets.mcp_live = *live;
             widgets.mcp_phase.clone_from(phase);
             widgets.mcp_error.clone_from(error);
+            if !widgets.mcp_applying.is_empty() {
+                if error.is_some() {
+                    widgets.staged.append(&mut widgets.mcp_applying);
+                } else if phase.is_none() {
+                    widgets.mcp_applying.retain(|key, enabled| servers.iter()
+                        .any(|row| row.key == *key && (row.pending.is_some() || row.on != *enabled)));
+                    widgets.mcp_applied = widgets.mcp_applying.is_empty();
+                }
+            }
             widgets.mcp_auth.retain(|name, _| {
                 servers.iter().any(|row| {
                     row.key == *name
@@ -192,6 +297,7 @@ impl Desktop {
     pub(super) fn open_composer_mcp(&mut self) {
         if let Some(session_id) = self.store.current.clone() {
             self.composer_ui.widgets.staged.clear();
+            self.composer_ui.widgets.mcp_applied = false;
             self.composer_ui.widgets.mcp_loading =
                 self.request(ClientMessage::McpStatus { session_id });
         }
@@ -220,24 +326,28 @@ impl Desktop {
             servers: Some(servers),
             keep_default: Some(keep_default),
         }) {
-            self.composer_ui.widgets.staged.clear();
+            let widgets = &mut self.composer_ui.widgets;
+            widgets.mcp_applying = std::mem::take(&mut widgets.staged);
+            widgets.mcp_applied = false;
         }
         cx.notify();
     }
 
-    pub(super) fn render_composer_mcp(&self, query: &str, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn render_composer_mcp(&self, query: &str, window: &Window, cx: &Context<Self>) -> AnyElement {
         let widgets = &self.composer_ui.widgets;
+        let p = self.palette;
+        let scroll = widgets.mcp_scroll.clone();
         let query = query.trim().to_lowercase();
-        let disabled = widgets.mcp_phase.is_some() || !self.can_write();
+        let disabled = widgets.mcp_phase.is_some() || !widgets.mcp_applying.is_empty() || !self.can_write();
         let list = div()
             .id("composer-mcp-rows")
-            .max_h(px(260.))
+            .max_h(px(380.).min(window.viewport_size().height * 0.5))
+            .track_scroll(&scroll)
             .overflow_y_scroll()
             .flex()
-            .flex_col()
-            .gap(px(4.));
+            .flex_col();
         let mut count = 0_usize;
-        let mut list = list;
+        let mut groups = [Vec::new(), Vec::new()];
         for row in &widgets.mcp {
             let source = mcp_source(&row.group);
             if row.group == McpGroup::Builtin
@@ -251,7 +361,8 @@ impl Desktop {
             let name = name
                 .strip_prefix("plugin:")
                 .map_or_else(|| name.to_owned(), |name| name.replace(':', " · "));
-            let checked = widgets.staged.get(&row.key).copied().unwrap_or(row.on);
+            let checked = widgets.staged.get(&row.key).or_else(|| widgets.mcp_applying.get(&row.key))
+                .copied().unwrap_or(row.on);
             let staged = checked != row.on;
             let state = if staged || row.pending.is_some() {
                 "Pending".into()
@@ -269,32 +380,61 @@ impl Desktop {
             };
             let key = row.key.clone();
             let original = row.on;
+            let active = if widgets.mcp_live {
+                row.active.unwrap_or(row.pending.is_none() && matches!(
+                    row.state, Some(McpRowState::Case1(McpRowStateCase1::Connected))
+                ))
+            } else {
+                row.on
+            };
+            let editable = !(disabled || row.locked == Some(true));
             let needs_auth = matches!(
                 row.state,
                 Some(McpRowState::Case1(McpRowStateCase1::NeedsAuth))
             );
-            let auth = needs_auth.then(|| self.render_mcp_auth(&key, disabled, cx));
-            list = list.child(
-                div()
+            let auth = (needs_auth && checked && original && row.pending.is_none())
+                .then(|| self.render_mcp_auth(&key, disabled, cx));
+            let toggle = move |app: &mut Desktop, on: bool, cx: &mut Context<Desktop>| {
+                let widgets = &mut app.composer_ui.widgets;
+                let staged = &mut widgets.staged;
+                widgets.mcp_applied = false;
+                if on == original {
+                    staged.remove(&key);
+                } else {
+                    staged.insert(key.clone(), on);
+                }
+                cx.notify();
+            };
+            let switch = toggle.clone();
+            let element = div()
+                    .id(("mcp-server", count))
+                    .relative()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .p(px(6.))
+                    .gap(px(10.))
+                    .pr(px(8.))
                     .rounded(px(8.))
-                    .bg(self.palette.soft)
+                    .when(editable, |row| row.cursor_pointer().on_click(cx.listener(
+                        move |app, _, _, cx| toggle(app, !checked, cx)
+                    )))
                     .child(
                         div()
+                            .id("mcp-name")
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(div().truncate().child(name.clone()))
+                            .pl(px(10.)).py(px(6.))
+                            .child(div().flex().items_center().gap(px(6.)).min_w_0()
+                                .child(div().min_w_0().truncate().child(name.clone()))
+                                .child(div().flex_none().rounded(px(4.)).px(px(5.)).bg(p.soft)
+                                    .text_size(px(11.)).text_color(p.muted).child(source.to_owned())))
                             .child(
                                 div()
                                     .truncate()
                                     .text_size(px(12.))
                                     .text_color(self.palette.muted)
-                                    .child(format!("{source} · {state}")),
+                                    .child(state),
                             )
                             .children(row.error.as_ref().map(|err| {
                                 div()
@@ -309,33 +449,44 @@ impl Desktop {
                             .color(self.palette.accent)
                             .accessibility_label(format!("Enable {name}"))
                             .checked(checked)
-                            .disabled(disabled || row.locked == Some(true))
-                            // styles.css:2603 `.mcp-row.locked` keeps the arrow.
-                            .when(!(disabled || row.locked == Some(true)), |el| el.cursor_pointer())
+                            .disabled(!editable)
+                            .when(editable, |el| el.cursor_pointer())
                             .small()
                             .on_change(cx.listener(move |app, on: &bool, _, cx| {
-                                let staged = &mut app.composer_ui.widgets.staged;
-                                if *on == original {
-                                    staged.remove(&key);
-                                } else {
-                                    staged.insert(key.clone(), *on);
-                                }
-                                cx.notify();
+                                switch(app, *on, cx);
                             })),
-                    ),
-            );
+                    );
+            groups[usize::from(!active)].push(if editable {
+                McpHoverRow { row: element, index: count, fill: p.soft, lite: self.lite_mode() }.into_any_element()
+            } else {
+                element.into_any_element()
+            });
         }
+        let list = list.children(groups.into_iter().enumerate().filter(|(_, rows)| !rows.is_empty())
+            .flat_map(|(index, rows)| {
+                let label = match (index == 0, widgets.mcp_live) {
+                    (true, true) => "Active in this session",
+                    (true, false) => "Selected for this session",
+                    (false, true) => "Not active",
+                    (false, false) => "Available",
+                };
+                std::iter::once(div().px(px(10.)).pt(px(if index == 0 { 4. } else { 9. })).pb(px(3.))
+                    .text_color(p.faint).text_size(px(11.)).child(label).into_any_element())
+                    .chain(rows)
+            }));
         let status = if widgets.mcp_loading {
             Some("Loading MCP servers…")
         } else {
             match widgets.mcp_phase {
                 Some(McpPhase::Waiting) => {
-                    Some("Waiting for this reply to end before restarting Claude Code.")
+                    Some("Waiting for this reply to end")
                 }
-                Some(McpPhase::Restarting) => Some("Restarting Claude Code to apply your changes."),
+                Some(McpPhase::Restarting) => Some("Restarting Claude Code…"),
                 Some(McpPhase::Starting) => Some("Starting Claude Code…"),
+                _ if !widgets.mcp_applying.is_empty() => Some("Applying…"),
                 _ if count == 0 && query.is_empty() => Some("No servers"),
                 _ if count == 0 => Some("No server matches"),
+                _ if widgets.mcp_applied => Some("Applied"),
                 _ if !widgets.mcp_live => Some("Claude Code isn’t running here yet."),
                 _ => None,
             }
@@ -344,37 +495,32 @@ impl Desktop {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .child(
-                div()
+            .child(div().relative().child(list)
+                .child(crate::dock::menu_bottom_fade(scroll.clone(), p.surface, 22.))
+                .child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+                    let opacity = (-f32::from(scroll.offset().y) / 22.).clamp(0., 1.);
+                    if opacity > 0. {
+                        window.paint_quad(gpui::fill(bounds, gpui::linear_gradient(
+                            180.,
+                            gpui::linear_color_stop(p.surface.opacity(opacity), 0.),
+                            gpui::linear_color_stop(p.surface.opacity(0.), 1.),
+                        )));
+                    }
+                }).absolute().top_0().left_0().right_0().h(px(22.))))
+            .child(div().mx(px(4.)).mt(px(6.)).pt(px(10.)).px(px(6.))
+                .border_t_1().border_color(p.line2).flex().flex_col().gap(px(8.))
+                .child(div()
+                    .id("mcp-pending")
+                    .role(gpui::Role::Status)
                     .text_size(px(12.))
-                    .text_color(self.palette.muted)
-                    .child("Stage changes, then apply."),
-            )
-            .child(list)
-            .children(status.map(|s| {
-                div()
-                    .text_size(px(12.))
-                    .text_color(self.palette.muted)
-                    .child(s)
-            }))
-            .children(widgets.mcp_error.as_ref().map(|e| {
-                div()
-                    .text_size(px(12.))
-                    .text_color(self.palette.red)
-                    .child(e.clone())
-            }))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(self.palette.muted)
+                    .text_color(p.muted)
                     .child(if pending == 0 {
                         "No unapplied changes".into()
                     } else {
-                        format!("{pending} changes ready to apply")
-                    }),
-            )
-            .child(
+                        let noun = if pending == 1 { "change" } else { "changes" };
+                        format!("{pending} {noun} ready to apply")
+                    }))
+                .child(
                 div().flex().flex_wrap().gap(px(4.)).children(
                     [
                         (false, "Apply to this session"),
@@ -385,14 +531,26 @@ impl Desktop {
                     .map(|(index, (keep, label))| {
                         Button::new(("mcp-apply", index)).cursor_pointer()
                             .small()
+                            .ghost()
+                            .rounded(px(8.))
+                            .bg(if keep { p.soft } else { p.appearance.color("--coral-wash").unwrap_or(p.accent.opacity(0.12)) })
+                            .text_color(if keep { p.ink } else { p.accent_text })
                             .label(label)
                             .disabled(disabled || pending == 0)
                             .on_click(
                                 cx.listener(move |app, _, _, cx| app.apply_composer_mcp(keep, cx)),
                             )
                     }),
-                ),
-            )
+                )))
+            .children(widgets.mcp_error.as_deref().or(status).map(|message| {
+                div().id("mcp-status").role(gpui::Role::Status)
+                    .mx(px(4.)).mt(px(4.)).pt(px(8.)).px(px(6.))
+                    .border_t_1().border_color(p.soft).text_size(px(12.))
+                    .text_color(if widgets.mcp_error.is_some() { p.red } else if widgets.mcp_applied {
+                        p.appearance.color("--green").unwrap_or(p.muted)
+                    } else { p.muted })
+                    .child(message.to_owned())
+            }))
             .into_any_element()
     }
 
@@ -408,6 +566,7 @@ impl Desktop {
                 .on_click(cx.listener({
                     let key = key.clone();
                     move |app, _, _, cx| {
+                        cx.stop_propagation();
                         if let Some(session_id) = app.store.current.clone()
                             && app.can_write()
                             && app.request(ClientMessage::McpAuth {
@@ -454,7 +613,10 @@ impl Desktop {
                             .small()
                             .ghost()
                             .label(if *manual { "Connect" } else { "Open sign-in" })
-                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                cx.open_url(&url);
+                            }),
                     )
                     .child(
                         Button::new(ElementId::Name(format!("mcp-check-{key}").into())).cursor_pointer()
@@ -464,6 +626,7 @@ impl Desktop {
                             .accessibility_label(format!("Check sign-in for {key}"))
                             .disabled(disabled)
                             .on_click(cx.listener(move |app, _, _, cx| {
+                                cx.stop_propagation();
                                 if let Some(session_id) = app.store.current.clone()
                                     && app.can_write()
                                     && app.request(ClientMessage::McpReconnect {
@@ -492,17 +655,17 @@ impl Desktop {
             .rev()
             .find(|s| s.lost.is_none())
             .or_else(|| skills.last())?;
-        let label = if skills.len() > 1 {
-            format!("{} +{}", skill.name, skills.len() - 1)
-        } else {
-            skill.name.clone()
-        };
         let tooltip = skill
             .desc
             .as_ref()
             .or(skill.path.as_ref())
             .cloned()
             .unwrap_or_else(|| "No description".into());
+        let tooltip = if skill.lost.is_some() {
+            format!("{tooltip}\nDropped by the last compaction.")
+        } else {
+            tooltip
+        };
         let to_attach = skill
             .lost
             .and_then(|_| skill.path.as_ref())
@@ -510,12 +673,17 @@ impl Desktop {
                 name: skill.name.clone(),
                 path: path.clone(),
             });
-        Some(
+        let p = self.palette;
+        Some(div().flex().items_center().gap(px(4.)).min_w_0().child(
             Button::new("composer-active-skill").cursor_pointer()
                 .track_focus(&self.composer_triggers.skills)
                 .small()
                 .ghost()
-                .label(label)
+                .max_w(px(130.))
+                .child(div().min_w_0().truncate()
+                    .text_size(self.text_scale.reading_size(TypeRole::Caption))
+                    .when(skill.lost.is_some(), |name| name.text_color(p.faint).line_through())
+                    .child(skill.name.clone()))
                 .accessibility_label(format!("Active skills, {}", skill.name))
                 .tooltip(tooltip)
                 .on_click(cx.listener(move |app, _, window, cx| {
@@ -525,8 +693,13 @@ impl Desktop {
                         app.toggle_composer_trigger(Picker::Skills, window, cx);
                     }
                 }))
-                .into_any_element(),
-        )
+            ).children((skills.len() > 1).then(|| SkillOverflow {
+                rows: skills.iter().rev().filter(|other| !std::ptr::eq(*other, skill)).map(|other| {
+                    (other.name.clone(), other.desc.clone(), other.lost.is_some())
+                }).collect(),
+                p,
+                lite: self.lite_mode(),
+            })).into_any_element())
     }
 
     pub(super) fn composer_usage_label(&self) -> String {
@@ -841,7 +1014,7 @@ impl Desktop {
     }
 
     fn usage_section(&self, name: &str, value: String, color: Hsla, separator: bool) -> gpui::Div {
-        let font = self.text_scale.size(TypeRole::Ui);
+        let font = self.text_scale.reading_size(TypeRole::Ui);
         div()
             .flex()
             .flex_col()
@@ -866,7 +1039,7 @@ impl Desktop {
     }
 
     fn usage_note(&self, id: impl Into<ElementId>, note: String) -> gpui::Stateful<gpui::Div> {
-        let font = self.text_scale.size(TypeRole::Meta);
+        let font = self.text_scale.reading_size(TypeRole::Meta);
         div()
             .id(id)
             .role(gpui::Role::Label)
@@ -953,7 +1126,7 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> AnyElement {
         let p = self.palette;
-        let font = self.text_scale.size(TypeRole::Meta);
+        let font = self.text_scale.reading_size(TypeRole::Meta);
         let tokens = token_count(category.tokens);
         let expandable = category.id.as_ref().filter(|_| category.more.is_some());
         let open = expandable.is_some_and(|id| self.composer_ui.widgets.usage_open.contains(id));
@@ -1050,7 +1223,7 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> gpui::Div {
         let p = self.palette;
-        let font = self.text_scale.size(TypeRole::Meta);
+        let font = self.text_scale.reading_size(TypeRole::Meta);
         div()
             .ml(px(14.))
             .mt(px(2.))

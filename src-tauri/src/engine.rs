@@ -28,35 +28,28 @@ pub fn saved() -> Option<String> {
     raw["openMode"].as_str().map(str::to_owned)
 }
 
-// The GPUI client beside this executable, on PATH, or in the checkout's release build in dev.
+// The GPUI client comes from the active installation or the development build.
 pub fn native_bin() -> Option<PathBuf> {
     if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         return None;
     }
     let name = if cfg!(windows) { "tarcsweb-desktop.exe" } else { "tarcsweb-desktop" };
-    if let Some(path) = std::env::var_os("TARCSWEB_NATIVE_BIN").filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(path)).filter(|p| p.is_file());
+    if let Some(install) = crate::update::source_install() {
+        return Some(install.join("native").join(name)).filter(|p| p.is_file());
     }
     let beside = std::env::current_exe().ok()?.with_file_name(name);
     if beside.is_file() {
         return Some(beside);
     }
-    let on_path = std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(name))
-            .find(|p| p.is_file())
-    });
-    if on_path.is_some() {
-        return on_path.and_then(|p| p.canonicalize().ok());
+    if !cfg!(debug_assertions) {
+        return None;
     }
-    cfg!(debug_assertions)
-        .then(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .map(|root| root.join("desktop/target/release").join(name))
-        })
-        .flatten()
+    if let Some(path) = std::env::var_os("TARCSWEB_NATIVE_BIN").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(path)).filter(|p| p.is_file());
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(|root| root.join("desktop/target/release").join(name))
         .filter(|p| p.is_file())
 }
 
@@ -79,6 +72,18 @@ pub fn window(app: &tauri::AppHandle, page: &str) -> Result<WebviewWindow, Strin
                 || url.host_str() == Some("tauri.localhost")
                 // WebKitGTK also filters sandboxed srcdoc frame navigations here.
                 || (cfg!(target_os = "linux") && url.as_str() == "about:srcdoc")
+        })
+        .on_page_load(|window, page| {
+            let shell = window.state::<Shell>();
+            if page.event() == tauri::webview::PageLoadEvent::Finished
+                && page.url().origin().ascii_serialization() == shell.origin()
+            {
+                if let Some(notice) = shell.take_native_notice() {
+                    if let Err(error) = window.eval(format!("window.alert({})", serde_json::json!(notice))) {
+                        shell.log(&error.to_string());
+                    }
+                }
+            }
         })
         .build()
         .map_err(|e| e.to_string())?;

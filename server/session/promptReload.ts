@@ -1,6 +1,6 @@
 import { unwatchFile, watchFile } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { BROWSER_AGENT_DESCRIPTION, COMMANDER_PROMPT, STRETCH_GUIDE, VISUAL_REMINDER, browserAgentPrompt, browserPrompt, claudeReminder, codexPrompt, codexReminder, opencodePrompt, opencodeReminder, promptFamily, stretchNote, visualPrompt } from '../prompt.ts';
+import { BROWSER_AGENT_DESCRIPTION, COMMANDER_PROMPT, STRETCH_GUIDE, TUTOR_OFF, TUTOR_PROMPT, VISUAL_REMINDER, browserAgentPrompt, browserPrompt, claudeReminder, codexPrompt, codexReminder, opencodePrompt, opencodeReminder, promptFamily, stretchNote, visualPrompt } from '../prompt.ts';
 import { onPerfChange, tuning } from '../profile.ts';
 
 // Re-read on edit, so a reloaded session gets the new prompt without restarting the server.
@@ -9,6 +9,8 @@ export const livePrompt = {
   visualReminder: VISUAL_REMINDER,
   stretchGuide: STRETCH_GUIDE,
   commanderPrompt: COMMANDER_PROMPT,
+  tutorPrompt: TUTOR_PROMPT,
+  tutorOff: TUTOR_OFF,
   noteOf: stretchNote,
   codexPromptOf: codexPrompt,
   codexReminderOf: codexReminder,
@@ -30,6 +32,8 @@ const refreshPrompt = () => {
     livePrompt.visualReminder = m.VISUAL_REMINDER;
     livePrompt.stretchGuide = m.STRETCH_GUIDE;
     livePrompt.commanderPrompt = m.COMMANDER_PROMPT;
+    livePrompt.tutorPrompt = m.TUTOR_PROMPT;
+    livePrompt.tutorOff = m.TUTOR_OFF;
     livePrompt.noteOf = m.stretchNote;
     livePrompt.codexPromptOf = m.codexPrompt;
     livePrompt.codexReminderOf = m.codexReminder;

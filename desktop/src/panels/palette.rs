@@ -1,4 +1,4 @@
-use crate::{protocol::ClientMessage, shell::Desktop};
+use crate::{protocol::ClientMessage, shell::Desktop, theme::dialog as kit};
 use gpui::{
     AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Role,
     StatefulInteractiveElement, Styled, Task, Window, div, px,
@@ -86,14 +86,13 @@ impl Desktop {
             }
         });
         let initial_focus = Cell::new(true);
+        let p = self.palette;
         window.open_dialog(cx, move |dialog, window, cx| {
             if initial_focus.replace(false) {
                 command.update(cx, |state, cx| state.focus(window, cx));
             }
-            dialog
-                .title("Find in conversation")
-                .width(px(600.).min(window.viewport_size().width - px(32.)))
-                .child(view.clone())
+            kit::compact_frame(dialog, 600., p, window)
+                .child(kit::titled_body("Find in conversation", p).child(view.clone()))
         });
     }
 }

@@ -148,7 +148,7 @@ function emit(name, node, parameters = '') {
     if (name === 'Status') {
       code = `#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]\n${body('enum', [...variants.map((item) => item.endsWith('Idle,') ? '#[default]\n' + item : item), '#[serde(untagged)]\nUnknown(String),'])}`;
     } else {
-      const order = ['Provider', 'HandoffPhase', 'LimitKey', 'BrowserTool'].includes(name) ? ', PartialOrd, Ord' : '';
+      const order = ['Provider', 'HandoffPhase', 'LimitKey', 'BrowserTool', 'DesktopPart'].includes(name) ? ', PartialOrd, Ord' : '';
       code = `#[derive(Clone, Debug, PartialEq, Eq${order}, Deserialize, Serialize)]\n${body('enum', [...variants, '#[serde(untagged)]\nUnknown(String),'])}`;
     }
   } else if (node.type === 'TSUnionType' || node.type === 'TSIntersectionType' || node.type === 'TSTypeLiteral') {
@@ -169,7 +169,8 @@ function emit(name, node, parameters = '') {
           const tags = literals(item.members.find((member) => nameOf(member) === key).typeAnnotation.typeAnnotation);
           for (const tag of tags) {
             if (!variants.has(tag)) variants.set(tag, []);
-            variants.get(tag).push(withoutField(item, key));
+            // SeqEvent flattens ServerEvent and takes `at` itself, so a variant's own `at` would never arrive.
+            variants.get(tag).push(withoutField(name === 'ServerEvent' ? withoutField(item, 'at') : item, key));
           }
         }
         const entries = [...variants].map(([tag, entries]) => {

@@ -1,20 +1,23 @@
 use crate::{
+    dock::led::{Led, LedPattern},
     live_frame::input::{is_paste, key_input, modifiers},
     protocol::{
         BrowserButton, BrowserChoice, BrowserClientMessage as Command,
         BrowserClientMessageFeedbackAction as FeedbackAction,
         BrowserClientMessageKeyKind as KeyKind, BrowserClientMessageMouseKind as MouseKind,
-        BrowserFeedback, BrowserRecording, BrowserServerMessage as Event, BrowserState,
-        BrowserStatus, BrowserTool, ClientMessage,
+        BrowserFeedback, BrowserRecording, BrowserServerMessage as Event,
+        BrowserServerMessageCursorKind, BrowserState, BrowserStatus, BrowserTool, ClientMessage,
+        CursorShape, Upload,
     },
     shell::Desktop,
     state::ConnectionState,
+    theme::focus_overlay::{FocusMode, FocusOverlay, close_focus, open_focus},
 };
 use async_channel::{Receiver, Sender};
 use gpui::{
     AppContext, Bounds, ClickEvent, Context, CursorStyle, Entity, FocusHandle, Focusable,
     FontWeight, Image, ImageFormat, InteractiveElement, IntoElement, Keystroke, Modifiers,
-    MouseButton, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, SharedString,
+    MouseButton, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, Role, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Task, WeakEntity, Window, canvas, div, img,
     point, prelude::FluentBuilder, px,
 };
@@ -26,7 +29,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io::ErrorKind,
     net::{Ipv4Addr, SocketAddr, TcpStream},
     rc::Rc,
@@ -36,6 +39,31 @@ use std::{
 use tungstenite::{Error, Message, WebSocket, client::IntoClientRequest};
 
 type Frame = Arc<RenderImage>;
+const MAX_CAPTURES: usize = 9;
+
+#[derive(Default)]
+pub(super) struct CaptureTray {
+    owner: Option<String>,
+    issued: u64,
+    loading: usize,
+    items: Vec<Capture>,
+}
+
+struct Capture {
+    id: u64,
+    upload: Upload,
+    preview: Frame,
+    details: String,
+    marked: bool,
+}
+
+impl CaptureTray {
+    fn release_owner_if_empty(&mut self) {
+        if self.items.is_empty() && self.loading == 0 {
+            self.owner = None;
+        }
+    }
+}
 
 #[derive(Default)]
 struct Update {
@@ -45,6 +73,99 @@ struct Update {
     frame: Option<Frame>,
     recordings: Option<Vec<BrowserRecording>>,
     feedback: Option<Result<BrowserFeedback, String>>,
+    cursor: Option<AgentPointer>,
+}
+
+#[derive(Clone)]
+struct AgentPointer {
+    x: f64,
+    y: f64,
+    shape: CursorShape,
+    seen: Instant,
+    entered: Instant,
+    from: Option<(f64, f64)>,
+    press: Option<(f64, f64, Instant)>,
+}
+
+impl AgentPointer {
+    fn position(&self) -> (f64, f64) {
+        if let Some((x, y)) = self.from {
+            let t = crate::dock::css_out((self.seen.elapsed().as_secs_f32() / 0.2).min(1.));
+            (x + (self.x - x) * f64::from(t), y + (self.y - y) * f64::from(t))
+        } else {
+            (self.x, self.y)
+        }
+    }
+
+    fn overlay(self, meta: (f64, f64), accent: gpui::Hsla, animate: bool) -> impl IntoElement {
+        canvas(|_, _, _| (), move |bounds, _, window, _| {
+            let age = self.seen.elapsed().as_secs_f32();
+            let enter = self.entered.elapsed().as_secs_f32();
+            let opacity = if !animate {
+                if age < 1.5 { 1. } else { 0. }
+            } else {
+                (enter / 0.12).min(1.) * (1. - ((age - 1.5) / 0.3).clamp(0., 1.))
+            };
+            if age >= 1.8 || meta.0 <= 0. || meta.1 <= 0.
+                || !window.is_visible() || !bounds.intersects(&window.content_mask().bounds)
+            {
+                return;
+            }
+            let width = f64::from(bounds.size.width);
+            let height = f64::from(bounds.size.height);
+            let scale = (width / meta.0).min(height / meta.1);
+            let map = |x, y| {
+                bounds.origin + point(
+                    px(((width - meta.0 * scale) * 0.5 + x * scale) as f32),
+                    px(((height - meta.1 * scale) * 0.5 + y * scale) as f32),
+                )
+            };
+            if let Some((x, y, start)) = self.press {
+                let t = (start.elapsed().as_secs_f32() / if animate { 0.45 } else { 0.3 }).min(1.);
+                if t < 1. {
+                    let radius = px(14. * if animate { 0.9 + crate::dock::css_out(t) } else { 1. });
+                    let ring = gpui::Bounds::new(map(x, y) - point(radius, radius), gpui::size(radius * 2., radius * 2.));
+                    window.paint_quad(gpui::quad(
+                        ring, radius, accent.opacity(0.16 * (1. - t)), px(2.),
+                        accent.opacity(0.7 * (1. - t)), gpui::BorderStyle::Solid,
+                    ));
+                    window.request_animation_frame();
+                }
+            }
+            let (x, y) = if animate { self.position() } else { (self.x, self.y) };
+            let at = map(x, y);
+            let ink = gpui::Hsla::from(gpui::rgb(0x1e1d1a)).opacity(opacity);
+            let white = gpui::white().opacity(opacity);
+            let shape: &[(f32, f32)] = match self.shape {
+                CursorShape::Hand => &[(0., 0.), (2.5, 0.), (2.5, 7.), (5., 6.), (8., 7.), (10., 9.), (10., 14.), (7., 18.), (2., 18.), (-4., 11.), (-3., 9.), (0., 11.)],
+                CursorShape::Text => &[(-3., -7.), (0., -6.), (3., -7.), (0., -6.), (0., 6.), (-3., 7.), (0., 6.), (3., 7.)],
+                _ => &[(0., 0.), (0., 14.6), (3.7, 11.1), (6.2, 16.9), (8.8, 15.8), (6.3, 10.1), (11.5, 10.1)],
+            };
+            let text = matches!(self.shape, CursorShape::Text);
+            for (mut path, color) in [
+                (if text { gpui::PathBuilder::stroke(px(3.2)) } else { gpui::PathBuilder::fill() }, if text { ink } else { white }),
+                (gpui::PathBuilder::stroke(px(if text { 1.4 } else { 1.2 })), if text { white } else { ink }),
+            ] {
+                let (x, y) = shape[0];
+                path.move_to(at + point(px(x), px(y)));
+                for &(x, y) in &shape[1..] {
+                    path.line_to(at + point(px(x), px(y)));
+                }
+                if !text {
+                    path.close();
+                }
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            }
+            let dot = gpui::Bounds::new(at + point(px(if text { 5. } else { 12. }), px(if text { 6. } else { 13. })),
+                gpui::size(px(8.), px(8.)));
+            window.paint_quad(gpui::quad(dot, px(4.), accent.opacity(opacity), px(1.), white, gpui::BorderStyle::Solid));
+            if animate && (enter < 0.12 || self.from.is_some() && age < 0.2 || age >= 1.5) {
+                window.request_animation_frame();
+            }
+        }).absolute().inset_0()
+    }
 }
 
 struct BrowserSocket {
@@ -76,6 +197,7 @@ impl BrowserSocket {
             let mut delay = 400_u64;
             while !input.is_closed() {
                 if let Some(mut ws) = connect_socket(port, web_port, &key) {
+                    let mut active_tab = None;
                     publish(&|update| update.linked = Some(true));
                     let _ = write(&mut ws, &Command::RecordList);
                     delay = 400;
@@ -109,7 +231,14 @@ impl BrowserSocket {
                             Ok(Message::Text(message)) => {
                                 match serde_json::from_str::<Event>(&message) {
                                     Ok(Event::State { state }) => {
-                                        publish(&|update| update.state = Some(state.clone()))
+                                        let changed_tab = active_tab != state.active;
+                                        active_tab.clone_from(&state.active);
+                                        publish(&|update| {
+                                            if changed_tab {
+                                                update.cursor = None;
+                                            }
+                                            update.state = Some(state.clone());
+                                        })
                                     }
                                     Ok(Event::Meta { w, h }) => {
                                         publish(&|update| update.meta = Some((w, h)))
@@ -121,6 +250,22 @@ impl BrowserSocket {
                                         update.feedback =
                                             item.clone().map(Ok).or_else(|| error.clone().map(Err));
                                     }),
+                                    Ok(Event::Cursor { kind, x, y, shape })
+                                        if active_tab.is_some() && x.is_finite() && y.is_finite() =>
+                                    {
+                                        publish(&|update| {
+                                            let seen = Instant::now();
+                                            let press = if matches!(kind, BrowserServerMessageCursorKind::Down) {
+                                                Some((x, y, seen))
+                                            } else {
+                                                update.cursor.as_ref().and_then(|cursor| cursor.press)
+                                            };
+                                            let entered = update.cursor.as_ref().map_or(seen, |prior| prior.entered);
+                                            update.cursor = Some(AgentPointer {
+                                                x, y, shape: shape.clone(), seen, entered, from: None, press,
+                                            });
+                                        });
+                                    }
                                     _ => {}
                                 }
                             }
@@ -205,9 +350,13 @@ pub(super) struct BrowserView {
     endpoint: (u16, u16, String),
     _events: Task<()>,
     address: Entity<InputState>,
+    panel_focus: FocusHandle,
     focus: FocusHandle,
     state: Option<BrowserState>,
     frame: Option<Frame>,
+    first_frame: Option<Instant>,
+    agent_pointer: Option<AgentPointer>,
+    cursor_idle: Option<Task<()>>,
     meta: (f64, f64),
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     size: Rc<Cell<(u32, u32, u32)>>,
@@ -216,12 +365,15 @@ pub(super) struct BrowserView {
     took_over: bool,
     clicked: usize,
     recordings: Vec<BrowserRecording>,
+    recordings_loaded: bool,
+    recording_notice_dismissed: Option<String>,
     library: bool,
+    dismissed_setup_step: Option<usize>,
     picking: bool,
-    capture_owner: Option<String>,
+    captures: Rc<RefCell<CaptureTray>>,
+    capture_owner: Option<u64>,
     feedback: Option<String>,
     // A page a card asked for before Chrome was live; opened in a new tab once it is.
-    pending_url: Option<String>,
 }
 
 impl Desktop {
@@ -261,6 +413,7 @@ impl Desktop {
         let desktop = cx.weak_entity();
         let address =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search or enter address"));
+        let captures = self.panel_ui.browser_captures.clone();
         let view = cx.new(|cx: &mut Context<BrowserView>| {
             cx.observe_in(&owner, window, |view: &mut BrowserView, owner, window, cx| {
                 let app = owner.read(cx);
@@ -276,6 +429,7 @@ impl Desktop {
             .detach();
             cx.on_release_in(window, |view, window, cx| {
                 view.socket.outgoing.close();
+                view.captures.borrow_mut().release_owner_if_empty();
                 if let Some(frame) = view.frame.take() {
                     cx.drop_image(frame, Some(window));
                 }
@@ -324,9 +478,13 @@ impl Desktop {
                 endpoint,
                 _events: events,
                 address,
+                panel_focus: cx.focus_handle(),
                 focus: cx.focus_handle(),
                 state: None,
                 frame: None,
+                first_frame: None,
+                agent_pointer: None,
+                cursor_idle: None,
                 meta: (0., 0.),
                 bounds: Rc::new(Cell::new(None)),
                 size: Rc::new(Cell::new((0, 0, 0))),
@@ -335,11 +493,14 @@ impl Desktop {
                 took_over: false,
                 clicked: 1,
                 recordings: Vec::new(),
+                recordings_loaded: watch_only,
+                recording_notice_dismissed: None,
                 library: false,
+                dismissed_setup_step: None,
                 picking: false,
+                captures,
                 capture_owner: None,
                 feedback: None,
-                pending_url: None,
             }
         });
         self.panel_ui.browser = Some(view);
@@ -348,51 +509,45 @@ impl Desktop {
         cx.notify();
     }
 
-    /// Opens `url` in a new tab of the Browser panel, starting Chrome if needed.
-    /// False when the panel cannot take it now (no browser key, watch-only or an agent holds it).
-    pub(crate) fn open_in_browser_panel(
-        &mut self,
-        url: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.store.browser_key.is_none()
-            || !matches!(self.store.connection, ConnectionState::Connected { .. })
-        {
-            return false;
-        }
-        if self.panel_ui.browser.is_none() {
-            self.open_browser_panel(false, window, cx);
-        }
-        let Some(view) = self.panel_ui.browser.clone() else {
-            return false;
-        };
-        let accepted = view.update(cx, |view, cx| {
-            if view.watch_only || view.locked() {
-                return false;
-            }
-            if view.live() {
-                view.socket.send(Command::TabOpen { url });
-            } else {
-                view.pending_url = Some(url);
-                view.socket.send(Command::Start);
-            }
-            cx.notify();
-            true
-        });
-        cx.notify();
-        accepted
-    }
-
     pub(crate) fn browser_open(&self) -> bool {
         self.panel_ui.browser.is_some()
     }
 
     pub(crate) fn render_browser(&self) -> Option<gpui::AnyElement> {
+        if self.panel_ui.browser_full {
+            return None;
+        }
         self.panel_ui
             .browser
             .clone()
             .map(IntoElement::into_any_element)
+    }
+
+    pub(crate) fn open_browser_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.panel_ui.browser.clone().filter(|_| !self.panel_ui.browser_full) else {
+            return;
+        };
+        let body = view.clone();
+        let desktop = cx.weak_entity();
+        let overlay = FocusOverlay::new("Browser", self.palette, FocusMode::Fill, move |_, _, _| {
+            body.clone()
+        })
+        .actions({
+            let p = self.palette;
+            move |_, cx| {
+                view.read(cx);
+                view.update(cx, |view, cx| view.power_controls(p, cx))
+            }
+        })
+        .on_close(move |_, cx| {
+            let _ = desktop.update(cx, |app, cx| {
+                app.panel_ui.browser_full = false;
+                cx.notify();
+            });
+        });
+        self.panel_ui.browser_full = true;
+        open_focus(overlay, window, cx);
+        cx.notify();
     }
 }
 
@@ -431,29 +586,46 @@ impl BrowserView {
     }
 
     fn receive(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(result) = update.feedback
+            && let Some(id) = self.capture_owner.take()
+        {
+            match result {
+                Err(error) => {
+                    self.captures.borrow_mut().release_owner_if_empty();
+                    self.feedback = Some(error);
+                }
+                Ok(item) => self.load_capture(item, id, window, cx),
+            }
+        }
         if let Some(linked) = update.linked {
             self.linked = linked;
             if linked {
                 self.size.set((0, 0, 0));
             } else {
                 self.state = None;
-                self.capture_owner = None;
+                self.agent_pointer = None;
+                self.cursor_idle = None;
+                self.recordings_loaded = false;
+                if self.capture_owner.take().is_some() {
+                    self.captures.borrow_mut().release_owner_if_empty();
+                    self.feedback = Some("The screenshot could not be loaded.".into());
+                }
             }
         }
         if let Some(recordings) = update.recordings {
             self.recordings = recordings;
-        }
-        if let Some(result) = update.feedback {
-            let owner = self.capture_owner.take();
-            match result {
-                Err(error) => self.feedback = Some(error),
-                Ok(item) => self.attach_capture(item, owner, window, cx),
-            }
+            self.recordings_loaded = true;
         }
         if let Some(meta) = update.meta {
             self.meta = meta;
         }
         if let Some(state) = update.state {
+            if self.state.as_ref().and_then(|previous| previous.active.as_ref()) != state.active.as_ref()
+                || state.status != BrowserStatus::Live
+            {
+                self.agent_pointer = None;
+                self.cursor_idle = None;
+            }
             if !state.driving {
                 self.took_over = false;
             }
@@ -466,11 +638,24 @@ impl BrowserView {
                 });
             }
             self.state = Some(state);
-            self.open_pending(cx);
+        }
+        if let Some(mut cursor) = update.cursor.filter(|_| self.live()) {
+            if let Some(previous) = self.agent_pointer.as_ref().filter(|previous| previous.seen.elapsed().as_secs_f32() < 1.8) {
+                cursor.entered = previous.entered;
+                cursor.from = Some(previous.position());
+                cursor.press = cursor.press.or(previous.press);
+            }
+            self.agent_pointer = Some(cursor);
+            self.cursor_idle = Some(cx.spawn_in(window, async |view, cx| {
+                cx.background_executor().timer(Duration::from_millis(1500)).await;
+                let _ = view.update_in(cx, |_, _, cx| cx.notify());
+            }));
         }
         if let Some(frame) = update.frame {
             if let Some(old) = self.frame.replace(frame) {
                 cx.drop_image(old, Some(window));
+            } else {
+                self.first_frame = Some(Instant::now());
             }
         } else if !self.linked
             || self
@@ -481,60 +666,49 @@ impl BrowserView {
             if let Some(old) = self.frame.take() {
                 cx.drop_image(old, Some(window));
             }
+            self.first_frame = None;
         }
         cx.notify();
     }
 
-    fn attach_capture(
+    fn load_capture(
         &mut self,
         item: BrowserFeedback,
-        owner: Option<String>,
+        id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(owner) = owner else { return };
-        let Some(app) = self.desktop.upgrade() else {
-            return;
-        };
-        let ConnectionState::Connected { web_port, .. } = app.read(cx).store.connection else {
-            return;
-        };
-        let path = item.src;
-        let read = cx
-            .background_spawn(async move { crate::server::read_browser_capture(web_port, &path) });
+        let web_port = self.endpoint.1;
+        let captures = self.captures.clone();
+        let desktop = self.desktop.clone();
+        captures.borrow_mut().loading += 1;
+        let svg = cx.svg_renderer();
+        let read = cx.background_spawn(async move {
+            let bytes = crate::server::read_browser_capture(web_port, &item.src)
+                .ok_or_else(|| "The screenshot could not be loaded.".to_owned())?;
+            let (upload, preview) = Desktop::prepare_browser_capture(bytes, id, &item.name, &svg)?;
+            Ok(Capture { id, upload, preview, details: item.text, marked: false })
+        });
         cx.spawn_in(window, async move |view, cx| {
-            let bytes = read.await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                let Some(bytes) = bytes else {
-                    view.feedback = Some("The screenshot could not be loaded.".into());
-                    cx.notify();
-                    return;
-                };
-                let added = view
-                    .desktop
-                    .update(cx, |app, cx| {
-                        if app.store.current.as_deref() != Some(&owner) {
-                            return false;
-                        }
-                        let image = Arc::new(Image::from_bytes(ImageFormat::Png, bytes));
-                        if !app.attach_downloaded_image(image, &item.name, window, cx) {
-                            return false;
-                        }
-                        app.panel_ui.browser_full = false;
-                        app.append_panel_draft(&item.text, window, cx);
-                        true
-                    })
-                    .unwrap_or(false);
-                view.feedback = Some(
-                    if added {
-                        "Capture added to your message."
-                    } else {
-                        "The capture could not be added to your message."
+            let result: Result<Capture, String> = read.await;
+            let error = {
+                let mut tray = captures.borrow_mut();
+                tray.loading -= 1;
+                match result {
+                    Ok(item) => {
+                        let index = tray.items.partition_point(|other| other.id < item.id);
+                        tray.items.insert(index, item);
+                        None
                     }
-                    .into(),
-                );
+                    Err(error) => Some(error),
+                }
+            };
+            if view.update_in(cx, |view, _, cx| {
+                if error.is_some() { view.feedback = error; }
                 cx.notify();
-            });
+            }).is_err() {
+                let _ = desktop.update(cx, |_, cx| cx.notify());
+            }
         })
         .detach();
     }
@@ -552,14 +726,128 @@ impl BrowserView {
             return;
         };
         let app = app.read(cx);
-        self.capture_owner = app.store.current.clone().filter(|_| app.can_write());
-        if self.capture_owner.is_some() {
+        let Some(session) = app.store.current.as_ref().filter(|_| app.can_write()) else { return };
+        let mut tray = self.captures.borrow_mut();
+        if tray.items.len() + tray.loading >= MAX_CAPTURES {
+            self.feedback = Some("The tray is full. Attach or remove captures first.".into());
+        } else if (tray.loading > 0 || !tray.items.is_empty()) && tray.owner.as_ref() != Some(session) {
+            self.feedback = Some("Attach or clear the captures before starting another tray.".into());
+        } else {
+            tray.owner = Some(session.clone());
+            tray.issued += 1;
+            self.capture_owner = Some(tray.issued);
             self.feedback = None;
-            self.socket.send(Command::Feedback {
-                action,
-                x: point.map(|p| p.0),
-                y: point.map(|p| p.1),
-            });
+            self.socket.send(Command::Feedback { action, x: point.map(|p| p.0), y: point.map(|p| p.1) });
+        }
+        cx.notify();
+    }
+
+    fn render_capture_tray(&self, app: &Desktop, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let tray = self.captures.borrow();
+        let owner = tray.owner.as_ref()?;
+        if tray.items.is_empty() {
+            return None;
+        }
+        let p = app.palette;
+        let owner_name = app.store.roster.iter().find(|session| &session.id == owner)
+            .map(|session| session.name.as_str());
+        let busy = tray.loading > 0 || self.capture_owner.is_some();
+        let count = tray.items.len();
+        Some(div().id("browser-captures").role(Role::Group).aria_label("Captures")
+            .flex().flex_col().flex_none().gap(px(6.)).mt(px(8.)).px(px(12.)).py(px(8.))
+            .border_1().border_color(p.line).rounded(px(10.)).bg(p.surface).text_size(px(12.))
+            .child(div().flex().items_center().gap(px(8.))
+                .child(div().flex_none().font_weight(FontWeight::MEDIUM)
+                    .child(format!("{count} capture{}", if count == 1 { "" } else { "s" })))
+                .child(div().flex_1().min_w_0().truncate().text_color(p.muted)
+                    .child(owner_name.map_or_else(|| "Session closed".into(), |name| format!("for {name}"))))
+                .child(Button::new("browser-clear-captures").ghost().xsmall().label("Clear").disabled(busy)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        let mut tray = view.captures.borrow_mut();
+                        for item in tray.items.drain(..) {
+                            cx.drop_image(item.preview, Some(window));
+                        }
+                        tray.release_owner_if_empty();
+                        view.feedback = None;
+                        cx.notify();
+                    }))))
+            .child(div().flex().items_end().gap(px(8.))
+                .child(div().id("browser-capture-tiles").min_w_0().max_h(px(96.)).flex_1().pt(px(6.)).pr(px(6.))
+                    .flex().flex_wrap().gap(px(8.)).overflow_y_scroll()
+                    .children(tray.items.iter().enumerate().map(|(index, item)| {
+                        let id = item.id;
+                        div().relative().flex_none().w(px(48.)).h(px(36.))
+                            .child(Button::new(("edit-capture", index)).ghost().p(px(0.)).size_full().rounded(px(6.))
+                                .border_1().border_color(p.line)
+                                .accessibility_label(format!("Annotate capture {}", index + 1)).tooltip("Annotate capture")
+                                .child(div().relative().size_full().rounded(px(6.)).overflow_hidden()
+                                    .child(img(item.preview.clone()).size_full().object_fit(ObjectFit::Contain))
+                                    .when(item.marked, |tile| tile.child(div().absolute().right(px(3.)).bottom(px(3.))
+                                        .size(px(7.)).rounded_full().bg(p.red)))
+                                    .child(div().absolute().left(px(2.)).top(px(2.)).px(px(3.)).rounded(px(4.))
+                                        .bg(p.surface).text_color(p.ink).text_size(px(10.)).child((index + 1).to_string())))
+                                .on_click(cx.listener(move |view, _, window, cx| view.edit_capture(id, window, cx))))
+                            .child(div().absolute().top(px(-5.)).right(px(-5.))
+                                .child(Button::new(("remove-capture", index)).ghost().size(px(18.)).p(px(0.))
+                                    .rounded_full().bg(p.surface).border_1().border_color(p.line).icon(IconName::Close)
+                                    .tooltip("Remove capture").accessibility_label(format!("Remove capture {}", index + 1))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        let mut tray = view.captures.borrow_mut();
+                                        if let Some(index) = tray.items.iter().position(|item| item.id == id) {
+                                            cx.drop_image(tray.items.remove(index).preview, Some(window));
+                                        }
+                                        if view.capture_owner.is_none() {
+                                            tray.release_owner_if_empty();
+                                        }
+                                        view.feedback = None;
+                                        cx.notify();
+                                    }))))
+                    })))
+                .child(Button::new("browser-attach-captures").primary().small().h(px(28.)).label("Attach")
+                    .disabled(busy || owner_name.is_none() || !app.can_write() || self.watch_only)
+                    .on_click(cx.listener(|view, _, window, cx| view.attach_captures(window, cx)))))
+            .into_any_element())
+    }
+
+    fn edit_capture(&self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let tray = self.captures.borrow();
+        let Some(item) = tray.items.iter().find(|item| item.id == id) else { return };
+        let view = cx.weak_entity();
+        let _ = self.desktop.update(cx, |app, cx| app.open_capture_annotator(&item.upload, move |upload, preview, window, cx| {
+            view.update(cx, |view, cx| {
+                let mut tray = view.captures.borrow_mut();
+                let Some(item) = tray.items.iter_mut().find(|item| item.id == id) else { return false };
+                item.upload = upload;
+                item.marked = true;
+                cx.drop_image(std::mem::replace(&mut item.preview, preview), Some(window));
+                cx.notify();
+                true
+            }).unwrap_or(false)
+        }, window, cx));
+    }
+
+    fn attach_captures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut tray = self.captures.borrow_mut();
+        let Some(owner) = tray.owner.clone().filter(|_| tray.loading == 0 && self.capture_owner.is_none()
+            && !tray.items.is_empty()) else { return };
+        let mut details = String::from("Browser feedback\n");
+        for item in &tray.items {
+            use std::fmt::Write as _;
+            let _ = writeln!(details, "\n[{}]\n{}", item.upload.name, item.details);
+        }
+        let images = tray.items.iter().map(|item| (item.upload.clone(), item.preview.clone()));
+        let result = self.desktop.update(cx, |app, cx| app.attach_browser_captures(&owner, images, details, window, cx));
+        match result {
+            Ok(Ok(())) => {
+                tray.items.clear();
+                tray.owner = None;
+                self.feedback = None;
+                if self.desktop.upgrade().is_some_and(|app| app.read(cx).panel_ui.browser_full) {
+                    close_focus(window, cx);
+                }
+            }
+            Ok(Err(error)) => self.feedback = Some(error.into()),
+            Err(_) => self.feedback = Some("The captures could not be added to their session.".into()),
         }
         cx.notify();
     }
@@ -572,19 +860,140 @@ impl BrowserView {
         });
     }
 
-    fn open_pending(&mut self, cx: &mut Context<Self>) {
-        let Some(status) = self.state.as_ref().map(|state| state.status.clone()) else {
-            return;
+    fn power_controls(&self, p: crate::theme::Palette, cx: &Context<Self>) -> gpui::Div {
+        let recording = self.state.as_ref().and_then(|state| state.rec.as_ref());
+        let record = if let Some(rec) = recording {
+            let saving = rec.saving == Some(true);
+            let since = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0., |time| time.as_secs_f64() * 1000.) - rec.since;
+            let label = if saving { "Saving…".to_owned() } else { recording_clock(since) };
+            Button::new("browser-record")
+                .ghost().xsmall().h(px(22.)).px(px(9.)).rounded_full()
+                .border_1().border_color(p.line2)
+                .accessibility_label(if saving { "Saving the recording" } else { "Stop recording" })
+                .tooltip(if saving { "Saving the recording" } else { "Stop recording" })
+                .disabled(saving || !self.live())
+                .child(div().flex().items_center().gap(px(6.))
+                    .child(div().size(px(7.)).rounded_full().bg(if saving { p.faint } else { p.red }))
+                    .child(label))
+                .on_click(cx.listener(|view, _, _, _| view.socket.send(Command::Record { on: false })))
+        } else {
+            self.button(
+                "browser-record", IconName::CircleDot, "Record a video of this tab",
+                !self.live(), Command::Record { on: true }, cx,
+            )
         };
-        if self.locked() || status == BrowserStatus::Error {
-            if let Some(url) = self.pending_url.take() {
-                cx.open_url(&url);
-            }
-        } else if self.live()
-            && let Some(url) = self.pending_url.take()
-        {
-            self.socket.send(Command::TabOpen { url });
+        let running = self.state.as_ref().is_some_and(|state| {
+            matches!(state.status, BrowserStatus::Live | BrowserStatus::Starting)
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(record)
+            .child(self.button(
+                "browser-power",
+                IconName::Power,
+                if running { "Stop the browser" } else { "Start the browser" },
+                !self.linked || self.watch_only,
+                if running { Command::Stop } else { Command::Start },
+                cx,
+            ))
+    }
+
+    fn recording_notice(&self, p: crate::theme::Palette, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let state = self.state.as_ref().filter(|state| state.rec.is_none())?;
+        let error = state.rec_error.as_deref();
+        let saved = state.saved.as_ref();
+        let key = error.or_else(|| saved.map(|video| video.path.as_str()))?;
+        if self.recording_notice_dismissed.as_deref() == Some(key) {
+            return None;
         }
+        let label = error.map(|error| format!("Recording failed: {error}"))
+            .or_else(|| saved.map(|video| format!("Recording saved · {}", recording_clock(video.ms))))?;
+        let key = key.to_owned();
+        Some(div().id("browser-recording-notice")
+            .role(Role::Status)
+            .flex().items_center().gap(px(8.)).px(px(12.)).pb(px(8.))
+            .text_color(if error.is_some() { p.red } else { p.muted })
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(Button::new("browser-recording-dismiss")
+                .ghost().xsmall().icon(IconName::Close).accessibility_label("Dismiss")
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.recording_notice_dismissed = Some(key.clone());
+                    cx.notify();
+                }))))
+    }
+
+    fn claude_setup(
+        &self, p: crate::theme::Palette, viewport: Pixels, cx: &Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let state = self.state.as_ref().filter(|state| {
+            !self.watch_only && self.linked && !state.unavailable.contains_key(&BrowserTool::Claude)
+        })?;
+        let setup = state.claude.as_ref()?;
+        let steps = [
+            ("Add the Claude extension", setup.extension),
+            ("Connect Claude Code", setup.host),
+            ("Sign in", setup.signed_in),
+        ];
+        let step = steps.iter().position(|(_, done)| !done)?;
+        let dismissed = self.dismissed_setup_step == Some(step);
+        let action = if state.setup_window {
+            self.button("browser-setup-close", IconName::Close, "Close the setup window", false,
+                Command::SetupWindow { open: false }, cx).label("Close the setup window")
+        } else if setup.desktop && step != 1 {
+            self.button("browser-setup-open", IconName::ExternalLink, "Open setup window", false,
+                Command::SetupWindow { open: true }, cx).label("Open setup window")
+        } else if step == 1 {
+            self.button("browser-setup-check", IconName::RotateCw, "Check again", false,
+                Command::ClaudeCheck, cx).label("Check again")
+        } else {
+            let (label, url) = if step == 0 {
+                ("Open Web Store", "https://chromewebstore.google.com/detail/claude/fcoeoabgfenejglbffodgkkbkcdhcgfn")
+            } else {
+                ("Open sign-in", "chrome-extension://fcoeoabgfenejglbffodgkkbkcdhcgfn/sidepanel.html")
+            };
+            self.button("browser-setup-tab", IconName::ExternalLink, label, !self.live(),
+                Command::TabOpen { url: url.into() }, cx).label(label)
+        }
+        .w_auto().px(px(10.)).h(px(28.));
+
+        Some(div().id("browser-claude-setup").role(Role::Group)
+            .aria_label("Set up Claude in Chrome")
+            .flex().flex_col().flex_none()
+            .max_h(viewport * 0.5).overflow_y_scroll()
+            .mx(px(8.)).mb(px(8.)).px(px(10.)).py(px(8.))
+            .border_1().border_color(p.line).rounded(px(8.))
+            .child(div().flex().items_center().justify_between().gap(px(8.))
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child("Set up Claude in Chrome"))
+                .child(Button::new("browser-setup-toggle").ghost().xsmall()
+                    .icon(if dismissed { IconName::ChevronDown } else { IconName::Close })
+                    .accessibility_label(if dismissed { "Show setup" } else { "Dismiss setup" })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.dismissed_setup_step = (!dismissed).then_some(step);
+                        cx.notify();
+                    }))))
+            .when(!dismissed, |card| {
+                card.children(steps.into_iter().enumerate().map(|(index, (label, done))| {
+                    let current = index == step;
+                    div().flex().items_center().gap(px(10.)).p(px(6.)).rounded(px(7.))
+                        .when(current, |row| row.bg(p.soft).text_color(p.ink))
+                        .child(div().size(px(20.)).flex_none().rounded_full().border_1()
+                            .border_color(if current { p.accent } else { p.line })
+                            .text_color(if current { p.accent_text } else { p.faint })
+                            .when(current, |circle| circle.bg(p.selection))
+                            .flex().items_center().justify_center()
+                            .text_size(px(11.))
+                            .child(if done { "✓".into() } else { (index + 1).to_string() }))
+                        .child(label)
+                }))
+                .child(div().flex().justify_end().child(action))
+                .children(state.setup_error.as_deref().filter(|_| !state.setup_window).map(|error| {
+                    div().id("browser-setup-error").role(Role::Alert).text_color(p.red).child(error.to_owned())
+                }))
+            }))
     }
 
     fn live(&self) -> bool {
@@ -740,6 +1149,7 @@ impl Render for BrowserView {
         let can_write = app.can_write() && !self.watch_only;
         let state = self.state.as_ref();
         let live = self.live();
+        let animate = !app.lite_mode() && !cx.reduce_motion() && window.is_visible();
         let dpr = window.scale_factor();
         let viewport = window.viewport_size();
         let send_view = !self.watch_only && self.linked;
@@ -793,7 +1203,10 @@ impl Render for BrowserView {
             .tab_stop(true)
             .aria_label("Type into the page")
             .when(self.picking, |stage| stage.cursor(CursorStyle::Crosshair))
-            .capture_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(move |view, event: &gpui::KeyDownEvent, _, cx| {
+                if full && event.keystroke.key == "escape" && !view.live() {
+                    return;
+                }
                 if view.picking && event.keystroke.key == "escape" {
                     view.picking = false;
                     cx.notify();
@@ -875,50 +1288,61 @@ impl Render for BrowserView {
                     }),
                 );
         }
-        if let Some(frame) = &self.frame {
+        if let Some(frame) = self.frame.as_ref().filter(|_| live) {
+            let age = self.first_frame.map_or(1., |start| start.elapsed().as_secs_f32() / 0.15);
+            let opacity = if animate && age < 1. {
+                window.request_animation_frame();
+                crate::dock::css_out(age)
+            } else {
+                1.
+            };
             stage = stage.child(
-                img(frame.clone())
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
-            );
+                div().size_full().opacity(opacity)
+                    .child(img(frame.clone()).size_full().object_fit(ObjectFit::Contain)),
+            ).children(self.agent_pointer.clone().map(|cursor| cursor.overlay(self.meta, p.accent, animate)));
         } else {
+            let failed = state.is_some_and(|state| state.status == BrowserStatus::Error);
+            let stopped = self.watch_only || state.is_some_and(|state| state.status == BrowserStatus::Stopped && state.held);
+            let setup_window = state.is_some_and(|state| state.setup_window);
             let message = match state.map(|state| &state.status) {
-                _ if self.watch_only => "The browser is stopped",
+                _ if setup_window => "Setup window open",
+                _ if stopped => "The browser is stopped",
                 _ if !self.linked => "Connecting…",
-                Some(BrowserStatus::Starting) => "Starting Chrome…",
+                Some(BrowserStatus::Starting | BrowserStatus::Stopped) => "Starting Chrome…",
                 Some(BrowserStatus::Error) => "Chrome could not start",
-                Some(BrowserStatus::Stopped) if state.is_some_and(|state| state.held) => {
-                    "The browser is stopped"
-                }
                 _ => "Loading…",
             };
             let error = state.and_then(|state| state.error.clone());
             stage = stage.child(
                 div()
+                    .id("browser-status")
+                    .role(Role::Status)
                     .size_full()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(10.))
+                    .p(px(24.))
                     .items_center()
                     .justify_center()
-                    .text_color(p.ink)
+                    .text_center()
+                    .text_color(p.muted)
+                    .children((!setup_window && !failed && !stopped).then(|| {
+                        Led::new("browser-wait-led", LedPattern::Calm, p.accent, p.line, animate).in_slot(10.)
+                    }))
                     .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(message),
+                        div().when(failed || stopped, |title| {
+                            title.text_size(px(15.)).text_color(p.ink).font_weight(FontWeight::SEMIBOLD)
+                        }).child(message),
                     )
-                    .children(error)
+                    .children(error.map(|error| div().max_w(px(440.)).child(error)))
                     .when(
-                        self.watch_only
-                            || state.is_some_and(|state| {
-                                state.held || state.status == BrowserStatus::Error
-                            }),
+                        !setup_window && (failed || stopped),
                         |status| {
                             status.child(
                                 Button::new("browser-retry").cursor_pointer()
                                     .primary()
-                                    .label("Start")
+                                    .label(if failed { "Try again" } else { "Start" })
+                                    .disabled(!self.linked || self.watch_only)
                                     .on_click(cx.listener(|view, _, _, _| {
                                         if !view.watch_only {
                                             view.socket.send(Command::Start);
@@ -968,8 +1392,12 @@ impl Render for BrowserView {
                 .gap(px(7.))
                 .overflow_y_scroll()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Recordings"))
-                .when(self.recordings.is_empty(), |list| {
-                    list.child(div().text_color(p.muted).child("No recordings yet"))
+                .when(!self.recordings_loaded || self.recordings.is_empty(), |list| {
+                    list.child(div().text_color(p.muted).child(if self.recordings_loaded {
+                        "No recordings yet"
+                    } else {
+                        "Loading…"
+                    }))
                 })
                 .children(self.recordings.iter().map(|recording| {
                     let title = recording
@@ -982,7 +1410,7 @@ impl Render for BrowserView {
                         .map(|base| format!("{base}{}", recording.src));
                     Button::new(SharedString::from(recording.path.clone())).cursor_pointer()
                         .ghost()
-                        .label(title.to_owned())
+                        .label(format!("{title} · {}", recording_clock(recording.ms)))
                         .icon(crate::dock::chrome_icon(IconName::Film))
                         .disabled(url.is_none())
                         .on_click(move |_, _, cx| {
@@ -992,10 +1420,10 @@ impl Render for BrowserView {
                         })
                 }));
             stage = stage.child(list);
-        } else if self.picking || self.feedback.is_some() || self.capture_owner.is_some() {
+        } else if self.picking || self.feedback.is_some() || self.capture_owner.is_some() || self.captures.borrow().loading > 0 {
             let text = if self.picking {
                 "Click an element to capture it."
-            } else if self.capture_owner.is_some() {
+            } else if self.capture_owner.is_some() || self.captures.borrow().loading > 0 {
                 "Capturing…"
             } else {
                 self.feedback.as_deref().unwrap_or("")
@@ -1045,7 +1473,7 @@ impl Render for BrowserView {
                 !live,
                 Command::Reload,
                 cx,
-            ))
+            ).when(state.is_some_and(|state| state.loading), |reload| reload.text_color(p.accent_text)))
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.address)
@@ -1061,7 +1489,7 @@ impl Render for BrowserView {
                     .icon(crate::dock::chrome_icon(IconName::Scan))
                     .selected(self.picking)
                     .accessibility_label("Pick elements")
-                    .tooltip("Pick elements to attach")
+                    .tooltip("Capture an element")
                     .disabled(!live || !can_write || self.library || self.capture_owner.is_some())
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.picking = !view.picking;
@@ -1078,7 +1506,7 @@ impl Render for BrowserView {
                     .ghost()
                     .icon(crate::dock::chrome_icon(IconName::Camera))
                     .accessibility_label("Screenshot the page")
-                    .tooltip("Screenshot the whole page to attach")
+                    .tooltip("Capture the whole page")
                     .disabled(!live || !can_write || self.capture_owner.is_some())
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.picking = false;
@@ -1110,25 +1538,16 @@ impl Render for BrowserView {
                             menu =
                                 menu.item(PopupMenuItem::new(label).disabled(!enabled).on_click(
                                     move |_, window, cx| {
+                                        if desktop.upgrade().is_some_and(|app| app.read(cx).panel_ui.browser_full) {
+                                            close_focus(window, cx);
+                                        }
                                         let _ = desktop.update(cx, |app, cx| {
-                                            app.panel_ui.browser_full = false;
                                             app.append_panel_draft(command, window, cx);
                                         });
                                     },
                                 ));
                         }
-                        let desktop = qa_desktop.clone();
-                        menu.separator().item(
-                            PopupMenuItem::new("Open browser tools in web").on_click(
-                                move |_, _, cx| {
-                                    if let Some(url) =
-                                        desktop.upgrade().and_then(|app| app.read(cx).web_url())
-                                    {
-                                        cx.open_url(&url);
-                                    }
-                                },
-                            ),
-                        )
+                        menu
                     }),
             );
         let tabs = div()
@@ -1207,24 +1626,24 @@ impl Render for BrowserView {
         let running = state.is_some_and(|state| {
             matches!(state.status, BrowserStatus::Live | BrowserStatus::Starting)
         });
-        let recording = state.and_then(|state| state.rec.as_ref());
         let count = self.recordings.len();
         div()
             .id("browser")
+            .when(full, |panel| panel.track_focus(&self.panel_focus))
             .flex()
             .flex_col()
             .occlude()
             .relative()
             .size_full()
             .overflow_hidden()
-            .rounded(px(if full { 16. } else { 12. }))
-            .border_1()
-            .border_color(p.line)
+            .when(!full, |panel| panel.rounded(px(12.)).border_1().border_color(p.line))
             .bg(p.surface)
             .text_color(p.muted)
             .text_size(px(13.))
-            .capture_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key != "escape" || view.focus.is_focused(window) {
+            .capture_key_down(cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key != "escape"
+                    || view.focus.is_focused(window) && (!full || view.live()) && !view.library && !view.picking
+                {
                     return;
                 }
                 if view.address.read(cx).focus_handle(cx).is_focused(window) {
@@ -1233,11 +1652,17 @@ impl Render for BrowserView {
                             address.set_value(url.to_owned(), window, cx)
                         });
                     }
-                    window.blur(cx);
+                    if full {
+                        view.panel_focus.focus(window, cx);
+                    } else {
+                        window.blur(cx);
+                    }
                 } else if view.library || view.picking {
                     view.library = false;
                     view.picking = false;
                     cx.notify();
+                } else if full {
+                    return;
                 } else {
                     view.collapse(cx);
                 }
@@ -1252,13 +1677,13 @@ impl Render for BrowserView {
                     .flex_none()
                     .pl(px(14.))
                     .pr(px(8.))
-                    .child(
+                    .when(!full, |header| header.child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.ink)
                             .text_size(px(16.))
                             .child("Browser"),
-                    )
+                    ))
                     .when(full, |header| {
                         header.child(
                             div()
@@ -1383,65 +1808,22 @@ impl Render for BrowserView {
                                 )
                             }),
                     )
-                    .child(
-                        self.button(
-                            "browser-record",
-                            if recording.is_some() {
-                                IconName::Square
-                            } else {
-                                IconName::CircleDot
-                            },
-                            if recording.is_some_and(|rec| rec.saving == Some(true)) {
-                                "Saving the recording"
-                            } else if recording.is_some() {
-                                "Stop recording"
-                            } else {
-                                "Record a video of this tab"
-                            },
-                            !live || recording.is_some_and(|rec| rec.saving == Some(true)),
-                            Command::Record {
-                                on: recording.is_none(),
-                            },
-                            cx,
-                        )
-                        .when(recording.is_some(), |button| button.text_color(p.red)),
-                    )
-                    .child(self.button(
-                        "browser-power",
-                        IconName::Power,
-                        if running {
-                            "Stop the browser"
-                        } else {
-                            "Start the browser"
-                        },
-                        !self.linked || self.watch_only,
-                        if running {
-                            Command::Stop
-                        } else {
-                            Command::Start
-                        },
-                        cx,
-                    ))
-                    .child(
+                    .when(!full, |header| header.child(self.power_controls(p, cx)))
+                    .when(!full, |header| header.child(
                         Button::new("browser-full").cursor_pointer()
                             .small()
                             .ghost()
                             .size(px(26.))
-                            .icon(if full {
-                                IconName::Minimize
-                            } else {
-                                IconName::Maximize
-                            })
-                            .accessibility_label(if full { "Dock browser" } else { "Full screen" })
-                            .tooltip(if full { "Dock browser" } else { "Full screen" })
-                            .on_click(cx.listener(|view, _, _, cx| {
+                            .icon(IconName::Maximize)
+                            .accessibility_label("Full screen")
+                            .tooltip("Full screen")
+                            .on_click(cx.listener(|view, _, window, cx| {
                                 let _ = view.desktop.update(cx, |app, cx| {
-                                    app.panel_ui.browser_full = !app.panel_ui.browser_full;
-                                    cx.notify();
+                                    app.open_browser_focus(window, cx);
                                 });
                             })),
-                    )
-                    .child(
+                    ))
+                    .when(!full, |header| header.child(
                         Button::new("browser-close").cursor_pointer()
                             .ghost()
                             .small()
@@ -1450,12 +1832,20 @@ impl Render for BrowserView {
                             .accessibility_label("Collapse browser")
                             .tooltip("Collapse")
                             .on_click(cx.listener(|view, _, _, cx| view.collapse(cx))),
-                    ),
+                    )),
             )
             // A stopped browser has no page to drive, so its address and tab rows stay hidden.
             .when(running, |browser| browser.child(toolbar).child(tabs))
+            .children(self.recording_notice(p, cx))
+            .children(self.claude_setup(p, viewport.height, cx))
             .child(stage)
+            .children(self.render_capture_tray(app, cx).filter(|_| !self.picking && !self.library))
     }
+}
+
+fn recording_clock(ms: f64) -> String {
+    let seconds = (ms / 1000.) as u64;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
 fn blank_url(url: &str) -> bool {

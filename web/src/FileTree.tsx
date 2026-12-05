@@ -1,6 +1,6 @@
 import { Suspense, lazy, useEffect } from 'react';
 import { create } from 'zustand';
-import { currentSummary, useStore } from './store.ts';
+import { currentSummary, currentViewRoot, useStore } from './store.ts';
 import { send } from './socket.ts';
 import { closeFocus, openPanel, useFocus } from './Focus.tsx';
 import { bindTree, useTree } from './tree.ts';
@@ -21,19 +21,19 @@ export const filesOpen = () => {
 };
 
 export function listDir(path: string) {
-  const { sessionId, dirs } = useTree.getState();
+  const { sessionId, viewRoot, dirs } = useTree.getState();
   if (!sessionId) return;
   // Re-listed on every expand so new files show up; the old entries stay until the answer lands.
   const d = dirs[path];
   if (!d || (d !== 'loading' && 'error' in d)) useTree.setState((s) => ({ dirs: { ...s.dirs, [path]: 'loading' } }));
-  send({ type: 'tree-list', sessionId, path });
+  send({ type: 'tree-list', sessionId, viewRoot, path });
 }
 
 export function selectFile(path: string, line: number | null = null) {
-  const { sessionId } = useTree.getState();
+  const { sessionId, viewRoot } = useTree.getState();
   if (!sessionId) return;
   useTree.setState({ selected: path, line, file: 'loading' });
-  send({ type: 'tree-read', sessionId, path });
+  send({ type: 'tree-read', sessionId, viewRoot, path });
 }
 
 // Unfolds the folders above rel and shows it in the viewer.
@@ -71,10 +71,8 @@ function FilesBody() {
 }
 
 function show(from: Element) {
-  const s = useStore.getState();
-  const summary = currentSummary(s);
-  if (!summary) return;
-  openPanel({ key: KEY, label: tilde(summary.cwd, s.home), body: <FilesBody />, foot: 'Read only' }, from);
+  const tree = useTree.getState();
+  openPanel({ key: KEY, label: tilde(tree.cwd, useStore.getState().home), body: <FilesBody />, foot: 'Read only' }, from);
 }
 
 // Opens the tree on a file of the current session, unfolding its folders; meant for file:line links later.
@@ -82,12 +80,17 @@ export function openFile(path: string, line?: number, from?: Element) {
   const s = useStore.getState();
   const summary = currentSummary(s);
   if (!s.current || !summary) return false;
-  const rel = relOf(summary.cwd, path);
+  const active = currentViewRoot(s);
+  const viewRoot = active && path.startsWith(active + '/') ? active : undefined;
+  const cwd = viewRoot ?? summary.cwd;
+  const rel = relOf(cwd, path);
   if (rel === null || !rel) return false;
-  bindTree(s.current);
+  const previous = useTree.getState();
+  const sameTree = previous.sessionId === s.current && previous.viewRoot === viewRoot;
+  bindTree(s.current, cwd, viewRoot);
   prefetchIcons();
   revealFile(rel, line && line > 0 ? Math.floor(line) : null);
-  if (!filesOpen()) {
+  if (!filesOpen() || !sameTree) {
     closeFocus(true);
     show(from ?? document.querySelector('.ft-open') ?? document.body);
   }
@@ -128,9 +131,12 @@ export function prefetchFiles() {
   void loadPanel().catch(() => {});
 }
 export function openFiles(from: Element) {
-  const id = useStore.getState().current;
-  if (!id) return;
-  bindTree(id);
+  const s = useStore.getState();
+  const summary = currentSummary(s);
+  if (!summary) return;
+  const viewRoot = currentViewRoot(s);
+  bindTree(summary.id, viewRoot ?? summary.cwd, viewRoot);
+  prefetchIcons();
   listDir('');
   show(from);
 }

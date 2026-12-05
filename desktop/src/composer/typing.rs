@@ -1,9 +1,11 @@
 use crate::{
+    dock::led::{Led, LedPattern},
     protocol::{ClientMessage, ServerEvent, ServerMessage, SttState},
     shell::Desktop,
+    theme::TypeRole,
 };
 use gpui::{
-    Context, InteractiveElement as _, KeyDownEvent, ParentElement as _, SharedString,
+    Context, Focusable as _, InteractiveElement as _, KeyDownEvent, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, Window, div, prelude::FluentBuilder as _,
     px,
 };
@@ -30,6 +32,7 @@ struct Take {
     id: u32,
     session: String,
     phase: DictationPhase,
+    started: Instant,
 }
 
 #[derive(Default)]
@@ -37,7 +40,9 @@ pub(super) struct Dictation {
     sequence: u32,
     space_at: Option<usize>,
     holding: bool,
+    pointer: bool,
     ready: bool,
+    unavailable: Option<SharedString>,
     warmed: Option<Instant>,
     active: Option<Take>,
     previous: Option<Take>,
@@ -74,6 +79,44 @@ impl Desktop {
                 .is_some_and(|session| session.caps.voice_input)
     }
 
+    pub(super) fn show_mic(&self) -> bool {
+        self.store.selected().is_some_and(|session| session.caps.voice_input)
+    }
+
+    pub(super) fn pointer_dictation(&self) -> bool {
+        self.composer_ui.dictation.pointer && self.composer_ui.dictation.holding
+    }
+
+    pub(super) fn mic_enabled(&self) -> bool {
+        self.dictation_available()
+            && (self.composer_ui.dictation.phase().is_none() || self.pointer_dictation())
+    }
+
+    pub(super) fn mic_title(&self) -> SharedString {
+        self.composer_ui.dictation.unavailable.clone().unwrap_or_else(|| {
+            if self.pointer_dictation() { "Click to stop and transcribe".into() }
+            else { "Voice: click to dictate, or hold Space while typing".into() }
+        })
+    }
+
+    pub(super) fn mic_icon() -> gpui_component::Icon {
+        super::settings::menu_icon(16, "M8 1.75a2.25 2.25 0 0 1 2.25 2.25v3.5a2.25 2.25 0 0 1-4.5 0V4A2.25 2.25 0 0 1 8 1.75ZM3.25 7.75a4.75 4.75 0 0 0 9.5 0M8 12.5v1.75", 1.5)
+    }
+
+    pub(super) fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mic_enabled() {
+            return;
+        }
+        self.focus_composer(window, cx);
+        if self.pointer_dictation() {
+            self.end_dictation_hold(false, cx);
+        } else {
+            self.warm_dictation();
+            self.start_dictation(true);
+            cx.notify();
+        }
+    }
+
     fn warm_dictation(&mut self) {
         if self
             .composer_ui
@@ -95,6 +138,9 @@ impl Desktop {
         let key = &event.keystroke;
         if key.key != "space" {
             self.composer_ui.dictation.space_at = None;
+            return;
+        }
+        if self.pointer_dictation() {
             return;
         }
         if self.composer_ui.dictation.holding {
@@ -125,28 +171,9 @@ impl Desktop {
         let Some(at) = self.composer_ui.dictation.space_at.take() else {
             return;
         };
-        let Some(session) = self.store.current.clone() else {
-            return;
-        };
-        let id = self.composer_ui.dictation.sequence + 1;
-        if !self.request(ClientMessage::SttStart { take: id.into() }) {
+        if !self.start_dictation(false) {
             return;
         }
-        let dictation = &mut self.composer_ui.dictation;
-        let busy = dictation.phase() == Some(DictationPhase::Transcribing);
-        if busy {
-            dictation.previous = dictation.active.take();
-            dictation.timeout = None;
-        }
-        let phase = if dictation.ready && !busy {
-            DictationPhase::Listening
-        } else {
-            DictationPhase::Starting
-        };
-        dictation.sequence = id;
-        dictation.active = Some(Take { id, session, phase });
-        dictation.holding = true;
-        dictation.warmed = Some(Instant::now());
         window.prevent_default();
         cx.stop_propagation();
 
@@ -163,6 +190,29 @@ impl Desktop {
             self.replace_composer_text(at..range.start, String::new(), window, cx);
         }
         cx.notify();
+    }
+
+    fn start_dictation(&mut self, pointer: bool) -> bool {
+        let Some(session) = self.store.current.clone() else {
+            return false;
+        };
+        let id = self.composer_ui.dictation.sequence + 1;
+        if !self.request(ClientMessage::SttStart { take: id.into() }) {
+            return false;
+        }
+        let dictation = &mut self.composer_ui.dictation;
+        let busy = dictation.phase() == Some(DictationPhase::Transcribing);
+        if busy {
+            dictation.previous = dictation.active.take();
+            dictation.timeout = None;
+        }
+        let phase = if dictation.ready && !busy { DictationPhase::Listening } else { DictationPhase::Starting };
+        dictation.sequence = id;
+        dictation.active = Some(Take { id, session, phase, started: Instant::now() });
+        dictation.holding = true;
+        dictation.pointer = pointer;
+        dictation.warmed = Some(Instant::now());
+        true
     }
 
     pub(super) fn end_dictation_hold(&mut self, cancel: bool, cx: &mut Context<Self>) -> bool {
@@ -234,6 +284,9 @@ impl Desktop {
         let dictation = &mut self.composer_ui.dictation;
         let Some(id) = take else {
             dictation.ready = *state == SttState::Ready;
+            dictation.unavailable = (*state == SttState::Unavailable)
+                .then(|| error.as_deref().unwrap_or("Voice input is unavailable").into());
+            cx.notify();
             return true;
         };
         let finished = text.is_some() || error.is_some() || cancelled.is_some();
@@ -253,7 +306,9 @@ impl Desktop {
                 dictation.timeout = None;
                 if *state == SttState::Unavailable {
                     dictation.ready = false;
+                    dictation.unavailable = Some(error.as_deref().unwrap_or("Voice input is unavailable").into());
                 }
+                dictation.holding = false;
                 dictation.active.take()
             } else {
                 match state {
@@ -292,6 +347,24 @@ impl Desktop {
                         ""
                     };
                     self.replace_composer_text(range, format!("{before}{text}{after}"), window, cx);
+                    let editor = self.composer.read(cx);
+                    let draft = editor.text().clone();
+                    let caret = editor.selected_range();
+                    let composer = self.composer.downgrade();
+                    // Frame callbacks run before layout. Let the first frame size the editor.
+                    window.on_next_frame(move |window, _| {
+                        window.on_next_frame(move |window, cx| {
+                            let _ = composer.update(cx, |editor, cx| {
+                                if editor.focus_handle(cx).is_focused(window)
+                                    && editor.selected_range() == caret
+                                    && editor.text() == &draft
+                                {
+                                    let position = editor.cursor_position();
+                                    editor.set_cursor_position(position, window, cx);
+                                }
+                            });
+                        });
+                    });
                     self.save_composer_draft(window, cx);
                 } else {
                     let draft = self.composer_ui.draft_mut(&take.session);
@@ -315,17 +388,31 @@ impl Desktop {
         true
     }
 
-    pub(super) fn render_dictation_tag(&self, narrow: bool) -> Option<impl gpui::IntoElement> {
-        let phase = self.composer_ui.dictation.phase()?;
-        let (text, listening) = match phase {
-            DictationPhase::Starting => ("Starting voice…", false),
-            DictationPhase::Listening => ("Listening…", true),
-            DictationPhase::Transcribing => ("Transcribing…", false),
+    pub(super) fn render_dictation_tag(
+        &self,
+        narrow: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<impl gpui::IntoElement + use<>> {
+        let take = self.composer_ui.dictation.active.as_ref()?;
+        let (text, pattern) = match take.phase {
+            DictationPhase::Starting => ("Starting voice…", LedPattern::Calm),
+            DictationPhase::Listening => ("Listening…", LedPattern::Listen),
+            DictationPhase::Transcribing => ("Transcribing…", LedPattern::Edit),
         };
+        let listening = take.phase == DictationPhase::Listening;
         let color = if listening {
             self.palette.accent_text
         } else {
             self.palette.muted
+        };
+        let animate = !self.lite_mode() && !cx.reduce_motion() && window.is_visible();
+        let elapsed = take.started.elapsed().as_secs_f32() / 0.14;
+        let progress = if animate && elapsed < 1. {
+            window.request_animation_frame();
+            crate::theme::bezier(crate::theme::OUT, elapsed)
+        } else {
+            1.
         };
         Some(
             div()
@@ -335,18 +422,24 @@ impl Desktop {
                 .items_center()
                 .gap(px(7.))
                 .min_w_0()
+                .relative()
+                .top(px(2. * (1. - progress)))
+                .opacity(progress)
                 .pl(px(4.))
                 .pr(px(6.))
-                .text_size(px(12.))
+                .text_size(self.text_scale.reading_size(TypeRole::Meta))
                 .text_color(color)
-                .child(div().flex_none().size(px(6.)).rounded_full().bg(color))
+                .child(Led::new(
+                    "composer-dictation-led", pattern, self.palette.accent,
+                    self.palette.faint.opacity(0.4), animate,
+                ).in_slot(10.))
                 .child(div().min_w_0().truncate().child(text))
                 .when(listening && !narrow, |tag| {
                     tag.child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(self.text_scale.reading_size(TypeRole::Caption))
                             .text_color(self.palette.faint)
-                            .child("release Space to stop"),
+                            .child(if self.pointer_dictation() { "click the mic to stop" } else { "release Space to stop" }),
                     )
                 }),
         )

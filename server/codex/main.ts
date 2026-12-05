@@ -62,6 +62,7 @@ export type MainHost = {
   text: (id: string, delta: string) => void;
   activity: (text: string) => void;
   tool: (e: ToolEvent) => void;
+  workCommand: (command: string, cwd: string) => void;
   // A queued message reached the model (steer accepted, or a new turn started with it).
   delivered: (id: string) => void;
   // Messages that will never reach the model; why is shown on the tab.
@@ -112,6 +113,12 @@ const ERROR_TEXT: Record<string, (raw: string) => string> = {
   flexUnavailable: () => 'Codex has no capacity on the flex tier right now. Try again later.',
   policyCapacityUnavailable: () => 'Codex has no capacity for this request right now. Try again later.',
   tooManyDenials: () => 'Codex stopped this turn because the auto-reviewer denied too many of its actions.',
+  // 0.172+: spend caps on API-key sign-ins, and the policy refusals.
+  apiKeySpendLimitExceeded: () => 'This OpenAI API key reached its spend limit. Raise it on platform.openai.com or use another key.',
+  projectSpendLimitExceeded: () => 'This OpenAI project reached its spend limit. Raise it on platform.openai.com.',
+  organizationSpendLimitExceeded: () => 'This OpenAI organization reached its spend limit. An admin can raise it on platform.openai.com.',
+  cyberPolicy: (raw) => `Codex declined this request under its cybersecurity policy: ${raw}`,
+  bioPolicy: (raw) => `Codex declined this request under its biosecurity policy: ${raw}`,
 };
 
 // Also used by reopened history, so it never reads live account state.
@@ -607,6 +614,8 @@ export class CodexMain {
         const kept = !!error && item.status !== 'declined' && !this.stopAsked;
         result(error, kept && out ? { brief: failBrief(out) } : {});
         if (kept) this.host.failedCommand(id, shell(item.command), out);
+        // Only a command that ran and succeeded can reveal a work root; declined ones never do.
+        if (!error) this.host.workCommand(shell(item.command), item.cwd || this.host.cwd);
         return;
       }
       case 'fileChange': {

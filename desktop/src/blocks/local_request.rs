@@ -83,10 +83,11 @@ fn fetch(
                     && response["sessionId"] == *session_id
                     && response["id"] == *id
             }
-            (ClientMessage::TreeRead { session_id, path }, response) => {
+            (ClientMessage::TreeRead { session_id, path, view_root }, response) => {
                 response["type"] == "tree-file"
                     && response["sessionId"] == *session_id
                     && response["path"] == *path
+                    && response["viewRoot"].as_str() == view_root.as_deref()
             }
             (ClientMessage::ToolOutputLoad { session_id, id }, response) => {
                 response["type"] == "tool-output"

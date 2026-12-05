@@ -119,13 +119,24 @@ fn ask_rail(p: Palette, motion: bool) -> AnyElement {
     .into_any_element()
 }
 
-// The web's `.aqo`: a borderless field over a single underline.
-fn underlined(p: Palette, input: Textarea) -> Div {
+#[derive(IntoElement)]
+struct UnderlinedNote {
+    palette: Palette,
+    note: Notes,
+    label: SharedString,
+    enabled: bool,
+}
+
+impl RenderOnce for UnderlinedNote {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        let focused = self.note.read(cx).focus_handle(cx).is_focused(window);
+        let input = Textarea::new(&self.note).aria_label(self.label).disabled(!self.enabled);
     let size = TextScale::default().size(crate::theme::TypeRole::Ui);
     div()
         .w_full()
         .border_b_1()
-        .border_color(p.line)
+        .border_color(if focused { p.ink } else { p.line })
         .text_size(size)
         .child(
             // Kit pads a sized input by 8 px and sets its text to 0.875 of the size.
@@ -136,9 +147,18 @@ fn underlined(p: Palette, input: Textarea) -> Div {
                     gpui_component::Size::Size(size / 0.875),
                 )
                 .line_height(size * 1.45)
+                .max_h(px(132.))
                 .w_full(),
             ),
         )
+    }
+}
+
+fn recommendation_badge(p: Palette) -> Div {
+    div().flex_none().h(px(18.)).px(px(6.)).rounded(px(5.))
+        .flex().items_center().text_size(px(12.)).font_weight(FontWeight::NORMAL)
+        .text_color(p.accent_text).bg(color(p, "--coral-wash", p.soft))
+        .child("recommended")
 }
 
 fn footer(p: Palette) -> Div {
@@ -311,7 +331,7 @@ impl RenderOnce for AnsweredForm {
             .child(animate(
                 div()
                     .text_color(if self.rejected { p.red } else { p.muted })
-                    .text_size(self.scale.size(crate::theme::TypeRole::Body))
+                    .text_size(self.scale.reading_size(crate::theme::TypeRole::Body))
                     .child(title),
                 0,
             ))
@@ -345,6 +365,23 @@ pub(super) fn round(
         format!("{} questions", spec.questions.len())
     };
     let title = title(&spec.title, &fallback);
+    // ask_predict's static picture, drawn above the questions and kept once answered.
+    let picture = spec.visual.as_ref().filter(|v| !partial && !v.html.is_empty()).map(|v| {
+        let page = live_frame::PageSpec {
+            key: format!("predict:{}", target.id).into(),
+            html: v.html.as_str().into(),
+            title: spec.title.clone(),
+            width: (v.width as f32).max(1.),
+            height: (v.height as f32).max(1.),
+            interactive: false,
+            theme: Some(p.appearance),
+            still: None,
+            bridge: false,
+            composed: false,
+            origin: None,
+        };
+        live_frame::card_surface(page, ctx.desktop.clone())
+    });
     if let Some(ServerEvent::ToolResult {
         error,
         round,
@@ -352,16 +389,40 @@ pub(super) fn round(
         ..
     }) = result
     {
-        return round_result(
+        let answered = round_result(
             spec,
             round.as_ref().and_then(Option::as_deref),
             round_extra.as_deref().unwrap_or_default(),
             error.as_deref(),
             target,
             ctx,
-        )
-        .into_any_element();
+        );
+        return match picture.filter(|_| error.is_none()) {
+            Some(picture) => div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .w(px(560.))
+                .max_w_full()
+                .child(
+                    div()
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(p.line)
+                        .child(picture),
+                )
+                .child(answered)
+                .into_any_element(),
+            None => answered.into_any_element(),
+        };
     }
+    let form = Form {
+        kind: FormKind::Round(spec.clone()),
+        partial,
+        target,
+        p,
+    };
     frame(
         p,
         ctx.text_scale,
@@ -371,12 +432,11 @@ pub(super) fn round(
         } else {
             560.
         },
-        Form {
-            kind: FormKind::Round(spec.clone()),
-            partial,
-            target,
-            p,
-        },
+        div()
+            .flex()
+            .flex_col()
+            .when_some(picture, |el, picture| el.child(div().p(px(12.)).pb_0().child(picture)))
+            .child(form),
         None,
     )
 }
@@ -655,6 +715,11 @@ pub(crate) fn render_permission_card(
         } else {
             "You skipped the question.".into()
         };
+        let answers = if *allow && !elsewhere.unwrap_or(false) && cancelled.is_none() {
+            questions.as_ref().zip(reply.and_then(|reply| reply.answers.as_ref()))
+        } else {
+            None
+        };
         answered_lines(
             p,
             div()
@@ -665,20 +730,11 @@ pub(crate) fn render_permission_card(
                         TextView::markdown("plan-text", plan).into_any_element()
                     }
                 }))
-                .child(div().child(status))
+                .when(answers.is_none(), |el| el.child(div().child(status)))
                 .children(
-                    reply
-                        .and_then(|reply| reply.answers.as_ref())
-                        .map(|answers| {
-                            div().children(answers.iter().map(|(question, answer)| {
-                                let label = questions
-                                    .as_ref()
-                                    .and_then(|questions| {
-                                        questions.iter().find(|q| q.question == *question)
-                                    })
-                                    .map(|q| q.header.as_str())
-                                    .filter(|header| !header.is_empty())
-                                    .unwrap_or(question);
+                    answers.map(|(questions, answers)| {
+                            div().children(questions.iter().map(|q| {
+                                let label = if q.header.is_empty() { &q.question } else { &q.header };
                                 div()
                                     .flex()
                                     .flex_wrap()
@@ -687,7 +743,7 @@ pub(crate) fn render_permission_card(
                                     .child(
                                         div()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child(answer.clone()),
+                                            .child(answers.get(&q.question).cloned().unwrap_or_else(|| "—".into())),
                                     )
                             }))
                         }),
@@ -722,10 +778,16 @@ pub(crate) fn render_permission_card(
     if resolved.is_none() && plan.is_none() && questions.is_none() {
         return Some(body);
     }
+    let body = if questions.is_some() && resolved.is_none() {
+        div().w(px(560.)).max_w_full().rounded(px(10.)).border_1()
+            .border_color(p.line).bg(p.surface).overflow_hidden().child(body).into_any_element()
+    } else {
+        frame(p, ctx.text_scale, name, 720., body, None)
+    };
     Some(
         div()
             .id(format!("permission-card-{id}"))
-            .child(frame(p, ctx.text_scale, name, 720., body, None))
+            .child(body)
             .into_any_element(),
     )
 }
@@ -1003,6 +1065,10 @@ impl RenderOnce for Form {
                     Some(title) => format!("{title} {tool} {prompt}").into(),
                     None => format!("Allow {tool}? {prompt}").into(),
                 };
+                let expanded = bash && form.command_expanded;
+                let feedback = form.feedback;
+                let clip = window.use_keyed_state("permission-command-clipped", cx, |_, _| false);
+                let clipped = *clip.read(cx);
                 let command = div()
                     .min_w_0()
                     .flex_1()
@@ -1012,24 +1078,58 @@ impl RenderOnce for Form {
                     .child(div().font_weight(FontWeight::BOLD).child(tool.clone()))
                     .child(
                         div()
+                            .id("permission-command")
+                            .relative()
                             .min_w_0()
                             .font_family(crate::theme::CODE_FONT)
                             .when(!bash, |el| el.truncate())
-                            .when(bash && !form.command_expanded, |el| el.line_clamp(3))
-                            .child(prompt.clone()),
+                            .when(bash && !expanded, |el| el.line_clamp(3))
+                            .when(expanded, |el| el.max_h(window.viewport_size().height * 0.5).overflow_y_scroll())
+                            .child(prompt.clone())
+                            .when(bash && !expanded, |el| {
+                                let prompt = prompt.clone();
+                                el.child(canvas(move |bounds, window, cx| {
+                                    if bounds.size.width <= px(0.) {
+                                        return;
+                                    }
+                                    let run = gpui::TextRun {
+                                        font: gpui::font(CODE_FONT),
+                                        ..window.text_style().to_run(prompt.len())
+                                    };
+                                    let clipped = window.text_system()
+                                        .shape_text(prompt.into(), px(13.), &[run], Some(bounds.size.width), None)
+                                        .is_ok_and(|lines| lines.iter().map(|line| line.size(px(1.)).height).sum::<Pixels>() > px(3.));
+                                    if clipped != *clip.read(cx) {
+                                        window.defer(cx, move |_, cx| {
+                                            clip.update(cx, |was_clipped, cx| {
+                                                *was_clipped = clipped;
+                                                cx.notify();
+                                            });
+                                        });
+                                    }
+                                }, |_, _, _, _| {}).absolute().inset_0().size_full())
+                            }),
                     )
                     .children(
                         title.clone().map(|title| {
                             muted(p, title).min_w_0().max_w(relative(0.5)).line_clamp(3)
                         }),
-                    )
+                    );
+                let command = div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(2.))
+                    .child(command.w_full())
                     .children(
-                        (bash && (prompt.lines().count() > 3 || prompt.chars().count() > 120))
+                        (bash && (expanded || clipped))
                             .then(|| {
                                 let state = state.clone();
                                 form_button(
                                     "expand-command",
-                                    if form.command_expanded {
+                                    if expanded {
                                         "Show less"
                                     } else {
                                         "Show all"
@@ -1057,7 +1157,7 @@ impl RenderOnce for Form {
                     .pl(px(10.))
                     .text_size(px(13.))
                     .child(ask_rail(p, !cx.reduce_motion()));
-                if form.feedback {
+                if feedback {
                     return self.feedback_body(
                         div().child(body.child(command)),
                         enabled,
@@ -1576,6 +1676,7 @@ impl Form {
                                     // The web's `label.co` (styles.css:1267-1269): the whole row picks, with pointer and hover.
                                     div()
                                         .id(SharedString::from(format!("round-row-{i}-{j}")))
+                                        .relative()
                                         .cursor_pointer()
                                         .hover(|el| el.bg(color(p, "--surface2", p.soft)))
                                         .when(enabled, |el| el.on_click(move |_, _, cx| pick(cx)))
@@ -1586,9 +1687,15 @@ impl Form {
                                         .pt(px(12.))
                                         .pb(px(13.))
                                         .font_weight(FontWeight::BOLD)
-                                        .child(radio)
+                                        .when(recommended, |el| el.child(
+                                            div().absolute().left_0().top_0().bottom_0().w(px(2.))
+                                                .bg(color(p, "--coral-soft", p.accent)),
+                                        ))
+                                        .child(div().flex().items_center().flex_wrap().gap(px(8.))
+                                            .child(radio)
+                                            .when(recommended, |el| el.child(recommendation_badge(p))))
                                         .when(
-                                            recommended || !option_spec.description.is_empty(),
+                                            (recommended && !q.why.is_empty()) || !option_spec.description.is_empty(),
                                             |el| {
                                                 el.child(
                                                     div()
@@ -1596,12 +1703,6 @@ impl Form {
                                                         .font_weight(FontWeight::NORMAL)
                                                         .flex()
                                                         .flex_col()
-                                                        .when(recommended, |el| {
-                                                            el.child(
-                                                                muted(p, "recommended")
-                                                                    .text_color(tone(p, "good").0),
-                                                            )
-                                                        })
                                                         .when(
                                                             !option_spec.description.is_empty(),
                                                             |el| {
@@ -1626,17 +1727,17 @@ impl Form {
                                 }))
                                 .child(
                                     div().pt(px(2.)).pr(px(14.)).pb(px(12.)).pl(px(39.)).child(
-                                        underlined(
-                                            p,
-                                            Textarea::new(&form.notes[i])
-                                                .aria_label(format!("Note for {}", q.title))
-                                                .disabled(!enabled),
-                                        ),
+                                        UnderlinedNote {
+                                            palette: p, note: form.notes[i].clone(),
+                                            label: format!("Note for {}", q.title).into(), enabled,
+                                        },
                                     ),
                                 )
                             })
                             .when(!choice, |el| {
-                                el.child(
+                                // The web's `.rnd-n.rnd-v`: the field sits under the title, inset like the choice notes.
+                                el.child(div().flex().flex_col().pt(px(6.)).pr(px(14.)).pb(px(12.)).pl(px(39.))
+                                .child(
                                     Input::new(&form.entries[i])
                                         .aria_label(q.title.clone())
                                         .when(q.kind == Some(RoundKind::Path), |input| {
@@ -1646,23 +1747,26 @@ impl Form {
                                         .w_full(),
                                 )
                                 .when(invalid, |el| {
-                                    el.child(muted(p, "Enter a number").text_color(p.red))
+                                    el.child(muted(p, "Enter a number").mt(px(4.)).text_color(p.red))
                                 })
                                 .children(suggestion.map(
                                     |suggested| {
                                         let state = state.clone();
                                         let value = suggested.clone();
                                         div()
+                                            .mt(px(6.))
                                             .flex()
                                             .flex_wrap()
                                             .items_center()
-                                            .gap(px(6.))
+                                            .gap_x(px(8.))
+                                            .gap_y(px(2.))
                                             .child(
                                                 form_button(
                                                     ("suggestion", i),
                                                     "Use suggestion",
                                                     enabled && note != suggested,
                                                 )
+                                                .ghost()
                                                 .on_click(move |_, window, cx| {
                                                     state.update(cx, |state, cx| {
                                                         state.entries[i].update(cx, |entry, cx| {
@@ -1685,10 +1789,10 @@ impl Form {
                                                 ),
                                             )
                                             .when(!q.why.is_empty(), |el| {
-                                                el.child(muted(p, q.why.clone()))
+                                                el.child(muted(p, q.why.clone()).w_full().text_color(p.accent_text))
                                             })
                                     },
-                                ))
+                                )))
                             })
                     })
                     .collect::<Vec<_>>(),
@@ -1851,12 +1955,9 @@ impl Form {
             })
             .child(questions)
             .children(form.extra.as_ref().map(|extra| {
-                section(p).px(px(14.)).py(px(10.)).child(underlined(
-                    p,
-                    Textarea::new(extra)
-                        .aria_label("Anything else")
-                        .disabled(!enabled),
-                ))
+                section(p).px(px(14.)).py(px(10.)).child(UnderlinedNote {
+                    palette: p, note: extra.clone(), label: "Anything else".into(), enabled,
+                })
             }))
             .child(actions)
             .into_any_element()
@@ -2024,31 +2125,22 @@ impl Form {
                         .px(px(8.))
                         .py(px(5.))
                         .rounded(px(7.))
-                        .when(it.recommended, |el| el.bg(tone(p, "good").1))
-                        .child(toggle)
-                        .when(it.recommended || !it.note.is_empty(), |el| {
+                        .child(div().flex().items_center().flex_wrap().gap(px(8.))
+                            .child(toggle)
+                            .when(it.recommended, |el| el.child(recommendation_badge(p))))
+                        .when(!it.note.is_empty(), |el| {
                             el.child(
                                 div()
                                     .pl(px(24.))
-                                    .when(it.recommended, |el| {
-                                        el.child(
-                                            muted(p, "recommended").text_color(tone(p, "good").0),
-                                        )
-                                    })
-                                    .when(!it.note.is_empty(), |el| {
-                                        el.child(muted(p, it.note.clone()))
-                                    }),
+                                    .child(muted(p, it.note.clone())),
                             )
                         })
                 })),
             )
             .children(form.extra.as_ref().map(|extra| {
-                section(p).child(
-                    Textarea::new(extra)
-                        .aria_label("Note")
-                        .disabled(!enabled)
-                        .w_full(),
-                )
+                section(p).child(UnderlinedNote {
+                    palette: p, note: extra.clone(), label: "Note".into(), enabled,
+                })
             }))
             .child(actions)
             .into_any_element()
@@ -2083,14 +2175,25 @@ impl Form {
                     }
                     values.insert(q.question.clone(), labels.join(", "));
                     section(p)
+                        .id(("question-field", i))
+                        .p_0()
+                        .gap_0()
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .px(px(12.))
+                                .py(px(7.))
+                                .bg(color(p, "--surface2", p.soft))
+                                .when(!q.header.is_empty(), |el| {
+                                    el.child(div().flex_none().px(px(6.)).rounded(px(5.))
+                                        .bg(p.soft).text_color(p.muted).text_size(px(12.))
+                                        .child(q.header.clone()))
+                                })
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(q.question.clone()),
                         )
-                        .when(!q.header.is_empty(), |el| {
-                            el.child(muted(p, q.header.clone()))
-                        })
                         .children(q.options.iter().enumerate().map(|(j, option)| {
                             let nav = state.clone();
                             let state = state.clone();
@@ -2140,6 +2243,8 @@ impl Form {
                             // The web's `label.co` (styles.css:1267-1269): the whole row picks, with pointer and hover.
                             div()
                                 .id(SharedString::from(format!("question-row-{i}-{j}")))
+                                .px(px(14.))
+                                .py(px(7.))
                                 .cursor_pointer()
                                 .hover(|el| el.bg(color(p, "--surface2", p.soft)))
                                 .when(enabled, |el| {
@@ -2175,18 +2280,23 @@ impl Form {
                                 .when(!option.description.is_empty(), |el| {
                                     el.child(muted(p, option.description.clone()).pl(px(24.)))
                                 })
-                                .when(checked, |el| {
-                                    el.children(option.preview.clone().map(|preview| {
-                                        muted(p, preview).font_family(crate::theme::CODE_FONT)
-                                    }))
-                                })
                         }))
-                        .child(
+                        .child(div().px(px(14.)).py(px(7.)).child(
                             Input::new(&form.entries[i])
                                 .aria_label(format!("Other answer for {}", q.question))
                                 .disabled(!enabled)
                                 .w_full(),
-                        )
+                        ))
+                        .children(q.options.iter().enumerate().find_map(|(j, option)| {
+                            option.preview.as_ref().filter(|text| !text.is_empty() && form.picks.contains(&(i, j)))
+                        }).map(|preview| {
+                            div().id("question-preview").mx(px(14.)).mb(px(12.))
+                                .px(px(12.)).py(px(10.)).max_h(px(260.)).overflow_scroll()
+                                .rounded(px(8.)).border_1().border_color(p.soft)
+                                .bg(color(p, "--surface2", p.soft))
+                                .font_family(CODE_FONT).text_size(px(13.)).whitespace_nowrap()
+                                .child(preview.clone())
+                        }))
                 })
                 .collect::<Vec<_>>(),
         );

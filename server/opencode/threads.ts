@@ -491,7 +491,7 @@ export class OpencodeThread {
       const ended = event.type === 'session.tool.success' || event.type === 'session.tool.failed';
       if (ended) {
         tool.status = event.type === 'session.tool.success' ? 'completed' : 'failed';
-        tool.output = data.content;
+        tool.output = data.content ?? tool.output;
         if (data.error) tool.error = String(object(data.error).message ?? 'Tool failed');
       }
       const input = object(tool.input);

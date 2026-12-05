@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { chmod, copyFile, mkdir, rename, rm } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, rename, rm, stat, utimes } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, dirname, join, resolve, sep } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { run } from './run.mjs';
 
@@ -12,34 +12,26 @@ const target = process.argv[2] || host;
 if (!target) throw new Error('Could not determine the Rust host target');
 const ci = process.env.GITHUB_ACTIONS !== undefined;
 const env = { ...process.env, CARGO_BUILD_JOBS: '6' };
-if (ci) {
-  delete env.TARCSWEB_SOURCE_DIR;
-  delete env.TARCSWEB_BUILD_PATH;
-} else {
-  env.TARCSWEB_SOURCE_DIR = root;
-  const appdir = process.env.APPDIR ? resolve(process.env.APPDIR) : null;
-  env.TARCSWEB_BUILD_PATH = [dirname(process.execPath), ...(process.env.PATH || '').split(delimiter)]
-    .filter((entry) => {
-      if (!entry) return false;
-      const path = resolve(entry);
-      return !path.startsWith('/tmp/.mount_') && (!appdir || (path !== appdir && !path.startsWith(appdir + sep)));
-    }).join(delimiter);
-}
 // CI passes missing Apple secrets as empty strings; Tauri would try to sign with them instead of ad-hoc ("-").
 for (const key of Object.keys(env)) if (key.startsWith('APPLE_') && !env[key]) delete env[key];
 const options = { cwd: root, stdio: 'inherit', env };
 const config = ['--target', target, '--config', join(root, 'src-tauri/tauri.bundle.conf.json')];
 const version = ci && process.env.RELEASE_TAG ? process.env.RELEASE_TAG.replace(/^v/, '') : undefined;
 config.push('--config', JSON.stringify({ bundle: { createUpdaterArtifacts: ci }, ...(version ? { version } : {}) }));
-// Opt-in on Linux: TARCSWEB_NATIVE_BIN points at a built GPUI client, shipped as a second sidecar (tarcsweb-desktop).
-const native = target.includes('linux') && process.env.TARCSWEB_NATIVE_BIN ? resolve(process.env.TARCSWEB_NATIVE_BIN) : null;
-if (native) {
-  const sidecar = join(root, 'src-tauri', 'binaries', `tarcsweb-desktop-${target}`);
+const suffix = target.endsWith('-windows-msvc') ? '.exe' : '';
+const sidecar = join(root, 'src-tauri', 'binaries', `tarcsweb-desktop-${target}${suffix}`);
+const native = process.env.TARCSWEB_NATIVE_BIN
+  ? resolve(process.env.TARCSWEB_NATIVE_BIN)
+  : ci ? sidecar : join(root, 'desktop', 'target', ...(target === host ? [] : [target]), 'release', `tarcsweb-desktop${suffix}`);
+if (!existsSync(native)) throw new Error(`Build the Native sidecar for ${target} before bundling: ${native}`);
+if (native !== sidecar) {
+  const { atime, mtime } = await stat(native);
   await mkdir(dirname(sidecar), { recursive: true });
   await copyFile(native, sidecar);
   await chmod(sidecar, 0o755);
-  config.push('--config', JSON.stringify({ bundle: { externalBin: ['binaries/tarcsweb-node', 'binaries/tarcsweb-desktop'] } }));
+  await utimes(sidecar, atime, mtime);
 }
+config.push('--config', JSON.stringify({ bundle: { externalBin: ['binaries/tarcsweb-node', 'binaries/tarcsweb-desktop'] } }));
 const args = process.argv.slice(3);
 const at = args.findIndex((a) => a === '--bundles' || a === '-b');
 // Without --bundles, Tauri builds the Linux formats listed in tauri.conf.json, AppImage included.

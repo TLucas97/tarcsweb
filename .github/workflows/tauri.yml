@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to attach the installers to (empty builds artifacts only)
+        description: Release tag to build and publish (empty builds artifacts from the selected ref)
         required: false
   release:
     types: [published]
@@ -31,10 +31,10 @@ jobs:
             target: x86_64-apple-darwin
             bundles: app,dmg
     runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ (github.event.release.tag_name || inputs.tag) && format('refs/tags/{0}', github.event.release.tag_name || inputs.tag) || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '26'
@@ -53,14 +53,12 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Install Linux GPUI build dependencies
         if: runner.os == 'Linux'
-        continue-on-error: true
         run: |
           sudo apt-get install -y clang libclang-dev libasound2-dev libfontconfig-dev libfreetype-dev \
             libwayland-dev wayland-protocols libx11-xcb-dev libxcb1-dev libxkbcommon-dev \
             libxkbcommon-x11-dev libvulkan-dev
       - name: Check the macOS Metal compiler
         if: runner.os == 'macOS'
-        continue-on-error: true
         run: |
           if ! xcrun metal --version; then
             xcodebuild -downloadComponent MetalToolchain
@@ -75,33 +73,27 @@ jobs:
             desktop/target
           key: gpui-tauri-${{ matrix.target }}-rust-1.98.1-${{ hashFiles('desktop/Cargo.lock') }}
       - name: Build and stage the native sidecar
-        id: native
-        continue-on-error: true
         shell: bash
         run: |
           target='${{ matrix.target }}'
           suffix=
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
-          cargo build --release --locked -j 4 --manifest-path desktop/Cargo.toml --target-dir desktop/target --target "$target"
-          mkdir -p src-tauri/binaries
-          cp "desktop/target/$target/release/tarcsweb-desktop$suffix" "src-tauri/binaries/tarcsweb-desktop-$target$suffix"
-      - name: Add the native sidecar to the bundle config
-        id: bundle_config
-        shell: bash
-        run: |
-          target='${{ matrix.target }}'
-          suffix=
-          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
-          if [[ "$NATIVE_BUILD" == success && -f "src-tauri/binaries/tarcsweb-desktop-$target$suffix" ]]; then
-            printf '%s\n' '{"bundle":{"externalBin":["binaries/tarcsweb-node","binaries/tarcsweb-desktop"]}}' > src-tauri/tauri.native.conf.json
-            echo "args=--config $GITHUB_WORKSPACE/src-tauri/tauri.native.conf.json" >> "$GITHUB_OUTPUT"
+          if [[ "$target" == *-msvc ]]; then
+            export RUSTFLAGS='-C target-feature=+crt-static'
           fi
-        env:
-          NATIVE_BUILD: ${{ steps.native.outcome }}
+          cargo build --release --locked -j 4 --manifest-path desktop/Cargo.toml --target-dir desktop/target --target "$target"
+          native="desktop/target/$target/release/tarcsweb-desktop$suffix"
+          if [[ ! -s "$native" ]]; then
+            echo "::error::Native GPUI build did not produce $native"
+            exit 1
+          fi
+          mkdir -p src-tauri/binaries
+          cp "$native" "src-tauri/binaries/tarcsweb-desktop-$target$suffix"
+          printf '%s\n' '{"bundle":{"externalBin":["binaries/tarcsweb-node","binaries/tarcsweb-desktop"]}}' > src-tauri/tauri.native.conf.json
+          echo "TARCSWEB_NATIVE_BIN=$native" >> "$GITHUB_ENV"
       # Fetches the Node sidecar, stages the app and bundles; the AppImage needs its repack step.
-      # Runs in the default shell: under Git Bash on Windows, npx resolves package bins from the wrong folder.
       - name: Build desktop bundles
-        run: node scripts/tauri/build.mjs ${{ matrix.target }} --bundles ${{ matrix.bundles }} ${{ steps.bundle_config.outputs.args }}
+        run: node scripts/tauri/build.mjs ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config "${{ github.workspace }}/src-tauri/tauri.native.conf.json"
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -112,53 +104,91 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-      - name: Stage release asset
-        if: github.event_name == 'release' || inputs.tag != ''
+      - name: Verify the native sidecar in Linux and macOS bundles
+        if: runner.os != 'Windows'
         shell: bash
         run: |
-          mkdir -p release-assets
-          case '${{ matrix.target }}' in
-            x86_64-unknown-linux-gnu)
-              cp src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage release-assets/tarcsweb-linux-x64.AppImage
-              cp src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage.sig release-assets/tarcsweb-linux-x64.AppImage.sig ;;
-            x86_64-pc-windows-msvc)
-              cp src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe release-assets/tarcsweb-windows-x64.exe
-              cp src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe.sig release-assets/tarcsweb-windows-x64.exe.sig ;;
-            aarch64-apple-darwin)
-              cp src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg release-assets/tarcsweb-macos-arm64.dmg
-              cp src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz release-assets/tarcsweb-macos-arm64.app.tar.gz
-              cp src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz.sig release-assets/tarcsweb-macos-arm64.app.tar.gz.sig ;;
-            x86_64-apple-darwin)
-              cp src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg release-assets/tarcsweb-macos-x64.dmg
-              cp src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz release-assets/tarcsweb-macos-x64.app.tar.gz
-              cp src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz.sig release-assets/tarcsweb-macos-x64.app.tar.gz.sig ;;
-          esac
-      # Each platform uploads its own installer as soon as it is built, so a slow one does not hold the others back.
-      - name: Upload to the GitHub release
-        if: github.event_name == 'release' || inputs.tag != ''
+          bundle="$PWD/src-tauri/target/${{ matrix.target }}/release/bundle"
+          check_dir=$(mktemp -d)
+          trap 'rm -rf "$check_dir"' EXIT
+
+          require_native() {
+            if [[ ! -f "$1" || ! -s "$1" || ! -x "$1" ]]; then
+              echo "::error::Native GPUI executable missing from $2"
+              exit 1
+            fi
+          }
+
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            native=usr/bin/tarcsweb-desktop
+            for installer in "$bundle"/deb/*.deb; do
+              dpkg-deb --fsys-tarfile "$installer" | tar -x -C "$check_dir" "$native"
+              require_native "$check_dir/$native" "$installer"
+              rm "$check_dir/$native"
+            done
+            for installer in "$bundle"/appimage/*.AppImage; do
+              (cd "$check_dir" && "$installer" --appimage-extract "$native")
+              require_native "$check_dir/squashfs-root/$native" "$installer"
+              rm "$check_dir/squashfs-root/$native"
+            done
+          else
+            native=tarcsweb.app/Contents/MacOS/tarcsweb-desktop
+            require_native "$bundle/macos/$native" "$bundle/macos/tarcsweb.app"
+            for installer in "$bundle"/macos/*.app.tar.gz; do
+              tar -xzf "$installer" -C "$check_dir" "$native"
+              require_native "$check_dir/$native" "$installer"
+              rm "$check_dir/$native"
+            done
+            mount="$check_dir/dmg"
+            mkdir "$mount"
+            for installer in "$bundle"/dmg/*.dmg; do
+              (
+                hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$installer"
+                trap 'hdiutil detach "$mount"' EXIT
+                require_native "$mount/$native" "$installer"
+              )
+            done
+          fi
+      - name: Verify the native sidecar in Windows installers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installers = Get-ChildItem -Path 'src-tauri/target/${{ matrix.target }}/release/bundle/nsis' -Filter '*.exe' -File
+          if (!$installers) { throw 'No NSIS installer was produced' }
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
+          foreach ($installer in $installers) {
+            $checkDir = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+            New-Item -ItemType Directory -Path $checkDir | Out-Null
+            & $sevenZip x -y -r "-o$checkDir" $installer.FullName 'tarcsweb-desktop.exe'
+            if ($LASTEXITCODE -ne 0) { throw "Could not inspect $($installer.Name)" }
+            $native = Get-ChildItem -LiteralPath $checkDir -Recurse -Force -Filter 'tarcsweb-desktop.exe' -File |
+              Where-Object { $_.Name -eq 'tarcsweb-desktop.exe' -and $_.Length -gt 0 } |
+              Select-Object -First 1
+            if (!$native) { throw "Native GPUI executable missing from $($installer.Name)" }
+            Remove-Item -LiteralPath $checkDir -Recurse -Force
+          }
+      - name: Record the commit used to build the installers
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
-        run: gh release upload "$RELEASE_TAG" release-assets/* --clobber
+        run: git rev-parse HEAD > 'src-tauri/target/${{ matrix.target }}/release/bundle/built-sha.txt'
       - uses: actions/upload-artifact@v4
         with:
           name: tarcsweb-${{ matrix.target }}
           if-no-files-found: error
           path: |
+            src-tauri/target/${{ matrix.target }}/release/bundle/built-sha.txt
             src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
             src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe.sig
             src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
             src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz
             src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz.sig
             src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
+            src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb.sig
             src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
             src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage.sig
 
-  updater:
+  publish:
     needs: bundle
-    if: always() && (github.event_name == 'release' || inputs.tag != '')
+    if: success() && (github.event_name == 'release' || inputs.tag != '')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -166,34 +196,71 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '26'
-      - name: Build and upload updater manifest
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tarcsweb-*
+          path: artifacts
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name || inputs.tag }}
+          path: release-tag
+          persist-credentials: false
+      - name: Upload verified installers and updater manifest to the GitHub release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          mkdir -p updater-assets
-          gh release download "$RELEASE_TAG" --pattern '*.sig' --dir updater-assets
-          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' > updater-assets/assets.txt
+          mkdir -p release-assets
+          linux=artifacts/tarcsweb-x86_64-unknown-linux-gnu
+          windows=artifacts/tarcsweb-x86_64-pc-windows-msvc/nsis
+          cp "$linux"/appimage/*.AppImage release-assets/tarcsweb-linux-x64.AppImage
+          cp "$linux"/appimage/*.AppImage.sig release-assets/tarcsweb-linux-x64.AppImage.sig
+          debs=("$linux"/deb/*.deb)
+          cp "${debs[@]}" release-assets/tarcsweb-linux-x64.deb
+          if [[ ! -s "${debs[0]}.sig" ]]; then
+            echo "::error::DEB updater signature missing."
+            exit 1
+          fi
+          cp "${debs[0]}.sig" release-assets/tarcsweb-linux-x64.deb.sig
+          cp "$windows"/*.exe release-assets/tarcsweb-windows-x64.exe
+          cp "$windows"/*.exe.sig release-assets/tarcsweb-windows-x64.exe.sig
+          for arch in aarch64 x86_64; do
+            bundle="artifacts/tarcsweb-$arch-apple-darwin"
+            if [[ "$arch" == aarch64 ]]; then suffix=arm64; else suffix=x64; fi
+            cp "$bundle"/dmg/*.dmg "release-assets/tarcsweb-macos-$suffix.dmg"
+            cp "$bundle"/macos/*.app.tar.gz "release-assets/tarcsweb-macos-$suffix.app.tar.gz"
+            cp "$bundle"/macos/*.app.tar.gz.sig "release-assets/tarcsweb-macos-$suffix.app.tar.gz.sig"
+          done
           node --input-type=module <<'NODE'
-          import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+          import { readFileSync, writeFileSync } from 'node:fs';
           const tag = process.env.RELEASE_TAG;
-          const assets = new Set(readFileSync('updater-assets/assets.txt', 'utf8').trim().split('\n'));
           const platforms = {};
-          for (const [platform, asset] of [
+          const assets = [
             ['linux-x86_64', 'tarcsweb-linux-x64.AppImage'],
+            ['linux-x86_64-appimage', 'tarcsweb-linux-x64.AppImage'],
+            ['linux-x86_64-deb', 'tarcsweb-linux-x64.deb'],
             ['windows-x86_64', 'tarcsweb-windows-x64.exe'],
             ['darwin-aarch64', 'tarcsweb-macos-arm64.app.tar.gz'],
             ['darwin-x86_64', 'tarcsweb-macos-x64.app.tar.gz'],
-          ]) {
-            const signature = `updater-assets/${asset}.sig`;
-            if (!assets.has(asset) || !existsSync(signature)) continue;
+          ];
+          for (const [platform, asset] of assets) {
+            const signature = `release-assets/${asset}.sig`;
             platforms[platform] = {
               signature: readFileSync(signature, 'utf8').trim(),
               url: `https://github.com/TLucas97/tarcsweb/releases/download/${encodeURIComponent(tag)}/${asset}`,
             };
           }
-          if (!Object.keys(platforms).length) throw new Error('No signed updater artifacts are available');
-          writeFileSync('latest.json', JSON.stringify({ version: tag.replace(/^v/, ''), notes: '', platforms }, null, 2));
+          writeFileSync('release-assets/latest.json', JSON.stringify({ version: tag.replace(/^v/, ''), notes: '', platforms }, null, 2));
           NODE
-          gh release upload "$RELEASE_TAG" latest.json --clobber
+          tag_sha=$(git -C release-tag rev-parse HEAD)
+          for artifact in artifacts/tarcsweb-*; do
+            built_sha=$(cat "$artifact/built-sha.txt")
+            if [[ "$built_sha" != "$tag_sha" ]]; then
+              echo "::error::${artifact##*/} was built at $built_sha, but the release tag points to $tag_sha"
+              exit 1
+            fi
+          done
+          gh release upload --clobber -- "$RELEASE_TAG" release-assets/tarcsweb-*
+          gh release upload --clobber -- "$RELEASE_TAG" release-assets/latest.json

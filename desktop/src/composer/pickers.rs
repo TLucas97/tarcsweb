@@ -18,14 +18,16 @@ use gpui_component::input::{
     TextareaState,
 };
 use gpui_component::{
-    Sizable as _,
+    Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit_assets::IconName;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::{
+    cell::Cell,
     ops::Range,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -36,6 +38,7 @@ pub(super) enum Picker {
     Model,
     Mode,
     Mention,
+    Reference,
     Slash,
     Skills,
     SkillsLibrary,
@@ -48,9 +51,11 @@ pub(super) enum Picker {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AddRow {
     Attach,
+    Voice,
     Commands,
     Skills,
     Mcp,
+    Drawing,
     Mode,
     Usage,
     Shortcuts,
@@ -188,6 +193,7 @@ impl MentionQuery {
 #[derive(Clone)]
 struct MentionResult {
     entries: Vec<MentionEntry>,
+    abs: Option<String>,
     base: Option<String>,
     error: Option<String>,
     more: bool,
@@ -205,16 +211,21 @@ pub(super) struct PickerState {
     opened: Option<Instant>,
     restore_focus: Option<FocusHandle>,
     from_add: bool,
+    add_handoff: Option<(Instant, Option<usize>)>,
     token: Option<Token>,
     search: Option<Entity<InputState>>,
+    reference_path: Option<Entity<InputState>>,
+    references: Vec<String>,
     library: Option<AnyView>,
     // Focus target of the + , mode and model menus; rows move with `selected`.
     menu_focus: Option<FocusHandle>,
     pub(super) nav: bool,
     pub(super) hovered: Option<usize>,
+    pub(super) row_highlight: Rc<Cell<Option<super::settings::RowHighlight>>>,
+    pub(super) picked: Option<(usize, Instant)>,
     rows: Vec<Row>,
     selected: usize,
-    scroll: ScrollHandle,
+    pub(super) scroll: ScrollHandle,
     status: Option<String>,
     commands: Vec<SlashItem>,
     catalog: Option<(String, SkillCatalog)>,
@@ -249,7 +260,10 @@ impl PickerState {
 
     // One highlighted row, as the web's gliding `.hl`: hover, then keyboard, then the checked row.
     pub(super) fn highlight(&self, checked: Option<usize>) -> Option<usize> {
-        self.hovered.or(self.nav.then_some(self.selected)).or(checked)
+        self.picked.map(|(index, _)| index)
+            .or(self.hovered)
+            .or(self.nav.then_some(self.selected))
+            .or(checked)
     }
 
     pub(super) fn close(&mut self) {
@@ -257,12 +271,17 @@ impl PickerState {
         self.opened = None;
         self.restore_focus = None;
         self.from_add = false;
+        self.add_handoff = None;
         self.token = None;
         self.search = None;
+        self.reference_path = None;
+        self.references.clear();
         self.library = None;
         self.menu_focus = None;
         self.nav = false;
         self.hovered = None;
+        self.row_highlight.set(None);
+        self.picked = None;
         self.rows.clear();
         self.status = None;
         self.selected = 0;
@@ -300,11 +319,12 @@ impl PickerState {
                 base,
                 error,
                 more,
-                ..
+                abs,
             } => {
                 if let Some(lookup) = self.lookup.as_mut().filter(|lookup| lookup.req == *req) {
                     let result = MentionResult {
                         entries: entries.clone(),
+                        abs: abs.clone(),
                         base: base.clone(),
                         error: error.clone(),
                         more: *more,
@@ -501,6 +521,7 @@ impl Desktop {
         let toggle = open == Some(kind) && self.composer_ui.picker.token.is_none()
             || kind == Picker::Add && open == Some(Picker::SkillsLibrary) && self.composer_ui.picker.from_add;
         let from_add = self.composer_ui.picker.open == Some(Picker::Add) && kind != Picker::Add;
+        let add_highlight = self.composer_ui.picker.highlight(None);
         let restore_focus = if from_add {
             self.composer_ui.picker.restore_focus.clone()
         } else {
@@ -519,6 +540,7 @@ impl Desktop {
             self.composer_ui.picker.opened = Some(Instant::now());
             self.composer_ui.picker.restore_focus = restore_focus;
             self.composer_ui.picker.from_add = from_add;
+            self.composer_ui.picker.add_handoff = from_add.then(|| (Instant::now(), add_highlight));
             if kind == Picker::Model
                 && let Some(session) = self.store.selected()
             {
@@ -530,6 +552,21 @@ impl Desktop {
             }
             if kind == Picker::Mcp {
                 self.open_composer_mcp();
+            }
+            if kind == Picker::Reference {
+                let path = cx.new(|cx| InputState::new(window, cx).placeholder("Folder path"));
+                cx.subscribe_in(&path, window, |app, path, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        app.load_reference_folder(path.read(cx).value().to_string(), window, cx);
+                    }
+                }).detach();
+                let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter (start with . for hidden files)"));
+                cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) { cx.notify(); }
+                }).detach();
+                self.composer_ui.picker.reference_path = Some(path);
+                self.composer_ui.picker.search = Some(filter);
+                self.load_reference_folder(String::new(), window, cx);
             }
             if matches!(kind, Picker::Add | Picker::Attach | Picker::Mode | Picker::Model) {
                 // The web focuses the checked (or first) row, so arrows work at once.
@@ -621,12 +658,18 @@ impl Desktop {
         let session = self.store.selected();
         let caps = |test: fn(&crate::protocol::SessionSummary) -> bool| session.is_some_and(test);
         let mut rows = vec![AddRow::Attach];
+        if self.show_mic() {
+            rows.push(AddRow::Voice);
+        }
         if caps(|s| s.caps.slash) {
             rows.push(AddRow::Commands);
         }
         rows.push(AddRow::Skills);
         if caps(|s| s.caps.mcp_menu && (s.mcp_count.is_some() || !s.mcp.is_empty())) {
             rows.push(AddRow::Mcp);
+        }
+        if session.is_some() {
+            rows.push(AddRow::Drawing);
         }
         rows.extend([AddRow::Mode, AddRow::Usage, AddRow::Shortcuts]);
         rows
@@ -635,9 +678,21 @@ impl Desktop {
     fn run_add_row(&mut self, row: AddRow, window: &mut Window, cx: &mut Context<Self>) {
         let child = match row {
             AddRow::Attach => Picker::Attach,
+            AddRow::Voice => {
+                if self.mic_enabled() {
+                    self.close_composer_picker(cx);
+                    self.toggle_dictation(window, cx);
+                }
+                return;
+            }
             AddRow::Commands => Picker::Slash,
             AddRow::Skills => return self.open_skills_library(window, cx),
             AddRow::Mcp => Picker::Mcp,
+            AddRow::Drawing => {
+                self.dismiss_composer_menu(window, cx);
+                self.open_drawing_board(window, cx);
+                return;
+            }
             AddRow::Mode => Picker::Mode,
             AddRow::Usage => return self.click_composer_usage(window, cx),
             AddRow::Shortcuts => Picker::Shortcuts,
@@ -681,6 +736,11 @@ impl Desktop {
                 "Attach file",
                 None,
             ),
+            AddRow::Voice => (
+                Self::mic_icon(),
+                if self.pointer_dictation() { "Stop voice" } else { "Voice" },
+                side(p.muted, vec![div().child("hold").into_any_element(), self.composer_kbd("Space").into_any_element()]),
+            ),
             AddRow::Commands => (
                 menu_icon(14, "M3.4 1.9h7.2a1.5 1.5 0 0 1 1.5 1.5v7.2a1.5 1.5 0 0 1-1.5 1.5H3.4a1.5 1.5 0 0 1-1.5-1.5V3.4a1.5 1.5 0 0 1 1.5-1.5zM8.3 4.6 5.7 9.4", 1.3),
                 "Commands",
@@ -711,13 +771,13 @@ impl Desktop {
                 )
             }
             AddRow::Mode => {
-                let mode = session.map(|s| &s.mode);
+                let (mode, pending) = self.displayed_composer_mode().map_or((None, false), |(mode, pending)| (Some(mode), pending));
                 let name = MODES.iter().find(|(m, _, _)| Some(m) == mode).map_or("", |(_, name, _)| *name);
                 let risk = mode == Some(&Mode::BypassPermissions);
                 (
                     menu_icon(14, "M7 1.6 2.6 3.2v3.3c0 2.7 1.9 4.9 4.4 5.9 2.5-1 4.4-3.2 4.4-5.9V3.2z", 1.3),
                     "Permission mode",
-                    side(if risk { p.accent_text } else { p.muted }, vec![div().child(name).into_any_element()]),
+                    side(if risk { p.accent_text } else { p.muted }, vec![div().when(pending, |label| label.opacity(0.55)).child(name).into_any_element()]),
                 )
             }
             AddRow::Usage => {
@@ -746,6 +806,11 @@ impl Desktop {
                     ]),
                 )
             }
+            AddRow::Drawing => (
+                menu_icon(16, "M10.6 2.6l2.8 2.8-7.9 7.9H2.7v-2.8zM9 4.2l2.8 2.8", 1.5),
+                "Drawing board",
+                None,
+            ),
             AddRow::Shortcuts => (
                 menu_icon(14, "M2.2 3.6h9.6a1 1 0 0 1 1 1v4.8a1 1 0 0 1-1 1H2.2a1 1 0 0 1-1-1V4.6a1 1 0 0 1 1-1zM3.8 5.9h0M5.9 5.9h0M8.1 5.9h0M10.2 5.9h0M4.8 8.1h4.4", 1.3),
                 "Typing shortcuts",
@@ -755,20 +820,162 @@ impl Desktop {
     }
 
     fn run_attach_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_composer_picker(cx);
         if index == 0 {
+            self.close_composer_picker(cx);
             self.pick_composer_files(window, cx);
+        } else {
+            self.toggle_composer_picker(Picker::Reference, window, cx);
+        }
+    }
+
+    fn load_reference_folder(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(filter) = &self.composer_ui.picker.search {
+            filter.update(cx, |field, cx| field.set_value("", window, cx));
+        }
+        let picker = &mut self.composer_ui.picker;
+        picker.status = None;
+        picker.lookup = None;
+        picker.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        self.load_mention(MentionQuery::List(path), window, cx);
+        self.sync_reference_path(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn sync_reference_path(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = &self.composer_ui.picker;
+        if let Some(field) = &picker.reference_path
+            && let Some(abs) = picker.lookup.as_ref().and_then(|lookup| lookup.result.as_ref())
+                .and_then(|result| result.abs.as_ref())
+        {
+            field.update(cx, |path, cx| path.set_value(abs.clone(), window, cx));
+        }
+    }
+
+    fn insert_composer_references(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = std::mem::take(&mut self.composer_ui.picker.references);
+        if paths.is_empty() {
             return;
         }
         let selection = self.composer.read(cx).selected_range();
         let text = self.composer.read(cx).text();
-        let space = text
-            .slice(..selection.start)
-            .chars()
-            .reversed()
-            .next()
+        let before = text.slice(..selection.start).chars().reversed().next()
             .is_some_and(|ch| !ch.is_whitespace());
-        self.replace_composer_text(selection, if space { " @" } else { "@" }.into(), window, cx);
+        let after = text.slice(selection.end..).chars().next().is_some_and(char::is_whitespace);
+        let mentions = paths.iter().map(|path| {
+            if path.contains(char::is_whitespace) || path.contains('"') {
+                format!("@\"{}\"", path.replace('"', ""))
+            } else {
+                format!("@{path}")
+            }
+        }).collect::<Vec<_>>().join(" ");
+        self.close_composer_picker(cx);
+        self.replace_composer_text(selection, format!("{}{mentions}{}", if before { " " } else { "" }, if after { "" } else { " " }), window, cx);
+        self.focus_composer(window, cx);
+        self.save_composer_draft(window, cx);
+    }
+
+    fn render_reference_picker(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
+        let picker = &self.composer_ui.picker;
+        let p = self.palette;
+        let blue = gpui::Hsla::from(gpui::rgb(0x3b78d6));
+        let result = picker.lookup.as_ref().and_then(|lookup| lookup.result.as_ref());
+        let abs = result.and_then(|result| result.abs.as_deref());
+        let filter = picker.search.as_ref().map(|field| field.read(cx).value())
+            .unwrap_or_default().trim().to_lowercase();
+        let picked = &picker.references;
+        let button = |id| Button::new(id).ghost().small().h(px(30.)).rounded(px(8.)).cursor_pointer();
+        let go = |id, label, folder: String| button(id).label(label)
+            .on_click(cx.listener(move |app, _, window, cx| app.load_reference_folder(folder.clone(), window, cx)));
+        let mut list = div().id("reference-list")
+            .role(gpui::Role::ListBox).aria_label("Files and folders")
+            .max_h((window.viewport_size().height * 0.46).min(px(340.)))
+            .flex().flex_col().overflow_y_scroll().track_scroll(&picker.scroll);
+        let error = result.and_then(|result| result.error.as_deref()).or(picker.status.as_deref());
+        if let Some(error) = error {
+            list = list.child(div().p(px(8.)).text_color(p.muted).child(error.to_owned()));
+        } else if let Some(result) = result {
+            let mut count = 0;
+            for entry in &result.entries {
+                if (!filter.starts_with('.') && entry.name.starts_with('.'))
+                    || (!filter.is_empty() && !entry.name.to_lowercase().contains(&filter))
+                {
+                    continue;
+                }
+                count += 1;
+                let checked = picked.contains(&entry.path);
+                let path = entry.path.clone();
+                let name = if entry.dir { format!("{}/", entry.name) } else { entry.name.clone() };
+                list = list.child(div()
+                    .id((gpui::ElementId::from("reference-row"), gpui::SharedString::from(path.clone())))
+                    .rounded(px(8.)).flex().items_center()
+                    .when(checked, |row| row.bg(blue.opacity(0.10)))
+                    .when(!checked, |row| row.hover(|style| style.bg(p.soft)))
+                    .child(div().id("reference-toggle").role(gpui::Role::CheckBox).aria_label(name.clone())
+                        .aria_toggled(if checked { gpui::accesskit::Toggled::True } else { gpui::accesskit::Toggled::False })
+                        .tab_stop(true).cursor_pointer().flex_1().min_w_0().flex().items_center().gap(px(8.))
+                        .px(px(8.)).py(px(5.))
+                        .child(div().size(px(13.)).flex_none().rounded(px(3.)).border_1()
+                            .border_color(if checked { blue } else { p.line2 })
+                            .when(checked, |box_| box_.bg(blue).text_color(gpui::white())
+                                .child(crate::dock::path_icon(12, "M2.5 6 5 8.5l4.5-5").size(px(11.)))))
+                        .child(crate::dock::chrome_icon(if entry.dir { IconName::Folder } else { IconName::File }).size(px(14.)).text_color(p.muted))
+                        .child(div().min_w_0().truncate().font_family(CODE_FONT).child(name))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            let picked = &mut app.composer_ui.picker.references;
+                            if let Some(index) = picked.iter().position(|value| value == &path) {
+                                picked.remove(index);
+                            } else {
+                                picked.push(path.clone());
+                            }
+                            cx.notify();
+                        })))
+                    .children(abs.filter(|_| entry.dir).map(|parent| {
+                        let folder = format!("{}/{}", parent.trim_end_matches('/'), entry.name);
+                        go("reference-open", "›", folder).accessibility_label(format!("Open {}", entry.name))
+                    })));
+            }
+            if count == 0 {
+                list = list.child(div().p(px(8.)).text_color(p.muted)
+                    .child(if filter.is_empty() { "Empty folder" } else { "Nothing here matches" }));
+            }
+            if result.more {
+                list = list.child(div().p(px(8.)).text_color(p.muted).child("Long folder: only the first entries show."));
+            }
+        } else {
+            list = list.child(div().p(px(8.)).text_color(p.muted).child("Loading…"));
+        }
+        let parent = abs.filter(|path| *path != "/").map(|path| format!("{path}/.."));
+        div().flex().flex_col().gap(px(6.))
+            .text_size(self.text_scale.size(TypeRole::Ui))
+            .child(div().flex().items_center().gap(px(4.))
+                .child(button("reference-up").accessibility_label("Up one folder")
+                    .child(menu_icon(16, "M8 13V3M4 7l4-4 4 4", 1.5).size(px(14.)))
+                    .disabled(parent.is_none())
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if let Some(path) = &parent { app.load_reference_folder(path.clone(), window, cx); }
+                    })))
+                .children(picker.reference_path.as_ref().map(|path| {
+                    div().flex_1().min_w_0().font_family(CODE_FONT).child(Input::new(path).small().aria_label("Folder path"))
+                }))
+                .child(go("reference-session", "Session", String::new()))
+                .child(go("reference-home", "Home", "~".into())))
+            .children(picker.search.as_ref().map(|filter| Input::new(filter).small().aria_label("Filter")))
+            .child(list)
+            .child(div().flex().items_center().gap(px(4.)).border_t_1().border_color(p.line).pt(px(6.))
+                .child(div().flex_1().text_color(p.muted).text_size(self.text_scale.size(TypeRole::Meta))
+                    .child(format!("{} selected", picked.len())))
+                .children((!picked.is_empty()).then(|| {
+                    button("reference-clear").label("Clear")
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.composer_ui.picker.references.clear();
+                            cx.notify();
+                        }))
+                }))
+                .child(button("reference-cancel").label("Cancel")
+                    .on_click(cx.listener(|app, _, window, cx| app.dismiss_composer_menu(window, cx))))
+                .child(Button::new("reference-submit").primary().small().h(px(30.)).px(px(14.)).rounded(px(8.))
+                    .label("Reference").disabled(picked.is_empty())
+                    .on_click(cx.listener(|app, _, window, cx| app.insert_composer_references(window, cx)))))
     }
 
     pub(super) fn hover_composer_row(&mut self, index: usize, on: bool, cx: &mut Context<Self>) {
@@ -811,7 +1018,30 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.composer_ui.picker.open {
+        let kind = self.composer_ui.picker.open;
+        let selection_feedback = matches!(kind, Some(Picker::Model | Picker::Mode))
+            && self.window_visible && !self.lite_mode() && !cx.reduce_motion();
+        if selection_feedback {
+            let picker = &mut self.composer_ui.picker;
+            if picker.picked.is_some() {
+                return;
+            }
+            let started = Instant::now();
+            picker.picked = Some((index, started));
+            cx.spawn_in(window, async move |app, cx| {
+                cx.background_executor().timer(Duration::from_millis(190)).await;
+                let _ = app.update_in(cx, |app, window, cx| {
+                    if app.composer_ui.picker.picked == Some((index, started)) {
+                        app.composer_ui.picker.picked = None;
+                        if kind == Some(Picker::Mode) {
+                            app.dismiss_composer_menu(window, cx);
+                        }
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        }
+        match kind {
             Some(Picker::Add) => {
                 if let Some(row) = self.add_rows().get(index).copied() {
                     self.run_add_row(row, window, cx);
@@ -821,7 +1051,9 @@ impl Desktop {
             Some(Picker::Mode) => {
                 if let Some((mode, _, _)) = MODES.get(index) {
                     self.set_composer_mode(mode.clone());
-                    self.dismiss_composer_menu(window, cx);
+                    if !selection_feedback {
+                        self.dismiss_composer_menu(window, cx);
+                    }
                 }
             }
             Some(Picker::Model) => {
@@ -864,6 +1096,9 @@ impl Desktop {
         if key == "escape" {
             self.dismiss_composer_menu(window, cx);
             cx.stop_propagation();
+            return;
+        }
+        if picker.open == Some(Picker::Model) && self.composer_triggers.effort.is_focused(window) {
             return;
         }
         let (len, checked) = self.composer_menu_len(cx);
@@ -1083,7 +1318,7 @@ impl Desktop {
             .as_ref()
             .and_then(|lookup| lookup.result.as_ref())
         else {
-            picker.status = Some("Searching files…".into());
+            picker.status = Some(if list { "Loading…" } else { "Searching…" }.into());
             return;
         };
         if let Some(error) = &result.error {
@@ -1119,6 +1354,7 @@ impl Desktop {
             entries.sort_by_key(|entry| !entry.name.to_lowercase().starts_with(&filter));
         }
         let more = result.more || entries.len() > 100;
+        let empty = entries.is_empty();
         picker
             .rows
             .extend(entries.into_iter().take(100).map(|entry| Row {
@@ -1145,10 +1381,13 @@ impl Desktop {
                     drill: entry.dir && list,
                 },
             }));
-        picker.status = if more {
-            Some("Type to narrow the results".into())
-        } else if picker.rows.is_empty() {
-            Some("No matches".into())
+        picker.selected = picker.selected.min(picker.rows.len().saturating_sub(1));
+        picker.status = if list && empty {
+            Some(if filter.is_empty() { "Empty folder" } else { "Nothing here matches" }.into())
+        } else if !list && picker.rows.is_empty() {
+            Some("No file or folder matches".into())
+        } else if more {
+            Some("More results: type more to narrow them".into())
         } else {
             None
         };
@@ -1273,6 +1512,8 @@ impl Desktop {
             None
         } else if picker.open == Some(Picker::Skills) && catalog.is_none() {
             Some("Loading skills…".into())
+        } else if picker.open == Some(Picker::Slash) {
+            Some("No command matches".into())
         } else {
             Some("No matches".into())
         };
@@ -1524,11 +1765,79 @@ impl Desktop {
         };
         (!hint.is_empty()).then(|| {
             div()
-                .text_size(px(12.))
+                .text_size(self.text_scale.reading_size(TypeRole::Meta))
                 .text_color(self.palette.muted)
                 .child(hint.to_owned())
                 .into_any_element()
         })
+    }
+
+    fn add_menu_rows(&self, highlight: Option<usize>, cx: Option<&Context<Self>>) -> gpui::Div {
+        let mut menu = div().flex().flex_col();
+        for (index, row) in self.add_rows().into_iter().enumerate() {
+            if matches!(row, AddRow::Skills | AddRow::Usage) {
+                menu = menu.child(self.composer_menu_separator());
+            }
+            let (icon, title, side) = self.add_row_view(row);
+            menu = menu.child(
+                self.composer_menu_row(
+                    ("add-option", index), Some(icon), title, None, side,
+                    highlight == Some(index), (13.5, 12.),
+                )
+                .when(row == AddRow::Voice && !self.mic_enabled(), |el| el.opacity(0.35))
+                .when(cx.is_none(), |mut row| {
+                    row.style().mouse_cursor = None;
+                    row
+                })
+                .when_some(cx, |row, cx| {
+                    row.role(gpui::Role::MenuItem)
+                        .aria_label(title)
+                        .on_hover(cx.listener(move |app, on: &bool, _, cx| {
+                            app.hover_composer_row(index, *on, cx);
+                        }))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.activate_composer_row(index, window, cx);
+                        }))
+                }),
+            );
+        }
+        menu
+    }
+
+    fn add_handoff_progress(&self, window: &Window, cx: &Context<Self>) -> Option<(f32, f32, Option<usize>)> {
+        let (started, highlight) = self.composer_ui.picker.add_handoff?;
+        let elapsed = started.elapsed().as_secs_f32() * 1000.;
+        (elapsed < 180. && window.is_visible() && !cx.reduce_motion() && !self.lite_mode()).then(|| {
+            window.request_animation_frame();
+            (crate::dock::css_ease((elapsed / 150.).min(1.)), crate::dock::css_out(elapsed / 180.), highlight)
+        })
+    }
+
+    pub(super) fn render_composer_add_handoff(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+        let (opacity, travel, highlight) = self.add_handoff_progress(window, cx)?;
+        let anchors = &self.composer_triggers.anchors;
+        let (composer, trigger) = anchors.composer.get().zip(anchors.add.get())?;
+        let p = self.palette;
+        let width = px(274.).min(composer.size.width);
+        let left = trigger.left().min(window.viewport_size().width - width - px(12.)).max(px(12.));
+        let panel = div()
+            .id("composer-add-handoff")
+            .absolute()
+            .bottom(composer.bottom() - trigger.top() + px(9. - 4. * travel))
+            .left(left - composer.left())
+            .w(width)
+            .p(px(6.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(p.line)
+            .bg(p.surface)
+            .text_color(p.ink)
+            .shadow(vec![gpui::BoxShadow::new(px(0.), px(18.), gpui::black().opacity(0.25))
+                .blur_radius(px(40.)).spread_radius(px(-18.))])
+            .opacity(1. - opacity)
+            .child(self.add_menu_rows(highlight, None));
+        let layer = if self.composer_focus_layered() { super::focus::PANEL_LAYER + 1 } else { 1 };
+        Some(gpui::deferred(panel).with_priority(layer).into_any_element())
     }
 
     pub(super) fn render_composer_popup(
@@ -1539,6 +1848,7 @@ impl Desktop {
     ) -> Option<AnyElement> {
         let picker = &self.composer_ui.picker;
         let kind = picker.open?;
+        let handoff = self.add_handoff_progress(window, cx);
         if kind == Picker::SkillsLibrary {
             let library = picker.library.clone()?;
             let anchors = &self.composer_triggers.anchors;
@@ -1566,6 +1876,7 @@ impl Desktop {
                         .spread_radius(px(-18.)),
                 ])
                 .overflow_hidden()
+                .when_some(handoff, |pop, (opacity, _, _)| pop.opacity(opacity))
                 .occlude()
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(move |_, _, window, cx| {
@@ -1579,10 +1890,8 @@ impl Desktop {
                     });
                 }))
                 .child(library);
-            return Some(gpui::deferred(pop).with_priority(1).into_any_element());
-        }
-        if kind == Picker::Slash && picker.token.is_some() && picker.rows.is_empty() {
-            return None;
+            let layer = if self.composer_focus_layered() { super::focus::PANEL_LAYER + 1 } else { 1 };
+            return Some(gpui::deferred(pop).with_priority(layer).into_any_element());
         }
         let p = self.palette;
         let title = match kind {
@@ -1591,6 +1900,7 @@ impl Desktop {
             Picker::Model => "Model and effort",
             Picker::Mode => "Permission mode",
             Picker::Mention => "Session folder",
+            Picker::Reference => "Reference files or folders",
             Picker::Slash => "Commands and skills",
             Picker::Skills => "Skills",
             Picker::SkillsLibrary => unreachable!(),
@@ -1601,17 +1911,18 @@ impl Desktop {
         let menu = matches!(kind, Picker::Add | Picker::Attach | Picker::Model | Picker::Mode);
         // Outer widths: the web's CSS width plus its 1px ring.
         let width = match kind {
-            Picker::Mention | Picker::Slash => 560.,
+            Picker::Mention | Picker::Slash | Picker::Reference => 560.,
             Picker::Add | Picker::Attach => 274.,
             Picker::Model | Picker::Mode => 290.,
             Picker::Skills => 620.,
             Picker::Usage => 300.,
             Picker::Mcp => 360.,
-            _ => 288.,
+            Picker::Shortcuts => 390.,
+            Picker::SkillsLibrary => unreachable!(),
         };
         // Web popovers sit 10px above their trigger.
         let anchors = &self.composer_triggers.anchors;
-        let from_plus = matches!(kind, Picker::Add | Picker::Attach | Picker::Shortcuts)
+        let from_plus = matches!(kind, Picker::Add | Picker::Attach | Picker::Reference | Picker::Shortcuts)
             || picker.from_add && matches!(kind, Picker::Mode | Picker::Mcp);
         let trigger = if from_plus {
             anchors.add.get()
@@ -1636,7 +1947,8 @@ impl Desktop {
                 }
             };
             (
-                composer.bottom() - trigger.top() + px(if kind == Picker::Usage { 10. } else { 9. }),
+                if kind == Picker::Reference { composer.size.height + px(8.) }
+                else { composer.bottom() - trigger.top() + px(if kind == Picker::Usage { 10. } else { 9. }) },
                 left - composer.left(),
                 trigger.top() - px(22.),
             )
@@ -1668,7 +1980,7 @@ impl Desktop {
         let opened = picker.opened;
         let mut pop = div()
             .id("composer-picker")
-            .role(if menu { gpui::Role::Menu } else { gpui::Role::Group })
+            .role(if menu { gpui::Role::Menu } else if kind == Picker::Reference { gpui::Role::Dialog } else { gpui::Role::Group })
             .aria_label(title)
             .absolute()
             .when_some(placed, |pop, (bottom, left, _)| pop.bottom(bottom).left(left))
@@ -1697,6 +2009,13 @@ impl Desktop {
             .bg(p.surface)
             .text_color(p.ink)
             .p(px(6.))
+            .when(kind == Picker::Reference, |pop| {
+                pop.w(px(560.).min(viewport - px(24.))).max_w(px(560.)).p(px(8.)).gap(px(6.))
+                    .capture_action(cx.listener(|app, _: &Escape, window, cx| {
+                        app.dismiss_composer_menu(window, cx);
+                        cx.stop_propagation();
+                    }))
+            })
             .when(kind == Picker::Usage, |pop| {
                 pop.border_0().px(px(14.)).py(px(12.))
                     .max_h(placed.map_or(px(400.), |(_, _, room)| room.max(px(120.))))
@@ -1734,7 +2053,7 @@ impl Desktop {
                     });
                 });
             }))
-            .when(!menu && kind != Picker::Usage, |pop| pop.child(
+            .when(!menu && !matches!(kind, Picker::Usage | Picker::Reference | Picker::Shortcuts), |pop| pop.child(
                 div()
                     .text_size(px(12.))
                     .text_color(self.palette.muted)
@@ -1790,36 +2109,9 @@ impl Desktop {
             .unwrap_or_default();
         match kind {
             Picker::SkillsLibrary => unreachable!(),
-            Picker::Add => {
-                let highlight = picker.highlight(None);
-                for (index, row) in self.add_rows().into_iter().enumerate() {
-                    if matches!(row, AddRow::Skills | AddRow::Usage) {
-                        pop = pop.child(self.composer_menu_separator());
-                    }
-                    let (icon, title, side) = self.add_row_view(row);
-                    pop = pop.child(
-                        self.composer_menu_row(
-                            ("add-option", index),
-                            Some(icon),
-                            title,
-                            None,
-                            side,
-                            highlight == Some(index),
-                            (13.5, 12.),
-                        )
-                        .role(gpui::Role::MenuItem)
-                        .aria_label(title)
-                        .on_hover(cx.listener(move |app, on: &bool, _, cx| {
-                            app.hover_composer_row(index, *on, cx)
-                        }))
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.activate_composer_row(index, window, cx)
-                        })),
-                    );
-                }
-            }
+            Picker::Add => pop = pop.child(self.add_menu_rows(picker.highlight(None), Some(cx))),
             Picker::Mode => pop = pop.child(self.render_composer_modes(cx)),
-            Picker::Model => pop = pop.children(self.render_composer_models(&query, search, cx)),
+            Picker::Model => pop = pop.children(self.render_composer_models(&query, search, window, cx)),
             Picker::Attach => {
                 let highlight = picker.highlight(None);
                 let rows = [
@@ -1855,25 +2147,43 @@ impl Desktop {
                 }));
             }
             Picker::Usage => pop = pop.child(self.render_composer_usage(cx)),
+            Picker::Reference => pop = pop.child(self.render_reference_picker(window, cx)),
             Picker::Mcp => {
                 pop = pop
                     .children(search.map(|s| Input::new(s).aria_label("Search MCP servers")))
-                    .child(self.render_composer_mcp(&query, cx))
+                    .child(self.render_composer_mcp(&query, window, cx))
             }
             Picker::Shortcuts => {
-                pop = pop.child(
+                let group = |key| div().flex().flex_none().items_center().gap(px(4.)).child(self.composer_kbd(key));
+                pop = pop.w_auto().px(px(12.)).py(px(8.)).max_w(px(390.).min(viewport - px(24.)).max(px(0.))).child(
                     div()
-                        .text_size(px(13.))
-                        .px(px(4.))
-                        .child("⇧↵ new line · - or 1. list · Ctrl ↵ sends"),
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(self.text_scale.reading_size(TypeRole::Meta))
+                        .text_color(p.muted)
+                        .child(group("⇧↵").child("new line"))
+                        .child("·")
+                        .child(group("-").child("or").child(self.composer_kbd("1.")).child("list"))
+                        .child("·")
+                        .child(group("ctrl ↵").child("always sends")),
                 )
             }
             Picker::Mention | Picker::Slash | Picker::Skills => {
+                let list_height = if typed {
+                    let room_above = anchors.composer.get().map_or(px(360.), |bounds| {
+                        (bounds.top() - px(if search.is_some() { 72. } else { 62. })).max(px(0.))
+                    });
+                    px(360.).min(window.viewport_size().height * 0.5).min(room_above)
+                } else {
+                    px(360.)
+                };
                 let options = div()
                     .id("composer-picker-options")
                     .track_scroll(&picker.scroll)
                     .overflow_y_scroll()
-                    .max_h(px(360.))
+                    .max_h(list_height)
                     .flex()
                     .flex_col()
                     .gap(px(0.))
@@ -1882,16 +2192,20 @@ impl Desktop {
                             || row.title.clone(),
                             |hint| format!("{} {hint}", row.title),
                         );
-                        let choice = if matches!(kind, Picker::Mention | Picker::Slash) {
+                        let search_folder = matches!(&row.choice, Choice::Reference {
+                            folder: true, drill: false, path
+                        } if picker.token.as_ref().is_some_and(|token| path != &token.query));
+                        let selected = index == picker.selected;
+                        let choice = if typed {
                             let folder =
                                 matches!(&row.choice, Choice::Reference { folder: true, .. });
                             let reference = matches!(&row.choice, Choice::Reference { .. });
                             Button::new(("pick-option", index)).cursor_pointer()
-                                .ghost()
+                                .custom(gpui_component::button::ButtonCustomVariant::new(cx)
+                                    .foreground(p.ink))
                                 .w_full()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .when(index == picker.selected, |button| button.bg(self.palette.soft))
                                 .h(px(if folder { 34. } else if reference { 28. } else { 46. }))
                                 .px(px(8.))
                                 .py(px(if reference { 2. } else { 6. }))
@@ -1912,11 +2226,7 @@ impl Desktop {
                                                 .items_center()
                                                 .gap(px(8.))
                                                 .font_family(CODE_FONT)
-                                                .text_size(if reference {
-                                                    px(14.)
-                                                } else {
-                                                    self.text_scale.size(TypeRole::Ui)
-                                                })
+                                                .text_size(self.text_scale.reading_size(TypeRole::Ui))
                                                 .children(reference.then(|| {
                                                     gpui_component::Icon::new(if folder {
                                                         IconName::Folder
@@ -1940,7 +2250,7 @@ impl Desktop {
                                                         .text_color(self.palette.muted)
                                                         .child(hint)
                                                 }))
-                                                .children(folder.then(|| {
+                                                .children((folder && !search_folder && row.title != "Use this folder").then(|| {
                                                     gpui_component::Icon::new(
                                                         IconName::ChevronRight,
                                                     )
@@ -1956,7 +2266,7 @@ impl Desktop {
                                                     .max_w_full()
                                                     .min_w_0()
                                                     .truncate()
-                                                    .text_size(self.text_scale.size(TypeRole::Meta))
+                                                    .text_size(self.text_scale.reading_size(TypeRole::Meta))
                                                     .text_color(self.palette.muted)
                                                     .child(row.detail.clone())
                                             },
@@ -1976,9 +2286,6 @@ impl Desktop {
                                 app.choose_composer_row(index, false, window, cx);
                             },
                         ));
-                        let search_folder = matches!(&row.choice, Choice::Reference {
-                            folder: true, drill: false, path
-                        } if picker.token.as_ref().is_some_and(|token| path != &token.query));
                         div()
                             .flex()
                             .flex_col()
@@ -1994,14 +2301,30 @@ impl Desktop {
                             }))
                             .child(
                                 div()
+                                    .id(("composer-row", index))
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
-                                    .child(choice)
+                                    .when(typed, |option| {
+                                        option.role(gpui::Role::ListBoxOption)
+                                            .aria_selected(selected)
+                                            .when(selected, |option| option.bg(p.soft).rounded(px(8.)))
+                                            .on_mouse_move(cx.listener(move |app, _, _, cx| {
+                                                let picker = &mut app.composer_ui.picker;
+                                                if picker.open == Some(kind) && index < picker.rows.len() && picker.selected != index {
+                                                    picker.selected = index;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    })
+                                    .child(div().flex_1().min_w_0().child(choice))
                                     .children(search_folder.then(|| {
                                         Button::new(("open-mention-folder", index)).cursor_pointer()
                                             .small()
                                             .ghost()
+                                            .w(px(24.))
+                                            .h(px(22.))
+                                            .rounded(px(6.))
                                             .icon(IconName::ChevronRight)
                                             .tooltip("Open folder")
                                             .accessibility_label(format!(
@@ -2013,6 +2336,13 @@ impl Desktop {
                                             }))
                                     })),
                             )
+                    }))
+                    .children(picker.status.as_ref().map(|status| {
+                        div()
+                            .p(px(10.))
+                            .text_size(self.text_scale.reading_size(TypeRole::Meta))
+                            .text_color(self.palette.faint)
+                            .child(status.clone())
                     }));
                 pop = pop
                     .children(search.map(|search| Input::new(search).aria_label(title)))
@@ -2052,16 +2382,12 @@ impl Desktop {
                             cx.stop_propagation();
                         }
                     }))
-                    .child(options)
-                    .children(picker.status.as_ref().map(|status| {
-                        div()
-                            .px(px(4.))
-                            .text_color(self.palette.muted)
-                            .child(status.clone())
-                    }));
+                    .child(options);
             }
         }
-        let pop = if cx.reduce_motion() || matches!(kind, Picker::Mention | Picker::Slash) {
+        let pop = if picker.add_handoff.is_some() {
+            pop.when_some(handoff, |pop, (opacity, _, _)| pop.opacity(opacity)).into_any_element()
+        } else if cx.reduce_motion() || self.lite_mode() || !window.is_visible() || matches!(kind, Picker::Mention | Picker::Slash) {
             pop.into_any_element()
         } else {
             // translateY(4px) scale(.98), from the corner nearest the trigger.
@@ -2076,11 +2402,12 @@ impl Desktop {
                         ),
                         None => pop.mb(px(8. - 4. * shift)),
                     };
-                    pop.w(px(width * (1. - 0.02 * shift)))
+                    pop.when(kind != Picker::Shortcuts, |pop| pop.w(px(width * (1. - 0.02 * shift))))
                         .opacity(crate::dock::css_ease((progress * 1.2).min(1.)))
                 },
             ).into_any_element()
         };
-        Some(gpui::deferred(pop).with_priority(1).into_any_element())
+        let layer = if self.composer_focus_layered() { super::focus::PANEL_LAYER + 1 } else { 1 };
+        Some(gpui::deferred(pop).with_priority(layer).into_any_element())
     }
 }

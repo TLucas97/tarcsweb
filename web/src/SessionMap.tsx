@@ -1,6 +1,7 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { AgentRow, AgentState, ChangeIndexFile, PlanSpec, StepStatus } from '../../server/protocol.ts';
-import { currentSummary, useStore, type CardRef } from './store.ts';
+import { currentSummary, currentViewRoot, useStore, type CardRef } from './store.ts';
+import { FolderIcon, openFiles } from './FileTree.tsx';
 import { send } from './socket.ts';
 import { clearRevert, useIndex } from './diffs.ts';
 import { openDiff } from './Focus.tsx';
@@ -54,24 +55,23 @@ function fitScroll(el: Element | null) {
 type Step = { text: string; status: StepStatus };
 // end: how a finished group ended; folding is always the reader's choice.
 // t0 and t1: an agent's run times, shown in full screen; the plan has none.
-type Group = { id: string; chip: string; name: string; title: string; steps: Step[]; more: number; done: number; total: number; live: boolean; end: AgentState | null; t0?: number; t1?: number | null };
-const isLive = (a: AgentRow) => a.state === 'running' || a.state === 'waiting';
+type Group = { id: string; main: boolean; chip: string; name: string; title: string; steps: Step[]; more: number; done: number; total: number; live: boolean; end: AgentState | null; t0?: number; t1?: number | null };
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
 // An agent's reported steps: the ones before the last are done, the last is current while it runs.
-function logGroup(a: AgentRow): Group | null {
+function logGroup(a: AgentRow, live: boolean): Group | null {
   const s = a.steps;
   // Rows from a server without stepLog fall back to the current step text.
   const log = a.stepLog?.length ? a.stepLog : s && a.now ? [a.now] : [];
   if (!log.length && !s) return null;
-  const live = isLive(a);
-  const ok = a.state === 'done';
+  const end = live || a.state === 'running' || a.state === 'waiting' ? null : a.state;
+  const ok = end === 'done';
   const total = Math.max(s?.total ?? 0, log.length);
   const steps: Step[] = log.map((text, i) => ({ text, status: i < log.length - 1 || ok ? 'done' : live ? 'doing' : 'todo' }));
   const done = Math.min(total, ok ? Math.max(s?.done ?? 0, log.length) : s?.done ?? 0);
   const name = a.main ? 'Main' : a.name;
   return {
-    id: a.id, chip: chipOf(a), name, title: s?.task || (a.main ? 'Progress' : a.name), steps, more: live ? total - log.length : 0, done, total, live, end: live ? null : a.state,
+    id: a.id, main: a.main, chip: chipOf(a), name, title: s?.task || (a.main ? 'Progress' : a.name), steps, more: live ? total - log.length : 0, done, total, live, end,
     ...(a.main ? {} : { t0: a.startedAt, t1: a.endedAt }),
   };
 }
@@ -83,13 +83,13 @@ function workGroups(plan: PlanSpec | null, agents: AgentRow[], working: boolean)
   if (plan) {
     const done = plan.steps.filter((s) => s.status === 'done').length;
     const end = !working && done === plan.steps.length ? 'done' : null;
-    out.push({ id: 'main', chip: 'Main', name: 'Main', title: plan.title || 'Plan', steps: plan.steps, more: 0, done, total: plan.steps.length, live: working, end });
+    out.push({ id: 'main', main: true, chip: 'Main', name: 'Main', title: plan.title || 'Plan', steps: plan.steps, more: 0, done, total: plan.steps.length, live: working, end });
   } else if (main) {
-    const g = logGroup(main);
+    const g = logGroup(main, working);
     if (g) out.push(g);
   }
   for (const a of agents.filter((x) => !x.main).sort((x, y) => x.startedAt - y.startedAt)) {
-    const g = logGroup(a);
+    const g = logGroup(a, a.state === 'running');
     if (g) out.push(g);
   }
   return out;
@@ -128,18 +128,24 @@ function changedFiles(cardsOf: Record<string, CardRef[]>, order: string[], agent
   return out;
 }
 
-// Tasks and Files share the session indexes, but each gets its own full-height tab.
-// head and others, on the commander's tab only: the Tasks header over every session, and the other sessions' steps under its own.
-export function SessionMap({ tab, full, head, others }: { tab: SideTab; full: boolean; head?: string; others?: ReactNode }) {
-  const sessionId = useStore((s) => s.current);
-  const summary = useStore(currentSummary);
+export function useWorkGroups() {
   const working = useStore((s) => s.status === 'working');
-  const started = useStore((s) => s.order.length > 0);
-  const watchable = useWatchable();
   const plan = useStore((s) => {
     const it = s.lastPlan ? s.items[s.lastPlan] : undefined;
     return it?.kind === 'rich' && it.detail.kind === 'plan' ? it.detail.plan : null;
   });
+  const agents = useStore((s) => (s.current ? s.panels[s.current]?.agents : undefined) ?? NO_AGENTS);
+  return useMemo(() => workGroups(plan, agents, working), [plan, agents, working]);
+}
+
+// Tasks and Files share the session indexes, but each gets its own full-height tab.
+// head and others, on the commander's tab only: the Tasks header over every session, and the other sessions' steps under its own.
+export function SessionMap({ tab, full, groups, head, others }: { tab: SideTab; full: boolean; groups: Group[]; head?: string; others?: ReactNode }) {
+  const sessionId = useStore((s) => s.current);
+  const summary = useStore(currentSummary);
+  const viewRoot = useStore(currentViewRoot);
+  const started = useStore((s) => s.order.length > 0);
+  const watchable = useWatchable();
   const agents = useStore((s) => (s.current ? s.panels[s.current]?.agents : undefined) ?? NO_AGENTS);
   const cardsOf = useStore((s) => s.cardsOf);
   const order = useStore((s) => s.order);
@@ -147,8 +153,8 @@ export function SessionMap({ tab, full, head, others }: { tab: SideTab; full: bo
   const index = useIndex((s) => (sessionId ? s.bySession[sessionId] : undefined));
   const [asked, setAsked] = useState<{ sid: string; req: string; cards: typeof cardsOf } | null>(null);
   const fresh = !!index && asked?.sid === sessionId && asked.req === index.req && asked.cards === cardsOf;
-  const files = useMemo(() => changedFiles(cardsOf, order, agents, index?.files ?? null, fresh), [cardsOf, order, agents, index, fresh]);
-  const groups = useMemo(() => workGroups(plan, agents, working), [plan, agents, working]);
+  const allFiles = useMemo(() => changedFiles(cardsOf, order, agents, index?.files ?? null, fresh), [cardsOf, order, agents, index, fresh]);
+  const files = useMemo(() => viewRoot ? allFiles.filter((f) => f.path.startsWith(viewRoot + '/')) : allFiles, [allFiles, viewRoot]);
   // Groups and "N done" folds the reader opened or closed, per session; the rest keep their defaults.
   const [flip, setFlip] = useState<{ sid: string | null; open: Record<string, boolean> }>({ sid: null, open: NO_OPEN });
   const opened = flip.sid === sessionId ? flip.open : NO_OPEN;
@@ -173,9 +179,9 @@ export function SessionMap({ tab, full, head, others }: { tab: SideTab; full: bo
   const rm = files.reduce((n, f) => n + f.rm, 0);
   const fileCount = plural(files.length, 'file');
   const count = total ? `${done} of ${total}` : '';
-  useEffect(() => useSide.setState({ stepsDone: done, stepsTotal: total, files: files.length }), [done, total, files.length]);
+  useEffect(() => useSide.setState({ files: files.length }), [files.length]);
   const cwd = summary?.cwd?.replace(/\/+$/, '') ?? '';
-  const root = useMemo(() => fileRoot(files.map((f) => f.path), cwd), [files, cwd]);
+  const root = useMemo(() => viewRoot ?? fileRoot(files.map((f) => f.path), cwd), [files, cwd, viewRoot]);
   const rel = (p: string) => (root && p.startsWith(root + '/') ? p.slice(root.length + 1) : tilde(p, home));
   const on = tab === 'tasks';
   const toggle = (key: string, now: boolean) => setFlip({ sid: sessionId, open: { ...opened, [key]: !now } });
@@ -267,6 +273,7 @@ export function SessionMap({ tab, full, head, others }: { tab: SideTab; full: bo
     <section className={`smap${full ? ' full' : ''}`} id="sc-files" role="tabpanel" aria-labelledby="sc-t-files" hidden={tab !== 'files'}>
         <div className="sm-top">
           <span className="now" title={tilde(root, home)}>{root ? rootLabel(root, home) : 'Changed this session'}</span>
+          {viewRoot && <button type="button" className="wt-open" title="Browse files" aria-label="Browse files" onClick={(e) => openFiles(e.currentTarget)}><FolderIcon /></button>}
           <span className="wk-tot">{fileCount} <span className="add">+{add}</span> <span className="del">−{rm}</span></span>
         </div>
         <div className="sm-body"><div>

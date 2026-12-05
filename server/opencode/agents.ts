@@ -204,6 +204,18 @@ export class OpencodeAgents {
   }
   private tool(r: Run, tool: Tool, ended: boolean) {
     const input = typeof tool.input === 'string' ? { text: tool.input } : tool.input;
+    const output = typeof tool.output === 'string' ? tool.output : JSON.stringify(tool.output);
+    if (tool.name === 'shell' && tool.status !== 'streaming' && typeof input.command === 'string') {
+      const exit = typeof tool.metadata?.exit === 'number' ? tool.metadata.exit : null;
+      this.host.tracker.externalCommand({
+        owner: { kind: 'opencode', id: r.id, label: r.name }, tool: tool.id,
+        cwd: typeof input.workdir === 'string' ? resolve(r.thread.cwd, input.workdir) : r.thread.cwd,
+        command: input.command, label: typeof input.description === 'string' ? oneLine(input.description, 80) : undefined,
+        startedAt: tool.startedAt, output,
+        ...(ended ? { state: tool.status === 'failed' || (exit ?? 0) !== 0 ? 'failed' : 'done',
+          endedAt: tool.startedAt + tool.durationMs, ms: tool.durationMs, exit, error: tool.error } : {}),
+      });
+    }
     let entry = r.open.get(tool.id);
     if (!entry) {
       r.toolUses++; r.shell = tool.name === 'shell';
@@ -211,7 +223,7 @@ export class OpencodeAgents {
       r.open.set(tool.id, entry);
     }
     r.activity = entry.s ?? tool.name;
-    if (tool.output !== undefined) entry.out = (typeof tool.output === 'string' ? tool.output : JSON.stringify(tool.output)).slice(-600);
+    if (output !== undefined) entry.out = output.slice(-600);
     if (ended) {
       entry.end = Date.now();
       if (tool.status === 'failed') { entry.err = true; entry.why = tool.error ?? 'Failed'; }
@@ -253,6 +265,7 @@ export class OpencodeAgents {
   }
   private finish(r: Run, state: AgentState) {
     if (r.state !== 'running') return;
+    this.host.tracker.externalEnded('opencode', r.id);
     r.state = state; r.endedAt = Date.now(); r.activity = ''; r.result = r.final || r.error; r.rev++;
     if (r.error) this.act(r, { k: 'error', id: `error:${r.actRev}`, at: r.endedAt, s: oneLine(r.error, 300) });
     this.act(r, { k: 'turn-end', id: `end:${r.actRev}`, at: r.endedAt, state });

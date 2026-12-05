@@ -1,6 +1,6 @@
 use super::{
     DraftText, Row, action, disclosure,
-    images::{attach_thumbnail, open_viewer},
+    images::{ConversationImage, ViewerTrigger, attach_thumbnail, open_viewer},
     markdown::{browser_url, image_source, local_image_path, markdown_view, thumbnail_size},
     rows::{Activity, Tool},
 };
@@ -15,16 +15,36 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, ElementId, Entity, FontWeight, HighlightStyle, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, RenderOnce, Role, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, StyledText, WeakEntity, Window, div, img,
+    IntoElement, ListState, ObjectFit, ParentElement, Pixels, RenderOnce, Role, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, StyledText, WeakEntity, Window, canvas, div, img,
     prelude::FluentBuilder, px,
 };
 
-use std::time::{Duration, Instant};
+use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
 
 const GROUP_MOTION: Duration = Duration::from_millis(240);
 
 impl Desktop {
+    pub(crate) fn image_job_start(&self, id: &str) -> Option<(usize, f64)> {
+        let active = &self.store.active;
+        let index = active.transcript.lookup(super::Kind::Tool, id)?;
+        let row = &active.transcript.rows[index];
+        let at = row.at.or_else(|| {
+            let seq = row.first_seq?;
+            let event = active.events.get(
+                active
+                    .events
+                    .binary_search_by_key(&seq, |event| event.seq)
+                    .ok()?,
+            )?;
+            match &event.body {
+                ServerEvent::Tool { id: start, .. } if start == id => event.at,
+                _ => None,
+            }
+        })?;
+        Some((index, at))
+    }
+
     pub(crate) fn open_latest_file_diff(
         &mut self,
         path: &str,
@@ -134,6 +154,7 @@ impl Desktop {
             - px(if tail.is_some() { 35. } else { 24. }))
         .max(px(0.));
         let summary = tool_summary(&roots, &tools, tail, thought_time, palette, summary_width);
+        let busy = transcript.group_is_live(index) && tail.is_some_and(|tool| tool.result.is_none());
         let accessible = summary.text.clone();
         let activity = div()
             .id("activity-group")
@@ -146,7 +167,7 @@ impl Desktop {
             .min_w_0()
             .max_w(px(1000.))
             .w_full()
-            .text_size(self.text_scale.size(TypeRole::Meta))
+            .text_size(self.text_scale.reading_size(TypeRole::Meta))
             .text_color(palette.muted);
         if roots.is_empty() {
             if !show_reasoning {
@@ -188,7 +209,7 @@ impl Desktop {
                             .child(
                                 div()
                                     .max_w(summary_width)
-                                    .text_size(self.text_scale.size(TypeRole::Ui))
+                                    .text_size(self.text_scale.reading_size(TypeRole::Ui))
                                     .min_w_0()
                                     .truncate()
                                     .child(summary),
@@ -220,11 +241,11 @@ impl Desktop {
                         .w_full()
                         .pt(px(6.))
                         .pl(px(20.))
-                        .text_size(self.text_scale.size(TypeRole::Meta))
-                        .line_height(self.text_scale.size(TypeRole::Meta) * 1.9)
+                        .text_size(self.text_scale.reading_size(TypeRole::Meta))
+                        .line_height(self.text_scale.reading_size(TypeRole::Meta) * 1.9)
                         .children(folded.iter().filter_map(|item| match item {
                             Activity::Tool(tool) if roots.iter().any(|root| root.id == tool.id) => {
-                                Some(self.render_tool(tool, &tools, row, index, entity))
+                                Some(self.render_tool_in_group(tool, &tools, row, index, entity, busy))
                             }
                             _ => self.render_thought(item, row, index, entity),
                         })),
@@ -241,7 +262,7 @@ impl Desktop {
                                 .py(px(2.))
                                 .border_l_2()
                                 .border_color(palette.red.opacity(0.18))
-                                .text_size(self.text_scale.size(TypeRole::Ui))
+                                .text_size(self.text_scale.reading_size(TypeRole::Ui))
                                 .child(note.clone())
                         })
                 }))
@@ -251,6 +272,7 @@ impl Desktop {
                     .iter()
                     .filter_map(|tool| self.render_tool_image(tool, entity)),
             )
+            .children(roots.iter().filter_map(|tool| self.render_tool_recording(tool)))
             .children(
                 trailing
                     .iter()
@@ -264,7 +286,7 @@ impl Desktop {
             return None;
         };
         let id = (ElementId::from("tool-image"), tool.id.clone());
-        let url = browser_url(src, self.web_url().as_deref());
+        let origin = self.web_url();
         if let (Some(source), Some(path)) = (image_source(src), local_image_path(src)) {
             let label = tool.summary.clone();
             let desktop = entity.downgrade();
@@ -302,12 +324,52 @@ impl Desktop {
                     .into_any_element(),
             );
         }
-        url.map(|url| {
+        if let Some(image) = ConversationImage::attachment(src, origin.as_deref()) {
+            let desktop = entity.downgrade();
+            let label = tool.summary.clone();
+            return Some(ViewerTrigger(
+                id.clone().into(),
+                action(id, "Open image")
+                    .label("Open image")
+                    .on_click(move |_, window, cx| image.open(label.clone(), desktop.clone(), window, cx)),
+            ).into_any_element());
+        }
+        browser_url(src, origin.as_deref()).map(|url| {
             action(id, "Open image")
                 .label("Open image")
                 .on_click(move |_, _, cx| cx.open_url(&url))
                 .into_any_element()
         })
+    }
+
+    fn render_tool_recording(&self, tool: &Tool) -> Option<AnyElement> {
+        let ServerEvent::ToolResult { video: Some(video), .. } = tool.result.as_deref()? else {
+            return None;
+        };
+        let origin = self.web_url();
+        let url = browser_url(&video.src, origin.as_deref())?;
+        let poster = video.poster.as_deref().and_then(local_image_path);
+        let p = self.palette;
+        let seconds = (video.ms.max(0.) / 1000.) as u64;
+        let label = format!("{} · {}:{:02}", video.path, seconds / 60, seconds % 60);
+        Some(div()
+            .id((ElementId::from("tool-recording"), tool.id.clone()))
+            .w(px(video.w.clamp(1., 560.) as f32))
+            .max_w_full()
+            .child(div().relative().w_full()
+                .aspect_ratio((video.w.max(1.) / video.h.max(1.)) as f32)
+                .rounded(px(10.)).border_1().border_color(p.line).bg(p.soft).overflow_hidden()
+                .children(poster.map(|path| img(path).absolute().inset_0().size_full().object_fit(ObjectFit::Contain)))
+                .child(div().absolute().inset_0().flex().items_center().justify_center()
+                    .child(action("play-recording", "Play the recording")
+                        .size(px(44.)).rounded_full()
+                        .icon(gpui_kit_assets::IconName::Play)
+                        .bg(gpui::rgba(0x1e1d1bb8)).text_color(gpui::white())
+                        .on_click(move |_, _, cx| cx.open_url(&url)))))
+            .child(div().mt(px(6.)).truncate().font_family(CODE_FONT)
+                .text_size(self.text_scale.reading_size(TypeRole::Caption))
+                .text_color(p.faint).child(label))
+            .into_any_element())
     }
 
     fn render_thought(
@@ -365,15 +427,7 @@ impl Desktop {
             .take(320)
             .filter(|ch| !matches!(ch, '*' | '`'))
             .collect::<String>();
-        let peek = (live && !open && self.window_visible && !self.lite_mode())
-            .then(|| {
-                text.chars()
-                    .rev()
-                    .filter(|ch| *ch != '`')
-                    .take(1024)
-                    .collect::<Vec<_>>()
-            })
-            .map(|tail| tail.into_iter().rev().collect::<String>().trim_end().to_owned());
+        let peek_allowed = !open && self.window_visible && !self.lite_mode();
         Some(
             div()
                 .id((ElementId::from("thinking"), id.clone()))
@@ -395,7 +449,7 @@ impl Desktop {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .text_size(self.text_scale.size(TypeRole::Ui))
+                                .text_size(self.text_scale.reading_size(TypeRole::Ui))
                                 .child(
                                     div()
                                         .flex_none()
@@ -410,17 +464,13 @@ impl Desktop {
                                     div()
                                         .flex_none()
                                         .font_family(CODE_FONT)
-                                        .text_size(self.text_scale.size(TypeRole::Caption))
+                                        .text_size(self.text_scale.reading_size(TypeRole::Caption))
                                         .text_color(faint)
                                         .child(time)
                                 }))
                                 .when(live, |el| {
                                     el.child(
-                                        div()
-                                            .flex_none()
-                                            .size(px(5.))
-                                            .rounded_full()
-                                            .bg(self.palette.accent),
+                                        div().flex_none().size(px(5.)).rounded_full().bg(self.palette.accent),
                                     )
                                     .children(
                                         since
@@ -445,35 +495,13 @@ impl Desktop {
                                 }),
                         ),
                 )
-                // The web's `.think-peek`: the tail of the thought, bottom-aligned under a top fade.
-                .children(peek.map(|text| {
-                    let size = self.text_scale.size(TypeRole::Ui);
-                    let bg = self.palette.bg;
-                    div().w_full().pl(px(20.)).mt(px(4.)).child(div()
-                        .relative()
-                        .w_full()
-                        .pl(px(12.))
-                        .border_l_1()
-                        .border_color(self.palette.line)
-                        .max_h(size * 4.8)
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .justify_end()
-                        .text_size(size)
-                        .line_height(size * 1.6)
-                        .text_color(faint)
-                        .child(div().flex_none().w_full().child(text))
-                        .child(
-                            div().absolute().top_0().left_0().right_0().h(size * 1.4).bg(
-                                gpui::linear_gradient(
-                                    180.,
-                                    gpui::linear_color_stop(bg, 0.),
-                                    gpui::linear_color_stop(bg.opacity(0.), 1.),
-                                ),
-                            ),
-                        ))
-                }))
+                .child(ThoughtPeek {
+                    text: text.clone().into(),
+                    live,
+                    allowed: peek_allowed,
+                    palette: self.palette,
+                    font: self.text_scale.reading_size(TypeRole::Ui),
+                })
                 .when(open, |element| {
                     element.child(
                         div()
@@ -521,6 +549,18 @@ impl Desktop {
         index: usize,
         entity: &Entity<Self>,
     ) -> AnyElement {
+        self.render_tool_in_group(tool, tools, row, index, entity, false)
+    }
+
+    fn render_tool_in_group(
+        &self,
+        tool: &Tool,
+        tools: &[&Tool],
+        row: &Row,
+        index: usize,
+        entity: &Entity<Self>,
+        busy: bool,
+    ) -> AnyElement {
         let palette = self.palette;
         let children = tools
             .iter()
@@ -528,13 +568,14 @@ impl Desktop {
             .filter(|child| child.parent.as_ref() == Some(&tool.id))
             .collect::<Vec<_>>();
         let result = tool.result.as_deref();
+        let running = busy && result.is_none();
         let (error, brief, status) = match result {
             Some(ServerEvent::ToolResult { error, brief, .. }) if error.is_some() => {
                 (error.as_deref(), brief.as_deref(), "failed")
             }
             Some(_) if matches!(tool.verb.as_ref(), "run" | "background") => (None, None, "Done"),
             None if matches!(tool.verb.as_ref(), "run" | "background")
-                && !self.store.active.transcript.group_is_live(index) =>
+                && !running =>
             {
                 (None, None, "Stopped")
             }
@@ -548,7 +589,7 @@ impl Desktop {
         let summary = tool.summary.clone();
         let key = tool.id.clone();
         let open = row.open.contains(&key);
-        let label = format!("{} {summary} {status}", tool.name);
+        let label = format!("{} {summary} {}", tool.name, if running { "Running" } else { status });
         let expandable = !children.is_empty();
         let failed = children
             .iter()
@@ -563,8 +604,8 @@ impl Desktop {
             .id("tool-summary")
             .flex()
             .font_family(CODE_FONT)
-            .text_size(self.text_scale.size(TypeRole::Meta))
-            .line_height(self.text_scale.size(TypeRole::Meta) * 1.9)
+            .text_size(self.text_scale.reading_size(TypeRole::Meta))
+            .line_height(self.text_scale.reading_size(TypeRole::Meta) * 1.9)
             .items_center()
             .gap(px(8.))
             .min_w_0()
@@ -578,7 +619,7 @@ impl Desktop {
                 div()
                     .flex_none()
                     .font_family(CODE_FONT)
-                    .text_color(palette.muted)
+                    .text_color(if running { palette.accent_text } else { palette.muted })
                     .child(tool.verb.clone()),
             )
             .child(
@@ -588,44 +629,40 @@ impl Desktop {
                     .font_family(CODE_FONT)
                     .text_color(if error.is_some() {
                         palette.red
+                    } else if running {
+                        palette.ink
                     } else {
                         palette.muted
                     })
                     .child(summary),
             )
             .children(diff.and_then(|detail| match detail {
-                ToolDetail::Diff { add, rm, .. } => Some(self.change_counts(*add, *rm)),
+                ToolDetail::Diff { add, rm, .. } => {
+                    Some(self.change_counts(*add, *rm, self.text_scale.reading_size(TypeRole::Meta)))
+                }
                 _ => None,
             }))
             .when(!children.is_empty(), |el| {
-                el.child(div().flex_none().font_family(crate::theme::UI_FONT)
-                    .text_size(self.text_scale.size(TypeRole::Caption))
+                el.child(div().flex().gap(px(4.)).flex_none().font_family(crate::theme::UI_FONT)
+                    .text_size(self.text_scale.reading_size(TypeRole::Caption))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(palette.muted)
-                    .child(format!(
-                    "{} {}{}",
-                    children.len(),
-                    if children.len() == 1 { "call" } else { "calls" },
-                    if failed > 0 {
-                        format!(" · {failed} failed")
-                    } else {
-                        String::new()
-                    }
-                )))
+                    .child(format!("{} {}", children.len(), if children.len() == 1 { "call" } else { "calls" }))
+                    .when(failed > 0, |count| count.child(div().text_color(palette.red).child(format!("· {failed} failed")))))
             })
             .when(status == "Done", |el| {
                 el.child(
                     gpui_component::Icon::new(gpui_kit_assets::IconName::Check)
                         .size(px(12.))
                         .flex_none()
-                        .text_color(palette.muted),
+                        .text_color(palette.appearance.color("--green").unwrap_or(palette.ink)),
                 )
             })
             .when(!status.is_empty() && status != "Done", |el| {
                 el.child(
                     div()
                         .flex_none()
-                        .text_size(self.text_scale.size(TypeRole::Caption))
+                        .text_size(self.text_scale.reading_size(TypeRole::Caption))
                         .text_color(if error.is_some() {
                             palette.red
                         } else {
@@ -634,36 +671,26 @@ impl Desktop {
                         .child(status),
                 )
             });
-        div()
-            .id((ElementId::from("tool"), tool.id.clone()))
-            .role(Role::Group)
-            .aria_label(label.clone())
-            .flex()
-            .flex_col()
-            .items_start()
-            .w_full()
-            .child(if diff.is_some() {
-                let inline = if open {
-                    "Hide inline diff"
-                } else {
-                    "Show inline diff"
-                };
-                super::trailing_disclosure(key, label.into(), open, row, index, entity, header)
-                    .px_0()
-                    .h(self.text_scale.size(TypeRole::Meta) * 1.9)
-                    .tooltip(inline)
-                    .into_any_element()
-            } else if expandable {
-                super::trailing_disclosure(key, label.into(), open, row, index, entity, header)
-                    .px_0()
-                    .h(self.text_scale.size(TypeRole::Meta) * 1.9)
-                    .tooltip(if open {
-                        "Hide the calls"
-                    } else {
-                        "Show the calls the program made"
-                    })
-                    .into_any_element()
-            } else {
+        let control = if diff.is_some() || expandable {
+            ToolDisclosure {
+                key,
+                row: row.id.clone(),
+                index,
+                desktop: entity.downgrade(),
+                list: self.list.clone(),
+                open,
+                label: label.clone().into(),
+                tooltip: match (diff.is_some(), open) {
+                    (true, true) => "Hide inline diff",
+                    (true, false) => "Show inline diff",
+                    (false, true) => "Hide the calls",
+                    (false, false) => "Show the calls the program made",
+                },
+                palette,
+                height: self.text_scale.reading_size(TypeRole::Meta) * 1.9,
+                header: header.into_any_element(),
+            }.into_any_element()
+        } else {
                 if matches!(tool.verb.as_ref(), "read" | "edit")
                     && (tool.summary.contains('/') || tool.summary.contains('.'))
                 {
@@ -672,32 +699,39 @@ impl Desktop {
                         .items_center()
                         .gap(px(6.))
                         .font_family(CODE_FONT)
-                        .text_size(self.text_scale.size(TypeRole::Meta))
-                        .line_height(self.text_scale.size(TypeRole::Meta) * 1.9)
-                        .child(tool.verb.clone())
+                        .text_size(self.text_scale.reading_size(TypeRole::Meta))
+                        .line_height(self.text_scale.reading_size(TypeRole::Meta) * 1.9)
+                        .child(div().text_color(if running { palette.accent_text } else { palette.muted }).child(tool.verb.clone()))
                         .child(
-                            self.file_button("tool-file", &tool.summary, entity)
-                                .text_size(self.text_scale.size(TypeRole::Meta)),
+                            self.file_button(
+                                "tool-file",
+                                &tool.summary,
+                                self.text_scale.reading_size(TypeRole::Meta),
+                                entity,
+                            ),
                         )
                         .into_any_element()
                 } else {
                     header.into_any_element()
                 }
-            })
-            .children(brief.or(error).filter(|_| output.is_none()).map(|message| {
+            };
+        let tool_content = div()
+            .flex().flex_col().items_start().w_full()
+            .child(div().relative().w_full().min_w_0()
+                .when(running, |el| el.rounded(px(4.))
+                    .bg(gpui::linear_gradient(90.,
+                        gpui::linear_color_stop(palette.accent.opacity(0.10), 0.),
+                        gpui::linear_color_stop(palette.accent.opacity(0.), 0.7),
+                    ))
+                    .child(div().absolute().left(px(-6.)).top(px(5.)).bottom(px(5.))
+                        .w(px(2.)).rounded(px(2.)).bg(palette.accent)))
+                .child(control))
+            .children(error.filter(|_| output.is_none()).map(|message| {
                 div()
                     .id("tool-error")
-                    .when_some(error.filter(|_| brief.is_some()), |el, full| {
-                        el.tooltip({
-                            let full = full.to_owned();
-                            move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(full.clone())
-                                    .build(window, cx)
-                            }
-                        })
-                    })
-                    .line_clamp(2)
-                    .font_family(CODE_FONT)
+                    .w_full()
+                    .pb(px(4.))
+                    .text_size(self.text_scale.reading_size(TypeRole::Meta))
                     .text_color(palette.red)
                     .line_height(px(18.))
                     .child(self.conversation_find.marked_text(
@@ -725,14 +759,22 @@ impl Desktop {
                     .border_l_2()
                     .border_color(palette.red.opacity(0.18))
                     .font_family(crate::theme::UI_FONT)
-                    .text_size(self.text_scale.size(TypeRole::Ui))
+                    .text_size(self.text_scale.reading_size(TypeRole::Ui))
                     .text_color(palette.muted)
                     .child(self.conversation_find.marked_text(&tool.id, note, palette))
             }))
             .when(open, |element| {
                 element
                     .children(diff.and_then(Self::panel_diff_detail).map(|detail| {
-                        self.render_diff(&detail, &tool.id, result.map(|_| error.is_none()), entity)
+                        let body = self.render_diff_frame(
+                            &detail,
+                            &tool.id,
+                            result.map(|_| error.is_none()),
+                            false,
+                            self.text_scale.reading_size(TypeRole::Meta),
+                            entity,
+                        ).into_any_element();
+                        InlineDiff { body, motion: !self.lite_mode() }
                     }))
                     .when(!children.is_empty(), |el| {
                         el.child(
@@ -744,11 +786,14 @@ impl Desktop {
                                 .border_color(palette.line)
                                 .w_full()
                                 .children(children.into_iter().map(|child| {
-                                    self.render_tool(child, tools, row, index, entity)
+                                    self.render_tool_in_group(child, tools, row, index, entity, running)
                                 })),
                         )
                     })
-            })
+            });
+        div().id((ElementId::from("tool"), tool.id.clone()))
+            .role(Role::Group).aria_label(label).w_full()
+            .child(ToolDim { content: tool_content, dimmed: busy && !running, motion: !self.lite_mode() })
             .into_any_element()
     }
 
@@ -782,7 +827,7 @@ impl Desktop {
         applied: Option<bool>,
         entity: &Entity<Self>,
     ) -> AnyElement {
-        self.render_diff_frame(detail, id, applied, false, entity)
+        self.render_diff_frame(detail, id, applied, false, self.text_scale.size(TypeRole::Meta), entity)
     }
 
     // `fit` sizes the frame to its content, as the web's `.askd` column does for a Write permission.
@@ -792,6 +837,7 @@ impl Desktop {
         id: &str,
         applied: Option<bool>,
         fit: bool,
+        font_size: gpui::Pixels,
         entity: &Entity<Self>,
     ) -> AnyElement {
         let DiffDetail {
@@ -824,7 +870,7 @@ impl Desktop {
         let text: SharedString = text.into();
         let p = self.palette;
         let desktop = entity.downgrade();
-        let path_button = self.file_button("diff-file", path, entity);
+        let path_button = self.file_button("diff-file", path, font_size, entity);
         div()
             .id("diff")
             .group("diff-frame")
@@ -851,7 +897,7 @@ impl Desktop {
                     .when(fit, |el| {
                         el.bg(p.appearance.color("--surface2").unwrap_or(p.surface))
                     })
-                    .when(fit, |el| el.text_size(self.text_scale.size(TypeRole::Meta)))
+                    .text_size(font_size)
                     .child(if fit {
                         div()
                             .min_w_0()
@@ -863,7 +909,7 @@ impl Desktop {
                     } else {
                         path_button.into_any_element()
                     })
-                    .child(self.change_counts(*add, *rm))
+                    .child(self.change_counts(*add, *rm, font_size))
                     .children(applied.map(|ok| {
                         div()
                             .text_color(if ok { self.green() } else { p.red })
@@ -878,6 +924,7 @@ impl Desktop {
                         prefix: "",
                         tooltip: "Attach the diff to your message",
                         icon_only: false,
+                        font_size,
                     })
                     .child(
                         action("read-diff", "Open diff viewer")
@@ -896,9 +943,9 @@ impl Desktop {
                     .overflow_scroll()
                     .max_h(px(360.))
                     .font_family(CODE_FONT)
-                    .text_size(self.text_scale.size(TypeRole::Meta))
+                    .text_size(font_size)
                     .when(fit, |el| {
-                        el.py(px(4.)).line_height(self.text_scale.size(TypeRole::Meta) * 1.8)
+                        el.py(px(4.)).line_height(font_size * 1.8)
                     })
                     .children(lines.iter().map(|(kind, line)| {
                         let (prefix, color, tint) = match kind {
@@ -948,7 +995,7 @@ impl Desktop {
             .flex_wrap()
             .gap(px(8.))
             .p(px(2.))
-            .text_size(self.text_scale.size(TypeRole::Ui))
+            .text_size(self.text_scale.reading_size(TypeRole::Ui))
             .children(
                 row.changes
                     .iter()
@@ -1001,7 +1048,7 @@ impl Desktop {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.))
-                                    .text_size(self.text_scale.size(TypeRole::Ui))
+                                    .text_size(self.text_scale.reading_size(TypeRole::Ui))
                                     .child(
                                         div()
                                             .text_color(if change.name == "Main" { p.accent } else { p.muted })
@@ -1015,7 +1062,11 @@ impl Desktop {
                                     .child(
                                         div().text_color(p.muted).child(format!("{count} {files}")),
                                     )
-                                    .child(self.change_counts(change.add, change.rm))
+                                    .child(self.change_counts(
+                                        change.add,
+                                        change.rm,
+                                        self.text_scale.reading_size(TypeRole::Meta),
+                                    ))
                                     .when(live, |el| {
                                         el.child(div().size(px(6.)).rounded_full().bg(self.green()))
                                     }),
@@ -1034,6 +1085,7 @@ impl Desktop {
         &self,
         id: &'static str,
         path: &str,
+        font_size: gpui::Pixels,
         entity: &Entity<Self>,
     ) -> gpui_component::button::Button {
         let desktop = entity.downgrade();
@@ -1042,7 +1094,7 @@ impl Desktop {
         action(id, "Open file")
             .accessibility_label(format!("Open {label}"))
             .tooltip(format!("Open {label}"))
-            .child(div().min_w_0().truncate().child(label))
+            .child(div().min_w_0().truncate().text_size(font_size).child(label))
             .on_click(move |_, window, cx| {
                 let _ = desktop.update(cx, |app, cx| {
                     app.open_file_view(&path, line, window, cx);
@@ -1050,13 +1102,13 @@ impl Desktop {
             })
     }
 
-    fn change_counts(&self, add: f64, rm: f64) -> impl IntoElement {
+    fn change_counts(&self, add: f64, rm: f64, font_size: gpui::Pixels) -> impl IntoElement {
         div()
             .flex()
             .flex_none()
             .gap(px(7.))
             .font_family(CODE_FONT)
-            .text_size(self.text_scale.size(TypeRole::Meta))
+            .text_size(font_size)
             .child(div().text_color(self.green()).child(format!("+{add}")))
             .child(div().text_color(self.palette.red).child(format!("−{rm}")))
     }
@@ -1066,6 +1118,158 @@ impl Desktop {
             .appearance
             .color("--green")
             .unwrap_or(self.palette.ink)
+    }
+}
+
+#[derive(IntoElement)]
+struct ThoughtPeek {
+    text: SharedString,
+    live: bool,
+    allowed: bool,
+    palette: Palette,
+    font: Pixels,
+}
+
+impl RenderOnce for ThoughtPeek {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state("thought-peek", cx, |_, _| {
+            (false, None::<Instant>, Rc::new(Cell::new(px(0.))))
+        });
+        let animated = self.allowed && !cx.reduce_motion();
+        let (fold, height) = state.update(cx, |(shown, ended, height), _| {
+            if !self.allowed {
+                *shown = false;
+                *ended = None;
+            } else if self.live {
+                *shown = true;
+                *ended = None;
+            } else if *shown {
+                *shown = false;
+                *ended = animated.then(Instant::now);
+            }
+            let fold = ended.filter(|_| animated).map(|at| at.elapsed().as_secs_f32() / 0.24)
+                .filter(|progress| *progress < 1.);
+            (fold, height.clone())
+        });
+        if !self.allowed || (!self.live && fold.is_none()) {
+            return div();
+        }
+        let tail = self.text.chars().rev().filter(|ch| *ch != '`').take(1024).collect::<Vec<_>>();
+        let tail = tail.into_iter().rev().collect::<String>();
+        let font = self.font;
+        let p = self.palette;
+        let progress = fold.map_or(0., |time| crate::theme::bezier(crate::theme::OUT, time));
+        let cap = if fold.is_some() { height.get() * (1. - 0.8 * progress) } else { font * 4.8 };
+        div().w_full().pl(px(20.)).mt(px(4.)).opacity(1. - progress).child(div()
+            .relative()
+            .w_full()
+            .pl(px(12.))
+            .border_l_1()
+            .border_color(p.line)
+            .max_h(cap)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .justify_end()
+            .text_size(font)
+            .line_height(font * 1.6)
+            .text_color(p.faint)
+            .child(div().flex_none().w_full().child(tail.trim_end().to_owned()))
+            .child(div().absolute().top_0().left_0().right_0().h(font * 1.4).bg(
+                gpui::linear_gradient(
+                    180.,
+                    gpui::linear_color_stop(p.bg, 0.),
+                    gpui::linear_color_stop(p.bg.opacity(0.), 1.),
+                ),
+            ))
+            .child(canvas(move |bounds, window, _| {
+                if fold.is_none() {
+                    height.set(bounds.size.height);
+                } else if window.is_visible() && bounds.intersects(&window.content_mask().bounds) {
+                    window.request_animation_frame();
+                }
+            }, |_, _, _, _| {}).absolute().inset_0().size_full()))
+    }
+}
+
+#[derive(IntoElement)]
+struct ToolDisclosure {
+    key: SharedString,
+    row: SharedString,
+    index: usize,
+    desktop: WeakEntity<Desktop>,
+    list: ListState,
+    open: bool,
+    label: SharedString,
+    tooltip: &'static str,
+    palette: Palette,
+    height: Pixels,
+    header: AnyElement,
+}
+
+impl RenderOnce for ToolDisclosure {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let anchor = window.use_keyed_state("tool-disclosure-anchor", cx, |_, _| {
+            Rc::new(Cell::new((px(0.), None::<Pixels>)))
+        }).read(cx).clone();
+        let clicked = anchor.clone();
+        let p = self.palette;
+        div().relative()
+            .child(action("tool-disclosure", self.tooltip)
+                .accessibility_label(self.label)
+                .toggled(self.open)
+                .h(self.height)
+                .px(px(6.))
+                .ml(px(-6.))
+                .rounded(px(6.))
+                .when(self.open, |button| button.bg(p.soft))
+                .child(self.header)
+                .child(super::DisclosureChevron {
+                    open: self.open, icon: gpui_component::IconName::ChevronRight,
+                    degrees: 90., ms: 200, size: 10.,
+                })
+                .on_click(move |_, _, cx| {
+                    let (top, _) = clicked.get();
+                    clicked.set((top, Some(top)));
+                    let _ = self.desktop.update(cx, |app, cx| {
+                        super::toggle_disclosure(app, self.index, &self.row, &self.key, cx);
+                    });
+                }))
+            .child(canvas(move |bounds, window, cx| {
+                let top = bounds.top();
+                let (_, held) = anchor.replace((top, None));
+                if let Some(held) = held.filter(|held| f32::from(top - *held).abs() >= 1.) {
+                    let list = self.list.clone();
+                    window.defer(cx, move |window, _| {
+                        list.scroll_by(top - held);
+                        window.refresh();
+                    });
+                }
+            }, |_, _, _, _| {}).absolute().inset_0().size_full())
+    }
+}
+
+#[derive(IntoElement)]
+struct InlineDiff {
+    body: AnyElement,
+    motion: bool,
+}
+
+impl RenderOnce for InlineDiff {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let started = window.use_keyed_state("inline-diff-open", cx, |_, _| Instant::now());
+        let elapsed = started.read(cx).elapsed().as_secs_f32();
+        let animate = self.motion && !cx.reduce_motion() && elapsed < 0.2;
+        let progress = if animate { crate::theme::bezier(crate::theme::OUT, elapsed / 0.2) } else { 1. };
+        div().w_full().relative().top(px(-4. * (1. - progress))).opacity(progress)
+            .child(self.body)
+            .on_children_prepainted(move |bounds, window, _| {
+                if animate && window.is_visible() && bounds.first().is_some_and(|bounds| {
+                    bounds.intersects(&window.content_mask().bounds)
+                }) {
+                    window.request_animation_frame();
+                }
+            })
     }
 }
 
@@ -1186,6 +1390,7 @@ impl RenderOnce for FailedOutput {
                             prefix: "",
                             tooltip: "Attach the failed command and its output to your message",
                             icon_only: false,
+                            font_size: self.text_scale.reading_size(TypeRole::Meta),
                         }),
                 )
                 .child(
@@ -1194,7 +1399,7 @@ impl RenderOnce for FailedOutput {
                         .max_h(px(360.))
                         .overflow_scroll()
                         .font_family(CODE_FONT)
-                        .text_size(self.text_scale.size(TypeRole::Meta))
+                        .text_size(self.text_scale.reading_size(TypeRole::Meta))
                         .child(text.clone()),
                 ),
             Some(Output::Missing) => div().child("The full output is no longer kept."),
@@ -1228,10 +1433,11 @@ impl RenderOnce for FailedOutput {
                         .child(self.brief))
                     .child(
                         action("tool-output", "Tool output")
-                            .label(if open { "Hide output" } else { "Show output" })
+                            .child(div()
+                                .text_size(self.text_scale.reading_size(TypeRole::Meta))
+                                .child(if open { "Hide output" } else { "Show output" }))
                             .h(px(20.))
                             .flex_none()
-                            .text_size(self.text_scale.size(TypeRole::Meta))
                             .on_click(move |_, _, cx| {
                                 state.update(cx, |(open, output, attempt), cx| {
                                     *open = !*open;
@@ -1244,6 +1450,47 @@ impl RenderOnce for FailedOutput {
                     ),
             )
             .children(body)
+    }
+}
+
+#[derive(IntoElement)]
+struct ToolDim {
+    content: gpui::Div,
+    dimmed: bool,
+    motion: bool,
+}
+
+impl RenderOnce for ToolDim {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let target = if self.dimmed { 0.60 } else { 1. };
+        let state = window.use_keyed_state("tool-opacity", cx, |_, _| {
+            (target, target, Instant::now())
+        });
+        let motion = self.motion && !cx.reduce_motion();
+        let (opacity, animating) = state.update(cx, |(from, to, since), _| {
+            if !motion {
+                *from = target;
+                *to = target;
+                return (target, false);
+            }
+            let fraction = (since.elapsed().as_secs_f32() / 0.4).min(1.);
+            let opacity = *from + (*to - *from) * crate::theme::bezier(crate::theme::OUT, fraction);
+            if target != *to {
+                *from = opacity;
+                *to = target;
+                *since = Instant::now();
+                return (opacity, true);
+            }
+            (opacity, *from != *to && fraction < 1.)
+        });
+        div().opacity(opacity).w_full().child(self.content)
+            .on_children_prepainted(move |bounds, window, _| {
+                if animating && window.is_visible() && bounds.first().is_some_and(|bounds| {
+                    bounds.intersects(&window.content_mask().bounds)
+                }) {
+                    window.request_animation_frame();
+                }
+            })
     }
 }
 

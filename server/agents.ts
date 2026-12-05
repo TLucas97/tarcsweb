@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentLive, AgentRow, AgentState, AgentText, CmdrTasks, FileTouch, Panel, ProcRow, ProcState, Steps, Wake, WatchSub } from './protocol.ts';
 import { tuning } from './profile.ts';
-import { displayPath, oneLine } from './text.ts';
+import { displayPath, failBrief, oneLine } from './text.ts';
+import { LOG_TAIL } from './procLog.ts';
 import { PLUMBING, describeTool } from './tools.ts';
 import type { SubRecord } from './watch.ts';
 
@@ -79,6 +80,9 @@ type Agent = {
   startedAt: number;
   endedAt: number | null;
   background: boolean;
+  rosterEnded?: boolean;
+  // The SDK's run_id of the run this row shows; a resumed task keeps its task_id and gets a new one.
+  runId?: string;
   // Context fill of its newest model call; used and durationMs are run totals from the SDK's task usage.
   tokens: number | null;
   used: number | null;
@@ -118,7 +122,12 @@ type Agent = {
   filed: Set<string> | null;
 };
 
-type Proc = ProcRow & { outputFile: string | null; inRoster: boolean };
+type Proc = ProcRow & { outputFile: string | null; inRoster: boolean; external?: { cwd: string; output: string; bytes: number } };
+type ExternalCommand = {
+  owner: { kind: 'codex' | 'opencode'; id: string; label: string };
+  tool: string; command: string; label?: string; cwd: string; startedAt: number;
+  endedAt?: number; state?: Exclude<ProcState, 'running'>; exit?: number | null; ms?: number; output?: string; error?: string;
+};
 
 // Agents that run outside the CLI (Codex threads), merged into the same panel.
 export type ExternalAgents = {
@@ -202,6 +211,8 @@ export class AgentTracker {
   private foreground = new Map<string, Proc>();
   // Capped at IDS_MAX.
   private byTask = new Map<string, string>();
+  // Last background roster's local agents and workflows (task id -> run id), capped at IDS_MAX.
+  private backgroundAgents = new Map<string, string | undefined>();
   // tool_use id -> agent row id that made the call, for permissions; capped at IDS_MAX.
   private owner = new Map<string, string>();
   // Bash calls until their task starts or their result arrives; capped at IDS_MAX.
@@ -297,8 +308,9 @@ export class AgentTracker {
   // The CLI process is gone, and every task it ran with it.
   processEnded() {
     const now = Date.now();
+    this.backgroundAgents.clear();
     for (const a of [...this.agents.values(), ...(this.main ? [this.main] : [])]) if (a.state === 'running') Object.assign(a, { state: 'stopped', endedAt: now });
-    for (const p of this.procs.values()) if (p.state === 'running') Object.assign(p, { state: 'stopped', endedAt: now });
+    for (const p of this.procs.values()) if (!p.external && p.state === 'running') Object.assign(p, { state: 'stopped', endedAt: now });
     this.foreground.clear();
     for (const p of this.procs.values()) p.inRoster = false;
     this.ctx.changed();
@@ -323,7 +335,7 @@ export class AgentTracker {
     let deadline = Infinity;
     const now = Date.now();
     for (const p of this.procs.values()) {
-      if (p.state !== 'running') continue;
+      if (p.external || p.state !== 'running') continue;
       if (/(?:--watch\b|\s-w(?:\s|$)|\bcargo\s+watch\b|\b(?:nodemon|http-server)\b|\bvite(?:\s+(?:--|preview\b)|\s*$)|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start|serve)\b|\bpython\S*\s+-m\s+http\.server\b)/.test(p.command)) continue;
       if (/\b(?:build|test|check|tsc|pytest|jest|vitest|make|cargo)\b/.test(p.command)) pending = true;
       else if (p.startedAt + 60_000 > now) {
@@ -354,6 +366,44 @@ export class AgentTracker {
 
   taskOf(id: string) {
     return this.procs.get(id) ?? this.foreground.get(id) ?? null;
+  }
+
+  externalCommand(cmd: ExternalCommand) {
+    const id = `${cmd.owner.kind}:${cmd.owner.id}:${cmd.tool}`;
+    const previous = this.procs.get(id);
+    if (previous && previous.state !== 'running') return;
+    const external = previous?.external ?? { cwd: cmd.cwd, output: '', bytes: 0 };
+    if (cmd.output !== undefined) {
+      external.output = cmd.output.slice(-LOG_TAIL);
+      external.bytes = Buffer.byteLength(cmd.output);
+    }
+    const state = cmd.state ?? 'running';
+    const output = external.output;
+    const summary = state === 'running' ? null : state === 'failed'
+      ? (oneLine(cmd.error ?? '', 300) || failBrief(output, 300) || (cmd.exit == null ? 'Failed' : `Exit code ${cmd.exit}`))
+      : (oneLine(cmd.error ?? output.trimEnd().split('\n').at(-1) ?? '', 300) || null);
+    this.addProc({
+      id, owner: cmd.owner, command: cmd.command, label: cmd.label ?? null, state,
+      startedAt: previous?.startedAt ?? cmd.startedAt, endedAt: cmd.endedAt ?? null, exit: cmd.exit ?? null,
+      summary, ...(cmd.ms !== undefined ? { ms: cmd.ms } : {}), external, outputFile: null, inRoster: false,
+    });
+  }
+
+  externalOutput(kind: 'codex' | 'opencode', owner: string, tool: string, delta: string) {
+    const p = this.procs.get(`${kind}:${owner}:${tool}`);
+    if (!p?.external || p.state !== 'running') return;
+    p.external.output = (p.external.output + delta).slice(-LOG_TAIL);
+    p.external.bytes += Buffer.byteLength(delta);
+  }
+
+  externalEnded(kind: 'codex' | 'opencode', owner: string) {
+    for (const p of this.procs.values()) {
+      if (p.owner?.kind !== kind || p.owner.id !== owner || p.state !== 'running') continue;
+      p.state = 'stopped';
+      p.endedAt = Date.now();
+      p.summary = 'Agent ended before reporting a command result';
+    }
+    this.trim(this.procs);
   }
 
   // A hook's agent_id is the subagent's task id; this gives its panel row id.
@@ -392,6 +442,16 @@ export class AgentTracker {
           this.liveText(a, msgId, ev.delta.text);
           this.ctx.textChanged(a.id);
         }
+        return;
+      }
+      case 'tool_progress': {
+        // A subagent's long tool call says what it runs; its row's live line shows that.
+        const a = m.parent_tool_use_id && m.description ? this.agentById(m.parent_tool_use_id) : null;
+        if (!a || a.state !== 'running') return;
+        const line = oneLine(m.description!, 120);
+        if (a.activity === line) return;
+        a.activity = line;
+        this.ctx.changed();
         return;
       }
       case 'system':
@@ -623,8 +683,9 @@ export class AgentTracker {
     }
   }
 
-  private end(x: { state: AgentState | ProcState; endedAt: number | null }, state: AgentState & ProcState) {
-    if (x.state !== 'running' && x.state !== 'waiting') return;
+  private end(x: { state: AgentState | ProcState; endedAt: number | null; rosterEnded?: boolean }, state: AgentState & ProcState) {
+    if (x.state !== 'running' && x.state !== 'waiting' && !x.rosterEnded) return;
+    if (x.rosterEnded) x.rosterEnded = false;
     x.state = state;
     x.endedAt = Date.now();
     this.ctx.changed();
@@ -638,12 +699,13 @@ export class AgentTracker {
         // Resumed tasks keep their task id; the SDK may report either call id, or none.
         const agent = (toolId ? this.agents.get(this.resumes.get(toolId) ?? '') ?? this.agentById(toolId) : undefined)
           ?? this.agentByTask(m.task_id);
+        if (agent && this.late(agent, m.run_id)) return;
         if (toolId && agent && toolId !== agent.id) {
           this.alias.set(toolId, agent.id);
           capIds(this.alias);
         }
         if (agent && agent.state !== 'running' && agent.state !== 'waiting') {
-          Object.assign(agent, { state: 'running', endedAt: null, result: null, summary: null, activity: null, error: null, rev: agent.rev + 1 });
+          Object.assign(agent, { state: 'running', endedAt: null, rosterEnded: false, result: null, summary: null, activity: null, error: null, rev: agent.rev + 1 });
         }
         if (agent || m.task_type === 'local_agent') {
           const a = agent ?? this.newAgent(toolId ?? m.task_id, false, oneLine(m.description, 80));
@@ -652,6 +714,7 @@ export class AgentTracker {
             this.trim(this.agents);
           }
           a.taskId = m.task_id;
+          a.runId = m.run_id;
           a.background = !!m.is_backgrounded;
           this.alive(a);
           if (a.name === 'agent' && m.description) a.name = oneLine(m.description, 80);
@@ -671,11 +734,16 @@ export class AgentTracker {
         else {
           const bash = toolId ? this.bash.get(toolId) : undefined;
           if (toolId) this.bash.delete(toolId);
-          const p: Proc = {
+          const existing = this.procs.get(m.task_id);
+          const owner = this.procOwner(toolId, m.parent_task_id) ?? existing?.owner;
+          const p: Proc = existing ?? {
             id: m.task_id, command: bash?.command || m.description, label: bash?.label ?? null, state: 'running', startedAt: Date.now(),
             endedAt: null, summary: null, exit: null, outputFile: null, inRoster: false, ...(toolId ? { tool: toolId } : {}),
           };
-          if (m.is_backgrounded === false) {
+          if (owner) p.owner = owner;
+          if (toolId) p.tool = toolId;
+          if (bash) Object.assign(p, { command: bash.command, label: bash.label });
+          if (m.is_backgrounded === false && !existing) {
             this.foreground.set(p.id, p);
             // The panel only refreshes on events, so the row is announced when it becomes long.
             setTimeout(() => this.foreground.get(p.id) === p && this.ctx.changed(), FG_SHOW_MS).unref();
@@ -692,6 +760,7 @@ export class AgentTracker {
           this.addProc(fg);
         }
         const a = this.agentByTask(m.task_id);
+        if (a && this.late(a, m.run_id)) return;
         this.alive(a);
         if (a && patch.is_backgrounded !== undefined) a.background = patch.is_backgrounded;
         const x = a ?? this.procs.get(m.task_id);
@@ -707,9 +776,9 @@ export class AgentTracker {
         this.foreground.delete(m.task_id);
         const st = m.status === 'completed' ? 'done' : m.status;
         const a = this.agentByTask(m.task_id);
-        if (a) {
+        if (a && !this.late(a, m.run_id)) {
           this.alive(a);
-          if (st === 'failed' && a.state === 'running' && m.summary) a.error ??= oneLine(m.summary, 300);
+          if (st === 'failed' && (a.state === 'running' || a.rosterEnded) && m.summary) a.error ??= oneLine(m.summary, 300);
           this.end(a, st);
           if (m.usage) this.runUsage(a, m.usage.total_tokens, m.usage.duration_ms);
           if (!a.result && m.summary) {
@@ -721,6 +790,7 @@ export class AgentTracker {
         if (p) {
           this.end(p, st);
           p.outputFile = m.output_file || null;
+          if (typeof m.duration_ms === 'number') p.ms = m.duration_ms;
           if (m.summary) p.summary = oneLine(m.summary, 300);
           const code = /exit code (\d+)/.exec(m.summary ?? '');
           if (code) p.exit = Number(code[1]);
@@ -730,7 +800,7 @@ export class AgentTracker {
       }
       case 'task_progress': {
         const a = this.agentByTask(m.task_id);
-        if (!a) return;
+        if (!a || this.late(a, m.run_id)) return;
         this.alive(a);
         if (m.summary) a.summary = oneLine(m.summary, 120);
         if (m.description && m.description !== a.name) a.activity = oneLine(m.description, 120);
@@ -740,18 +810,36 @@ export class AgentTracker {
       }
       case 'background_tasks_changed': {
         const live = new Set<string>();
+        const backgroundAgents = new Map<string, string | undefined>();
         for (const t of m.tasks) {
-          if (t.ambient || t.task_type === 'local_agent' || t.task_type === 'local_workflow') continue;
+          if (t.ambient) continue;
+          if (t.task_type === 'local_agent' || t.task_type === 'local_workflow') {
+            backgroundAgents.set(t.task_id, t.run_id);
+            continue;
+          }
           live.add(t.task_id);
           const fg = this.foreground.get(t.task_id);
           if (fg) this.foreground.delete(t.task_id);
           const p = this.procs.get(t.task_id) ?? fg ?? null;
-          if (p) p.inRoster = true;
-          else this.addProc({ id: t.task_id, command: t.description, label: null, state: 'running', startedAt: Date.now(), endedAt: null, summary: null, exit: null, outputFile: null, inRoster: true });
+          const owner = this.procOwner(p?.tool, t.parent_task_id);
+          if (p) {
+            p.inRoster = true;
+            p.owner ??= owner;
+          } else this.addProc({ id: t.task_id, command: t.description, label: null, state: 'running', startedAt: Date.now(), endedAt: null, summary: null, exit: null, outputFile: null, inRoster: true, ...(owner ? { owner } : {}) });
           if (fg) this.addProc(fg);
         }
         // A missed end event must not leave a process "running" forever.
         for (const p of this.procs.values()) if (p.inRoster && !live.has(p.id)) this.end(p, 'done');
+        for (const [id, runId] of this.backgroundAgents) {
+          if (backgroundAgents.has(id)) continue;
+          const a = this.agentByTask(id);
+          if (!a || a.adopted || (a.state !== 'running' && a.state !== 'waiting') || this.late(a, runId)) continue;
+          this.end(a, 'stopped');
+          // The roster can arrive before the notification with the actual outcome.
+          a.rosterEnded = true;
+        }
+        capIds(backgroundAgents);
+        this.backgroundAgents = backgroundAgents;
         this.ctx.changed();
         return;
       }
@@ -827,6 +915,11 @@ export class AgentTracker {
     if (num(ms)) a.durationMs = num(ms);
   }
 
+  // A task's run ids sort in the order its runs opened, so one below the row's run is a late frame from an older run.
+  private late(a: Agent, runId: string | undefined) {
+    return !!runId && !!a.runId && runId < a.runId;
+  }
+
   private agentByTask(taskId: string) {
     const id = this.byTask.get(taskId);
     return id ? this.agents.get(id) : undefined;
@@ -834,6 +927,13 @@ export class AgentTracker {
 
   private agentById(id: string) {
     return this.agents.get(this.alias.get(id) ?? id);
+  }
+
+  private procOwner(toolId?: string, parentTaskId?: string): ProcRow['owner'] {
+    const rowId = toolId ? this.owner.get(toolId) : undefined;
+    if (rowId === 'main') return { kind: 'main', label: 'Main session' };
+    const a = (rowId ? this.agentById(rowId) : undefined) ?? (parentTaskId ? this.agentByTask(parentTaskId) : undefined);
+    if (a) return { kind: 'agent', id: a.id, label: a.name };
   }
 
   private addProc(p: Proc) {
@@ -958,19 +1058,27 @@ export class AgentTracker {
     // Foreground commands join while they run long; once done they live only in the conversation.
     const now = Date.now();
     const long = [...this.foreground.values()].filter((p) => now - p.startedAt >= FG_SHOW_MS);
-    const procs = [...this.procs.values(), ...long].map(({ outputFile: _o, inRoster: _r, ...p }) => p);
+    const procs = [...this.procs.values(), ...long].map((p) => {
+      // A task can start before the tool call that identifies its launcher arrives.
+      if (!p.owner) {
+        const owner = this.procOwner(p.tool);
+        if (owner) p.owner = owner;
+      }
+      const { outputFile: _o, inRoster: _r, external: _e, ...row } = p;
+      return row;
+    });
     procs.sort((x, y) => Number(y.state === 'running') - Number(x.state === 'running') || y.startedAt - x.startedAt);
     return { active: !!this.main, agents: this.main ? [this.row(this.main), ...agents] : agents, procs };
   }
 
-  // Subagents by name and state for the commander's list, live ones first, without building full rows.
+  // Running agents lead the commander's capped list so waiting agents can't hide their activity.
   brief(): { id: string; name: string; state: AgentState; endedAt: number | null }[] {
     const live = (s: string) => s === 'running' || s === 'waiting';
     const subs = [
       ...[...this.agents.values()].map((a) => ({ id: a.id, name: a.name, state: a.state === 'running' && a.pending > 0 ? 'waiting' as const : a.state, endedAt: a.endedAt })),
       ...this.external.flatMap(e => e.rows()).map((a) => ({ id: a.id, name: a.name, state: a.state, endedAt: a.endedAt })),
     ];
-    return [...subs.filter((a) => live(a.state)), ...subs.filter((a) => !live(a.state)).sort((x, y) => (y.endedAt ?? 0) - (x.endedAt ?? 0))];
+    return [...subs.filter((a) => a.state === 'running'), ...subs.filter((a) => a.state === 'waiting'), ...subs.filter((a) => !live(a.state)).sort((x, y) => (y.endedAt ?? 0) - (x.endedAt ?? 0))];
   }
 
   // The main thread's reported steps for the commander's panel: the last two, the newest one current while it runs.
@@ -993,10 +1101,6 @@ export class AgentTracker {
     failed.sort((x, y) => y.startedAt - x.startedAt);
     const key = `${running}|${failed.map((p) => `${p.id}:${p.exit}:${p.summary ?? ''}`).join('\n')}`;
     return { running, failed, key };
-  }
-
-  outputFile(taskId: string) {
-    return this.procs.get(taskId)?.outputFile ?? null;
   }
 
   // A Workflow run: one row fed by its task events, plus its agents read from the run's journal.jsonl.

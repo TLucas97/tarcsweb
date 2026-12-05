@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
-import { currentSummary, onCommander, sessionOrder, setPalette, useStore } from './store.ts';
+import { currentSummary, currentViewRoot, onCommander, sessionOrder, setPalette, useStore } from './store.ts';
+import { WorkRootChip } from './WorkRootChip.tsx';
 import { openSession, send } from './socket.ts';
 import { closeByKey, renameSession } from './actions.ts';
 import { overlayOpen } from './escape.ts';
@@ -29,6 +30,7 @@ import { WatchMount } from './watch/Entry.tsx';
 import { RunnerMount } from './runner/Entry.tsx';
 import { BrowserMount } from './browser/Entry.tsx';
 import { RemoteChip } from './Remote.tsx';
+import { LinkChip } from './Link.tsx';
 import { UpdateNotice } from './Update.tsx';
 import { useLayoutVars } from './layoutVars.ts';
 import { usePills } from './narrow.ts';
@@ -116,6 +118,9 @@ function Favicon() {
 
 function Title() {
   const summary = useStore(currentSummary);
+  const viewRoot = useStore(currentViewRoot);
+  const selected = summary?.workRoots?.find((root) => root.path === viewRoot);
+  const branch = selected ? selected.branch ?? 'Detached HEAD' : summary?.branch;
   const connected = useStore((s) => s.connected);
   // Errors from dock actions; the palette shows its own.
   const notice = useStore((s) => (s.palette ? null : s.notice));
@@ -155,12 +160,15 @@ function Title() {
           </button>
         ))}
         <HeaderMenu />
-        {summary?.branch && (
-          <span className="br mono ttl-repo" title={`${folder} · ${summary.branch}`}>
-            <span className="bt">{folder}</span><BranchIcon /><span className="bt">{summary.branch}</span>
+        {branch && (
+          <span className="br mono ttl-repo" title={`${selected ? baseName(selected.path) : folder} · ${branch}`}>
+            <span className="bt">{selected ? baseName(selected.path) : folder}</span><BranchIcon /><span className="bt">{branch}</span>
           </span>
         )}
+        {!!summary?.workRoots?.length && <WorkRootChip key={`roots:${summary.id}`} session={summary} roots={summary.workRoots} selected={selected} />}
         {summary && <RemoteChip />}
+        {/* Keyed so a note draft or typed code never carries over to another session's link. */}
+        {summary && <LinkChip key={summary.id} />}
         {!connected && <span className="br">Reconnecting…</span>}
         {summary?.kind === 'commander' && <ChunkGuard><Suspense fallback={null}><CommanderBar /></Suspense></ChunkGuard>}
       </div>
@@ -207,6 +215,7 @@ function dockKey(e: KeyboardEvent, current: string | null, recent: string[], tab
 function useGlobalKeys() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector('.input[data-focus=expanded]')) return;
       const s = useStore.getState();
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();

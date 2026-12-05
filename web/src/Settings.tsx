@@ -22,6 +22,7 @@ import { TourIcon } from './tour/Entry.tsx';
 import { dropPreview, loadHooks, previewHooks, setHooks, useTerminal } from './terminal.ts';
 import { loadFolderMenu, setFolderMenu, useFolderMenu } from './folderOpen.ts';
 import { DesktopInstallSection } from './DesktopInstall.tsx';
+import { LinkRelayField } from './LinkRelayField.tsx';
 
 type Save = { saving: boolean; saved: boolean; error: string | null };
 
@@ -435,6 +436,7 @@ function GeneralPane({ s }: { s: SettingsView | null }) {
   return (
     <>
       <PaneHead id="general" desc="How tarcsweb opens and behaves on this computer." side={<SaveNote st={st} />} />
+      <LinkRelayField />
       <div className="set-card">
         <Switch
           label="Keep the computer awake while agents work"
@@ -944,6 +946,12 @@ function ContextPane({ s }: { s: SettingsView | null }) {
     optimistic({ codeHookRewrites: !rewrites });
     void save({ codeHookRewrites: !rewrites }).then((error) => error && optimistic({ codeHookRewrites: rewrites }));
   };
+  const tutor = s?.tutor ?? true;
+  const flipTutor = () => {
+    if (st.saving) return;
+    optimistic({ tutor: !tutor });
+    void save({ tutor: !tutor }).then((error) => error && optimistic({ tutor }));
+  };
   const claims = s?.claimAutoCheck ?? s?.claimCheck ?? false;
   const reasoning = s?.showReasoning ?? true;
   const flipReasoning = () => {
@@ -988,6 +996,7 @@ function ContextPane({ s }: { s: SettingsView | null }) {
           hint="Show Claude’s reasoning summaries in the conversation. Claude starts or stops requesting summaries in new sessions or after Reload on a tab."
           on={reasoning} disabled={!s} busy={st.saving} onFlip={flipReasoning}
         />
+        <Switch label="Tutor" on={tutor} disabled={!s} busy={st.saving} onFlip={flipTutor} />
       </div>
       <div className="set-card">
         <Switch

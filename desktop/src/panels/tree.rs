@@ -1,7 +1,7 @@
 use crate::{
     protocol::{ClientMessage, ServerMessageTree, TreeFile},
     shell::Desktop,
-    theme::CODE_FONT,
+    theme::{CODE_FONT, dialog as kit},
 };
 use gpui::{
     AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Role,
@@ -56,12 +56,11 @@ impl Desktop {
             TreeView { desktop }
         });
         let desktop = cx.weak_entity();
+        let p = self.palette;
         window.open_dialog(cx, move |dialog, window, _| {
             let desktop = desktop.clone();
-            dialog
-                .title("Browse files")
-                .width(px(680.).min(window.viewport_size().width - px(32.)))
-                .child(view.clone())
+            kit::compact_frame(dialog, 680., p, window)
+                .child(kit::titled_body("Browse files", p).child(view.clone()))
                 .on_close(move |_, _, cx| {
                     let _ = desktop.update(cx, |app, cx| {
                         app.panel_ui.file_browse = None;

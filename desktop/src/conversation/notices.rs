@@ -19,6 +19,37 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) fn notice_rows(
+    id: &'static str,
+    rows: Vec<AnyElement>,
+    room: gpui::Pixels,
+    row_height: gpui::Pixels,
+    scroll: gpui::ScrollHandle,
+) -> gpui::Stateful<gpui::Div> {
+    let fitting = ((room - px(10.)) / row_height).floor().max(1.) as usize;
+    let visible = fitting.min(rows.len());
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .flex_none()
+        .h(row_height * visible as f32)
+        .overflow_hidden()
+        .track_scroll(&scroll)
+        .on_scroll(move |event, window, cx| {
+            let delta = event.delta.pixel_delta(row_height).y;
+            if delta != px(0.) {
+                let mut offset = scroll.offset();
+                let row = (offset.y / row_height).round() + (delta / row_height).signum();
+                offset.y = (row_height * row).clamp(-scroll.max_offset().y, px(0.));
+                scroll.set_offset(offset);
+                window.refresh();
+                cx.stop_propagation();
+            }
+        })
+        .children(rows.into_iter().map(|row| div().flex_none().h(row_height).child(row)))
+}
+
 pub(crate) struct PluginAttachment {
     short: String,
     _timer: gpui::Task<()>,
@@ -63,7 +94,11 @@ struct NoticePresentation {
     panel_bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     seen: HashSet<String>,
     solo: Option<(String, Duration)>,
+    solo_focus: gpui::FocusHandle,
+    solo_hovered: bool,
     merging: Option<(String, Instant)>,
+    count: usize,
+    count_change: Option<(usize, Instant)>,
     started: Option<Instant>,
     redraw: Option<gpui::Task<()>>,
 }
@@ -72,17 +107,30 @@ impl RenderOnce for NoticeStack {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         const SOLO_DURATION: Duration = Duration::from_secs(10);
         let p = self.palette;
-        let placement = div().absolute().top(px(if self.below_history { 38. } else { 10. }));
         let origin = window.use_keyed_state(
             (gpui::ElementId::from("notices-origin"), self.session.clone()),
             cx,
-            |_, _| gpui::Pixels::ZERO,
+            |_, _| gpui::Bounds::<gpui::Pixels>::default(),
         );
-        let container_left = *origin.read(cx);
-        let max_left = (window.viewport_size().width - px(24.)).max(px(0.));
+        let container = *origin.read(cx);
+        let container_left = container.left();
+        let viewport = window.viewport_size();
+        let desktop = window.root::<gpui_component::Root>().flatten()
+            .and_then(|root| root.read(cx).view().clone().downcast::<Desktop>().ok());
+        let stack_top = px(if self.below_history { 38. } else { 10. });
+        let stack_top = desktop
+            .as_ref()
+            .and_then(|desktop| desktop.read(cx).connection_notice_bottom(viewport.width))
+            .map_or(stack_top, |bottom| stack_top.max(bottom + px(6.) - container.top()));
+        let placement = div().absolute().top(stack_top);
+        let max_left = (viewport.width - px(24.)).max(px(0.));
         let width = px(420.).min(max_left);
-        let (placement, chip_offset) = if self.narrow {
-            (placement.right(px(12.)).max_w(width), px(0.))
+        let (placement, chip_offset, chip_center) = if self.narrow {
+            (
+                placement.left(viewport.width - px(12.) - width - container_left).w(width),
+                px(0.),
+                viewport.width - px(12.),
+            )
         } else {
             let mut font = gpui::font(self.title_font);
             font.weight = FontWeight::BOLD;
@@ -103,12 +151,18 @@ impl RenderOnce for NoticeStack {
             let center = row_left + px(12.) + (title_width + self.title_controls) / 2.;
             let right = px(12.) + max_left;
             let left = window.pixel_snap((center - width / 2.).clamp(px(12.), right - width));
-            let chip_center = window.pixel_snap(center.clamp(px(62.), right - px(50.)));
+            let chip_center = window.pixel_snap(center.clamp(px(12.), right));
             (
                 placement.left(left - container_left).w(width),
                 chip_center - left - width / 2.,
+                chip_center,
             )
         };
+        let composer_height = desktop.as_ref().map_or(px(54.), |desktop| {
+            desktop.read(cx).composer_triggers.composer_height()
+        });
+        let motion = window.is_visible() && !cx.reduce_motion()
+            && !desktop.is_some_and(|desktop| desktop.read(cx).lite_mode());
         let state = window.use_keyed_state(
             (gpui::ElementId::from("notices-open"), self.session.clone()),
             cx,
@@ -118,13 +172,17 @@ impl RenderOnce for NoticeStack {
                 panel_bounds: Rc::default(),
                 seen: HashSet::new(),
                 solo: None,
+                solo_focus: cx.focus_handle(),
+                solo_hovered: false,
                 merging: None,
+                count: 0,
+                count_change: None,
                 started: None,
                 redraw: None,
             },
         );
         let visible = window.is_visible();
-        let (open, focus, panel_bounds, solo, merging) = state.update(cx, |presentation, cx| {
+        let (open, focus, panel_bounds, solo, solo_focus, merging, count, count_change) = state.update(cx, |presentation, cx| {
             let now = Instant::now();
             if let Some(started) = presentation.started.take()
                 && let Some((_, remaining)) = presentation.solo.as_mut()
@@ -134,7 +192,7 @@ impl RenderOnce for NoticeStack {
                     presentation.merging = presentation.solo.take().map(|(id, _)| (id, now));
                 }
             }
-            if presentation
+            if !motion || presentation
                 .merging
                 .as_ref()
                 .is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(500))
@@ -156,16 +214,25 @@ impl RenderOnce for NoticeStack {
                     .rev()
                     .find(|(id, _)| !presentation.seen.contains(id))
             {
+                if motion && let Some((previous, _)) = presentation.solo.take() {
+                    presentation.merging = Some((previous, now));
+                }
                 presentation.solo = Some((id.clone(), SOLO_DURATION));
             }
             presentation.seen = self.content.iter().map(|(id, _)| id.clone()).collect();
-            if visible && let Some((_, remaining)) = &presentation.solo {
+            if presentation.solo.is_none() {
+                presentation.solo_hovered = false;
+            }
+            if visible && !presentation.solo_hovered
+                && !presentation.solo_focus.contains_focused(window, cx)
+                && let Some((_, remaining)) = &presentation.solo
+            {
                 presentation.started = Some(now);
                 if presentation.redraw.is_none() {
-                    let delay = if cx.reduce_motion() {
-                        *remaining
-                    } else {
+                    let delay = if motion {
                         (*remaining).min(Duration::from_millis(16))
+                    } else {
+                        *remaining
                     };
                     let timer = cx.background_executor().timer(delay);
                     presentation.redraw = Some(cx.spawn_in(window, async move |state, cx| {
@@ -179,24 +246,48 @@ impl RenderOnce for NoticeStack {
             } else {
                 presentation.redraw = None;
             }
+            let count = self.content.iter().filter(|(id, _)| {
+                presentation.solo.as_ref().is_none_or(|(solo, _)| solo != id)
+                    && presentation.merging.as_ref().is_none_or(|(merging, _)| merging != id)
+            }).count();
+            if count != presentation.count {
+                presentation.count_change = (presentation.count > 0 && count > 0)
+                    .then_some((presentation.count, now));
+                presentation.count = count;
+            }
+            if !motion || presentation.count_change.is_some_and(|(_, start)| {
+                now.duration_since(start) >= Duration::from_millis(280)
+            }) {
+                presentation.count_change = None;
+            }
             (
                 presentation.open,
                 presentation.focus.clone(),
                 presentation.panel_bounds.clone(),
                 presentation.solo.clone(),
+                presentation.solo_focus.clone(),
                 presentation.merging.clone(),
+                count,
+                presentation.count_change,
             )
         });
         let mut stacked = Vec::new();
         let mut solo_content = None;
         let mut merging_content = None;
-        let count = self.content.len() - usize::from(solo.is_some());
         for (id, item) in self.content {
             if let Some((_, remaining)) = solo.as_ref().filter(|(solo, _)| solo == &id) {
+                let hover_state = state.clone();
                 solo_content = Some(
                     div()
                         .id("new-notice")
                         .role(Role::Status)
+                        .track_focus(&solo_focus)
+                        .on_hover(move |hovered, window, cx| {
+                            hover_state.update(cx, |presentation, _| {
+                                presentation.solo_hovered = *hovered;
+                            });
+                            window.refresh();
+                        })
                         .max_w_full()
                         .rounded(px(10.))
                         .border_1()
@@ -222,17 +313,18 @@ impl RenderOnce for NoticeStack {
                     .unwrap_or_else(Instant::now);
                 let elapsed = at.elapsed().as_secs_f32() / 0.5;
                 let progress = crate::theme::bezier([0.77, 0., 0.175, 1.], elapsed.min(1.));
-                window.request_animation_frame();
+                if motion {
+                    window.request_animation_frame();
+                }
+                if !motion {
+                    continue;
+                }
                 merging_content = Some(
                     div()
                         .id("notice-merging")
                         .absolute()
                         .max_w_full()
-                        .top(px(if cx.reduce_motion() {
-                            36.
-                        } else {
-                            36. * (1. - progress)
-                        }))
+                        .top(px(36. * (1. - progress)))
                         .opacity(1. - progress)
                         .rounded(px(10.))
                         .border_1()
@@ -249,22 +341,23 @@ impl RenderOnce for NoticeStack {
             .id((gpui::ElementId::from("heads-ups"), self.session.clone()))
             .relative()
             .max_w(width)
-            .when(!self.narrow, |frame| frame.w_full())
+            .w_full()
             .text_size(self.size)
             .text_color(p.muted)
             .role(Role::Status)
             .aria_label(self.summary.clone())
             .flex()
             .flex_col()
-            .items_center()
+            .when(self.narrow, |frame| frame.items_end())
+            .when(!self.narrow, |frame| frame.items_center())
             .gap(px(6.));
         // Measure the transcript origin independently of the pill and panel widths.
         let overlay = div().absolute().inset_0().child(
             gpui::canvas(
                 move |bounds, window, cx| {
-                    if *origin.read(cx) != bounds.left() {
-                        origin.update(cx, |value, _| *value = bounds.left());
-                        window.refresh();
+                    if *origin.read(cx) != bounds {
+                        origin.update(cx, |value, _| *value = bounds);
+                        window.request_animation_frame();
                     }
                 },
                 |_, _, _, _| {},
@@ -272,14 +365,28 @@ impl RenderOnce for NoticeStack {
             .absolute()
             .inset_0(),
         );
-        if count == 0 {
+        if count == 0 && merging.is_none() {
             return gpui::deferred(overlay.child(placement.child(frame.children(solo_content))))
                 .into_any_element();
         }
         let close = state.clone();
         let escape = state.clone();
         let outside_panel_bounds = panel_bounds.clone();
-        let label = format!("{count} {}", if count == 1 { "notice" } else { "notices" });
+        let count_label = |count: usize| format!("{count} {}", if count == 1 { "notice" } else { "notices" });
+        let label = count_label(count.max(1));
+        let readout = if let Some((previous, started)) = count_change {
+            window.request_animation_frame();
+            let millis = started.elapsed().as_secs_f32() * 1000.;
+            let incoming = crate::theme::bezier(crate::theme::OUT, (millis / 280.).min(1.));
+            let outgoing = 1. - crate::dock::css_ease((millis / 160.).min(1.));
+            div().relative().whitespace_nowrap()
+                .child(div().opacity(incoming).relative().top(px(3. * (1. - incoming))).child(label.clone()))
+                .children((outgoing > 0.).then(|| {
+                    div().absolute().top_0().right_0().opacity(outgoing).child(count_label(previous))
+                }))
+        } else {
+            div().child(label.clone())
+        };
         let toggle = super::action("toggle-notices", "Show notices")
             .relative()
             .left(chip_offset)
@@ -300,6 +407,7 @@ impl RenderOnce for NoticeStack {
             .text_color(p.muted)
             .border_1()
             .border_color(p.line)
+            .when(count == 0, |toggle| toggle.invisible())
             .child(
                 div()
                     .size(px(6.))
@@ -307,7 +415,7 @@ impl RenderOnce for NoticeStack {
                     .rounded_full()
                     .bg(p.appearance.color("--decor").unwrap_or(p.muted)),
             )
-            .child(div().child(label))
+            .child(readout)
             .when(open, |toggle| {
                 toggle.on_mouse_down_out(move |event, window, cx| {
                     if outside_panel_bounds
@@ -334,7 +442,7 @@ impl RenderOnce for NoticeStack {
                 });
                 window.refresh();
             });
-        let toggle = if cx.reduce_motion() {
+        let toggle = if !motion {
             toggle.into_any_element()
         } else {
             let size = self.size;
@@ -374,18 +482,32 @@ impl RenderOnce for NoticeStack {
             .children(solo_content)
             .children(merging_content)
             .children(open.then(|| {
-                div()
+                let panel_width = px(620.).min((viewport.width - px(32.)).max(px(0.)));
+                let panel_left = (chip_center - panel_width / 2.)
+                    .clamp(px(12.), (viewport.width - px(12.) - panel_width).max(px(12.)));
+                let frame_left = chip_center - chip_offset - if self.narrow { width } else { width / 2. };
+                let panel_top = stack_top + px(38.);
+                let height = (viewport.height - composer_height - px(190.))
+                    .min(viewport.height - composer_height - container.top() - panel_top - px(12.))
+                    .max(px(0.));
+                let scroll = window.use_keyed_state("notice-rows-scroll", cx, |_, _| {
+                    gpui::ScrollHandle::new()
+                }).read(cx).clone();
+                let panel = div()
+                    .id("notice-panel")
+                    .absolute()
+                    .left(panel_left - frame_left)
+                    .top(px(38.))
                     .flex()
                     .flex_col()
-                    .w_full()
+                    .w(panel_width)
                     .block_mouse_except_scroll()
-                    .gap(px(4.))
                     .rounded(px(12.))
                     .bg(p.surface)
-                    .p(px(8.))
+                    .p(px(4.))
                     .border_1()
                     .border_color(p.line)
-                    .children(stacked)
+                    .child(notice_rows("notice-rows", stacked, height, px(36.), scroll))
                     .child(
                         gpui::canvas(
                             move |bounds, _, _| panel_bounds.set(Some(bounds)),
@@ -393,7 +515,24 @@ impl RenderOnce for NoticeStack {
                         )
                         .absolute()
                         .inset_0(),
-                    )
+                    );
+                if motion {
+                    panel.with_animation(
+                        "notice-panel-in",
+                        Animation::new(Duration::from_millis(180))
+                            .with_easing(crate::dock::css_out),
+                        move |panel, progress| {
+                            let remaining = 1. - progress;
+                            let inset = panel_width * (0.01 * remaining);
+                            panel.opacity(progress)
+                                .left(panel_left - frame_left + inset)
+                                .top(px(38. - 4. * remaining))
+                                .w(panel_width - inset * 2.)
+                        },
+                    ).into_any_element()
+                } else {
+                    panel.into_any_element()
+                }
             }));
         // Above the large sidebar, like the web's `.hin` z-index.
         gpui::deferred(overlay.child(placement.child(frame))).into_any_element()
@@ -438,6 +577,7 @@ impl Desktop {
         let attaching = self.plugin_attachment.is_some();
         let p = self.palette;
         let meta = self.text_scale.size(crate::theme::TypeRole::Meta);
+        let detail_room = (self.heads_up_room(window) - px(48.)).max(px(0.));
         let attach = self.plugin_notice_button(
             "attach-plugin-notice",
             if attaching { "Attaching…" } else { "Attach to chat" },
@@ -537,7 +677,12 @@ impl Desktop {
                         window,
                         cx,
                     ))
-                    .flatten(),
+                    .flatten()
+                    .map(|band| {
+                        div().id("plugin-notice-scroll").w_full()
+                            .when(!in_panel, |body| body.max_h(detail_room).overflow_y_scroll())
+                            .child(band)
+                    }),
                 ),
         )
     }

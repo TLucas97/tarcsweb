@@ -1,4 +1,4 @@
-// Hand-picked from `codex app-server generate-ts --experimental` (codex-cli 0.169.0).
+// Hand-picked from `codex app-server generate-ts --experimental` (codex-cli 0.173.0).
 
 export type RequestId = string | number;
 export type RpcError = { code: number; message: string; data?: unknown };

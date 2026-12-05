@@ -1,4 +1,5 @@
 use crate::shell::Desktop;
+use crate::theme::{Appearance, Palette, focus_overlay::{FocusMode, FocusOverlay, close_focus, open_focus}};
 use gpui::{
     App, AppContext as _, Asset, Bounds, Context, Entity, Global, Image, ImageCache,
     ImageCacheError, ImageCacheItem, ImageFormat, ImageSource, ImgResourceLoader,
@@ -7,7 +8,7 @@ use gpui::{
     StyledImage, WeakEntity, Window, canvas, div, img, point, px,
 };
 use gpui_component::{
-    Sizable as _, WindowExt as _,
+    Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 use std::{
@@ -15,7 +16,6 @@ use std::{
     process::{Command, Stdio},
     sync::Arc,
 };
-
 struct ConversationImageCache(Entity<Images>);
 
 impl Global for ConversationImageCache {}
@@ -27,10 +27,21 @@ pub(crate) fn open_viewer(
     window: &mut Window,
     cx: &mut App,
 ) {
-    ConversationImage::Local(path).open(label, desktop, window, cx);
+    super::open_image_focus(path, label, desktop, false, window, cx);
 }
 
-/// Give the button focus before opening its dialog so the focus can return on close.
+pub(crate) fn open_image_focus(
+    path: PathBuf,
+    label: SharedString,
+    desktop: WeakEntity<Desktop>,
+    full_bleed: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    ConversationImage::Local(path).open_with_fit(label, desktop, full_bleed, window, cx);
+}
+
+/// Give the button focus so Focus can restore it on close.
 #[derive(IntoElement)]
 pub(super) struct ViewerTrigger(pub gpui::ElementId, pub Button);
 
@@ -41,7 +52,6 @@ impl gpui::RenderOnce for ViewerTrigger {
             .read(cx)
             .clone();
         let focus = handle.clone();
-        // Buttons skip focus on mouse down; the viewer's dialog records this handle to restore.
         self.1
             .track_focus(&handle)
             .on_mouse_down(MouseButton::Left, move |_, window, cx| focus.focus(window, cx))
@@ -49,7 +59,7 @@ impl gpui::RenderOnce for ViewerTrigger {
 }
 
 #[derive(Clone)]
-pub(super) enum ConversationImage {
+pub(crate) enum ConversationImage {
     Local(PathBuf),
     Remote(SharedString),
 }
@@ -57,7 +67,10 @@ pub(super) enum ConversationImage {
 impl ConversationImage {
     pub(super) fn attachment(src: &str, web_url: Option<&str>) -> Option<Self> {
         let src = src.split('#').next()?;
-        if src.starts_with("/files/") && let Some(url) = super::markdown::browser_url(src, web_url) {
+        if let Some(path) = super::markdown::app_path(src, web_url)
+            && path.starts_with("/files/")
+            && let Some(url) = super::markdown::browser_url(path, web_url)
+        {
             // The signed route waits for the server to finish writing a just-sent image.
             return Self::remote(&url);
         }
@@ -93,34 +106,18 @@ impl ConversationImage {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let image = self.clone();
-        // The viewer owns its full-size decode; closing it frees the texture.
-        let cache = gpui::RetainAllImageCache::new(cx);
-        let view = cx.new(|cx| {
-            cx.on_release(|viewer: &mut ImageViewer, cx| {
-                if let ConversationImage::Remote(url) = &viewer.image {
-                    cx.remove_asset::<RemoteOriginal>(url);
-                }
-                if let Some(original) = viewer.original.take() {
-                    original.remove_asset(cx);
-                }
-            })
-            .detach();
-            ImageViewer {
-                image,
-                cache,
-                original: None,
-                desktop,
-                label: if label.is_empty() { "Image".into() } else { label },
-                gesture: Viewport::default(),
-            }
-        });
-        window.open_dialog(cx, move |dialog, window, cx| {
-            dialog
-                .width(window.viewport_size().width - px(48.))
-                .title(view.read(cx).label.clone())
-                .child(view.clone())
-        });
+        self.open_with_fit(label, desktop, false, window, cx);
+    }
+
+    pub(crate) fn open_with_fit(
+        &self,
+        label: SharedString,
+        desktop: WeakEntity<Desktop>,
+        full_bleed: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        ImageViewer::open(ViewerImage::Conversation(self.clone()), label, desktop, full_bleed, window, cx);
     }
 
     /// A remote image without `original` is downloaded again, then attached; that path returns false.
@@ -201,8 +198,14 @@ pub(super) fn thumbnail_action(
         )
 }
 
+#[derive(Clone)]
+enum ViewerImage {
+    Conversation(ConversationImage),
+    Drawing(Arc<Image>),
+}
+
 struct ImageViewer {
-    image: ConversationImage,
+    image: ViewerImage,
     cache: Entity<gpui::RetainAllImageCache>,
     original: Option<Arc<Image>>,
     desktop: WeakEntity<Desktop>,
@@ -242,44 +245,102 @@ impl Viewport {
     }
 }
 
+pub(super) fn open_drawing(
+    image: Arc<Image>,
+    desktop: WeakEntity<Desktop>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    ImageViewer::open(ViewerImage::Drawing(image), "Drawing for this explanation".into(), desktop, false, window, cx);
+}
+
+impl ImageViewer {
+    fn open(
+        image: ViewerImage,
+        label: SharedString,
+        desktop: WeakEntity<Desktop>,
+        full_bleed: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let label = if label.is_empty() { "Image".into() } else { label };
+        let palette = desktop.upgrade().map_or_else(
+            || Palette::new(Appearance::Light),
+            |entity| entity.read(cx).palette,
+        );
+        // The viewer owns its full-size decode; closing it frees the texture.
+        let cache = gpui::RetainAllImageCache::new(cx);
+        let view = cx.new(|cx| {
+            cx.on_release(|viewer: &mut ImageViewer, cx| {
+                if let ViewerImage::Conversation(ConversationImage::Remote(url)) = &viewer.image {
+                    cx.remove_asset::<RemoteOriginal>(url);
+                }
+                if let Some(original) = viewer.original.take() {
+                    original.remove_asset(cx);
+                }
+            })
+            .detach();
+            ImageViewer {
+                image,
+                cache,
+                original: None,
+                desktop,
+                label: label.clone(),
+                gesture: Viewport::default(),
+            }
+        });
+        let actions = view.downgrade();
+        let overlay = FocusOverlay::new(
+            label,
+            palette,
+            FocusMode::Image { natural: None, full_bleed },
+            move |stage, _, cx| {
+                view.update(cx, |view, _| {
+                    if view.gesture.bounds.size != stage.size {
+                        view.gesture = Viewport::default();
+                        view.gesture.bounds.size = stage.size;
+                    }
+                });
+                view.clone()
+            },
+        ).actions(move |_, _| Self::attachment_button(actions.clone()));
+        open_focus(overlay, window, cx);
+    }
+}
+
 impl Render for ImageViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        let size = Size {
-            width: (window.viewport_size().width - px(104.)).max(px(100.)),
-            height: (window.viewport_size().height - px(170.)).max(px(100.)),
-        };
-        if self.gesture.bounds.size != size {
-            self.gesture = Viewport::default();
-            self.gesture.bounds.size = size;
-        }
+        let size = self.gesture.bounds.size;
         let weak = cx.weak_entity();
         let zoom = self.gesture.zoom;
         let offset = self.gesture.offset;
         // Never the conversation's `Images` cache: it serves every path as a 640 px thumbnail.
         let remote = match &self.image {
-            ConversationImage::Local(_) => None,
-            ConversationImage::Remote(url) => use_remote(url, window, cx).and_then(Result::ok),
+            ViewerImage::Conversation(ConversationImage::Remote(url)) => use_remote(url, window, cx).and_then(Result::ok),
+            _ => None,
         };
-        if let ConversationImage::Remote(url) = &self.image
+        if let ViewerImage::Conversation(ConversationImage::Remote(url)) = &self.image
             && self.original.is_none()
         {
             self.original = window.use_asset::<RemoteOriginal>(url, cx).and_then(Result::ok);
         }
         let source: ImageSource = match &self.image {
-            ConversationImage::Local(path) => path.clone().into(),
-            ConversationImage::Remote(_) => self
+            ViewerImage::Conversation(ConversationImage::Local(path)) => path.clone().into(),
+            ViewerImage::Conversation(image @ ConversationImage::Remote(_)) => self
                 .original
                 .clone()
-                .map_or_else(|| self.image.thumbnail(), Into::into),
+                .map_or_else(|| image.thumbnail(), Into::into),
+            ViewerImage::Drawing(image) => image.clone().into(),
         };
         // The decoded size makes double-click land on the picture's own pixels, as on the web.
         let natural = match &self.image {
-            ConversationImage::Local(path) => self
+            ViewerImage::Conversation(ConversationImage::Local(path)) => self
                 .cache
                 .update(cx, |cache, cx| cache.load(&Resource::Path(path.as_path().into()), window, cx))
                 .and_then(Result::ok)
                 .map(|image| image.size(0)),
-            ConversationImage::Remote(_) => remote.map(|data| data.natural),
+            ViewerImage::Conversation(ConversationImage::Remote(_)) => remote.map(|data| data.natural),
+            ViewerImage::Drawing(_) => None,
         };
         if let Some(natural) = natural {
             let packed = (natural.width.0 as u64) << 32 | natural.height.0 as u64;
@@ -291,7 +352,7 @@ impl Render for ImageViewer {
             let real = w / fitted.max(1.);
             if real > 1.05 { real } else { 2. }
         });
-        let image = div()
+        div()
             .id("image-viewport")
             .relative()
             .w(size.width)
@@ -345,6 +406,7 @@ impl Render for ImageViewer {
                                 .w(size.width * zoom)
                                 .h(size.height * zoom)
                                 .object_fit(ObjectFit::Contain)
+                                .rounded(px(8.))
                                 .with_fallback(|| {
                                     div()
                                         .p(px(12.))
@@ -364,26 +426,34 @@ impl Render for ImageViewer {
                 )
                 .absolute()
                 .size_full(),
-            );
-        let desktop = self.desktop.clone();
-        let attachment = self.image.clone();
-        let original = self.original.clone();
-        let label = self.label.clone();
-        div().flex().flex_col().gap(px(6.)).child(image).child(
-            div().flex().justify_end().child(
-                Button::new("send-image-to-chat").cursor_pointer()
+            )
+    }
+}
+
+impl ImageViewer {
+    fn attachment_button(view: WeakEntity<Self>) -> Button {
+        Button::new("send-image-to-chat").cursor_pointer()
                     .small()
                     .ghost()
                     .icon(gpui_kit_assets::IconName::ArrowUp)
                     .label("Attach to message")
                     .on_click(move |_, window, cx| {
-                        if attachment.attach(original.clone(), &label, &desktop, window, cx) {
-                            window.close_dialog(cx);
+                        let Some(view) = view.upgrade() else { return; };
+                        let view = view.read(cx);
+                        let (desktop, attachment, original, label) = (
+                            view.desktop.clone(), view.image.clone(), view.original.clone(), view.label.clone(),
+                        );
+                        let attached = match attachment {
+                            ViewerImage::Conversation(image) => image.attach(original, &label, &desktop, window, cx),
+                            ViewerImage::Drawing(image) => desktop.update(cx, |app, cx| {
+                                app.attach_downloaded_image(image, &label, window, cx)
+                            }).unwrap_or(false),
+                        };
+                        if attached {
+                            close_focus(window, cx);
                             let _ = desktop.update(cx, |app, cx| app.focus_composer(window, cx));
                         }
-                    }),
-            ),
-        )
+                    })
     }
 }
 

@@ -4,7 +4,7 @@ import type {
   RelayFrom, RelayedEvent,
   AiHit, Attachment, DiffDetail, Dir, ExplainEvent, Folder, Limits, LogSource, LogSourceInfo, Panel, PastSession, ReplayInfo, RichDetail, SearchHit, SeqEvent, ServerMessage, SessionMap, SessionSummary,
   Settings, Status, VoiceClip, ReplayVoice, AskReply, Question, Mode, SlashItem, ChangeCard, McpRow, McpPhase, RoundPick, GenImage, BrowserVideo, Wake, TextLink,
-  AskedFile, ProtoAnswer, ReplayPng, ChecklistAnswer, AgentState, ProcState, VisualModeAnswer, GhState, GhList, GhAction, FileDiff,
+  AskedFile, ProtoAnswer, ReplayPng, ChecklistAnswer, AgentState, ProcState, VisualModeAnswer, GhState, GhList, GhAction, FileDiff, LinkState,
 } from '../../server/protocol.ts';
 import { dropDiffs, dropSessionDiffs, putDiff, putGaps, putIndex, putReverted } from './diffs.ts';
 import { applyTree } from './tree.ts';
@@ -61,6 +61,8 @@ export type Item = Stamp & Relayed & (
   | { kind: 'changes'; id: string; cards: ChangeCard[] }
   // A note the app drew in the commander's conversation about other sessions.
   | { kind: 'cmdr'; id: string; note: import('../../server/protocol.ts').CmdrNote; at?: number }
+  // A session-link milestone ("Ana unlinked"), drawn as a divider.
+  | { kind: 'link-mark'; id: string; text: string; at: number }
 );
 export type ReplayView = { key: string; page: number };
 export type ConfirmAsk = { title: string; body: string; action: string; danger?: boolean; run: () => void };
@@ -116,6 +118,7 @@ type State = Conv & {
   quit: 'stopping' | 'stopped' | null;
   current: string | null;
   roster: SessionSummary[];
+  viewRoots: Record<string, string>;
   // The Commander's power switch is on.
   commanderOn: boolean;
   // A yes/no question shown in a modal (ConfirmDialog.tsx); run goes on the confirm button.
@@ -193,6 +196,8 @@ type State = Conv & {
   settingsPending: Record<string, PendingSetting[]>;
   // An agent a heads-up asked the Agents panel to show; n bumps so the same agent can be asked again.
   agentPick: { sessionId: string; id: string; n: number } | null;
+  // Session links by session id; a session without one has no key.
+  links: Record<string, LinkState>;
 };
 
 export type PendingSetting = { req: string; patch: Partial<Settings> };
@@ -212,6 +217,7 @@ export const useStore = create<State>(() => ({
   quit: null,
   current: null,
   roster: [],
+  viewRoots: {},
   commanderOn: false,
   confirm: null,
   groups: [],
@@ -259,6 +265,7 @@ export const useStore = create<State>(() => ({
   stops: 0,
   settingsPending: {},
   agentPick: null,
+  links: {},
 }));
 
 // Conversations of sessions not on screen, so switching back is instant; least recently shown drop first.
@@ -378,6 +385,17 @@ export function lastRow(c: Conv): Item | undefined {
 
 export function currentSummary(s: State) {
   return s.current ? s.roster.find((r) => r.id === s.current) : undefined;
+}
+
+export const currentViewRoot = (s: State) => s.current ? s.viewRoots[s.current] : undefined;
+
+export function selectViewRoot(sessionId: string, path?: string) {
+  const s = useStore.getState();
+  if (s.viewRoots[sessionId] === path) return;
+  if (path && !s.roster.find((row) => row.id === sessionId)?.workRoots?.some((root) => root.path === path)) return;
+  const { [sessionId]: _old, ...viewRoots } = s.viewRoots;
+  pruneGh((id) => id === sessionId);
+  useStore.setState({ viewRoots: path ? { ...viewRoots, [sessionId]: path } : viewRoots });
 }
 
 // The roster split once per roster array, so the selectors below stay O(1) and return stable references.
@@ -833,6 +851,9 @@ function apply(d: Draft, e: SeqEvent) {
     }
     case 'provider-switch':
       if (!d.items[e.id]) d.add({ kind: 'switch', id: e.id, from: e.from, to: e.to, ...(e.at ? { at: e.at } : {}) });
+      return;
+    case 'link-mark':
+      if (!d.items[e.id]) d.add({ kind: 'link-mark', id: e.id, text: e.text, at: e.at });
       return;
     case 'advisor': {
       const { id, state, since, model, error, text, usage, billing } = e;
@@ -1302,7 +1323,7 @@ function pruneClosed(s: State, roster: SessionSummary[]): Partial<State> {
   const keep = new Set(roster.map((r) => r.id));
   if (s.current) keep.add(s.current);
   const gone = (id: string) => !keep.has(id);
-  const closed = new Set([...Object.keys(s.panels), ...Object.keys(s.maps), ...Object.keys(s.commands), ...Object.keys(s.mcpLists), ...Object.keys(s.settingsPending)].filter(gone));
+  const closed = new Set([...Object.keys(s.panels), ...Object.keys(s.maps), ...Object.keys(s.commands), ...Object.keys(s.mcpLists), ...Object.keys(s.settingsPending), ...Object.keys(s.links)].filter(gone));
   for (const k of [...Object.keys(s.replays), ...Object.keys(s.replayVoices)]) if (gone(k.slice(0, k.indexOf(':')))) closed.add(k.slice(0, k.indexOf(':')));
   pruneGh(gone);
   if (!closed.size) return {};
@@ -1312,12 +1333,14 @@ function pruneClosed(s: State, roster: SessionSummary[]): Partial<State> {
   const head = (k: string) => k.slice(0, k.indexOf(':'));
   return {
     panels: strip(s.panels, self), panelIdx: strip(s.panelIdx, self), maps: strip(s.maps, self), commands: strip(s.commands, self), mcpLists: strip(s.mcpLists, self), settingsPending: strip(s.settingsPending, self),
-    replays: strip(s.replays, head), replayVoices: strip(s.replayVoices, head),
+    replays: strip(s.replays, head), replayVoices: strip(s.replayVoices, head), links: strip(s.links, self),
   };
 }
 
 // Returns the session to subscribe to when the server answered "opened".
 export function applyMessage(msg: ServerMessage): string | void {
+  if ((msg.type === 'gh-state' || msg.type === 'gh-list' || msg.type === 'gh-diff' || msg.type === 'gh-done') &&
+      msg.viewRoot !== useStore.getState().viewRoots[msg.sessionId]) return;
   switch (msg.type) {
     case 'hello':
       useStore.setState((s) => {
@@ -1325,14 +1348,25 @@ export function applyMessage(msg: ServerMessage): string | void {
         const defaults = msg.serverId === s.serverId ? s.defaults : msg.defaults;
         // A session switch also sends hello; only a new server drops the pending changes (a socket close does too).
         const settingsPending = msg.serverId === s.serverId ? s.settingsPending : {};
-        if (msg.sessionId !== s.current) return { serverId: msg.serverId, connected: true, defaults, settingsPending };
+        // After a reconnect or a new server, links restart empty: the server resends the live ones right after hello,
+        // so a null missed while away cannot linger. A session switch keeps them, so an open popover stays.
+        const links = s.connected && msg.serverId === s.serverId ? s.links : {};
+        if (msg.sessionId !== s.current) return { serverId: msg.serverId, connected: true, defaults, settingsPending, links };
         if (msg.reset) convCache.clear();
         const conv = !msg.found ? emptyConv() : msg.reset ? emptyConv(true) : {};
-        return { ...conv, serverId: msg.serverId, connected: true, defaults, settingsPending, ...(msg.found ? {} : { current: null }) };
+        return { ...conv, serverId: msg.serverId, connected: true, defaults, settingsPending, links, ...(msg.found ? {} : { current: null }) };
       });
       return;
     case 'groups':
       useStore.setState({ groups: msg.groups });
+      return;
+    case 'link':
+      useStore.setState((s) => {
+        if (msg.link) return { links: { ...s.links, [msg.sessionId]: msg.link } };
+        if (!(msg.sessionId in s.links)) return s;
+        const { [msg.sessionId]: _gone, ...links } = s.links;
+        return { links };
+      });
       return;
     case 'group-summary':
       useStore.setState({ groupSummary: { sessionId: msg.sessionId, text: msg.text } });
@@ -1347,7 +1381,13 @@ export function applyMessage(msg: ServerMessage): string | void {
         const roster = shareRoster(s.roster, open);
         const commanderOn = msg.commander === true;
         if (roster === s.roster) return commanderOn === s.commanderOn ? s : { commanderOn };
-        return { roster, commanderOn, ...mergeDock(s, roster), ...pruneClosed(s, roster) };
+        const viewRoots = { ...s.viewRoots };
+        for (const [id, path] of Object.entries(viewRoots)) {
+          if (roster.find((r) => r.id === id)?.workRoots?.some((root) => root.path === path)) continue;
+          delete viewRoots[id];
+          pruneGh((key) => key === id);
+        }
+        return { roster, commanderOn, viewRoots, ...mergeDock(s, roster), ...pruneClosed(s, roster) };
       });
       return;
     case 'settings-result':
@@ -1495,7 +1535,7 @@ export function applyMessage(msg: ServerMessage): string | void {
       putGh(msg.sessionId, (v) => (v.state && v.state.at > msg.state.at ? {} : { state: msg.state }));
       return;
     case 'gh-list': {
-      const { type: _t, sessionId, ...list } = msg;
+      const { type: _t, viewRoot: _root, sessionId, ...list } = msg;
       // A new changes list may mean new file contents, so the diffs shown load again (and keep showing until then).
       putGh(sessionId, (v) => ({
         lists: { ...v.lists, [list.kind]: { list, stale: false } },
@@ -1639,6 +1679,10 @@ export function applyMessage(msg: ServerMessage): string | void {
     case 'engine-switch-result':
     case 'engine-opened':
     case 'call-levels':
+    // DesktopInstall.tsx handles these on its own socket.
+    case 'desktop-install':
+    case 'desktop-shell':
+    case 'desktop-shell-unavailable':
       return;
     default:
       useStore.setState((s) => {

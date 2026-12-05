@@ -121,6 +121,7 @@ impl SessionState {
 pub struct Notifications {
     pub heads_ups: Vec<HeadsUp>,
     pub group_asks: Vec<PinnedAsk>,
+    pub commander_asks: Vec<PinnedAsk>,
     pub toasts: Vec<Toast>,
     pub dismissed_toasts: HashSet<String>,
     pub cut_turn: Option<ServerMessageMapCutTurn>,
@@ -132,6 +133,7 @@ pub struct Notifications {
 #[derive(Default)]
 pub struct Store {
     pub roster: Vec<SessionSummary>,
+    pub view_roots: HashMap<String, String>,
     pub tab_order: Vec<String>,
     pub recent: VecDeque<String>,
     pub folders: Vec<Folder>,
@@ -139,6 +141,7 @@ pub struct Store {
     pub groups: Vec<GroupState>,
     pub group_summaries: HashMap<String, String>,
     pub past: Vec<PastSession>,
+    pub past_loaded: bool,
     pub home: String,
     pub current: Option<String>,
     pub active: SessionState,
@@ -157,10 +160,20 @@ pub struct Store {
     pub perf: Option<crate::protocol::PerfProfile>,
     pub unknown_messages: VecDeque<serde_json::Value>,
     pub voice_on: bool,
+    // Session links by session id; a session without one has no key.
+    pub links: HashMap<String, crate::protocol::LinkState>,
     cache: VecDeque<(String, SessionState)>,
 }
 
 impl Store {
+    pub fn view_root(&self, session: &str) -> Option<&str> {
+        self.view_roots.get(session).map(String::as_str)
+    }
+
+    pub fn selected_view_root(&self) -> Option<&str> {
+        self.view_root(self.current.as_deref()?)
+    }
+
     pub fn invalidate_cache(&mut self) {
         self.cache.clear();
     }
@@ -186,6 +199,7 @@ impl Store {
             session_id,
             after_seq,
             server_id: self.server_id.clone(),
+            native_call: cfg!(target_os = "linux").then_some(crate::protocol::LiteralBool),
         }
     }
 
@@ -230,6 +244,11 @@ impl Store {
     }
 
     pub fn replace_roster(&mut self, mut roster: Vec<SessionSummary>) {
+        self.view_roots.retain(|id, path| {
+            roster.iter().find(|s| &s.id == id)
+                .and_then(|s| s.work_roots.as_ref())
+                .is_some_and(|roots| roots.iter().any(|root| &root.path == path))
+        });
         let mut remaining = roster
             .iter()
             .map(|session| session.id.as_str())
@@ -256,6 +275,7 @@ impl Store {
         self.panels.retain(|id, _| keep.contains(id.as_str()));
         self.session_settings
             .retain(|id, _| keep.contains(id.as_str()));
+        self.links.retain(|id, _| keep.contains(id.as_str()));
         roster.sort_by_key(|session| std::cmp::Reverse(session.last_active));
         self.roster = roster;
         let order = std::mem::take(&mut self.tab_order);
@@ -302,10 +322,19 @@ impl Store {
                 home,
             } => {
                 self.past = sessions;
+                self.past_loaded = true;
                 self.folders = folders;
                 self.home = home;
             }
             ServerMessage::Terminal { sessions } => self.terminal = sessions,
+            ServerMessage::Link { session_id, link } => match link {
+                Some(link) => {
+                    self.links.insert(session_id, link);
+                }
+                None => {
+                    self.links.remove(&session_id);
+                }
+            },
             ServerMessage::Settings { settings, .. } => self.settings = Some(settings),
             ServerMessage::Perf { perf, .. } => self.perf = Some(perf),
             ServerMessage::VoiceOn { on, .. } => self.voice_on = on.unwrap_or(false),
@@ -352,6 +381,8 @@ impl Store {
                 handoff,
                 group_asks,
                 group_ask_order,
+                cmdr,
+                cmdr_order,
                 full,
                 ..
             } => {
@@ -365,6 +396,16 @@ impl Store {
                 notices.working_step = now;
                 notices.compacting = usage.compacting;
                 notices.handoff = handoff;
+                if full {
+                    notices.commander_asks = cmdr.map_or_else(Vec::new, |cmdr| cmdr.asks);
+                } else if let Some(cmdr) = cmdr {
+                    merge_rows(
+                        &mut notices.commander_asks,
+                        cmdr.asks,
+                        cmdr_order.and_then(|order| order.asks),
+                        |pin| &pin.id,
+                    );
+                }
                 if full {
                     notices.group_asks = group_asks.unwrap_or_default();
                 } else if group_asks.is_some() || group_ask_order.is_some() {

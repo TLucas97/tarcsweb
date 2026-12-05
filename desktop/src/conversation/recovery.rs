@@ -1,6 +1,6 @@
 use super::{Kind, Row, action, is_prompt_id};
-use crate::{protocol::Status, shell::Desktop};
-use gpui::{Entity, SharedString};
+use crate::{protocol::Status, shell::Desktop, theme::TypeRole};
+use gpui::{Entity, ParentElement as _, SharedString, div};
 use gpui::Styled as _;
 use gpui_component::{Disableable as _, Sizable as _, button::Button};
 
@@ -13,10 +13,9 @@ impl Desktop {
 
     pub(super) fn stopped_prompt_actions(&self, row: &Row, entity: &Entity<Self>) -> [Button; 2] {
         [
-            self.recover_action("resend-stopped", "Send again", row.id.clone(), true, entity),
-            self.recover_action("edit-stopped", "Edit", row.id.clone(), false, entity),
+            self.recover_action("resend-stopped", "Send again", row.id.clone(), true, None, entity),
+            self.recover_action("edit-stopped", "Edit", row.id.clone(), false, None, entity),
         ].map(|button| button.xsmall()
-            .text_size(self.text_scale.size(crate::theme::TypeRole::Caption))
             .text_color(self.palette.muted))
     }
 
@@ -48,14 +47,17 @@ impl Desktop {
         {
             let desktop = entity.downgrade();
             let session = session.clone();
+            let error = row.id.clone();
             return Some(
                 action("continue-after-error", "Continue")
                     .label("Continue")
+                    .xsmall()
+                    .rounded(gpui::px(6.))
                     .disabled(!self.recovery_available())
                     .on_click(move |_, window, cx| {
                         let _ = desktop.update(cx, |app, cx| {
-                            if app.is_selected(&session) && app.recovery_available() {
-                                app.send_recovered_prompt(
+                            if app.is_selected(&session) && app.recovery_available()
+                                && app.send_recovered_prompt(
                                     session.clone(),
                                     "Continue".into(),
                                     Vec::new(),
@@ -63,7 +65,10 @@ impl Desktop {
                                     Vec::new(),
                                     window,
                                     cx,
-                                );
+                                )
+                            {
+                                app.mark_error_recovered(&error);
+                                cx.notify();
                             }
                         });
                     }),
@@ -89,8 +94,16 @@ impl Desktop {
             "Retry",
             previous.id.clone(),
             true,
+            Some(row.id.clone()),
             entity,
         ))
+    }
+
+    fn mark_error_recovered(&mut self, error: &str) {
+        let transcript = &mut self.store.active.transcript;
+        if let Some(index) = transcript.lookup(Kind::Error, error) {
+            transcript.rows[index].open.insert("error-recovery-used".into());
+        }
     }
 
     pub(super) fn quiet_action(
@@ -148,12 +161,15 @@ impl Desktop {
         label: &'static str,
         prompt: SharedString,
         resend: bool,
+        error: Option<SharedString>,
         entity: &Entity<Self>,
     ) -> Button {
         let desktop = entity.downgrade();
         let session = self.store.current.clone().unwrap_or_default();
         action(id, label)
-            .label(label)
+            .xsmall()
+            .rounded(gpui::px(6.))
+            .child(div().text_size(self.text_scale.reading_size(TypeRole::Caption)).child(label))
             .tooltip(if resend {
                 "Send the message again"
             } else {
@@ -182,6 +198,10 @@ impl Desktop {
                         window,
                         cx,
                     );
+                    if let Some(error) = &error {
+                        app.mark_error_recovered(error);
+                        cx.notify();
+                    }
                 });
             })
     }

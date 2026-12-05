@@ -16,20 +16,26 @@ pub(crate) use local_request::local_request;
 use crate::{
     conversation::Row,
     shell::Desktop,
-    theme::{Palette, TextScale},
+    theme::{
+        Palette, TextScale, TypeRole,
+        block_motion::{self, BlockMotion, Cue, Entrance, Sample},
+        focus_overlay::{FocusMode, FocusOverlay, FocusStage, open_focus},
+    },
 };
 use gpui::{
-    AnyElement, App, Div, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, div,
-    prelude::FluentBuilder, px, relative,
+    AnyElement, App, Div, ElementId, Global, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Pixels, RenderOnce, Role, SharedString, Size, StatefulInteractiveElement,
+    Styled, WeakEntity, Window, canvas, div, prelude::FluentBuilder, px, relative, size,
 };
 use gpui_component::{
-    Sizable, WindowExt as _,
+    Sizable,
     button::{Button, ButtonVariants as _},
 };
 use serde_json::Value;
 use std::{
+    cell::Cell,
     hash::{DefaultHasher, Hash, Hasher},
+    ops::Deref,
     rc::Rc,
 };
 
@@ -39,6 +45,29 @@ pub(crate) struct BlockContext<'a> {
     pub text_scale: TextScale,
     pub desktop: WeakEntity<Desktop>,
     pub find: Option<InPlaceFind>,
+}
+
+pub(crate) fn pending_activity(
+    label: impl Into<SharedString>,
+    p: Palette,
+    scale: TextScale,
+) -> Div {
+    use crate::dock::led::{Led, LedPattern};
+    div()
+        .flex()
+        .items_center()
+        .gap(px(9.))
+        .min_w_0()
+        .text_size(scale.reading_size(crate::theme::TypeRole::Ui))
+        .text_color(p.muted)
+        .child(Led::new(
+            "pending-block",
+            LedPattern::Calm,
+            p.accent,
+            p.accent.opacity(0.12),
+            false,
+        ))
+        .child(div().min_w_0().child(label.into()))
 }
 
 // The open Find query for a card holding the current match; `found` reports a label marked in place.
@@ -99,23 +128,49 @@ fn text_width(window: &mut Window, text: &str, size: gpui::Pixels) -> f32 {
         .into()
 }
 
-type BlockRenderer = fn(&Value, &BlockContext<'_>) -> Option<AnyElement>;
+struct VisualContext<'a, 'b> {
+    block: &'a BlockContext<'b>,
+    stage: Option<FocusStage>,
+    motion: Option<VisualMotion>,
+}
+
+#[derive(Default)]
+struct VisualDiagnostic(Cell<Option<String>>);
+
+impl VisualDiagnostic {
+    fn checked<T>(&self, value: Option<T>, issue: std::fmt::Arguments<'_>) -> Option<T> {
+        if value.is_none() {
+            self.0.set(Some(issue.to_string()));
+        }
+        value
+    }
+}
+
+impl<'b> Deref for VisualContext<'_, 'b> {
+    type Target = BlockContext<'b>;
+
+    fn deref(&self) -> &Self::Target {
+        self.block
+    }
+}
+
+type BlockRenderer = fn(&Value, &VisualContext<'_, '_>, &VisualDiagnostic) -> Option<AnyElement>;
 
 const BLOCK_RENDERERS: &[(&str, BlockRenderer)] = &[
-    ("chart", charts::chart),
-    ("stats", charts::stats),
+    ("chart", |data, ctx, _| charts::chart(data, ctx)),
+    ("stats", |data, ctx, _| charts::stats(data, ctx)),
     ("compare", structure::compare),
     ("timeline", structure::timeline),
     ("steps", structure::steps),
     ("checklist", structure::checklist),
     ("callout", structure::callout),
     ("kv", structure::kv),
-    ("donut", charts::donut),
-    ("progress", charts::progress),
-    ("heatmap", charts::heatmap),
+    ("donut", |data, ctx, _| charts::donut(data, ctx)),
+    ("progress", |data, ctx, _| charts::progress(data, ctx)),
+    ("heatmap", |data, ctx, _| charts::heatmap(data, ctx)),
     ("proscons", structure::proscons),
     ("matrix", structure::matrix),
-    ("diagram", diagram::diagram),
+    ("diagram", |data, ctx, _| diagram::diagram(data, ctx)),
     ("files", structure::files),
     ("beforeafter", structure::beforeafter),
     ("tree", structure::tree),
@@ -127,12 +182,50 @@ pub(crate) fn render_block(
     data: &Value,
     context: &BlockContext<'_>,
 ) -> Option<AnyElement> {
-    data.as_object()?;
-    if kind != "topic" && kind != "callout" && data.get("title").is_some_and(|v| !v.is_string()) {
-        return None;
+    let key = ("tool-visual-motion", block_key(kind, data, context)).into();
+    render_visual(Some(kind), data, &VisualContext {
+        block: context,
+        stage: None,
+        motion: Some(VisualMotion::new(kind, data, key, true, false, false)),
+    }).ok()
+}
+
+pub(crate) fn render_occurrence(
+    data: &Value,
+    context: &BlockContext<'_>,
+    key: ElementId,
+    live: bool,
+    lite: bool,
+) -> Result<AnyElement, String> {
+    let kind = data.get("type").and_then(Value::as_str);
+    let motion = VisualMotion::new(kind.unwrap_or_default(), data, key, false, live, lite);
+    render_visual(kind, data, &VisualContext {
+        block: context,
+        stage: None,
+        motion: Some(motion),
+    })
+}
+
+fn render_visual(
+    kind: Option<&str>,
+    data: &Value,
+    context: &VisualContext<'_, '_>,
+) -> Result<AnyElement, String> {
+    if !data.is_object() {
+        return Err("block: Expected an object".into());
     }
-    let (_, render) = BLOCK_RENDERERS.iter().find(|(key, _)| *key == kind)?;
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(data, context))).ok()?
+    let Some((kind, render)) = BLOCK_RENDERERS.iter().find(|(key, _)| Some(*key) == kind) else {
+        let value = data.get("type").unwrap_or(&Value::Null);
+        return Err(format!("Unknown type {value}"));
+    };
+    let kind = *kind;
+    if kind != "topic" && kind != "callout" && data.get("title").is_some_and(|v| !v.is_string()) {
+        return Err("title: Expected a string".into());
+    }
+    let diagnostic = VisualDiagnostic::default();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(data, context, &diagnostic)))
+        .map_err(|_| "Render error".to_owned())?
+        .ok_or_else(|| diagnostic.0.take().unwrap_or_else(|| format!("{kind}: Invalid block")))
 }
 
 fn block_key(kind: &str, data: &Value, ctx: &BlockContext<'_>) -> u64 {
@@ -143,7 +236,7 @@ fn block_key(kind: &str, data: &Value, ctx: &BlockContext<'_>) -> u64 {
 
 fn card(
     data: &Value,
-    ctx: &BlockContext<'_>,
+    ctx: &VisualContext<'_, '_>,
     label: &str,
     width: f32,
     body: impl IntoElement,
@@ -153,34 +246,50 @@ fn card(
 
 fn card_with_header(
     data: &Value,
-    ctx: &BlockContext<'_>,
+    ctx: &VisualContext<'_, '_>,
     label: &str,
     width: f32,
     body: impl IntoElement,
     metadata: Option<AnyElement>,
 ) -> AnyElement {
-    let title = string(data, &["title"])
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| label.into());
-    let source = serde_json::to_string_pretty(data).unwrap_or_default();
-    let send = if let Some(spec) = data.get("legacySpec") {
+    let custom_title = string(data, &["title"]).filter(|s| !s.is_empty());
+    let has_title = custom_title.is_some();
+    let title = custom_title.unwrap_or_else(|| label.into());
+    let p = ctx.palette;
+    if let Some(stage) = ctx.stage {
+        let scale = ctx.text_scale.multiplier() * stage.scale;
+        return div()
+            .w_full()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(p.line)
+            .bg(p.surface)
+            .text_color(p.ink)
+            .text_size(TypeRole::Ui.scaled(scale))
+            .line_height(px(20. * scale))
+            .children(metadata)
+            .child(body)
+            .into_any_element();
+    }
+    let (source, send_label) = if let Some(spec) = data.get("legacySpec") {
         let source = serde_json::to_string_pretty(spec).unwrap_or_default();
-        draft_button(
-            ctx,
-            format!("Chart (show_chart spec):\n\n```json\n{source}\n```"),
-        )
-        .label("Send chart spec")
+        (format!("Chart (show_chart spec):\n\n```json\n{source}\n```"), "Send chart spec")
     } else {
-        draft_button(ctx, format!("```ui\n{source}\n```"))
+        let source = serde_json::to_string_pretty(data).unwrap_or_default();
+        (format!("```ui\n{source}\n```"), "Send to chat")
     };
+    let send = draft_action(ctx, source.clone())
+        .size(px(22.))
+        .rounded(px(6.))
+        .accessibility_label(send_label)
+        .tooltip(send_label);
     let kind = data
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let floating = kind == "callout"
-        || (kind == "stats" && string(data, &["title"]).is_none_or(|title| title.is_empty()));
-    let tall_header = matches!(kind.as_str(), "steps" | "stats");
+    let kind_is_callout = kind == "callout";
+    let floating = !has_title && matches!(kind.as_str(), "callout" | "stats");
     let inline_metadata = matches!(kind.as_str(), "chart" | "donut");
     let key = block_key(&kind, data, ctx);
     let session = ctx.session_id.to_owned();
@@ -189,16 +298,16 @@ fn card_with_header(
     let scale = ctx.text_scale;
     let full_data = data.clone();
     let full_title = title.clone();
+    let bounds = Rc::new(Cell::new(size(px(width), px(96.))));
+    let inline_size = bounds.clone();
     let focus = Button::new("focus-block").cursor_pointer()
-        .small()
+        .size(px(22.))
+        .rounded(px(6.))
         .ghost()
         .icon(gpui_kit_assets::IconName::Maximize)
         .accessibility_label(format!("Open {title} full screen"))
         .tooltip("Full screen")
         .on_click(move |_, window, cx| {
-            if window.has_active_dialog(cx) {
-                return;
-            }
             let (name, kind, data, session, desktop) = (
                 full_title.clone(),
                 kind.clone(),
@@ -206,24 +315,35 @@ fn card_with_header(
                 session.clone(),
                 desktop.clone(),
             );
-            window.open_dialog(cx, move |dialog, window, _| {
-                let ctx = BlockContext {
+            let action_session = session.clone();
+            let action_desktop = desktop.clone();
+            let action_source = source.clone();
+            let overlay = FocusOverlay::new(name, palette, FocusMode::Element(inline_size.get()), move |stage, _, _| {
+                let block = BlockContext {
                     session_id: &session,
                     palette,
                     text_scale: scale,
                     desktop: desktop.clone(),
                     find: None,
                 };
-                dialog.title(name.clone()).width(px(1100.)).child(
-                    div()
-                        .id("visual-reader")
-                        .role(Role::Document)
-                        .aria_label(name.clone())
-                        .overflow_y_scroll()
-                        .max_h((window.viewport_size().height - px(180.)).max(px(120.)))
-                        .children(render_block(&kind, &data, &ctx)),
-                )
+                div().w_full().children(render_visual(Some(&kind), &data, &VisualContext {
+                    block: &block,
+                    stage: Some(stage),
+                    motion: None,
+                }).ok())
+            }).actions(move |_, _| {
+                draft_action(&BlockContext {
+                    session_id: &action_session,
+                    palette,
+                    text_scale: scale,
+                    desktop: action_desktop.clone(),
+                    find: None,
+                }, action_source.clone())
+                    .size(px(22.))
+                    .accessibility_label(send_label)
+                    .tooltip(send_label)
             });
+            open_focus(overlay, window, cx);
         });
     let p = ctx.palette;
     let scale = ctx.text_scale;
@@ -231,13 +351,14 @@ fn card_with_header(
         .id("visual-actions")
         .flex()
         .items_center()
-        .gap(px(2.))
+        .gap(px(if floating { 2. } else { 12. }))
         .flex_shrink_0()
         .child(send)
         .when(floating, |el| {
             el.absolute()
                 .top(px(6.))
                 .right(px(6.))
+                .p(px(1.))
                 .rounded(px(8.))
                 .bg(p.surface)
         });
@@ -255,26 +376,37 @@ fn card_with_header(
         .border_color(p.line)
         .bg(p.surface)
         .text_color(p.ink)
-        .text_size(scale.size(crate::theme::TypeRole::Ui))
+        .text_size(scale.reading_size(crate::theme::TypeRole::Ui))
         .line_height(px(20. * scale.multiplier()));
+    let frame = frame.child(canvas(move |rect, _, _| bounds.set(rect.size), |_, _, _, _| {})
+        .absolute().inset_0().size_full());
     HoverFrame {
         key: ("visual-frame-hover", key).into(),
         frame,
         replay: true,
+        motion: ctx.motion.clone(),
         trailing_action: Some(focus),
         header: (!floating).then(|| {
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .when(tall_header, |header| header.min_h(px(36.)))
+                .gap(px(12.))
                 .px(px(12.))
-                .py(px(4.))
+                .py(px(7.))
                 .border_b_1()
                 .border_color(p.line)
                 .bg(color(p, "--surface2", p.soft))
-                .text_size(scale.size(crate::theme::TypeRole::Meta))
-                .child(div().min_w_0().when(!inline_metadata, |title| title.flex_1()).child(title))
+                .text_size(scale.reading_size(crate::theme::TypeRole::Meta))
+                .child(
+                    div()
+                        .min_w_0()
+                        .when(!inline_metadata, |title| title.flex_1())
+                        .child(if kind_is_callout && has_title {
+                            gpui_base::SelectableText::new("callout-title", title).into_any_element()
+                        } else {
+                            title.into_any_element()
+                        }),
+                )
                 .children(metadata)
                 .when(inline_metadata, |header| header.child(div().flex_1()))
         }),
@@ -304,7 +436,28 @@ fn frame_with_header(
     action: impl IntoIterator<Item = Button>,
     metadata: Option<AnyElement>,
 ) -> AnyElement {
-    use crate::theme::TypeRole;
+    let heading = div()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(9.))
+        .child(title.clone())
+        .justify_between()
+        .flex_1()
+        .children(metadata);
+    frame_with_heading(p, scale, title, width, body, action, heading)
+}
+
+fn frame_with_heading(
+    p: Palette,
+    scale: TextScale,
+    title: String,
+    width: f32,
+    body: impl IntoElement,
+    action: impl IntoIterator<Item = Button>,
+    heading: Div,
+) -> AnyElement {
     let frame = div()
         .id("block-frame")
         .relative()
@@ -319,7 +472,7 @@ fn frame_with_header(
         .border_color(p.line)
         .bg(p.surface)
         .text_color(p.ink)
-        .text_size(scale.size(TypeRole::Ui))
+        .text_size(scale.reading_size(TypeRole::Ui))
         .line_height(px(21. * scale.multiplier()));
     let header = div()
         .flex()
@@ -331,28 +484,19 @@ fn frame_with_header(
         .border_b_1()
         .border_color(p.line)
         .bg(color(p, "--surface2", p.soft))
-        .text_size(scale.size(TypeRole::Meta))
-        .child(
-            div()
-                .min_w_0()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(9.))
-                .child(title)
-                .justify_between()
-                .flex_1()
-                .children(metadata),
-        );
+        .text_size(scale.reading_size(TypeRole::Meta))
+        .child(heading);
     HoverFrame {
         key: "tool-frame-hover".into(),
         frame,
         replay: false,
+        motion: None,
         trailing_action: None,
         header: Some(header),
         actions: div()
             .id("frame-actions")
             .flex()
+            .flex_none()
             .items_center()
             .gap(px(4.))
             .children(action),
@@ -366,37 +510,130 @@ pub(crate) struct HoverFrame {
     pub(crate) key: ElementId,
     pub(crate) frame: gpui::Stateful<Div>,
     pub(crate) replay: bool,
+    pub(crate) motion: Option<VisualMotion>,
     pub(crate) trailing_action: Option<Button>,
     pub(crate) header: Option<Div>,
     pub(crate) actions: gpui::Stateful<Div>,
     pub(crate) body: AnyElement,
 }
 
+#[derive(Clone)]
+pub(crate) struct VisualMotion {
+    key: ElementId,
+    historical: bool,
+    streaming: bool,
+    lite: bool,
+    cue: Cue,
+    end_ms: f32,
+    staged_cues: bool,
+    progress: MotionProgress,
+}
+
+impl VisualMotion {
+    fn new(kind: &str, data: &Value, key: ElementId, historical: bool, streaming: bool, lite: bool) -> Self {
+        use block_motion::duration::*;
+        let cue = entrance_cue(kind, data);
+        let end_ms = match kind {
+            "chart" => (CHART_BAR + 320. + 3. * 40. + 160.).max(CHART_LINE + 60. + 3. * 70. + 180.),
+            "donut" => DONUT_SWEEP + DONUT_LEGEND,
+            "checklist" => {
+                let count = field(data, &["items", "checks", "tasks"]).and_then(Value::as_array).map_or(1, Vec::len);
+                420. + (count.saturating_sub(1) as f32 * 55.).min(420.)
+            }
+            "diagram" => {
+                let edges = field(data, &["edges", "links", "arrows"]).and_then(Value::as_array).map_or(0, Vec::len);
+                280. + 96. + 200. + edges as f32 * 30. + DIAGRAM_EDGE + DIAGRAM_ARROW
+            }
+            _ => cue.end_ms(),
+        };
+        Self {
+            key, historical, streaming, lite, cue, end_ms,
+            staged_cues: matches!(kind, "chart" | "donut" | "diagram" | "checklist"),
+            progress: MotionProgress::default(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct MotionProgress(Rc<Cell<Option<Sample>>>);
+
+impl MotionProgress {
+    fn at(&self, cue: Cue) -> f32 {
+        self.0.get().map_or(1., |sample| sample.progress(cue))
+    }
+}
+
+#[derive(IntoElement)]
+struct MotionFade<T: Styled + IntoElement + 'static> {
+    body: T,
+    motion: MotionProgress,
+    cue: Cue,
+}
+
+impl<T: Styled + IntoElement + 'static> RenderOnce for MotionFade<T> {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.body.opacity(self.motion.at(self.cue))
+    }
+}
+
+#[derive(Default)]
+struct TranscriptMotion(BlockMotion);
+impl Global for TranscriptMotion {}
+
+fn entrance_cue(kind: &str, data: &Value) -> Cue {
+    use block_motion::duration::*;
+    match kind {
+        "chart" if matches!(data.get("kind").and_then(Value::as_str), Some("line" | "area")) => {
+            Cue::new(0., CHART_LINE)
+        }
+        "chart" => Cue::new(0., CHART_BAR),
+        "stats" => Cue::new(0., STATS_TILE),
+        "compare" => Cue::new(0., COMPARE_RISE),
+        "timeline" => Cue::new(0., TIMELINE_TEXT),
+        "steps" => Cue::new(0., STEPS_CAPTION),
+        "checklist" => Cue::new(0., CHECKLIST_ITEM),
+        "callout" => Cue::new(60., CALLOUT_TEXT),
+        "kv" => Cue::new(0., KV_ROW),
+        "donut" => Cue::new(0., DONUT_SWEEP),
+        "progress" => Cue::new(0., PROGRESS_ROW),
+        "heatmap" => Cue::new(0., HEATMAP_CELL),
+        "proscons" => Cue::new(0., PROSCONS_RISE),
+        "matrix" => Cue::new(0., MATRIX_HEADER),
+        "diagram" => Cue::new(0., DIAGRAM_NODE),
+        "files" => Cue::new(0., FILES_ROW),
+        "beforeafter" => Cue::new(0., BEFORE_AFTER_LINE),
+        "tree" => Cue::new(0., TREE_ROW),
+        _ => Cue::new(0., 300.),
+    }
+}
+
 impl RenderOnce for HoverFrame {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let fade = window.use_keyed_state(self.key, cx, |_, cx| {
+        let fade = window.use_keyed_state(self.key.clone(), cx, |_, cx| {
             (
                 crate::theme::HoverFade::default(),
                 cx.focus_handle(),
-                None::<std::time::Instant>,
+                Entrance::default(),
+                Rc::new(Cell::new(false)),
             )
         });
+        let visible = fade.read(cx).3.clone();
         let focus = fade.read(cx).1.clone();
         let held = focus.contains_focused(window, cx) || window.last_input_was_touch();
-        let opacity = fade.update(cx, |(motion, _, _), cx| {
-            motion.opacity(held || motion.hovered, window, cx)
+        let (opacity, progress, replay) = fade.update(cx, |(hover, _, entrance, _), cx| {
+            let opacity = hover.opacity(held || hover.hovered, window, cx);
+            let Some(motion) = self.motion.as_ref() else { return (opacity, 1., 0.) };
+            let visible = visible.get();
+            cx.default_global::<TranscriptMotion>().0.begin(
+                motion.key.clone(), entrance, visible, motion.historical,
+            );
+            let sample = entrance.sample(motion.end_ms, visible, motion.lite, motion.streaming, window, cx);
+            motion.progress.0.set(Some(sample));
+            let progress = if motion.staged_cues { 1. } else { sample.progress(motion.cue) };
+            (opacity, progress, sample.replay_degrees())
         });
-        let body = if let Some(at) = fade.read(cx).2.filter(|_| !cx.reduce_motion()) {
-            let fraction = at.elapsed().as_secs_f32() / 0.22;
-            if fraction < 1. {
-                window.request_animation_frame();
-                div()
-                    .opacity(crate::theme::bezier(crate::theme::OUT, fraction))
-                    .child(self.body)
-                    .into_any_element()
-            } else {
-                self.body
-            }
+        let body = if progress < 1. {
+            div().opacity(progress).child(self.body).into_any_element()
         } else {
             self.body
         };
@@ -404,18 +641,21 @@ impl RenderOnce for HoverFrame {
             self.actions
                 .track_focus(&focus)
                 .opacity(opacity)
-                .when(self.replay, |actions| {
+                .when_some(self.motion.filter(|_| self.replay), |actions, motion| {
                     let state = fade.clone();
                     actions.child(
                         Button::new("replay-block").cursor_pointer()
-                            .small()
+                            .size(px(22.))
+                            .rounded(px(6.))
                             .ghost()
-                            .icon(gpui_kit_assets::IconName::RotateCw)
+                            .icon(crate::dock::path_icon(16, "M2.8 8a5.2 5.2 0 1 0 1.6-3.8M2.6 2.4v2.9h2.9")
+                                .size(px(13.))
+                                .transform(gpui::Transformation::rotate(gpui::radians(replay.to_radians()))))
                             .accessibility_label("Replay visual")
                             .tooltip("Replay")
                             .on_click(move |_, window, cx| {
-                                state.update(cx, |(_, _, started), _| {
-                                    *started = Some(std::time::Instant::now())
+                                state.update(cx, |(_, _, entrance, _), cx| {
+                                    cx.default_global::<TranscriptMotion>().0.restart(motion.key.clone(), entrance);
                                 });
                                 window.refresh();
                             }),
@@ -423,9 +663,14 @@ impl RenderOnce for HoverFrame {
                 })
                 .children(self.trailing_action);
         let frame = self.frame.on_hover(move |hovered, window, cx| {
-            fade.update(cx, |(motion, _, _), _| motion.hovered = *hovered);
+            fade.update(cx, |(motion, _, _, _), _| motion.hovered = *hovered);
             window.refresh();
-        });
+        }).child(canvas(move |bounds, window, _| {
+            let shown = block_motion::visible(bounds, window.content_mask().bounds);
+            if visible.replace(shown) != shown {
+                window.request_animation_frame();
+            }
+        }, |_, _, _, _| {}).absolute().inset_0().size_full());
         match self.header {
             Some(header) => frame.child(header.child(actions)).child(body),
             None => frame.child(body).child(actions),
@@ -434,10 +679,13 @@ impl RenderOnce for HoverFrame {
 }
 
 fn draft_button(ctx: &BlockContext<'_>, text: String) -> Button {
+    draft_action(ctx, text).label("Send to chat")
+}
+
+fn draft_action(ctx: &BlockContext<'_>, text: String) -> Button {
     let desktop = ctx.desktop.clone();
     let session = ctx.session_id.to_owned();
     Button::new("send-to-chat").cursor_pointer()
-        .label("Send to chat")
         .icon(gpui_kit_assets::IconName::ExternalLink)
         .small()
         .ghost()
@@ -574,7 +822,7 @@ fn resolved_permission(
         .border_l_2()
         .border_color(bar)
         .pl(px(12.))
-        .text_size(text_scale.size(crate::theme::TypeRole::Ui))
+        .text_size(text_scale.reading_size(crate::theme::TypeRole::Ui))
         .child(
             div()
                 .flex_none()

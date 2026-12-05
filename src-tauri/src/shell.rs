@@ -19,6 +19,42 @@ use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_notification::NotificationExt;
 
+struct NativeClient {
+    child: std::process::Child,
+    chooser: bool,
+    generation: Option<u64>,
+}
+
+struct NativeFailure {
+    message: &'static str,
+    detail: String,
+}
+
+impl NativeFailure {
+    fn start(detail: impl ToString) -> Self {
+        Self {
+            message: "Native couldn't open.",
+            detail: detail.to_string(),
+        }
+    }
+
+    fn exit(status: std::process::ExitStatus) -> Self {
+        Self {
+            message: "Native closed unexpectedly.",
+            detail: format!("Native exited: {status}"),
+        }
+    }
+
+    fn spawn(error: std::io::Error) -> Self {
+        let message = match error.kind() {
+            std::io::ErrorKind::NotFound => "Native or a required component is missing.",
+            std::io::ErrorKind::PermissionDenied => "This system blocked Native from opening.",
+            _ => "Native couldn't open.",
+        };
+        Self { message, detail: error.to_string() }
+    }
+}
+
 pub struct Shell {
     motor: Mutex<crate::motor::Motor>,
     port: AtomicU16,
@@ -36,7 +72,9 @@ pub struct Shell {
     ready: AtomicBool,
     pub tray: AtomicBool,
     // The GPUI client or chooser this app started, and whether a browser took over from it.
-    native: Mutex<Option<(std::process::Child, bool)>>,
+    native: Mutex<Option<NativeClient>>,
+    native_failed: AtomicBool,
+    native_notice: Mutex<Option<String>>,
     handoff: AtomicBool,
     // Set when a server's switch started this app (--engine-gen); the desktop window reports it ready.
     engine_gen: Mutex<Option<u64>>,
@@ -91,6 +129,8 @@ impl Shell {
             ready: AtomicBool::new(false),
             tray: AtomicBool::new(false),
             native: Mutex::new(None),
+            native_failed: AtomicBool::new(false),
+            native_notice: Mutex::new(None),
             handoff: AtomicBool::new(false),
             engine_gen: Mutex::new(None),
             quitting: AtomicBool::new(false),
@@ -126,9 +166,15 @@ impl Shell {
     }
 
     pub(crate) fn request(&self, path: &str, body: Option<Value>) -> Result<Value, String> {
+        self.request_with_token(path, body, &self.token)
+    }
+
+    fn request_with_token(&self, path: &str, body: Option<Value>, token: &str) -> Result<Value, String> {
+        let timeout = if path == "/api/shell/engine" { 35 } else { 2 };
         let client = reqwest::blocking::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(timeout))
             .build()
             .map_err(|e| e.to_string())?;
         let url = format!("{}{path}", self.origin());
@@ -138,7 +184,7 @@ impl Shell {
             client.get(url)
         };
         let response = request
-            .bearer_auth(&self.token)
+            .bearer_auth(token)
             .send()
             .map_err(|e| e.to_string())?;
         if !response.status().is_success() {
@@ -325,8 +371,7 @@ impl Shell {
         let mode = mode.or(saved.as_deref()).unwrap_or("desktop");
         if mode == "native" {
             return self.open_native(app, false, None).or_else(|error| {
-                self.show(app, path)?;
-                Err(error)
+                self.native_fallback(app, path, &error)
             });
         }
         if mode == "desktop" {
@@ -402,12 +447,56 @@ impl Shell {
             return self.show(app, Some(&format!("/?eg={generation}")));
         }
         match self.preference()? {
+            (Some(mode), ask)
+                if mode == "native" && (ask || self.native_failed.load(Ordering::Acquire)) =>
+            {
+                self.chooser_page(app)
+            }
             (Some(mode), false) => self.open(app, Some(&mode), None, true),
             _ => self.open_native(app, true, None).or_else(|error| {
-                self.log(&error);
+                self.log(&error.detail);
                 self.chooser_page(app)
             }),
         }
+    }
+
+    pub(crate) fn take_native_notice(&self) -> Option<String> {
+        self.native_notice.lock().ok()?.take()
+    }
+
+    fn native_fallback(
+        &self,
+        app: &tauri::AppHandle,
+        path: Option<&str>,
+        failure: &NativeFailure,
+    ) -> Result<(), String> {
+        self.log(&failure.detail);
+        if self.quitting.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.native_failed.store(true, Ordering::Release);
+        if let Ok(mut notice) = self.native_notice.lock() {
+            *notice = Some(format!(
+                "{} Switched to Desktop. You can choose a default view in Settings.",
+                failure.message
+            ));
+        }
+        let shown = self.show(app, Some(path.unwrap_or("/")));
+        let token = if self.attached() {
+            self.attached_server_token().map(|server| server.map(|(_, token)| token))
+        } else {
+            Ok(Some(self.token.clone()))
+        };
+        match token {
+            Ok(Some(token)) => match self.request_with_token("/api/shell/native-fallback", Some(json!({})), &token) {
+                Ok(reply) if reply["error"].is_null() => {}
+                Ok(reply) => self.log(&format!("Could not save engine recovery: {}", reply["error"])),
+                Err(error) => self.log(&error),
+            },
+            Ok(None) => {}
+            Err(error) => self.log(&error),
+        }
+        shown
     }
 
     pub fn set_engine_gen(&self, generation: Option<u64>) {
@@ -442,11 +531,19 @@ impl Shell {
         app: &tauri::AppHandle,
         choose: bool,
         generation: Option<u64>,
-    ) -> Result<(), String> {
-        let bin = crate::engine::native_bin().ok_or("The native client is not installed.")?;
+    ) -> Result<(), NativeFailure> {
+        let bin = crate::engine::native_bin().ok_or_else(|| NativeFailure {
+            message: "Native isn't installed.",
+            detail: "Native executable is missing".into(),
+        })?;
         let mut command = Command::new(bin);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
         #[cfg(target_os = "linux")]
-        Self::clean_appimage_env(&mut command)?;
+        Self::clean_appimage_env(&mut command).map_err(NativeFailure::start)?;
         if choose {
             command.arg("--choose-engine");
         }
@@ -461,63 +558,100 @@ impl Shell {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("Could not start the native client: {e}"))?;
+        let mut slot = self.native.lock().map_err(NativeFailure::start)?;
+        if self.quitting.load(Ordering::Acquire) {
+            return Err(NativeFailure::start("Application is quitting"));
+        }
+        let mut child = command.spawn().map_err(NativeFailure::spawn)?;
         if let Some(stderr) = child.stderr.take() {
             Self::read_pipe(app.clone(), stderr, false);
         }
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(3) {
-            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-                if !status.success() {
-                    return Err(format!("The native client exited: {status}"));
+        while generation.is_none() && start.elapsed() < Duration::from_secs(3) {
+            if let Some(status) = child.try_wait().map_err(NativeFailure::start)? {
+                if !status.success() && (!choose || status.code() != Some(3)) {
+                    return Err(NativeFailure::exit(status));
                 }
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let mut slot = self.native.lock().map_err(|e| e.to_string())?;
         let running = slot
             .as_mut()
-            .is_some_and(|(child, _)| child.try_wait().ok().flatten().is_none());
+            .is_some_and(|client| client.child.try_wait().ok().flatten().is_none());
         // A second process only forwarded to the running client and exits; the first stays watched.
         if !running {
             self.handoff.store(false, Ordering::Release);
-            *slot = Some((child, choose));
-            Self::watch_native(app.clone());
+            let pid = child.id();
+            *slot = Some(NativeClient {
+                child,
+                chooser: choose,
+                generation,
+            });
+            Self::watch_native(app.clone(), pid);
+        } else if let (Some(client), Some(generation)) = (slot.as_mut(), generation) {
+            client.generation = Some(generation);
+            // A forwarding process can still fail before the existing client receives the switch.
+            let app = app.clone();
+            std::thread::spawn(move || {
+                let failure = match child.wait() {
+                    Ok(status) if status.success() => return,
+                    Ok(status) => NativeFailure::exit(status),
+                    Err(error) => NativeFailure::start(error),
+                };
+                app.state::<Shell>().fail_native_switch(generation, &failure);
+            });
         }
-        drop(slot);
         // A switch closes the webview only once the server confirms it (engine-opened).
         if !choose && generation.is_none() {
+            self.handoff.store(false, Ordering::Release);
             Self::close_window(app);
         }
         Ok(())
     }
 
-    // The chooser's exit status: 0 handled, 3 cancelled, anything else failed (fallback page).
-    // The native client's end: nothing if another engine took over, the tray if native stays saved, else quit.
-    fn watch_native(app: tauri::AppHandle) {
+    fn fail_native_switch(&self, generation: u64, failure: &NativeFailure) -> bool {
+        self.log(&failure.detail);
+        self.request(
+            "/api/shell/engine-failed",
+            Some(json!({ "gen": generation, "error": failure.message })),
+        )
+        .is_ok_and(|reply| reply["handled"] == true)
+    }
+
+    fn watch_native(app: tauri::AppHandle, pid: u32) {
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(500));
             let shell = app.state::<Shell>();
-            let ended = shell.native.lock().ok().and_then(|mut slot| {
-                let (child, chooser) = slot.as_mut()?;
-                let status = child.try_wait().ok().flatten()?;
-                let chooser = *chooser;
-                *slot = None;
-                Some((status, chooser))
-            });
-            let Some((status, chooser)) = ended else {
-                if shell.native.lock().is_ok_and(|slot| slot.is_none()) {
+            let (status, chooser, generation) = {
+                let Ok(mut slot) = shell.native.lock() else { return };
+                let Some(client) = slot.as_mut().filter(|client| client.child.id() == pid) else {
                     return;
-                }
-                continue;
+                };
+                let Ok(Some(status)) = client.child.try_wait() else { continue };
+                let result = (status, client.chooser, client.generation);
+                *slot = None;
+                result
             };
-            if shell.quitting.load(Ordering::Acquire) || app.get_webview_window("main").is_some() {
+            if shell.quitting.load(Ordering::Acquire) {
                 return;
             }
-            if chooser && !matches!(status.code(), Some(0 | 3)) {
+            if !chooser && !status.success() {
+                let failure = NativeFailure::exit(status);
+                if !generation.is_some_and(|gen| shell.fail_native_switch(gen, &failure))
+                    && !shell.handoff.load(Ordering::Acquire)
+                {
+                    if let Err(error) = shell.native_fallback(&app, None, &failure) {
+                        shell.log(&error);
+                    }
+                }
+                return;
+            }
+            if shell.handoff.load(Ordering::Acquire) || app.get_webview_window("main").is_some() {
+                return;
+            }
+            let cancelled = chooser && status.code() == Some(3);
+            if chooser && !status.success() && !cancelled {
                 shell.log(&format!("The engine chooser failed ({status}); showing the fallback"));
                 if let Err(error) = shell.chooser_page(&app) {
                     shell.log(&error);
@@ -525,13 +659,9 @@ impl Shell {
                 }
                 return;
             }
-            if shell.handoff.load(Ordering::Acquire) {
-                return;
-            }
             let native_saved = shell
                 .preference()
                 .is_ok_and(|(mode, _)| mode.as_deref() == Some("native"));
-            let cancelled = chooser && status.code() == Some(3);
             if cancelled || !(shell.tray.load(Ordering::Acquire) && native_saved) {
                 Self::quit(app.clone());
             }
@@ -598,7 +728,10 @@ impl Shell {
 
     fn spawn_server(&self, app: &tauri::AppHandle) -> Result<(), String> {
         let dev = cfg!(debug_assertions);
-        let dir = if dev {
+        let install = crate::update::source_install();
+        let dir = if let Some(install) = &install {
+            install.join("server")
+        } else if dev {
             std::env::var_os("TARCSWEB_APP_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
@@ -613,7 +746,9 @@ impl Shell {
                 .map_err(|e| e.to_string())?
                 .join("app")
         };
-        let node = if dev {
+        let node = if install.is_some() {
+            dir.join("tarcsweb-node").into_os_string()
+        } else if dev {
             std::env::var_os("TARCSWEB_NODE").unwrap_or_else(|| "node".into())
         } else {
             std::env::current_exe()
@@ -632,7 +767,14 @@ impl Shell {
         command
             .arg(dir.join("server/boot.ts"))
             .current_dir(&dir)
+            .env_remove("TARCSWEB_INSTALL")
+            .env_remove("TARCSWEB_SOURCE_DIR")
+            .env_remove("TARCSWEB_LAUNCH_SOCKET")
+            .env_remove("TARCSWEB_BUILD_STATUS")
+            .env_remove("CW_DESKTOP_SOURCE_INSTALL")
+            .env_remove("CW_REBUILD_SOURCE")
             .env("CW_SHELL", "tauri")
+            .env("CW_MANAGED_DESKTOP", if !dev || install.is_some() { "1" } else { "0" })
             .env("CW_LIVE", "1")
             .env("CW_SHELL_TOKEN", &self.token)
             .env("CW_PARENT_PID", std::process::id().to_string())
@@ -645,13 +787,16 @@ impl Shell {
                     self.port.load(Ordering::Acquire)
                 ),
             )
-            .env("CW_DIST", dir.join("dist"))
+            .env("CW_DIST", install.as_ref().map(|root| root.join("web")).unwrap_or_else(|| dir.join("dist")))
             .env("CW_APP_VERSION", app.package_info().version.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(target_os = "linux")]
         command.env("CW_ACTIVATION_PIPE", "1").stdin(Stdio::piped());
+        if let Some(root) = &install {
+            command.env("CW_DESKTOP_SOURCE_INSTALL", root);
+        }
         // Lets a Chrome window the server opens offer the same source rebuild as this window.
         if let Some(source) = crate::update::rebuild_source() {
             command.env("CW_REBUILD_SOURCE", source);
@@ -748,19 +893,38 @@ impl Shell {
                                 std::thread::spawn(move || {
                                     let shell = app.state::<Shell>();
                                     if let Err(error) = shell.open_native(&app, false, generation) {
-                                        shell.log(&error);
+                                        if let Some(gen) = generation {
+                                            shell.fail_native_switch(gen, &error);
+                                        } else if let Err(error) = shell.native_fallback(&app, None, &error) {
+                                            shell.log(&error);
+                                        }
                                     }
                                 });
                             }
                             // A switch finished: drop the webview unless desktop won.
                             Some("engine-opened") => match value["mode"].as_str() {
-                                Some("desktop") | None => {}
-                                Some("native") => Self::close_window(&app),
+                                Some("desktop") => shell.handoff.store(true, Ordering::Release),
+                                None => {}
+                                Some("native") => {
+                                    if let Ok(mut slot) = shell.native.lock() {
+                                        if let Some(client) = slot.as_mut() {
+                                            client.chooser = false;
+                                            shell.native_failed.store(false, Ordering::Release);
+                                            shell.handoff.store(false, Ordering::Release);
+                                            Self::close_window(&app);
+                                        }
+                                    }
+                                }
                                 Some(_) => shell.browser_took_over(&app),
                             },
-                            // From a Chrome window's Settings; status flows back through report().
                             Some("rebuild") => {
                                 tauri::async_runtime::spawn(crate::update::rebuild(app.clone()));
+                            }
+                            Some(cmd @ ("check-update" | "install-update")) => {
+                                tauri::async_runtime::spawn(crate::update::run_server_update(
+                                    app.clone(),
+                                    cmd == "install-update",
+                                ));
                             }
                             Some("hide") if shell.tray.load(Ordering::Acquire) => {
                                 if let Some(window) = app.get_webview_window("main") {
@@ -849,6 +1013,7 @@ impl Shell {
                     std::thread::sleep(Duration::from_millis(250));
                 }
                 shell.ready.store(true, Ordering::Release);
+                crate::update::report_startup_failure(&app);
                 // Any failure here still leaves the app on screen instead of the splash.
                 shell.launch(&app).or_else(|error| {
                     shell.log(&error);
@@ -890,14 +1055,28 @@ impl Shell {
     }
 
     pub(crate) fn stop(&self) {
+        self.stop_inner(None);
+    }
+
+    pub(crate) fn stop_for_restart(&self, app: &tauri::AppHandle) {
+        self.stop_inner(Some(app));
+    }
+
+    fn stop_inner(&self, restarting: Option<&tauri::AppHandle>) {
         self.quitting.store(true, Ordering::Release);
         if let Ok(mut native) = self.native.lock() {
-            if let Some((mut child, _)) = native.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+            if let Some(mut client) = native.take() {
+                let _ = client.child.kill();
+                let _ = client.child.wait();
             }
         }
-        if self.motor.lock().is_ok_and(|motor| !motor.attached) {
+        if self.attached() {
+            if let Some(app) = restarting {
+                if let Err(error) = self.stop_attached_for_restart(app) {
+                    self.log(&error);
+                }
+            }
+        } else if self.listening.load(Ordering::Acquire) {
             let _ = self.request("/api/quit", Some(json!({})));
         }
         if let Ok(mut owned) = self.child.lock() {
@@ -908,13 +1087,86 @@ impl Shell {
         self.exited.store(true, Ordering::Release);
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn resume(&self, app: tauri::AppHandle) {
-        self.quitting.store(false, Ordering::Release);
-        self.exited.store(false, Ordering::Release);
-        self.ready.store(false, Ordering::Release);
-        Self::start(app);
+    fn attached_server_token(&self) -> Result<Option<(u16, String)>, String> {
+        let identity = self.request("/api/identity", None)?;
+        let Some(managed) = identity["managedDesktop"]
+            .as_object()
+            .filter(|_| identity["app"] == "tarcsweb")
+        else {
+            return Ok(None);
+        };
+        let platform = match std::env::consts::OS {
+            "windows" => "win32",
+            "macos" => "darwin",
+            os => os,
+        };
+        let Some(pid) = managed
+            .get("pid")
+            .and_then(Value::as_u64)
+            .filter(|_| managed.get("platform").and_then(Value::as_str) == Some(platform))
+        else {
+            return Ok(None);
+        };
+        let cache = if cfg!(windows) {
+            PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?).join("tarcsweb")
+        } else if let Some(cache) = std::env::var_os("CW_CACHE").filter(|cache| !cache.is_empty()) {
+            PathBuf::from(cache)
+        } else {
+            let home = std::env::home_dir().ok_or("Home directory missing")?;
+            let legacy = home.join(".cache/claude-web");
+            if legacy.exists() {
+                legacy
+            } else {
+                std::env::var_os("XDG_CACHE_HOME")
+                    .filter(|cache| !cache.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".cache"))
+                    .join("tarcsweb")
+            }
+        };
+        let port = self.port.load(Ordering::Acquire);
+        let hook: Value = serde_json::from_slice(
+            &fs::read(cache.join(format!("terminal-hook/{port}.json"))).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        if hook["pid"].as_u64() != Some(pid) || hook["port"].as_u64() != Some(u64::from(port)) {
+            return Err("Attached server quit token does not match the listener".into());
+        }
+        let token = hook["token"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .ok_or("Missing quit token")?;
+        Ok(Some((port, token.to_owned())))
     }
+
+    fn stop_attached_for_restart(&self, app: &tauri::AppHandle) -> Result<(), String> {
+        let Some((port, token)) = self.attached_server_token()? else {
+            return Ok(());
+        };
+        self.request_with_token("/api/quit", Some(json!({})), &token)?;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(35) {
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                if cfg!(windows) {
+                    // A stopped local Windows server should start locally again.
+                    let marker = app
+                        .path()
+                        .app_data_dir()
+                        .map_err(|e| e.to_string())?
+                        .join("attach-wsl");
+                    match fs::remove_file(marker) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.to_string()),
+                    }
+                }
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err("Timed out waiting for the attached server to quit".into())
+    }
+
 }
 
 #[tauri::command]
@@ -973,7 +1225,14 @@ pub async fn engine_choices(app: tauri::AppHandle) -> Value {
         .and_then(|r| r)
         .map_or_else(
             |error| json!({ "error": error }),
-            |info| json!({ "engines": info["engines"], "openMode": info["openMode"] }),
+            |info| {
+                let open_mode = if info["askEngine"] == true && info["openMode"] == "native" {
+                    json!("desktop")
+                } else {
+                    info["openMode"].clone()
+                };
+                json!({ "engines": info["engines"], "openMode": open_mode })
+            },
         )
 }
 
@@ -985,7 +1244,7 @@ pub async fn choose_engine(app: tauri::AppHandle, mode: String, remember: bool) 
         if let Some(error) = saved["error"].as_str() {
             return Err(error.to_owned());
         }
-        shell.open(&app, Some(&mode), None, false)
+        Ok(())
     })
     .await;
     let error = match result {
