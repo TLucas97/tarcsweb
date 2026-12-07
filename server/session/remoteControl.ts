@@ -1,4 +1,5 @@
 import type { Query, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import { tr } from '../i18n.ts';
 import type { Provider, RemoteState } from '../protocol.ts';
 import { bridgeState, phoneMessage, remoteUrl, type PhoneMessage, type RemoteControl as RemoteQuery } from '../remote.ts';
 import { oneLine } from '../text.ts';
@@ -8,6 +9,7 @@ type WithRemote = Query & RemoteQuery;
 const OWN_TEXTS = 20;
 
 export type RemoteHost = {
+  accountId: string;
   id: string;
   cwd: string;
   q: () => Query | null;
@@ -48,7 +50,7 @@ export class Remote {
 
   // Returns why it could not turn on (the CLI's own reason), or null.
   async set(on: boolean): Promise<string | null> {
-    if (on && this.host.provider() !== 'claude') return 'Remote Control works on Claude tabs only';
+    if (on && this.host.provider() !== 'claude') return tr('Remote Control works on Claude tabs only');
     if (!on) {
       this.wanted = false;
       this.gen++;
@@ -69,8 +71,8 @@ export class Remote {
   private async enable(): Promise<string | null> {
     const q = this.host.q() as WithRemote | null;
     const gen = ++this.gen;
-    if (!q) return this.failed("Claude Code isn't running for this session");
-    if (typeof q.enableRemoteControl !== 'function') return this.failed("This Claude Code version can't do Remote Control");
+    if (!q) return this.failed(tr('Claude Code isn\'t running for this session'));
+    if (typeof q.enableRemoteControl !== 'function') return this.failed(tr('This Claude Code version can\'t do Remote Control'));
     this.setState({ state: 'connecting', url: null });
     this.enabling = true;
     try {
@@ -96,7 +98,7 @@ export class Remote {
   resume() {
     if (!this.wanted) return;
     this.host.ensureStarted();
-    void this.enable().then((why) => why && this.host.toast(`Remote Control is off: ${why}`));
+    void this.enable().then((why) => why && this.host.toast(tr('Remote Control is off: {why}', { why })));
   }
 
   private setState(next: RemoteState | null) {
@@ -113,7 +115,7 @@ export class Remote {
     if (next.state === 'error') {
       this.wanted = false;
       this.gen++;
-      this.host.toast(`Remote Control stopped: ${next.error}`);
+      this.host.toast(tr('Remote Control stopped: {error}', { error: String(next.error) }));
     }
     this.setState(next);
   }
@@ -125,7 +127,7 @@ export class Remote {
   }
 
   cliExited() {
-    if (this.state) this.host.toast('Remote Control stopped: Claude Code exited');
+    if (this.state) this.host.toast(tr('Remote Control stopped: Claude Code exited'));
     this.wanted = false;
     this.gen++;
     this.setState(null);
@@ -172,7 +174,7 @@ export class Remote {
   // Holds the stream while the phone's message is read, then replays it, so the prompt lands before its reply.
   private async phoneArrived(uuid: string) {
     try {
-      const msg = await phoneMessage(this.host.cwd, this.host.resumeId() ?? this.host.id, uuid);
+      const msg = await phoneMessage(this.host.cwd, this.host.resumeId() ?? this.host.id, uuid, this.host.accountId);
       if (msg) this.host.phoneStart(uuid, msg);
     } catch {}
     const held = this.phoneHold ?? [];

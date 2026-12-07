@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Window};
 
 use crate::{
+    i18n::tr,
     protocol::{
         CallLine, CallState, ClientMessage, HelperMedia, HelperMediaPlayback,
         RTCPeerConnectionState, ServerMessage,
@@ -88,12 +89,12 @@ impl Desktop {
             ..Default::default()
         };
         call.error = if !self.store.connected() {
-            Some("Disconnected from the local server.".into())
+            Some(tr("Disconnected from the local server.").into())
         } else if !self.request(ClientMessage::CallHelperStart {
             session_id,
             call_id: call_id.clone(),
         }) {
-            Some("The call could not be started.".into())
+            Some(tr("The call could not be started.").into())
         } else {
             self.request(ClientMessage::CallMeter { call_id, on: true });
             None
@@ -110,7 +111,7 @@ impl Desktop {
         if let Some(call) = self.call.as_ref().filter(|_| self.call_active) {
             let call_id = call.call_id.clone();
             if !self.request(ClientMessage::CallStop { call_id }) {
-                self.store.notice = Some("The call could not be stopped. Try again.".into());
+                self.store.notice = Some(tr("The call could not be stopped. Try again.").into());
             }
             cx.notify();
         }
@@ -131,7 +132,7 @@ impl Desktop {
             muted,
             seq,
         }) {
-            self.store.notice = Some("The microphone setting could not be sent. Try again.".into());
+            self.store.notice = Some(tr("The microphone setting could not be sent. Try again.").into());
             cx.notify();
             return;
         }
@@ -149,7 +150,7 @@ impl Desktop {
                     && app.call_transport.mute_pending
                 {
                     app.call_transport.mute_pending = false;
-                    app.store.notice = Some("The microphone setting was not confirmed.".into());
+                    app.store.notice = Some(tr("The microphone setting was not confirmed.").into());
                     app.stop_call(cx);
                 }
             });
@@ -165,7 +166,7 @@ impl Desktop {
         {
             let call_id = call.call_id.clone();
             if !self.request(ClientMessage::CallReport { call_id }) {
-                self.store.notice = Some("The report could not be requested. Try again.".into());
+                self.store.notice = Some(tr("The report could not be requested. Try again.").into());
             }
             cx.notify();
         }
@@ -178,7 +179,7 @@ impl Desktop {
                 && !self.request(ClientMessage::CallDismiss { call_id })
                 && self.call_active
             {
-                self.store.notice = Some("The call could not be closed. Try again.".into());
+                self.store.notice = Some(tr("The call could not be closed. Try again.").into());
             } else {
                 self.call = None;
                 self.call_active = false;
@@ -192,7 +193,7 @@ impl Desktop {
         self.call_transport = CallTransport::default();
         if let Some(call) = self.call.as_mut().filter(|_| self.call_active) {
             call.state = CallState::Error;
-            call.error = Some("The connection dropped, so the call ended.".into());
+            call.error = Some(tr("The connection dropped, so the call ended.").into());
             call.level = 0.;
             cx.notify();
         }

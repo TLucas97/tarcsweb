@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use crate::{
     protocol::{
         AiHit, ChangeIndexFile, ClientMessage, CodexLoginState, CodexModel, CodexStatus,
@@ -19,16 +20,19 @@ use gpui_component::{
 };
 
 use super::{
-    PanelEvents, PanelId,
-    agent::AgentDetail,
+    ChangedFile, Lru, PanelEvents, PanelId,
+    agent::{AgentCache, AgentDetail},
+    diff::{DiffAsk, DiffKey},
     diff::DiffBrowse,
     files_view::FileBrowse,
     settings::NativePreferences,
     skills::{SkillLocation, SkillSuggestion},
 };
-use std::{cell::RefCell, sync::Arc};
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 const CAPTURE_SESSION: &str = "local-replay";
+
+type ChangedFiles = std::rc::Rc<BTreeMap<String, ChangedFile>>;
 
 actions!(
     panels,
@@ -82,13 +86,19 @@ pub(crate) struct PanelState {
     pub(super) checking_claude: bool,
     pub(super) checking_codex: bool,
     pub login: Option<LoginState>,
+    // Main first; None with a server that has no accounts.
+    pub accounts: Option<Vec<crate::protocol::ClaudeAccountView>>,
+    pub account_logins: std::collections::HashMap<String, LoginState>,
+    // The account the composer's chip asked Settings to show.
+    pub account_wanted: Option<String>,
     pub codex_login: Option<CodexLoginState>,
     pub codex_models: Vec<CodexModel>,
     pub(super) codex_agent_fast: Option<(bool, bool)>,
     pub(super) claude_models: Vec<crate::protocol::ClaudeModel>,
     pub(super) opencode_models: Vec<crate::protocol::OpencodeModel>,
     pub call_voices: Vec<String>,
-    pub limits: Option<Limits>,
+    // Plan limits by Claude account id; read through Desktop::current_limits.
+    pub limits: BTreeMap<String, Limits>,
     pub usage: Option<(String, SessionUsage)>,
     pub(super) search: Option<SearchResults>,
     pub(super) ai_search: Option<AiSearch>,
@@ -134,6 +144,16 @@ pub(crate) struct PanelState {
     pub(super) files_net: Vec<ChangeIndexFile>,
     pub(super) files_ready: bool,
     pub(super) files_debounce: Option<gpui::Task<()>>,
+    // Each session's last server list and the revision it answered.
+    pub(super) files_net_cache: Lru<String, (i64, Vec<ChangeIndexFile>), 16>,
+    // Bumped whenever files_net, files_ready or files_request change; part of the changed-files memo key.
+    pub(super) files_gen: u64,
+    pub(super) changed_memo: RefCell<Option<(u64, ChangedFiles)>>,
+    pub(super) agent_cache: Lru<(String, String), AgentCache, 16>,
+    pub(super) diff_cache: Lru<DiffKey, Arc<crate::protocol::FileDiff>, 48>,
+    // In-flight changes-loads per file: the card revision asked, how many are out, and whether they disagreed.
+    // Replies carry no request id, so only a lone request at one revision is cached.
+    pub(super) diff_asked: std::collections::HashMap<(String, String, String), DiffAsk>,
     pub(super) plugin_focus: RefCell<super::plugin::PluginFocus>,
     pub(super) integrations: super::integrations::Integrations,
     capture_view: Option<String>,
@@ -164,11 +184,16 @@ pub(super) struct AiSearch {
 
 impl PanelState {
     pub(crate) fn search_disconnected(&mut self) {
+        // Unanswered loads never answer, and a restarted server may reuse revisions for other content.
+        self.diff_asked.clear();
+        self.diff_cache.clear();
+        self.agent_cache.clear();
+        self.files_net_cache.clear();
         self.search = None;
         if let Some(ai) = &mut self.ai_search
             && ai.result.is_none()
         {
-            ai.result = Some(Err("Not connected".to_owned()));
+            ai.result = Some(Err(tr("Not connected").to_owned()));
         }
     }
 
@@ -261,6 +286,7 @@ impl PanelState {
                 self.files_request = None;
                 self.files_ready = false;
                 self.files_debounce = None;
+                self.files_gen += 1;
                 self.work_files_dirty = true;
             }
             ServerMessage::ChangesIndexed {
@@ -272,9 +298,29 @@ impl PanelState {
                 .as_ref()
                 .is_some_and(|(owner, _, token)| owner == session_id && token == req) =>
             {
+                let revision = self.files_request.as_ref().map_or(0, |(_, revision, _)| *revision);
+                self.files_net_cache.put(session_id.clone(), (revision, files.clone()));
                 self.files_net.clone_from(files);
                 self.files_ready = true;
+                self.files_gen += 1;
                 self.work_files_dirty = true;
+            }
+            ServerMessage::ChangesDetail { session_id, id, path, diff } => {
+                let key = (session_id.clone(), id.clone(), path.clone());
+                let ask = self.diff_asked.get_mut(&key).map(|ask| {
+                    ask.out = ask.out.saturating_sub(1);
+                    DiffAsk { revision: ask.revision, out: ask.out, mixed: ask.mixed }
+                });
+                if let Some(ask) = ask.as_ref().filter(|ask| ask.out == 0) {
+                    self.diff_asked.remove(&key);
+                    // Only a lone load at one revision is known to hold that revision's patch.
+                    if !ask.mixed && let Some(diff) = diff {
+                        self.diff_cache.put((key.0.clone(), key.1.clone(), key.2.clone(), ask.revision), Arc::new(diff.clone()));
+                    }
+                }
+                for view in [&mut self.diff, &mut self.work_diff].into_iter().flatten() {
+                    view.answer(&key, diff, ask.as_ref());
+                }
             }
             ServerMessage::ConnectStatus { status } => {
                 self.connect = Some(status.clone());
@@ -286,6 +332,10 @@ impl PanelState {
             }
             ServerMessage::OpencodeStatus { status } => self.opencode = Some(status.clone()),
             ServerMessage::Login { login } => self.login = Some(login.clone()),
+            ServerMessage::ClaudeAccounts { accounts } => self.accounts = Some(accounts.clone()),
+            ServerMessage::ClaudeAccountLogin { account_id, login } => {
+                self.account_logins.insert(account_id.clone(), login.clone());
+            }
             ServerMessage::CodexLogin { login } => self.codex_login = Some(login.clone()),
             ServerMessage::CodexModels { models, .. } => self.codex_models.clone_from(models),
             ServerMessage::CodexAgentFast { session_id: None, installed, available } => {
@@ -294,7 +344,9 @@ impl PanelState {
             ServerMessage::ClaudeModels { models, .. } => self.claude_models.clone_from(models),
             ServerMessage::OpencodeModels { models, .. } => self.opencode_models.clone_from(models),
             ServerMessage::CallVoices { voices } => self.call_voices.clone_from(voices),
-            ServerMessage::Limits { limits } => self.limits = Some(limits.clone()),
+            ServerMessage::Limits { limits, account_id } => {
+                self.limits.insert(account_id.clone().unwrap_or_else(|| "main".to_owned()), limits.clone());
+            }
             ServerMessage::Map {
                 session_id, usage, cmdr, cmdr_order, full, ..
             } if Some(session_id.as_str()) == current => {
@@ -370,7 +422,7 @@ impl PanelState {
             } if self.settings_request.as_ref() == Some(&reply.id) => {
                 self.settings_request = None;
                 self.settings_result =
-                    Some(reply.error.clone().unwrap_or_else(|| "Saved".to_owned()));
+                    Some(reply.error.clone().unwrap_or_else(|| tr("Saved").to_owned()));
             }
             ServerMessage::EngineSwitchResult { id, error, later }
                 if self.settings_request.as_ref() == Some(id) =>
@@ -379,9 +431,9 @@ impl PanelState {
                 self.settings_result = Some(match (error, later) {
                     (Some(error), _) => error.clone(),
                     (None, Some(true)) => {
-                        "Saved. It opens the next time you start the desktop app.".to_owned()
+                        tr("Saved. It opens the next time you start the desktop app.").to_owned()
                     }
-                    (None, _) => "Opened".to_owned(),
+                    (None, _) => tr("Opened").to_owned(),
                 });
             }
             ServerMessage::AgentDetail {
@@ -395,6 +447,9 @@ impl PanelState {
                 {
                     view.text = Some(detail.clone());
                     view.text_arrived();
+                    if let Some(entry) = view.cache_entry() {
+                        self.agent_cache.put((session_id.clone(), id.clone()), entry);
+                    }
                 }
             }
             ServerMessage::AgentActivity { session_id, subs } => {
@@ -456,7 +511,7 @@ impl Desktop {
             .header_browser_address
             .get_or_insert_with(|| {
                 let address = cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("localhost:3000, or any address")
+                    InputState::new(window, cx).placeholder(tr("localhost:3000, or any address"))
                 });
                 cx.subscribe_in(&address, window, |app, input, event, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. }) {
@@ -568,7 +623,7 @@ impl Desktop {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(address).size(px(34.)).w_full().bg(p.soft).aria_label("Address")),
+                                    .child(Input::new(address).size(px(34.)).w_full().bg(p.soft).aria_label(tr("Address"))),
                             )
                             .child(
                                 Button::new("open-chrome-address").cursor_pointer()
@@ -577,7 +632,7 @@ impl Desktop {
                                     .px(px(14.))
                                     .bg(p.fill)
                                     .text_color(p.on_fill)
-                                    .label("Open")
+                                    .label(tr("Open"))
                                     .disabled(!self.can_write())
                                     .on_click(cx.listener(move |app, _, window, cx| {
                                         app.open_browser_address(
@@ -594,7 +649,7 @@ impl Desktop {
                     .text_color(p.faint)
                     .text_size(px(13.))
                     .line_height(px(18.))
-                    .child("Opens a tab in your Chrome."),
+                    .child(tr("Opens a tab in your Chrome.")),
             )
             .when(self.panel_ui.header_browser_running, |popover| popover.child(
                 Button::new("show-agent-browser").cursor_pointer()
@@ -603,9 +658,9 @@ impl Desktop {
                     .w_full()
                     .justify_start()
                     .label(if self.browser_open() {
-                        "Hide the agents’ Browser panel"
+                        tr("Hide the agents’ Browser panel")
                     } else {
-                        "Show the agents’ Browser panel"
+                        tr("Show the agents’ Browser panel")
                     })
                     .disabled(!self.store.connected() || self.store.browser_key.is_none())
                     .on_click(cx.listener(|app, _, window, cx| {
@@ -994,6 +1049,10 @@ impl Desktop {
             self.store.voice_on = manifest["voiceRecap"] == true;
         }
         self.store.current = Some(session.into());
+        if let Ok(view) = serde_json::from_value::<crate::protocol::PracticeView>(manifest["practice"].clone()) {
+            let message = crate::protocol::ServerMessage::Practice { session_id: session.into(), view: Some(view) };
+            self.apply_practice_message(message, window, cx);
+        }
         self.store.active.transcript.set_snapshot_status(if manifest["running"] == true && self.capture_has_session() {
             crate::protocol::Status::Working
         } else {
@@ -1094,6 +1153,14 @@ impl Desktop {
                             }
                             cx.notify();
                         });
+                    }
+                    // A server message from a JSON file, through the same observe and apply path as the socket.
+                    "message" => {
+                        let message = std::fs::read_to_string(arg).ok()
+                            .and_then(|text| serde_json::from_str::<crate::protocol::ServerMessage>(&text).ok());
+                        if let Some(message) = message {
+                            let _ = weak.update(cx, |app, cx| app.apply_practice_message(message, window, cx));
+                        }
                     }
                     "key" => {
                         if let Ok(key) = gpui::Keystroke::parse_with_os(arg, cx.platform_info().os) {
@@ -1477,7 +1544,7 @@ impl Desktop {
         div()
             .id("session-tools")
             .role(Role::Toolbar)
-            .aria_label("Session tools")
+            .aria_label(tr("Session tools"))
             .flex()
             .flex_none()
             .items_center()
@@ -1490,15 +1557,15 @@ impl Desktop {
                     .ghost()
                     .size(px(30.))
                     .rounded(px(8.))
-                    .tooltip(if selected { "Find in conversation (Ctrl+F)" } else { "Command palette" })
+                    .tooltip(if selected { tr("Find in conversation (Ctrl+F)") } else { tr("Command palette") })
                     .text_color(self.palette.muted)
                     .when(self.conversation_find_open(),
                         |button| button.bg(p.appearance.color("--track").unwrap_or(p.soft)))
                     .icon(crate::dock::path_icon(14, "M6 10.5a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9zM9.4 9.4 12.5 12.5").size(px(14.)))
                     .accessibility_label(if selected {
-                        "Find in conversation"
+                        tr("Find in conversation")
                     } else {
-                        "Command palette"
+                        tr("Command palette")
                     })
                     .on_click(cx.listener(|app, _, window, cx| app.header_search(window, cx))),
             )
@@ -1508,10 +1575,10 @@ impl Desktop {
                     .ghost()
                     .size(px(30.))
                     .rounded(px(8.))
-                    .tooltip("Browse files")
+                    .tooltip(tr("Browse files"))
                     .text_color(self.palette.muted)
                     .icon(crate::dock::path_icon(14, "M1.8 3.2h3.6l1.3 1.4h5.5v6.6H1.8z").size(px(14.)))
-                    .accessibility_label("Browse files")
+                    .accessibility_label(tr("Browse files"))
                     .disabled(!selected || !self.store.connected())
                     .on_click(cx.listener(|app, _, window, cx| app.open_file_tree(window, cx))),
             )
@@ -1521,7 +1588,7 @@ impl Desktop {
                     .ghost()
                     .size(px(30.))
                     .rounded(px(8.))
-                    .tooltip(if self.call_active { "Show voice call" } else { "Start voice call" })
+                    .tooltip(if self.call_active { tr("Show voice call") } else { tr("Start voice call") })
                     .text_color(self.palette.muted)
                     .child(
                         // Sized past the glyph so the dot stays inside the button's clip.
@@ -1544,7 +1611,7 @@ impl Desktop {
                                 )
                             }),
                     )
-                    .accessibility_label(if self.call_active { "Show voice call" } else { "Start voice call" })
+                    .accessibility_label(if self.call_active { tr("Show voice call") } else { tr("Start voice call") })
                     .disabled(if self.call_active {
                         false
                     } else if self.native_call_available() {
@@ -1580,8 +1647,8 @@ impl Desktop {
                                 )
                             }),
                     )
-                    .tooltip("Open in Chrome")
-                    .accessibility_label("Open in Chrome")
+                    .tooltip(tr("Open in Chrome"))
+                    .accessibility_label(tr("Open in Chrome"))
                     .disabled(!self.store.connected())
                     .on_click(cx.listener(|app, _, window, cx| app.header_browser(window, cx)))),
             )
@@ -1605,8 +1672,8 @@ impl Desktop {
                                 }))
                             })),
                     )
-                    .accessibility_label("More tools")
-                    .tooltip("More tools")
+                    .accessibility_label(tr("More tools"))
+                    .tooltip(tr("More tools"))
                     .dropdown_menu(move |menu, window, cx| {
                         let Some(app) = desktop.upgrade() else {
                             return menu;
@@ -1618,18 +1685,18 @@ impl Desktop {
                         let panels = desktop.clone();
                         let mut menu = menu
                             .item(
-                                PopupMenuItem::new("Settings").on_click(move |_, window, cx| {
+                                PopupMenuItem::new(tr("Settings")).on_click(move |_, window, cx| {
                                     let _ = settings
                                         .update(cx, |app, cx| app.open_settings(window, cx));
                                 }),
                             )
-                            .item(PopupMenuItem::new("Command palette").on_click(
+                            .item(PopupMenuItem::new(tr("Command palette")).on_click(
                                 move |_, window, cx| {
                                     let _ = palette
                                         .update(cx, |app, cx| app.open_palette(false, window, cx));
                                 },
                             ))
-                            .item(PopupMenuItem::new("Arrange sessions").on_click(
+                            .item(PopupMenuItem::new(tr("Arrange sessions")).on_click(
                                 move |event, window, cx| {
                                     let _ = arrange.update(cx, |app, cx| {
                                         app.open_arrange_from_menu(event.position(), window, cx);
@@ -1637,7 +1704,7 @@ impl Desktop {
                                 },
                             ))
                             .item(
-                                PopupMenuItem::new("Changed files")
+                                PopupMenuItem::new(tr("Changed files"))
                                     .disabled(!selected)
                                     .on_click(move |_, window, cx| {
                                         let _ = panels.update(cx, |app, cx| {
@@ -1659,7 +1726,7 @@ impl Desktop {
                             let codex = app.panel_ui.codex_models.clone();
                             menu = menu
                                 .separator()
-                                .submenu("Permission mode", window, cx, move |menu, _, _| {
+                                .submenu(tr("Permission mode"), window, cx, move |menu, _, _| {
                                     [
                                         ("Ask", Mode::Default),
                                         ("Accept edits", Mode::AcceptEdits),
@@ -1689,7 +1756,7 @@ impl Desktop {
                                         },
                                     )
                                 })
-                                .submenu("Model and effort", window, cx, {
+                                .submenu(tr("Model and effort"), window, cx, {
                                     let session = session.clone();
                                     move |mut menu, _, _| {
                                         let models: Vec<(&str, &str)> = match session.provider {
@@ -1710,7 +1777,7 @@ impl Desktop {
                                         menu = menu.label(session.model.clone());
                                         if session.provider == Provider::Codex && codex.is_empty() {
                                             menu = menu.item(menu_request(
-                                                "Load Codex models",
+                                                tr("Load Codex models"),
                                                 enabled,
                                                 ClientMessage::CodexModels,
                                                 model_desktop.clone(),
@@ -1731,7 +1798,7 @@ impl Desktop {
                                             ));
                                         }
                                         if session.provider != Provider::Opencode {
-                                            menu = menu.separator().label("Effort");
+                                            menu = menu.separator().label(tr("Effort"));
                                             for (label, effort) in [
                                                 ("Low", Effort::Low),
                                                 ("Medium", Effort::Medium),
@@ -1762,9 +1829,9 @@ impl Desktop {
                                         menu
                                     }
                                 })
-                                .submenu("MCP servers", window, cx, move |mut menu, _, _| {
+                                .submenu(tr("MCP servers"), window, cx, move |mut menu, _, _| {
                                     if session.mcp.is_empty() {
-                                        return menu.label("No servers");
+                                        return menu.label(tr("No servers"));
                                     }
                                     for pack in &session.mcp {
                                         let keys = session

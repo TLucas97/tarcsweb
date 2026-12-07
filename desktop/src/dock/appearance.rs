@@ -1,5 +1,6 @@
 use super::{ChromeMenu, DockItem, basename, chrome_icon, folder_path};
 use crate::{
+    i18n::{tr, trf},
     protocol::{ClientMessage, DockState, PastSession, SearchHit, SessionKind, SessionSummary},
     shell::Desktop,
     theme::{GAP, TypeRole},
@@ -303,6 +304,21 @@ where
     }
 }
 
+// Web `TabPhone`: a small phone outline while Remote Control is on, red when it failed.
+fn remote_mark(state: &crate::protocol::RemoteStateState, p: crate::theme::Palette) -> AnyElement {
+    use crate::protocol::RemoteStateState;
+    let color = match state {
+        RemoteStateState::Error => p.appearance.color("--red").unwrap_or(p.accent),
+        _ => p.accent_text,
+    };
+    div().flex_none().size(px(11.)).flex().items_center().justify_center()
+        .opacity(if matches!(state, RemoteStateState::On | RemoteStateState::Error) { 1. } else { 0.55 })
+        .child(div().w(px(6.)).h(px(10.)).rounded(px(1.5)).border_1().border_color(color)
+            .flex().flex_col().justify_end().items_center()
+            .child(div().mb(px(1.)).w(px(2.)).h(px(1.)).bg(color)))
+        .into_any_element()
+}
+
 fn reply_tail(text: &str) -> Option<String> {
     text.lines().rev().find_map(|line| {
         let line = line.trim_start();
@@ -475,7 +491,7 @@ impl Desktop {
         let handle = div()
             .id("sidebar-resize-handle")
             .role(Role::Splitter)
-            .aria_label("Resize session sidebar")
+            .aria_label(tr("Resize session sidebar"))
             .group("sidebar-resize-edge")
             .absolute()
             .left(px(edge - 4.))
@@ -572,7 +588,7 @@ impl Desktop {
         handle
             .id(id)
             .role(Role::Splitter)
-            .aria_label(label)
+            .aria_label(tr(label))
             .group(id)
             .absolute()
             .flex()
@@ -684,11 +700,11 @@ impl Desktop {
     }
 
     pub(super) fn dock_mode_button(&self, side: bool, cx: &Context<Self>) -> Button {
-        let label = if side {
+        let label = tr(if side {
             "Tabs on top"
         } else {
             "Show tabs in a sidebar"
-        };
+        });
         Button::new("dock-mode").cursor_pointer()
             .small()
             .ghost()
@@ -749,7 +765,7 @@ impl Desktop {
                     .get(&path)
                     .copied()
             });
-            Self::color_menu(menu, "Folder color", active, |color| {
+            Self::color_menu(menu, tr("Folder color"), active, |color| {
                 let desktop = desktop.clone();
                 let path = path.clone();
                 move |_: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut gpui::App| {
@@ -780,13 +796,13 @@ impl Desktop {
         F: Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     {
         menu = menu.label(title).item(
-            PopupMenuItem::new("Automatic")
+            PopupMenuItem::new(tr("Automatic"))
                 .checked(active.is_none())
                 .on_click(callback(None)),
         );
         for (index, (name, color)) in COLORS.into_iter().enumerate() {
             menu = menu.item(
-                PopupMenuItem::new(name)
+                PopupMenuItem::new(tr(name))
                     .icon(chrome_icon(IconName::Circle).text_color(rgb(color)))
                     .checked(active == Some(index))
                     .on_click(callback(Some(index))),
@@ -815,7 +831,7 @@ impl Desktop {
                     .flex_1()
                     .text_size(px(12.))
                     .text_color(p.muted)
-                    .child("Robot colour"),
+                    .child(tr("Robot colour")),
             )
             .children(
                 COLORS
@@ -832,8 +848,8 @@ impl Desktop {
                             .size(px(20.))
                             .rounded(px(6.))
                             .bg(shade.blend(base.opacity(0.62)))
-                            .tooltip(name)
-                            .accessibility_label(name)
+                            .tooltip(tr(name))
+                            .accessibility_label(tr(name))
                             // A 2 px ring with a 2 px gap, as the web's selected swatch.
                             .when(selected, |button| button.shadow(vec![
                                 gpui::BoxShadow::new(px(0.), px(0.), p.ink).spread_radius(px(4.)),
@@ -855,7 +871,7 @@ impl Desktop {
 
     pub(crate) fn init_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dock_motion.sidebar_search.is_none() {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search sessions").clean_on_escape());
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search sessions")).clean_on_escape());
             cx.subscribe_in(&input, window, |app, input, event: &InputEvent, window, cx| {
                 match event {
                     InputEvent::Change => {
@@ -885,6 +901,13 @@ impl Desktop {
                 }
             }).detach();
             self.dock_motion.sidebar_search = Some(input);
+        }
+    }
+
+    // The field outlives a language change, so its placeholder is set again.
+    pub(crate) fn retranslate_sidebar_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = &self.dock_motion.sidebar_search {
+            input.update(cx, |input, cx| input.set_placeholder(tr("Search sessions"), window, cx));
         }
     }
 
@@ -932,12 +955,12 @@ impl Desktop {
         let p = self.palette;
         let large = layout == DockLayout::Sidebar;
         let active_folder = self.store.selected().map(folder_path);
-        let folder_label = active_folder.map_or("Folders", basename);
-        let toggle_label = if large {
+        let folder_label = active_folder.map_or(tr("Folders"), basename);
+        let toggle_label = tr(if large {
             "Collapse sidebar"
         } else {
             "Expand sidebar"
-        };
+        });
         let toggle = Button::new("dock-side-size").cursor_pointer()
             .ghost()
             .small()
@@ -964,8 +987,8 @@ impl Desktop {
             .size(px(if large { 36. } else { 34. }))
             .rounded(px(if large { 8. } else { 17. }))
             .child(super::path_icon(12, "M6 1.5v9M1.5 6h9").size(px(12.)).text_color(p.muted))
-            .tooltip("New session")
-            .accessibility_label("New session")
+            .tooltip(tr("New session"))
+            .accessibility_label(tr("New session"))
             .disabled(!self.store.connected() || self.stress.is_some())
             .on_click(cx.listener(|app, _, window, cx| {
                 if let Some(folder) = app.store.selected().map(|session| session.cwd.clone()) {
@@ -980,8 +1003,8 @@ impl Desktop {
             .ghost()
             .small()
             .justify_start()
-            .tooltip(format!("{folder_label} · Folders"))
-            .accessibility_label(format!("Folders, {folder_label}"))
+            .tooltip(format!("{folder_label} · {}", tr("Folders")))
+            .accessibility_label(format!("{}, {folder_label}", tr("Folders")))
             .child(
                 div()
                     .flex_1()
@@ -1036,11 +1059,11 @@ impl Desktop {
         let side = div()
             .id(if large { "side-session-sidebar" } else { "side-session-rail" })
             .role(Role::Group)
-            .aria_label(if large {
+            .aria_label(tr(if large {
                 "Session sidebar"
             } else {
                 "Session rail"
-            })
+            }))
             .w(if large { width } else { px(56.) })
             .h_full()
             .flex_none()
@@ -1090,7 +1113,7 @@ impl Desktop {
                         .relative()
                         .w(px(46.))
                         .role(Role::TabList)
-                        .aria_label("Open sessions")
+                        .aria_label(tr("Open sessions"))
                         .max_h(gpui::relative(0.72))
                         .overflow_y_scroll()
                         .flex()
@@ -1208,7 +1231,7 @@ impl Desktop {
         let numbered = self.numbered_tabs();
         let numbered = &numbered[..numbered.len().min(9)];
         let section = |label| div().px(px(10.)).pt(px(12.)).pb(px(4.))
-            .text_size(self.text_scale.size(TypeRole::Caption)).text_color(p.faint).child(label);
+            .text_size(self.text_scale.size(TypeRole::Caption)).text_color(p.faint).child(tr(label));
         // A cached frame replays the parts that measured these bounds, so keep them.
         if !self.parts.reusing() {
             self.side_dock_bounds.clear();
@@ -1254,8 +1277,8 @@ impl Desktop {
                     } else {
                         "No sessions match."
                     };
-                    list.child(div().id("sidebar-search-results").role(Role::Group).aria_label("Search results")
-                        .when(!open.is_empty(), |list| list.child(section("Open")))
+                    list.child(div().id("sidebar-search-results").role(Role::Group).aria_label(tr("Search results"))
+                        .when(!open.is_empty(), |list| list.child(section("Open##sessions")))
                         .children(open.into_iter().map(|session| self.live_picker_row(session, Some((numbered, true)), cx)))
                         .when(!closed.is_empty(), |list| list.child(section("Closed")))
                         .children(closed.into_iter().map(|session| self.render_recent(session, true, cx)))
@@ -1298,7 +1321,7 @@ impl Desktop {
                             .pt(px(12.))
                             .pb(px(4.))
                             .line_height(px(18. * self.text_scale.shell_ratio().max(1.)))
-                            .child("Other folders"),
+                            .child(tr("Other folders")),
                     )
                 })
                 .children(groups.into_iter().enumerate().map(|(index, (path, sessions))| {
@@ -1316,12 +1339,12 @@ impl Desktop {
                             let status = if session.asks.is_empty() {
                                 crate::state::dock_status(&session.state)
                             } else {
-                                "Needs you"
+                                tr("Needs you")
                             };
                             Button::new((ElementId::from("sidebar-terminal-session"), gpui::SharedString::from(id.clone()))).cursor_pointer()
                                 .ghost().small().w_full().justify_start()
                                 .icon(chrome_icon(IconName::Terminal))
-                                .accessibility_label(format!("{name}, in a terminal, {status}"))
+                                .accessibility_label(trf("{name}, in a terminal, {status}", &[("name", &name), ("status", &status)]))
                                 .child(div().min_w_0().flex_1().truncate().child(name.to_owned()))
                                 .child(div().flex_none().text_color(p.faint).child(status))
                                 .disabled(!self.can_write())
@@ -1330,7 +1353,7 @@ impl Desktop {
                 })
                 .when(query.is_empty() && active_folder.is_some() && !self.store.past_loaded, |list| {
                     list.child(div().id("sidebar-recent-loading").role(Role::Status)
-                        .aria_label("Loading recent sessions").flex().flex_col().gap(px(2.))
+                        .aria_label(tr("Loading recent sessions")).flex().flex_col().gap(px(2.))
                         .children((0..3).map(|index| {
                             div().flex().items_center().h(px(32.)).gap(px(10.)).px(px(8.))
                                 .child(div().size(px(14.)).rounded_full().bg(p.soft))
@@ -1425,7 +1448,7 @@ impl Desktop {
                     .flex_1()
                     .min_w_0()
                     .child(Input::new(search).small().appearance(false).cleanable(true)
-                        .aria_label("Search all sessions").pl(px(2.)).pr(px(4.))),
+                        .aria_label(tr("Search all sessions")).pl(px(2.)).pr(px(4.))),
             )
             .into_any_element()
     }
@@ -1455,7 +1478,7 @@ impl Desktop {
             .gap(px(2.))
             .id("sidebar-recent")
             .role(Role::Group)
-            .aria_label("Recent")
+            .aria_label(tr("Recent"))
             .child(
                 div()
                     .px(px(10.))
@@ -1463,7 +1486,7 @@ impl Desktop {
                     .pb(px(4.))
                     .text_size(self.text_scale.size(TypeRole::Caption))
                     .text_color(self.palette.faint)
-                    .child("Recent"),
+                    .child(tr("Recent")),
             )
             .children(recent.iter().map(|session| self.sidebar_recent_row(session, cx)))
             .into_any_element()
@@ -1545,13 +1568,15 @@ impl Desktop {
         let menu_open = self.dock_motion.tab_menu_id() == Some(id.as_str());
         let fill = if menu_open { Some(hover) } else { rest };
         let status = match session.state {
-            _ if needs => "needs you".to_owned(),
-            DockState::Working => "working".to_owned(),
-            _ if unread => "done".to_owned(),
-            _ if session.background => "agents running".to_owned(),
+            _ if needs => tr("needs you").to_owned(),
+            DockState::Working => tr("working").to_owned(),
+            _ if unread => tr("done").to_owned(),
+            _ if session.background => tr("agents running").to_owned(),
             _ => super::popover::relative_activity(session.last_active),
         };
-        let place = session.branch.is_some() || session.cost.flatten().is_some() || session.worktree.is_some();
+        // The link pill rides on the second line, as the web's, so a long name keeps the first.
+        let link_pill = self.render_row_link(&session.id, |size| self.text_scale.shell(size));
+        let place = session.branch.is_some() || session.cost.flatten().is_some() || session.worktree.is_some() || link_pill.is_some();
         let preview = (!brief).then(|| {
             session.activity.as_ref().filter(|activity| session.state == DockState::Working && !session.needs_you && !activity.is_empty())
                 .cloned().or_else(|| session.last_reply.as_deref().and_then(reply_tail))
@@ -1610,6 +1635,7 @@ impl Desktop {
             .child(div().flex_1().min_w_0().flex().flex_col()
                 .child(div().flex().items_center().gap(px(6.)).h(line(20.))
                     .child(title)
+                    .children(session.remote.as_ref().map(|remote| remote_mark(&remote.state, p)))
                     .child(div().max_w(px(105.)).truncate().flex_none()
                         .text_size(ts(13.)).text_color(if needs { p.accent_text } else if unread { green } else if session.background || session.state == DockState::Working { p.muted } else { p.faint })
                         .child(status)))
@@ -1618,6 +1644,7 @@ impl Desktop {
                         .when(session.worktree.is_some(), |line| line.child(div().px(px(5.)).rounded(px(4.)).border_1().border_color(p.line2).text_size(ts(11.)).child("worktree")))
                         .when(session.branch.is_some(), |line| line.child(chrome_icon(IconName::GitBranch).size(px(12.))))
                         .children(session.branch.as_ref().map(|branch| div().flex_1().min_w_0().truncate().child(branch.clone())))
+                        .children(link_pill)
                         .children(session.cost.flatten().map(|cost| div().ml_auto().flex_none().text_color(p.muted).child(if cost > 0. && cost < 0.005 { "<$0.01".into() } else { format!("${cost:.2}") })))
                 }))
                 .children(preview.map(|reply| {
@@ -1653,12 +1680,12 @@ impl Desktop {
                 .child(div().flex().items_center().gap(px(8.)).min_w_0().text_size(px(14.))
                     .child(div().min_w_0().truncate().font_weight(gpui::FontWeight::MEDIUM).child(name.clone()))
                     .children(selected.then(|| div().flex_none().px(px(6.)).rounded(px(5.))
-                        .bg(p.fill).text_color(p.on_fill).text_size(px(11.)).child("viewing"))))
+                        .bg(p.fill).text_color(p.on_fill).text_size(px(11.)).child(tr("viewing")))))
                 .child(div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(p.muted)
                     .child(div().size(px(10.)).flex_none().rounded(px(3.)).bg(color))
                     .child(div().truncate().child(folder.to_owned()))
                     .child(div().flex_none().text_color(if session.needs_you { p.accent_text } else { p.muted }).child(status.to_owned()))
-                    .children((children > 0).then(|| div().flex_none().child(format!("· {children} sub-sessions")))));
+                    .children((children > 0).then(|| div().flex_none().child(format!("· {}", trf("{n} sub-sessions", &[("n", &children)]))))));
             let tip = if self.lite_mode() || cx.reduce_motion() {
                 tip.into_any_element()
             } else {
@@ -1749,7 +1776,7 @@ impl Desktop {
                 .h(px(16.)).min_w(px(16.)).px(px(3.)).rounded_full()
                 .bg(p.surface).text_color(p.muted).text_size(px(10.))
                 .label(children.to_string())
-                .accessibility_label(format!("Show {} sub-sessions of {name}", children))
+                .accessibility_label(trf("Show {n} sub-sessions of {name}", &[("n", &children), ("name", name)]))
                 .on_click(cx.listener(|app, _, _, cx| {
                     cx.stop_propagation();
                     app.set_dock_layout(DockLayout::Sidebar, cx);

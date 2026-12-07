@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { lazy, Suspense, useEffect, useState } from 'react';
 import type { CallActivity, CallUsage } from '../../server/protocol.ts';
 import { useStore } from './store.ts';
@@ -11,16 +12,16 @@ import { callInChrome, closeCall, endCall, makeReport, setCallFull, toggleMute, 
 const CallFull = lazy(() => import('./CallFull.tsx'));
 
 export const HEAD: Record<CallView['state'], string> = {
-  connecting: 'Connecting…', live: 'On call', reconnecting: 'Reconnecting…', ended: 'Call ended', error: 'Call failed',
+  connecting: tr("Connecting…"), live: tr("On call"), reconnecting: tr("Reconnecting…"), ended: tr("Call ended"), error: tr("Call failed"),
 };
 
 // The status dot's tone and the words beside it.
 export function callStatus(call: CallView) {
-  if (call.noRtc) return { live: false, tone: 'ended', text: 'No calls in this window' };
+  if (call.noRtc) return { live: false, tone: 'ended', text: tr("No calls in this window") };
   const live = call.state === 'live' && !call.ending;
   const tone = call.ending || call.state === 'connecting' || call.state === 'reconnecting' ? 'connecting' : call.state;
-  const text = call.ending ? 'Ending the call…' : HEAD[call.state];
-  return { live, tone, text: live && call.muted ? `${text} · mic off` : text };
+  const text = call.ending ? tr("Ending the call…") : HEAD[call.state];
+  return { live, tone, text: live && call.muted ? tr("{status} · mic off", { status: text }) : text };
 }
 
 const clock = (ms: number) => {
@@ -52,7 +53,7 @@ function SavedPath({ path }: { path: string }) {
   return (
     <div className="rc-url">
       <span className="mono" title={path}>{tilde(path, home)}</span>
-      <CopyBtn text={path} what="path" />
+      <CopyBtn text={path} what={tr("path")} />
     </div>
   );
 }
@@ -66,11 +67,11 @@ export function Outcome({ call }: { call: CallView }) {
   const chrome = useSetup((s) => s.settings?.shell?.chrome !== null);
   return (
     <>
-      {call.noRtc && <p className="rc-sub" role="status">Voice calls don't work in this window. Open this session in {chrome ? 'Chrome' : 'your browser'} and start the call there.</p>}
+      {call.noRtc && <p className="rc-sub" role="status">{tr(chrome ? "Voice calls don't work in this window. Open this session in Chrome and start the call there." : "Voice calls don't work in this window. Open this session in your browser and start the call there.")}</p>}
       {call.error && <p className="rc-sub bad" role="alert">{call.error}</p>}
-      {done && call.file && !r && <><p className="rc-sub">Conversation saved.</p><SavedPath path={call.file} /></>}
-      {r?.state === 'working' && <p className="rc-sub" role="status">Writing the report from the conversation…</p>}
-      {r?.state === 'ready' && <><p className="rc-sub" role="status">Sent to chat: attached to {call.name}'s message box.</p><SavedPath path={r.file} /></>}
+      {done && call.file && !r && <><p className="rc-sub">{tr("Conversation saved.")}</p><SavedPath path={call.file} /></>}
+      {r?.state === 'working' && <p className="rc-sub" role="status">{tr("Writing the report from the conversation…")}</p>}
+      {r?.state === 'ready' && <><p className="rc-sub" role="status">{tr("Sent to chat: attached to {name}'s message box.", { name: call.name })}</p><SavedPath path={r.file} /></>}
       {r?.state === 'failed' && <p className="rc-sub bad" role="alert">{r.error}</p>}
     </>
   );
@@ -84,15 +85,15 @@ export function Actions({ call }: { call: CallView }) {
   if (callDone(call)) {
     return (
       <div className="rc-acts cp-acts">
-        <button type="button" className="rc-off" onClick={closeCall}>Close</button>
+        <button type="button" className="rc-off" onClick={closeCall}>{tr("Close")}</button>
         {call.noRtc && (
           <button type="button" className="rc-go cp-rep" disabled={call.opening} aria-busy={call.opening} onClick={() => void callInChrome()}>
-            {call.opening ? <><span className="spin" aria-hidden="true" />Opening…</> : chrome ? 'Open in Chrome' : 'Open in browser'}
+            {call.opening ? <><span className="spin" aria-hidden="true" />{tr("Opening…")}</> : tr(chrome ? "Open in Chrome" : "Open in browser")}
           </button>
         )}
         {call.file && r?.state !== 'ready' && (
           <button type="button" className="rc-go cp-rep" disabled={r?.state === 'working'} aria-busy={r?.state === 'working'} onClick={makeReport}>
-            {r?.state === 'working' ? <><span className="spin" aria-hidden="true" />Writing…</> : r?.state === 'failed' ? 'Try again' : 'Generate report'}
+            {r?.state === 'working' ? <><span className="spin" aria-hidden="true" />{tr("Writing…")}</> : tr(r?.state === 'failed' ? "Try again" : "Generate report")}
           </button>
         )}
       </div>
@@ -101,9 +102,9 @@ export function Actions({ call }: { call: CallView }) {
   return (
     <div className="rc-acts cp-acts">
       <button type="button" className="rc-off cp-mute" aria-pressed={call.muted} disabled={call.ending || call.state === 'connecting'} onClick={toggleMute}>
-        {call.muted ? 'Unmute' : 'Mute'}
+        {tr(call.muted ? "Unmute" : "Mute")}
       </button>
-      <button type="button" className="cp-end" disabled={call.ending} onClick={endCall}>End</button>
+      <button type="button" className="cp-end" disabled={call.ending} onClick={endCall}>{tr("End")}</button>
     </div>
   );
 }
@@ -114,15 +115,15 @@ function HelperActions({ call }: { call: CallView }) {
   if (callDone(call)) {
     return (
       <div className="rc-acts cp-acts">
-        <button type="button" className="rc-off" onClick={closeCall}>Close</button>
+        <button type="button" className="rc-off" onClick={closeCall}>{tr("Close")}</button>
         {(call.noRtc || call.fallback === 'browser') && (
           <button type="button" className="rc-go cp-rep" disabled={call.opening} aria-busy={call.opening} onClick={() => void callInChrome()}>
-            {call.opening ? <><span className="spin" aria-hidden="true" />Opening…</> : chrome ? 'Open in Chrome' : 'Open in browser'}
+            {call.opening ? <><span className="spin" aria-hidden="true" />{tr("Opening…")}</> : tr(chrome ? "Open in Chrome" : "Open in browser")}
           </button>
         )}
         {call.file && r?.state !== 'ready' && (
           <button type="button" className="rc-go cp-rep" disabled={r?.state === 'working'} aria-busy={r?.state === 'working'} onClick={makeReport}>
-            {r?.state === 'working' ? <><span className="spin" aria-hidden="true" />Writing…</> : r?.state === 'failed' ? 'Try again' : 'Generate report'}
+            {r?.state === 'working' ? <><span className="spin" aria-hidden="true" />{tr("Writing…")}</> : tr(r?.state === 'failed' ? "Try again" : "Generate report")}
           </button>
         )}
       </div>
@@ -131,9 +132,9 @@ function HelperActions({ call }: { call: CallView }) {
   return (
     <div className="rc-acts cp-acts">
       <button type="button" className="rc-off cp-mute" aria-pressed={call.muted} aria-busy={call.mutePending} disabled={call.ending || call.mutePending || call.state === 'connecting'} onClick={toggleMute}>
-        {call.muted ? 'Unmute' : 'Mute'}
+        {tr(call.muted ? "Unmute" : "Mute")}
       </button>
-      <button type="button" className="cp-end" disabled={call.ending} onClick={endCall}>End</button>
+      <button type="button" className="cp-end" disabled={call.ending} onClick={endCall}>{tr("End")}</button>
     </div>
   );
 }
@@ -187,7 +188,7 @@ function Hold({ id, until }: { id: string; until: number }) {
   return (
     <>
       <span className="vc-left">{Math.max(0, Math.ceil((until - now) / 1000))}s</span>
-      <button type="button" className="vc-undo" onClick={() => undoCommand(id)}>Undo</button>
+      <button type="button" className="vc-undo" onClick={() => undoCommand(id)}>{tr("Undo")}</button>
     </>
   );
 }
@@ -196,13 +197,13 @@ function Row({ a }: { a: CallActivity }) {
   return (
     <li className="vc-row" data-kind={a.kind} data-state={a.state} title={a.title}>
       <Mark a={a} />
-      <span>{a.text}{a.state !== 'done' && <span className="sr"> ({a.state})</span>}</span>
+      <span>{a.text}{a.state !== 'done' && <span className="sr"> ({tr(a.state === 'failed' ? "failed" : "running")})</span>}</span>
       {a.until !== undefined && a.state === 'running' && <Hold id={a.id} until={a.until} />}
     </li>
   );
 }
 
-const REQUEST_END = { done: 'Answered', failed: 'Failed' };
+const REQUEST_END = { done: tr("Answered"), failed: tr("Failed") };
 
 // limit keeps the newest steps and says how many came before.
 function Request({ e, limit }: { e: Entry; limit: number }) {
@@ -217,17 +218,17 @@ function Request({ e, limit }: { e: Entry; limit: number }) {
         <i className="vc-mk" aria-hidden="true"><AskIcon /></i>
         <span className="vc-req-t">{a.text}</span>
         <span className="vc-end">
-          {a.state === 'running' ? <>{quiet && <b className="vc-pulse" />}Working</> : <>{a.state === 'done' && <Check />}{REQUEST_END[a.state]}</>}
+          {a.state === 'running' ? <>{quiet && <b className="vc-pulse" />}{tr("Working")}</> : <>{a.state === 'done' && <Check />}{REQUEST_END[a.state]}</>}
         </span>
       </div>
       {a.usage && (
         <p className="vc-cost">
-          {tok(a.usage.input)} in ({tok(a.usage.cached)} cached) · {tok(a.usage.output)} out{a.usage.ms !== null && ` · ${Math.round(a.usage.ms / 1000)} s`}
+          {tr("{input} in ({cached} cached) · {output} out", { input: tok(a.usage.input), cached: tok(a.usage.cached), output: tok(a.usage.output) })}{a.usage.ms !== null && ` · ${Math.round(a.usage.ms / 1000)} s`}
         </p>
       )}
       {steps.length > 0 && (
         <ol className="vc-steps">
-          {earlier > 0 && <li className="vc-earlier">{earlier} earlier {earlier === 1 ? 'step' : 'steps'}</li>}
+          {earlier > 0 && <li className="vc-earlier">{tr(earlier === 1 ? "{n} earlier step" : "{n} earlier steps", { n: earlier })}</li>}
           {steps.map((s) => <Row key={s.id} a={s} />)}
         </ol>
       )}
@@ -241,18 +242,18 @@ const COMPACT_STEPS = 3;
 
 export function Feed({ acts, compact = false }: { acts: CallActivity[]; compact?: boolean }) {
   if (!acts.length) {
-    return <p className="vc-empty">{compact ? 'Nothing yet.' : 'Nothing yet. Ask Codex to look into something, start an agent or send the session a message, and its steps show here.'}</p>;
+    return <p className="vc-empty">{tr(compact ? "Nothing yet." : "Nothing yet. Ask Codex to look into something, start an agent or send the session a message, and its steps show here.")}</p>;
   }
   const all = entries(acts);
   const shown = compact ? all.slice(-COMPACT_ENTRIES) : all;
   const hidden = all.length - shown.length;
   // column-reverse keeps the newest row in view at the bottom while the reader stays there, with no scroll code.
   return (
-    <ol className={`vc-feed${compact ? ' compact' : ''}`} aria-label="What Codex is doing">
+    <ol className={`vc-feed${compact ? ' compact' : ''}`} aria-label={tr("What Codex is doing")}>
       {shown.toReversed().map((e) => (e.a.kind === 'request' ? <Request key={e.a.id} e={e} limit={compact ? COMPACT_STEPS : 0} /> : <Row key={e.a.id} a={e.a} />))}
       {hidden > 0 && (
         <li className="vc-earlier">
-          <button type="button" onClick={() => setCallFull(true)}>{hidden} earlier · see all in full screen</button>
+          <button type="button" onClick={() => setCallFull(true)}>{tr("{n} earlier · see all in full screen", { n: hidden })}</button>
         </li>
       )}
     </ol>
@@ -268,12 +269,12 @@ export function Usage({ usage }: { usage: CallUsage | null }) {
   const { agentInput, agentCached, agentOutput, limitAtStart, limitNow, credits, usd } = usage;
   return (
     <details className="cu">
-      <summary>Usage<Chev /></summary>
+      <summary>{tr("Usage")}<Chev /></summary>
       <dl>
-        <dt>Agent tokens</dt>
-        <dd>{tok(agentInput)} in ({tok(agentCached)} cached) · {tok(agentOutput)} out</dd>
-        {credits !== null && <><dt>Codex estimate</dt><dd>{+credits.toFixed(2)} credits{usd !== null && ` · US$ ${usd.toFixed(2)}`}</dd></>}
-        {limitAtStart !== null && limitNow !== null && <><dt>Codex limit</dt><dd>{pct(limitAtStart)} → {pct(limitNow)}</dd></>}
+        <dt>{tr("Agent tokens")}</dt>
+        <dd>{tr("{input} in ({cached} cached) · {output} out", { input: tok(agentInput), cached: tok(agentCached), output: tok(agentOutput) })}</dd>
+        {credits !== null && <><dt>{tr("Codex estimate")}</dt><dd>{tr("{n} credits", { n: +credits.toFixed(2) })}{usd !== null && ` · US$ ${usd.toFixed(2)}`}</dd></>}
+        {limitAtStart !== null && limitNow !== null && <><dt>{tr("Codex limit")}</dt><dd>{pct(limitAtStart)} → {pct(limitNow)}</dd></>}
       </dl>
     </details>
   );

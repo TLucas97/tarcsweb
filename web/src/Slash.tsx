@@ -8,6 +8,7 @@ import type { SlashItem } from '../../server/protocol.ts';
 import { APP_COMMANDS, APP_NAMES, needsArg, runApp, type AppItem } from './appCommands.ts';
 import { loadSkillPaths, skillRef } from './skills/paths.ts';
 import type { SkillRef } from './skills/ref.tsx';
+import { tr, trx } from './i18n.ts';
 
 type Mode = 'typed' | 'button' | null;
 type Item = SlashItem | AppItem;
@@ -34,7 +35,7 @@ function rank(list: Item[], query: string): Row[] {
     if (n.startsWith(q) || tail.startsWith(q)) return 1;
     if (al.some((a) => a.startsWith(q))) return 2;
     if (n.includes(q) || al.some((a) => a.includes(q))) return 3;
-    return c.description.toLowerCase().includes(q) ? 4 : -1;
+    return c.description.toLowerCase().includes(q) || (isApp(c) && tr(c.description).toLowerCase().includes(q)) ? 4 : -1;
   };
   return list
     .map((item) => ({ item, s: score(item) }))
@@ -139,7 +140,7 @@ export function useSlash(promptRef: RefObject<HTMLTextAreaElement | null>, onSki
     if (useStore.getState().current !== sid) return;
     if (ref) return onSkill(ref);
     if (atStart) insertText(all.find((c) => c.name === name) ?? { name, description: '', hint: '' });
-    else useStore.setState({ notice: `/${name} has no skill file to attach; type it at the start to run it`, noticeInfo: true });
+    else useStore.setState({ notice: tr('/{name} has no skill file to attach; type it at the start to run it', { name }), noticeInfo: true });
   };
 
   // tab: Tab puts an app command in as text, so arguments can follow.
@@ -240,10 +241,10 @@ export function useSlash(promptRef: RefObject<HTMLTextAreaElement | null>, onSki
 
   const button = (
     <button
-      type="button" ref={btnRef} className="mi" role="menuitem" title="Commands and skills"
+      type="button" ref={btnRef} className="mi" role="menuitem" title={tr('Commands and skills')}
       aria-haspopup="listbox" aria-expanded={mode === 'button'} onClick={toggle}
     >
-      <span className="nm2"><SlashIcon />Commands</span><span className="side"><kbd>/</kbd></span>
+      <span className="nm2"><SlashIcon />{tr('Commands')}</span><span className="side"><kbd>/</kbd></span>
     </button>
   );
 
@@ -251,35 +252,35 @@ export function useSlash(promptRef: RefObject<HTMLTextAreaElement | null>, onSki
     const { item, group } = rows[i];
     return (
       <>
-        {group && <div className="sl-gh">{group}</div>}
+        {group && <div className="sl-gh">{tr(group)}</div>}
         <button
           type="button" tabIndex={-1} role="option" aria-selected={selected} className="sl-row" data-i={i}
           onMouseDown={(e) => e.preventDefault()} onClick={() => pick(item)}
         >
-          <span className="sl-nm">/{item.name}{item.hint && <i>{item.hint}</i>}</span>
-          {isApp(item) ? <span className="sl-tag">app</span> : item.skill && <span className="sl-tag">skill</span>}
-          {item.description && <small>{item.description}</small>}
+          <span className="sl-nm">/{item.name}{item.hint && <i>{isApp(item) ? tr(item.hint) : item.hint}</i>}</span>
+          {isApp(item) ? <span className="sl-tag">{tr('app')}</span> : item.skill && <span className="sl-tag">{tr('skill')}</span>}
+          {item.description && <small>{isApp(item) ? tr(item.description) : item.description}</small>}
         </button>
       </>
     );
   };
 
-  const argHint = arg ?<span className="sl-arghint" aria-hidden="true">{arg.hint}</span> : null;
+  const argHint = arg ?<span className="sl-arghint" aria-hidden="true">{isApp(arg) ? tr(arg.hint) : arg.hint}</span> : null;
 
   const panel = createPortal(
-    <div className="sl-pop" popover="manual" ref={popEl} aria-label="Commands and skills">
+    <div className="sl-pop" popover="manual" ref={popEl} aria-label={tr('Commands and skills')}>
       {mode === 'button' ? (
         <input
-          ref={searchRef} className="sl-search" placeholder="Search commands and skills" aria-label="Search commands and skills" value={query}
+          ref={searchRef} className="sl-search" placeholder={tr('Search commands and skills')} aria-label={tr('Search commands and skills')} value={query}
           autoComplete="off" spellCheck={false}
           onChange={(e) => setQuery(e.currentTarget.value.replace(/^\//, ''))}
           onKeyDown={(e) => onKey(e, false)}
         />
       ) : (
-        <div className="sl-head"><span>{lead ? 'Commands and skills' : 'A skill picked here is attached to the message'}</span><span><kbd>↑↓</kbd> move · <kbd>⇥</kbd> insert · <kbd>esc</kbd> close</span></div>
+        <div className="sl-head"><span>{tr(lead ? 'Commands and skills' : 'A skill picked here is attached to the message')}</span><span>{trx('{move} move · {insert} insert · {close} close', { move: <kbd>↑↓</kbd>, insert: <kbd>⇥</kbd>, close: <kbd>esc</kbd> })}</span></div>
       )}
       <MenuList count={rows.length} reset={`${mode}:${lead}:${query}`} api={listApi} keyOf={(i) => `${kindOf(rows[i].item)}:${rows[i].item.name}`} render={renderRow}>
-        {!rows.length && <div className="sl-empty">No command matches</div>}
+        {!rows.length && <div className="sl-empty">{tr('No command matches')}</div>}
       </MenuList>
     </div>,
     document.body,

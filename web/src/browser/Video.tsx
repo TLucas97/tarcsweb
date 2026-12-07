@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { useState } from 'react';
 import type { BrowserVideo } from '../../../server/protocol.ts';
 import { tilde } from '../bits.tsx';
@@ -20,14 +21,14 @@ export function RecVideo({ v, autoPlay = false, fill = false }: { v: BrowserVide
   const [gone, setGone] = useState(false);
   const [poster, setPoster] = useState(true);
   const path = tilde(v.path, home);
-  if (gone) return <span className="limg miss" title={v.path}>{path} (deleted)</span>;
+  if (gone) return <span className="limg miss" title={v.path}>{path}{" "}{tr("(deleted)")}</span>;
   return (
     <figure className={`rvid${fill ? ' fill' : ''}`}>
       <div className="rvid-box" style={fill ? undefined : { aspectRatio: `${v.w} / ${v.h}`, maxWidth: v.w }}>
         {play ? (
           <video src={v.src} poster={v.poster ?? undefined} controls autoPlay playsInline muted onError={() => setGone(true)} />
         ) : (
-          <button type="button" className="rvid-play" aria-label="Play the recording" title="Play" onClick={() => setPlay(true)}>
+          <button type="button" className="rvid-play" aria-label={tr("Play the recording")} title={tr("Play")} onClick={() => setPlay(true)}>
             {v.poster && poster && <img src={v.poster} alt="" loading="lazy" decoding="async" onError={() => setPoster(false)} />}
             <span><PlayIcon /></span>
           </button>

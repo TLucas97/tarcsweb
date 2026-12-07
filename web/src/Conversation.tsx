@@ -1,3 +1,4 @@
+import { tr, trx, locale } from './i18n.ts';
 import { Activity, Suspense, lazy, memo, startTransition, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Source, currentSummary, lastRow, onSent, sent, useSession, useStore, type Item, type Tldr } from './store.ts';
 import { send } from './socket.ts';
@@ -92,7 +93,7 @@ function AskCommand({ tool, text, fresh, done }: { tool: string; text: string; f
         <b>{tool}</b> {flips ? <FlipIn text={text} /> : <span className="mono">{text}</span>}
       </span>
       {!one && (long || all) && (
-        <button type="button" className="cmd-more" aria-expanded={all} onClick={() => setAll(!all)}>{all ? 'Show less' : 'Show all'}</button>
+        <button type="button" className="cmd-more" aria-expanded={all} onClick={() => setAll(!all)}>{tr(all ? 'Show less' : 'Show all')}</button>
       )}
     </span>
   );
@@ -121,7 +122,7 @@ function AllowCard({ item }: { item: Extract<Item, { kind: 'permission' }> }) {
   const [fresh] = useState(!done);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => (done ? undefined : watchAsk(ref.current!, item.id)), [done, item.id]);
-  const outcome = item.elsewhere ? 'Answered on your phone' : item.cancelled ? 'No longer needed' : item.answer ? (item.reply?.always ? 'Allowed for this agent' : 'Allowed') : 'Denied';
+  const outcome = tr(item.elsewhere ? 'Answered on your phone' : item.cancelled ? 'No longer needed' : item.answer ? (item.reply?.always ? 'Allowed for this agent' : 'Allowed') : 'Denied');
   const card = (
     <div ref={ref} className={`ask${done ? ' done' : ''}${item.answer === false && !item.elsewhere && !item.cancelled ? ' denied' : ''}`} data-id={item.detail ? undefined : item.id}>
       {!done && <span className="ask-rail" ref={pauseOffscreen} aria-hidden="true"><i></i><i></i><i></i><i></i></span>}
@@ -131,15 +132,15 @@ function AllowCard({ item }: { item: Extract<Item, { kind: 'permission' }> }) {
       </span>
       {why === null ? (
         <span className="opts">
-          <button className={`opt${no ? ' go' : ''}`} disabled={sending} data-robot-react="tense" onClick={() => answer(false)}><kbd aria-hidden="true">n</kbd>Deny</button>
-          {explains && <button className="opt" disabled={sending} data-robot-react="tense" title="Deny and tell Claude what to do instead" onClick={() => setWhy('')}>Deny…</button>}
-          {item.always && <button className="opt" disabled={sending} data-robot-react="happy" title="Allow this and similar requests for the rest of this agent's session" onClick={() => answer(true, { always: true })}>Always</button>}
-          <button className={`opt${no ? '' : ' go'}`} disabled={sending} data-robot-react="happy" onClick={() => answer(true)}>{!no && <kbd aria-hidden="true">↵</kbd>}Allow</button>
+          <button className={`opt${no ? ' go' : ''}`} disabled={sending} data-robot-react="tense" onClick={() => answer(false)}><kbd aria-hidden="true">n</kbd>{tr('Deny')}</button>
+          {explains && <button className="opt" disabled={sending} data-robot-react="tense" title={tr('Deny and tell Claude what to do instead')} onClick={() => setWhy('')}>{tr('Deny…')}</button>}
+          {item.always && <button className="opt" disabled={sending} data-robot-react="happy" title={tr("Allow this and similar requests for the rest of this agent's session")} onClick={() => answer(true, { always: true })}>{tr('Always')}</button>}
+          <button className={`opt${no ? '' : ' go'}`} disabled={sending} data-robot-react="happy" onClick={() => answer(true)}>{!no && <kbd aria-hidden="true">↵</kbd>}{tr('Allow')}</button>
         </span>
       ) : (
         <form className="opts ask-why" onSubmit={(e) => (e.preventDefault(), deny())}>
           <input
-            autoFocus value={why} maxLength={REASON_MAX} disabled={sending} placeholder="Tell Claude what to do instead" aria-label="Reason for denying"
+            autoFocus value={why} maxLength={REASON_MAX} disabled={sending} placeholder={tr('Tell Claude what to do instead')} aria-label={tr('Reason for denying')}
             onChange={(e) => setWhy(e.target.value)}
             onKeyDown={(e) => {
               // Keeps Enter, n and Esc from reaching the global permission and stop keys.
@@ -147,8 +148,8 @@ function AllowCard({ item }: { item: Extract<Item, { kind: 'permission' }> }) {
               if (e.key === 'Escape') setWhy(null);
             }}
           />
-          <button type="submit" className="opt go" disabled={sending} data-robot-react="tense">Deny</button>
-          <button type="button" className="opt" disabled={sending} onClick={() => setWhy(null)}>Cancel</button>
+          <button type="submit" className="opt go" disabled={sending} data-robot-react="tense">{tr('Deny')}</button>
+          <button type="button" className="opt" disabled={sending} onClick={() => setWhy(null)}>{tr('Cancel')}</button>
         </form>
       )}
       <span className="ok">{outcome}</span>
@@ -186,14 +187,14 @@ function OutgoingRow({ o }: { o: Outgoing }) {
     const timers = [SENDING_MS, STALLED_MS].map((ms, i) => setTimeout(() => setStage(i + 1), Math.max(0, ms - since)));
     return () => timers.forEach(clearTimeout);
   }, [o.at, state]);
-  const label = state !== 'sent' ? outgoingNote(o) : stage === 2 ? 'Still waiting for the server…' : stage === 1 ? 'Sending…' : null;
+  const label = state !== 'sent' ? outgoingNote(o) : stage === 2 ? tr('Still waiting for the server…') : stage === 1 ? tr('Sending…') : null;
   // A row saved without its big files would go out incomplete; Edit lets the user add them back.
   const partial = !!o.missing?.length;
   // The message goes back into the composer whole; the row goes only once that worked.
   const edit = () => {
     const files = (msg.files ?? []).map((upload, i) => ({ key: crypto.randomUUID(), upload, thumb: msg.thumbs?.[i] ?? null }));
     if (restoreDraft({ text: msg.text, files, pastes: msg.pastes ?? [], links: msg.links ?? [] })) discard(msg.id);
-    else useStore.setState({ notice: 'No room in the message box for these files', noticeInfo: false });
+    else useStore.setState({ notice: tr('No room in the message box for these files'), noticeInfo: false });
   };
   return (
     <>
@@ -206,9 +207,9 @@ function OutgoingRow({ o }: { o: Outgoing }) {
             {(state !== 'sent' || stage === 2) && (
               <span className="qacts">
                 {/* A closed session would refuse it again; Edit moves the text to an open one. */}
-                {failed && !partial && o.why !== 'closed' && <button onClick={() => resend(msg.id)}>Send again</button>}
-                {failed && <button onClick={edit}>Edit</button>}
-                <button onClick={() => discard(msg.id)}>Discard</button>
+                {failed && !partial && o.why !== 'closed' && <button onClick={() => resend(msg.id)}>{tr('Send again')}</button>}
+                {failed && <button onClick={edit}>{tr('Edit')}</button>}
+                <button onClick={() => discard(msg.id)}>{tr('Discard')}</button>
               </span>
             )}
           </span>
@@ -230,11 +231,11 @@ function QueuedTag({ id, text, files }: { id: string; text: string; files: boole
   if (!current) return null;
   return (
     <span className="qtag">
-      Queued · read at the next step
+      {tr('Queued · read at the next step')}
       <span className="qacts">
-        <button onClick={() => unqueue(current, id, 'now')} title="Stop the current step and send this now">Send now</button>
-        {!files && <button onClick={() => unqueue(current, id, 'edit', text)} title="Take it back into the message box">Edit</button>}
-        <button onClick={() => unqueue(current, id, 'remove')}>Remove</button>
+        <button onClick={() => unqueue(current, id, 'now')} title={tr('Stop the current step and send this now')}>{tr('Send now')}</button>
+        {!files && <button onClick={() => unqueue(current, id, 'edit', text)} title={tr('Take it back into the message box')}>{tr('Edit')}</button>}
+        <button onClick={() => unqueue(current, id, 'remove')}>{tr('Remove')}</button>
       </span>
     </span>
   );
@@ -242,8 +243,8 @@ function QueuedTag({ id, text, files }: { id: string; text: string; files: boole
 
 function TldrNote({ t, late }: { t: Tldr; late: boolean }) {
   return (
-    <aside className={`tldr${late ? ' in' : ''}`} aria-label="Summary">
-      <span className="tl-h"><b>TL;DR</b> · {t.words} words</span>
+    <aside className={`tldr${late ? ' in' : ''}`} aria-label={tr('Summary')}>
+      <span className="tl-h"><b>{tr('TL;DR')}</b> · {tr(t.words === 1 ? '{n} words##singular' : '{n} words', { n: t.words })}</span>
       <p>{t.text}</p>
     </aside>
   );
@@ -251,9 +252,9 @@ function TldrNote({ t, late }: { t: Tldr; late: boolean }) {
 
 function CheckReplyBtn({ sessionId, replyId }: { sessionId: string; replyId: string }) {
   const check = () => {
-    if (!send({ type: 'claims-check', sessionId, replyId })) useStore.setState({ notice: 'Not connected', noticeInfo: false });
+    if (!send({ type: 'claims-check', sessionId, replyId })) useStore.setState({ notice: tr('Not connected'), noticeInfo: false });
   };
-  return <button type="button" className="cpb claim-reply-btn" title="Check factual claims in this reply" onClick={check}><Check /><span>Check</span></button>;
+  return <button type="button" className="cpb claim-reply-btn" title={tr('Check factual claims in this reply')} onClick={check}><Check /><span>{tr('Check##verb')}</span></button>;
 }
 
 // Only the reply the running turn is writing can still grow.
@@ -274,7 +275,7 @@ function AgentReply({ id, text, tldr }: { id: string; text: string; tldr?: Tldr 
       {!live && (
         <div className="macts">
           <CopyBtn text={() => shownReply(text, openOf(id))} />
-          <SendTextBtn text={() => `Your earlier reply:\n\n${shownReply(text, openOf(id))}`} what="this reply" className="cpb" />
+          <SendTextBtn text={() => `Your earlier reply:\n\n${shownReply(text, openOf(id))}`} what={tr('this reply')} className="cpb" />
           {!relayed && <><ListenBtn id={id} text={text} /><BranchBtn id={id} /></>}
           {current && !relayed && <CheckReplyBtn sessionId={current} replyId={id} />}
         </div>
@@ -283,15 +284,15 @@ function AgentReply({ id, text, tldr }: { id: string; text: string; tldr?: Tldr 
   );
 }
 
-const clock = (t: number) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const clock = (t: number) => new Date(t).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
 
 // Agent covers subagents and the Claude and Codex agents the app runs; their reports all arrive as task notifications.
 function wokeBy(w: Wake) {
   switch (w.via) {
-    case 'agent': return <>Background agent <b dir="auto">{w.name}</b> finished</>;
-    case 'command': return <>Background command <b dir="auto">{w.name}</b> finished</>;
-    case 'monitor': return <>Monitor event <b dir="auto">{w.name}</b></>;
-    default: return <>Update · <b dir="auto">{w.name}</b></>;
+    case 'agent': return trx('Background agent {name} finished', { name: <b dir="auto">{w.name}</b> });
+    case 'command': return trx('Background command {name} finished', { name: <b dir="auto">{w.name}</b> });
+    case 'monitor': return trx('Monitor event {name}', { name: <b dir="auto">{w.name}</b> });
+    default: return trx('Update · {name}', { name: <b dir="auto">{w.name}</b> });
   }
 }
 
@@ -304,8 +305,8 @@ function UpdateRow({ item }: { item: Extract<Item, { kind: 'update' }> }) {
       <div className="upd" data-id={item.id}>
         <span className="upd-dot" aria-hidden="true"></span>
         <span className="upd-t">
-          {first ? wokeBy(first) : 'Update · continued on its own'}
-          {rest.length > 0 && <span className="upd-more"> +{rest.length} more</span>}
+          {first ? wokeBy(first) : tr('Update · continued on its own')}
+          {rest.length > 0 && <span className="upd-more"> {tr('+{n} more', { n: rest.length })}</span>}
         </span>
         {item.at && <time className="mono" dateTime={new Date(item.at).toISOString()}>{clock(item.at)}</time>}
       </div>
@@ -330,8 +331,8 @@ function QuietRow({ item }: { item: Extract<Item, { kind: 'quiet' }> }) {
   return (
     <div className={`upd quiet${open ? '' : ' done'}`} data-id={item.id}>
       <span className="upd-dot" aria-hidden="true"></span>
-      <span className="upd-t">Agent reports arrived, but Main did not reply</span>
-      {open && <span className="qacts"><button onClick={ask} title={ASK_RESULT}>Ask for the result</button></span>}
+      <span className="upd-t">{tr('Agent reports arrived, but Main did not reply')}</span>
+      {open && <span className="qacts"><button onClick={ask} title={tr('The background agents have reported. Please give me the result.')}>{tr('Ask for the result')}</button></span>}
       {item.at && <time className="mono" dateTime={new Date(item.at).toISOString()}>{clock(item.at)}</time>}
     </div>
   );
@@ -345,7 +346,7 @@ function NewMark({ id, leaving }: { id: string; leaving: boolean }) {
   });
   return (
     <div className={`newmark${leaving ? ' out' : ''}`} role="separator">
-      <span>New{at ? ` · ${clock(at)}` : ''}</span>
+      <span>{tr('New')}{at ? ` · ${clock(at)}` : ''}</span>
     </div>
   );
 }
@@ -357,8 +358,8 @@ function BranchedFrom() {
   return (
     <div className="lineage" role="note">
       <BranchIcon />
-      <span>Branched from</span>
-      <button type="button" title="Open the conversation this one was branched from" onClick={() => resumeSession(parent.id)}>{parent.name}</button>
+      <span>{tr('Branched from')}</span>
+      <button type="button" title={tr('Open the conversation this one was branched from')} onClick={() => resumeSession(parent.id)}>{parent.name}</button>
     </div>
   );
 }
@@ -371,9 +372,9 @@ function HistoryTop() {
   const load = useOlderLoad((s) => (current ? s[current] : undefined));
   return (
     <div className={`htop${start ? ' start' : ''}`} role={start ? 'separator' : 'status'}>
-      {start ? <span>Start of conversation</span>
-        : load === 'loading' ? <span>Loading earlier messages…</span>
-        : load === 'failed' ? <span>Couldn't load earlier messages<button type="button" onClick={() => void loadOlder(undefined, true)}>Retry</button></span>
+      {start ? <span>{tr('Start of conversation')}</span>
+        : load === 'loading' ? <span>{tr('Loading earlier messages…')}</span>
+        : load === 'failed' ? <span>{tr("Couldn't load earlier messages")}<button type="button" onClick={() => void loadOlder(undefined, true)}>{tr('Retry')}</button></span>
         : null}
     </div>
   );
@@ -411,8 +412,8 @@ async function draftOf(item: UserItem) {
 
 async function editAgain(_sessionId: string, item: UserItem) {
   const { draft, lost } = await draftOf(item);
-  if (!restoreDraft(draft)) notify('No room in the message box for these files');
-  else if (lost) notify(lost > 1 ? `${lost} files could not be added back` : 'A file could not be added back');
+  if (!restoreDraft(draft)) notify(tr('No room in the message box for these files'));
+  else if (lost) notify(tr(lost > 1 ? '{n} files could not be added back' : 'A file could not be added back', { n: lost }));
 }
 
 // Through the outbox like the composer; a message missing a file goes to the composer instead.
@@ -440,17 +441,17 @@ function StoppedTag({ id, unsent, retryable }: { id: string; unsent?: boolean; r
   };
   return (
     <span className="qtag stopd">
-      {unsent ? (retryable ? 'Not sent' : 'Not sent. Send it again.') : 'Stopped before a reply'}
+      {tr(unsent ? (retryable ? 'Not sent' : 'Not sent. Send it again.') : 'Stopped before a reply')}
       <span className="qacts">
         {unsent && retryable && (
           <button onClick={() => {
-            if (!current || !send({ type: 'retry-unsent', sessionId: current, id })) notify('Not connected to the server');
-          }}>Retry</button>
+            if (!current || !send({ type: 'retry-unsent', sessionId: current, id })) notify(tr('Not connected to the server'));
+          }}>{tr('Retry')}</button>
         )}
         {!unsent && (
           <>
-            <button disabled={busy} onClick={run(sendAgain)} title="Send this message again">Send again</button>
-            <button disabled={busy} onClick={run(editAgain)} title="Take it back into the message box">Edit</button>
+            <button disabled={busy} onClick={run(sendAgain)} title={tr('Send this message again')}>{tr('Send again')}</button>
+            <button disabled={busy} onClick={run(editAgain)} title={tr('Take it back into the message box')}>{tr('Edit')}</button>
           </>
         )}
       </span>
@@ -463,13 +464,13 @@ function InterruptedTurn() {
   const cut = useStore((s) => s.current && s.status !== 'working' ? s.maps[s.current]?.cutTurn : undefined);
   if (!cut || !sessionId) return null;
   const resume = () => {
-    if (!send({ type: 'resume-turn', sessionId })) notify('Not connected to the server');
+    if (!send({ type: 'resume-turn', sessionId })) notify(tr('Not connected to the server'));
   };
   return (
     <div className="cut-turn" role="status">
       <span>{cut.note}</span>
-      <button type="button" className="hu-act" disabled={cut.pending} onClick={resume}>{cut.pending ? 'Resuming…' : 'Resume'}</button>
-      {cut.pending && <button type="button" className="hu-act" onClick={() => send({ type: 'interrupt', sessionId })}>Stop</button>}
+      <button type="button" className="hu-act" disabled={cut.pending} onClick={resume}>{tr(cut.pending ? 'Resuming…' : 'Resume')}</button>
+      {cut.pending && <button type="button" className="hu-act" onClick={() => send({ type: 'interrupt', sessionId })}>{tr('Stop')}</button>}
     </div>
   );
 }
@@ -516,8 +517,8 @@ function ErrorRow({ id, message }: { id: string; message: string }) {
       {message}
       {last && !used && (
         <span className="qacts">
-          {step && <button onClick={go} title={step === 'continue' ? `Ask ${agent} to pick up where it stopped` : 'Send the last message again'}>{step === 'continue' ? 'Continue' : 'Retry'}</button>}
-          <CopyBtn text={message} what="error" label={false} />
+          {step && <button onClick={go} title={step === 'continue' ? tr('Ask {agent} to pick up where it stopped', { agent }) : tr('Send the last message again')}>{tr(step === 'continue' ? 'Continue' : 'Retry')}</button>}
+          <CopyBtn text={message} what={tr('error')} label={false} />
         </span>
       )}
     </div>
@@ -538,7 +539,7 @@ function rowOfItem(id: string, item: Item) {
     case 'user': {
       const origin = item.origin && <OriginTag origin={item.origin} />;
       const relay = parseAgentNote(item.text);
-      if (relay) return <>{TURN}<div className="anote" data-id={id}><span>To agent <b>{relay.name}</b></span><p>{relay.text}</p></div></>;
+      if (relay) return <>{TURN}<div className="anote" data-id={id}><span>{trx('To agent {name}', { name: <b>{relay.name}</b> })}</span><p>{relay.text}</p></div></>;
       const note = parseNote(item.text);
       if (note) return <>{TURN}<NoteCard id={id} note={note} from={origin} /></>;
       // Another session's agent wrote it, so it reads as a labelled quote, never as the user's own bubble.
@@ -549,7 +550,7 @@ function rowOfItem(id: string, item: Item) {
           <div className={`mewrap${via ? ' via' : ''}${item.queued ? ' queued' : ''}${item.stopped ? ' stopped' : ''}${item.phone || (item.origin && !via) ? ' rc-me' : ''}`}>
             {(item.stopped || item.unsent) && <StoppedTag id={id} unsent={item.unsent} retryable={item.retryable} />}
             {!via && origin}
-            {item.phone && <span className="rc-from"><PhoneIcon size={11} />From your phone</span>}
+            {item.phone && <span className="rc-from"><PhoneIcon size={11} />{tr('From your phone')}</span>}
             {item.queued && <QueuedTag id={id} text={item.text} files={!!item.files?.length} />}
             <div className="me" data-id={id}>
               {via && (
@@ -605,7 +606,7 @@ const sideName = (s: ProviderSide) => `${PROVIDER_LABEL[s.provider]} ${M.find(([
 // Where the tab moved to the other provider; the conversation goes on in the same tab.
 function SwitchRow({ item }: { item: Extract<Item, { kind: 'switch' }> }) {
   return (
-    <div className="prov-switch" data-id={item.id} role="separator" aria-label={`Switched from ${sideName(item.from)} to ${sideName(item.to)}`}>
+    <div className="prov-switch" data-id={item.id} role="separator" aria-label={tr('Switched from {from} to {to}', { from: sideName(item.from), to: sideName(item.to) })}>
       <span><b>{sideName(item.from)}</b> → <b>{sideName(item.to)}</b></span>
       {item.at ? <time className="mono" dateTime={new Date(item.at).toISOString()}>{clock(item.at)}</time> : null}
     </div>
@@ -624,10 +625,10 @@ function LinkMarkRow({ item }: { item: Extract<Item, { kind: 'link-mark' }> }) {
 // The shape of a conversation that is still on its way: a question, an answer, a tool line and another answer.
 const CONV_SAMPLE = (
   <div className="skl-conv">
-    <div className="me">Can you check why the build fails on the server?</div>
-    <div className="say">The build stops in the type check. One import still points at a file that moved last week, so the compiler cannot resolve it and every module that depends on it fails after that.</div>
+    <div className="me">{tr('Can you check why the build fails on the server?')}</div>
+    <div className="say">{tr('The build stops in the type check. One import still points at a file that moved last week, so the compiler cannot resolve it and every module that depends on it fails after that.')}</div>
     <div className="tl"><span className="tool mono">Read</span><span className="s mono">server/index.ts</span></div>
-    <div className="say">I updated the import and ran the check again. It passes now, and nothing else in the project referred to the old path.</div>
+    <div className="say">{tr('I updated the import and ran the check again. It passes now, and nothing else in the project referred to the old path.')}</div>
   </div>
 );
 
@@ -640,7 +641,7 @@ function Hello() {
   if (loading) {
     return (
       <div className="hello loading">
-        <span role="status">{summary && <b>{summary.name} · </b>}Loading the conversation…</span>
+        <span role="status">{summary && <b>{summary.name} · </b>}{tr('Loading the conversation…')}</span>
         <ChunkGuard fallback={null}><Suspense fallback={null}><Skeleton label="" sample={CONV_SAMPLE} /></Suspense></ChunkGuard>
       </div>
     );
@@ -650,8 +651,8 @@ function Hello() {
     <div className="hello">
       <HeroRobot />
       <p>
-        <b>New session</b> in <span className="mono">{summary.cwd}</span>
-        {summary.branch && <> on <span className="mono">{summary.branch}</span></>}. Ask anything to start.
+        {trx('{session} in {path}', { session: <b>{tr('New session')}</b>, path: <span className="mono">{summary.cwd}</span> })}
+        {summary.branch && trx(' on {branch}', { branch: <span className="mono">{summary.branch}</span> })}{tr('. Ask anything to start.')}
       </p>
     </div>
   );
@@ -1199,8 +1200,8 @@ export function Conversation() {
       {lens.on && (
         <div className="lens-chip" role="status">
           <span className="lens-dot" aria-hidden="true"></span>
-          Reading lens
-          <button type="button" onClick={lens.off} aria-label="Turn off reading lens" title="Turn off (Esc or middle-click)">
+          {tr('Reading lens')}
+          <button type="button" onClick={lens.off} aria-label={tr('Turn off reading lens')} title={tr('Turn off (Esc or middle-click)')}>
             <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6" /></svg>
           </button>
         </div>
@@ -1209,13 +1210,13 @@ export function Conversation() {
       {(away || held) && current && (
         <button className="tolatest" ref={latestEl} onClick={firstUpdate ? () => toUpdate(firstUpdate) : toLatest}>
           <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M6 2v8M2.5 6.5 6 10l3.5-3.5" /></svg>
-          {fresh ? `${fresh} new update${fresh > 1 ? 's' : ''}` : working ? 'Jump to live' : 'Jump to latest'}
+          {fresh ? tr(fresh === 1 ? '{n} new update' : '{n} new updates', { n: fresh }) : tr(working ? 'Jump to live' : 'Jump to latest')}
         </button>
       )}
       {back && !away && !held && current && (
         <button className="tolatest backto" ref={backEl} onClick={() => void goBack()}>
           <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M6 10V2M2.5 5.5 6 2l3.5 3.5" /></svg>
-          Back to where you were
+          {tr('Back to where you were')}
         </button>
       )}
     </>

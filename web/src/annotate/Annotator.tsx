@@ -1,3 +1,4 @@
+import { tr, trx } from '../i18n.ts';
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
 import { streamline } from '../board/geom.ts';
 import { pushEscape } from '../escape.ts';
@@ -10,10 +11,10 @@ type TextMark = { tool: 'text'; color: string; w: number; pts: number[]; text: s
 type Mark = Stroke | TextMark;
 
 const COLORS = [
-  { name: 'Red', hex: '#e5484d' },
-  { name: 'Yellow', hex: '#f5c400' },
-  { name: 'Blue', hex: '#2f80ed' },
-  { name: 'Green', hex: '#30a46c' },
+  { name: tr("Red"), hex: '#e5484d' },
+  { name: tr("Yellow"), hex: '#f5c400' },
+  { name: tr("Blue"), hex: '#2f80ed' },
+  { name: tr("Green"), hex: '#30a46c' },
 ] as const;
 // Long side of the saved picture, as for any attached image.
 const MAX_SIDE = 2000;
@@ -36,10 +37,10 @@ const UndoIcon = icon('M5.5 3.5 2.5 6.5l3 3M2.5 6.5h7a4 4 0 0 1 0 8H7');
 const ClearIcon = icon('M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.7 8.3c0 .4.4.7.8.7h5c.4 0 .8-.3.8-.7l.7-8.3');
 
 const TOOLS: { id: Tool; label: string; key: string; Icon: () => React.JSX.Element }[] = [
-  { id: 'pencil', label: 'Pencil', key: 'P', Icon: PencilIcon },
-  { id: 'arrow', label: 'Arrow', key: 'A', Icon: ArrowIcon },
-  { id: 'rect', label: 'Rectangle', key: 'R', Icon: RectIcon },
-  { id: 'text', label: 'Text', key: 'T', Icon: TextIcon },
+  { id: 'pencil', label: tr("Pencil"), key: 'P', Icon: PencilIcon },
+  { id: 'arrow', label: tr("Arrow"), key: 'A', Icon: ArrowIcon },
+  { id: 'rect', label: tr("Rectangle"), key: 'R', Icon: RectIcon },
+  { id: 'text', label: tr("Text"), key: 'T', Icon: TextIcon },
 ];
 
 // About 8px on a 2000px screenshot: thick enough to read once the model scales the picture down.
@@ -50,10 +51,10 @@ const SIZE_MIN = 2;
 const SIZE_MAX = 32;
 const SIZE_STEP = 1.25;
 const SIZES = [
-  { px: 2, label: 'Thin', line: 1.2 },
-  { px: 4, label: 'Medium', line: 2.4 },
-  { px: 8, label: 'Thick', line: 4.5 },
-  { px: 16, label: 'Extra thick', line: 7.5 },
+  { px: 2, label: tr("Thin"), line: 1.2 },
+  { px: 4, label: tr("Medium"), line: 2.4 },
+  { px: 8, label: tr("Thick"), line: 4.5 },
+  { px: 16, label: tr("Extra thick"), line: 7.5 },
 ];
 
 const TEXT_FONT = '"Lexend", "Atkinson Hyperlegible", system-ui, sans-serif';
@@ -506,7 +507,7 @@ export default function Annotator({ src, name, onSave, onClose }: {
     g.setTransform(k, 0, 0, k, 0, 0);
     for (const m of marks) paint(g, m);
     const png = await new Promise<Blob | null>((ok) => c.toBlob(ok, 'image/png'));
-    const err = png ? await onSave(png).catch(() => "Couldn't save the image") : "Couldn't save the image";
+    const err = png ? await onSave(png).catch(() => tr("Couldn't save the image")) : tr("Couldn't save the image");
     setSaving(false);
     if (err) setError(err);
     else close();
@@ -573,60 +574,60 @@ export default function Annotator({ src, name, onSave, onClose }: {
   const taPx = Math.max(16, fontScreen);
 
   return (
-    <div className="an-root" ref={rootRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label={`Draw on ${name}`} data-ready={nat ? '' : undefined} data-tool={tool}>
-      <div className="an-bar" role="toolbar" aria-label="Drawing tools">
+    <div className="an-root" ref={rootRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label={tr("Draw on {name}", { name })} data-ready={nat ? '' : undefined} data-tool={tool}>
+      <div className="an-bar" role="toolbar" aria-label={tr("Drawing tools")}>
         {TOOLS.map(({ id, label, key, Icon }, i) => (
-          <button key={id} type="button" className="bd-btn bd-tool" aria-pressed={tool === id} aria-label={label} aria-keyshortcuts={`${i + 1} ${key}`} title={`${label} · ${i + 1} or ${key}`} onClick={() => setTool(id)}>
+          <button key={id} type="button" className="bd-btn bd-tool" aria-pressed={tool === id} aria-label={label} aria-keyshortcuts={`${i + 1} ${key}`} title={tr("{tool} · {n} or {key}", { tool: label, n: i + 1, key })} onClick={() => setTool(id)}>
             <Icon />
             <span className="bd-num" aria-hidden="true">{i + 1}</span>
           </button>
         ))}
         <span className="bd-vr" />
-        <div className="an-colors" role="group" aria-label="Colour" onMouseDown={keepFocus}>
+        <div className="an-colors" role="group" aria-label={tr("Colour")} onMouseDown={keepFocus}>
           {swatches}
         </div>
         <span className="bd-vr an-vrc" />
         <button
-          type="button" className="bd-btn an-size" ref={sizeBtnRef} popoverTarget="an-size-pop" aria-haspopup="dialog" aria-label="Thickness" aria-keyshortcuts="[ ]"
-          title="Thickness · [ or ]" onMouseDown={keepFocus}
+          type="button" className="bd-btn an-size" ref={sizeBtnRef} popoverTarget="an-size-pop" aria-haspopup="dialog" aria-label={tr("Thickness")} aria-keyshortcuts="[ ]"
+          title={tr("Thickness · [ or ]")} onMouseDown={keepFocus}
         >
           <span className="an-trk">
             <span className="an-pv" style={{ width: dot, height: dot, background: color }} />
           </span>
         </button>
-        <div className="pop an-pop" id="an-size-pop" popover="auto" ref={popRef} role="dialog" aria-label="Thickness" onMouseDown={keepFocus}>
-          <div className="an-pg an-pcol" role="group" aria-label="Colour">{swatches}</div>
-          <div className="an-pg" role="group" aria-label="Thickness">
+        <div className="pop an-pop" id="an-size-pop" popover="auto" ref={popRef} role="dialog" aria-label={tr("Thickness")} onMouseDown={keepFocus}>
+          <div className="an-pg an-pcol" role="group" aria-label={tr("Colour")}>{swatches}</div>
+          <div className="an-pg" role="group" aria-label={tr("Thickness")}>
             {SIZES.map(({ px, label, line }) => (
               <button key={px} type="button" className="bd-btn" aria-pressed={onScreen === px} aria-label={label} title={`${label} · ${px} px`} onClick={() => setSize(px / k)}>
                 <Line w={line} />
               </button>
             ))}
           </div>
-          <p className="an-hint"><span className="an-keys"><kbd>[</kbd> <kbd>]</kbd> or Ctrl+wheel · </span>{onScreen} px</p>
+          <p className="an-hint"><span className="an-keys">{trx("{keys} or Ctrl+wheel · ", { keys: <><kbd>[</kbd> <kbd>]</kbd></> })}</span>{onScreen} px</p>
         </div>
         <span className="bd-vr" />
-        <button type="button" className="bd-btn" disabled={!past.length || saving} aria-label="Undo" aria-keyshortcuts="Control+Z" title="Undo (Ctrl+Z)" onClick={undo}>
+        <button type="button" className="bd-btn" disabled={!past.length || saving} aria-label={tr("Undo")} aria-keyshortcuts="Control+Z" title={tr("Undo (Ctrl+Z)")} onClick={undo}>
           <UndoIcon />
         </button>
-        <button type="button" className="bd-btn" disabled={!marks.length || saving} aria-label="Clear drawing" title="Clear drawing (Undo brings it back)" onClick={clear}>
+        <button type="button" className="bd-btn" disabled={!marks.length || saving} aria-label={tr("Clear drawing")} title={tr("Clear drawing (Undo brings it back)")} onClick={clear}>
           <ClearIcon />
         </button>
       </div>
       <div className="an-acts">
         {confirm ? (
           <div className="an-confirm" role="group" aria-labelledby="an-q">
-            <span id="an-q">Discard changes?</span>
-            <button type="button" className="an-btn" onClick={keepEditing}>Keep editing</button>
-            <button type="button" className="an-btn an-discard" ref={discardRef} onClick={close}>Discard</button>
+            <span id="an-q">{tr("Discard changes?")}</span>
+            <button type="button" className="an-btn" onClick={keepEditing}>{tr("Keep editing")}</button>
+            <button type="button" className="an-btn an-discard" ref={discardRef} onClick={close}>{tr("Discard")}</button>
           </div>
         ) : (
           <>
             {error && <span className="an-err" role="status">{error}</span>}
-            <button type="button" className="an-btn" ref={cancelRef} title="Cancel (Esc)" disabled={saving} onClick={askClose}>Cancel</button>
+            <button type="button" className="an-btn" ref={cancelRef} title={tr("Cancel (Esc)")} disabled={saving} onClick={askClose}>{tr("Cancel")}</button>
             {/* Text being typed counts: pressing Save ends the box (blur) before the click saves. */}
-            <button type="button" className="an-btn an-save" disabled={!marks.length && !draftText.trim()} aria-busy={saving} title={marks.length ? 'Replace the attachment with this drawing' : 'Draw something to save'} onClick={save}>
-              {saving ? 'Saving…' : 'Save'}
+            <button type="button" className="an-btn an-save" disabled={!marks.length && !draftText.trim()} aria-busy={saving} title={tr(marks.length ? "Replace the attachment with this drawing" : "Draw something to save")} onClick={save}>
+              {tr(saving ? "Saving…" : "Save")}
             </button>
           </>
         )}
@@ -637,13 +638,13 @@ export default function Annotator({ src, name, onSave, onClose }: {
             <img src={src} alt="" draggable={false} />
             <canvas className="an-cv" ref={baseRef} aria-hidden="true" />
             <canvas
-              className="an-cv an-live" ref={liveRef} aria-label="Drawing area"
+              className="an-cv an-live" ref={liveRef} aria-label={tr("Drawing area")}
               onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={cancelStroke} onLostPointerCapture={cancelStroke}
               onPointerLeave={() => (hover.current = null)}
             />
             {at && (
               <textarea
-                ref={taRef} className="an-text" aria-label="Text" spellCheck={false} wrap="off" rows={1} maxLength={TEXT_MAX} enterKeyHint="done"
+                ref={taRef} className="an-text" aria-label={tr("Text")} spellCheck={false} wrap="off" rows={1} maxLength={TEXT_MAX} enterKeyHint="done"
                 value={draftText} onChange={(e) => setDraftText(e.currentTarget.value)} onBlur={() => endDraft(true)}
                 style={{
                   font: `${TEXT_WEIGHT} ${taPx}px/${LINE_H} ${TEXT_FONT}`, color, '--an-halo': haloFor(color),

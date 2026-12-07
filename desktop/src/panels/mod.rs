@@ -1,6 +1,8 @@
+use crate::i18n::{tr, trf};
 mod accounts;
 mod agent;
 mod browser;
+pub(crate) mod claude_accounts;
 mod diff;
 pub(crate) mod file_icons;
 mod files_view;
@@ -249,10 +251,10 @@ fn live(agent: &AgentRow) -> bool {
 fn model_line(agent: &AgentRow) -> String {
     if agent.kind == AgentRowKind::Workflow {
         let count = agent.agents.unwrap_or_default();
-        return format!("{count} agent{}", if count == 1. { "" } else { "s" });
+        return trf(if count == 1. { "{n} agent" } else { "{n} agents" }, &[("n", &count)]);
     }
     if agent.parent.is_some() {
-        return agent.phase.clone().unwrap_or_else(|| "workflow agent".to_owned());
+        return agent.phase.clone().unwrap_or_else(|| tr("workflow agent").to_owned());
     }
     let provider = match agent.kind {
         AgentRowKind::Codex => "Codex · ",
@@ -310,14 +312,23 @@ fn failed_icon(size: f32) -> gpui_component::Icon {
 // A running agent with no news for 3 min (10 while a command runs) looks stuck (web `useQuiet`).
 fn quiet_for(agent: &AgentRow, now: f64) -> Option<f64> {
     let limit = if agent.shell.is_some() { 600_000. } else { 180_000. };
-    let quiet = now - agent.last_at?;
-    (agent.state == AgentState::Running && !agent.main && agent.kind != AgentRowKind::Workflow && quiet >= limit)
-        .then_some(quiet)
+    let last = agent.last_at?;
+    if agent.state != AgentState::Running || agent.main || agent.kind == AgentRowKind::Workflow {
+        return None;
+    }
+    let quiet = now - last;
+    if quiet < limit {
+        crate::display_time::change_at(last + limit);
+        return None;
+    }
+    Some(quiet)
 }
 
 // Web `roughDur`: "40s", "3m", "2h".
-fn rough_duration(ms: f64) -> String {
+fn rough_duration(ms: f64, now: f64) -> String {
     let minutes = (ms / 60_000.).floor() as u64;
+    let step = match minutes { 0 => 1000., 1..60 => 60_000., _ => 3_600_000. };
+    crate::display_time::elapsed(now - ms, now, step);
     match minutes {
         0 => format!("{}s", (ms / 1000.).max(0.).floor() as u64),
         1..60 => format!("{minutes}m"),
@@ -327,12 +338,16 @@ fn rough_duration(ms: f64) -> String {
 
 // "2/5 · ~3m left" (web `StepsText`).
 fn steps_text(steps: &crate::protocol::Steps, now: f64) -> String {
-    let left = steps
+    let left = (steps.done < steps.total).then(|| steps_left(steps, now)).flatten();
+    format!("{}/{}{}", steps.done, steps.total, left.map_or_else(String::new, |ms| trf(" · ~{duration} left", &[("duration", &duration(ms))])))
+}
+
+fn steps_left(steps: &crate::protocol::Steps, now: f64) -> Option<f64> {
+    steps
         .avg_ms
-        .filter(|_| steps.done < steps.total)
         .map(|avg| avg * (steps.total - steps.done) - (now - steps.last_at))
-        .filter(|ms| *ms > 0.);
-    format!("{}/{}{}", steps.done, steps.total, left.map_or_else(String::new, |ms| format!(" · ~{} left", duration(ms))))
+        .filter(|ms| *ms > 0.)
+        .inspect(|ms| crate::display_time::remaining(now + ms, now, crate::display_time::duration_step(*ms)))
 }
 
 fn stop_square(color: Hsla) -> gpui::Div {
@@ -443,7 +458,7 @@ struct TaskGroup<'a> {
     agent: Option<&'a AgentRow>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct ChangedFile {
     add: f64,
     rm: f64,
@@ -483,6 +498,51 @@ pub(super) struct PanelEvents {
     older: Option<i64>,
     plan: Option<Arc<SeqEvent>>,
     changes: BTreeMap<String, Arc<SeqEvent>>,
+    // Unique per rescan, so memos keyed on it never survive a reset.
+    version: u64,
+}
+
+static EVENTS_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A keyed cache that drops its least recently used entry past `CAP`.
+pub(super) struct Lru<K, V, const CAP: usize> {
+    tick: u64,
+    map: std::collections::HashMap<K, (u64, V)>,
+}
+
+impl<K, V, const CAP: usize> Default for Lru<K, V, CAP> {
+    fn default() -> Self {
+        Self { tick: 0, map: std::collections::HashMap::new() }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V, const CAP: usize> Lru<K, V, CAP> {
+    pub(super) fn get(&mut self, key: &K) -> Option<&V> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.map.get_mut(key).map(|(used, value)| {
+            *used = tick;
+            &*value
+        })
+    }
+
+    pub(super) fn put(&mut self, key: K, value: V) {
+        self.tick += 1;
+        self.map.insert(key, (self.tick, value));
+        if self.map.len() > CAP
+            && let Some(oldest) = self.map.iter().min_by_key(|(_, (used, _))| *used).map(|(key, _)| key.clone())
+        {
+            self.map.remove(&oldest);
+        }
+    }
+
+    pub(super) fn contains(&self, key: &K) -> bool {
+        self.map.contains_key(key)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.map.clear();
+    }
 }
 
 impl PanelEvents {
@@ -532,6 +592,7 @@ impl PanelEvents {
         self.plan = plan.or(self.plan.take());
         self.scanned = active.last_seq;
         self.older = active.older;
+        self.version = EVENTS_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -570,7 +631,7 @@ impl Desktop {
             .border_1()
             .border_color(p.line)
             .shadow(work_shadow(p))
-            .accessibility_label("Open the side panel")
+            .accessibility_label(tr("Open the side panel"))
             .child(
                 div()
                     .flex()
@@ -584,13 +645,13 @@ impl Desktop {
                         crate::dock::path_icon(14, "M2 3.6l1 1 1.7-1.9M6.6 4h5.4M2 8.6l1 1 1.7-1.9M6.6 9h5.4")
                             .size(px(14.)).text_color(p.muted).into_any_element()
                     })
-                    .child(div().font_weight(gpui::FontWeight::BOLD).text_color(p.ink).child("Work"))
+                    .child(div().font_weight(gpui::FontWeight::BOLD).text_color(p.ink).child(tr("Work")))
                     .when(total > 0., |row| {
                         row.child(
                             div()
                                 .text_color(p.muted)
                                 .text_size(px(13.))
-                                .child(format!("{done} of {total}")),
+                                .child(trf("{current} of {total}", &[("current", &done), ("total", &total)])),
                         )
                     })
                     .when(agents > 0, |row| {
@@ -649,6 +710,7 @@ impl Desktop {
     pub(crate) fn watch_changed_files(&mut self, cx: &mut Context<Self>) {
         self.sync_work_process(cx);
         self.sync_work_file(cx);
+        self.reload_diffs();
         let Some(session) = self
             .store
             .current
@@ -677,8 +739,19 @@ impl Desktop {
             return;
         }
         let req = format!("gpui-files-{:016x}", rand::random::<u64>());
+        let switched = self.panel_ui.files_request.as_ref().is_none_or(|(id, _, _)| id != &session);
         self.panel_ui.files_request = Some((session.clone(), revision, req.clone()));
-        self.panel_ui.files_ready = false;
+        // On return to a session, its last server list for this revision shows while the request refreshes it.
+        let cached = switched
+            .then(|| self.panel_ui.files_net_cache.get(&session))
+            .flatten()
+            .filter(|(at, _)| *at == revision)
+            .map(|(_, files)| files.clone());
+        self.panel_ui.files_ready = cached.is_some();
+        if let Some(files) = cached {
+            self.panel_ui.files_net = files;
+        }
+        self.panel_ui.files_gen += 1;
         self.panel_ui.files_debounce = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(600))
@@ -747,7 +820,7 @@ impl Desktop {
         let frame = div()
             .id("side-panel")
             .role(Role::Complementary)
-            .aria_label("Session panel")
+            .aria_label(tr("Session panel"))
             .flex()
             .size_full()
             .overflow_hidden()
@@ -758,7 +831,7 @@ impl Desktop {
         let rail = div()
                     .id("panel-tabs")
                     .role(Role::TabList)
-                    .aria_label("Session views")
+                    .aria_label(tr("Session views"))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -778,13 +851,13 @@ impl Desktop {
                                     WorkState::Idle
                                 };
                                 let word = if working {
-                                    "Working"
+                                    tr("Working")
                                 } else if delegating {
-                                    "Delegating"
+                                    tr("Delegating")
                                 } else if tasks_done {
-                                    "Done"
+                                    tr("Done")
                                 } else {
-                                    "Idle"
+                                    tr("Idle")
                                 };
                                 let pattern = led::captured("tasks", 0).unwrap_or((state == WorkState::Running)
                                     .then_some(if working { LedPattern::Think } else { LedPattern::Delegating }));
@@ -795,7 +868,7 @@ impl Desktop {
                                         crate::dock::path_icon(14, "M2 3.6l1 1 1.7-1.9M6.6 4h5.4M2 8.6l1 1 1.7-1.9M6.6 9h5.4").size(px(16.)).into_any_element()
                                     },
                                     if steps.1 > 0. {
-                                        format!("{word} · {} of {} steps", steps.0, steps.1)
+                                        format!("{word} · {}", trf("{current} of {total} steps", &[("current", &steps.0), ("total", &steps.1)]))
                                     } else {
                                         word.to_owned()
                                     },
@@ -807,13 +880,13 @@ impl Desktop {
                             }
                             PanelId::Agents => {
                                 let word = match agent_state {
-                                    WorkState::Running if agents > 0 => format!("{agents} active"),
-                                    WorkState::Running => "Running".to_owned(),
-                                    WorkState::Waiting if agents > 0 => format!("{agents} waiting"),
-                                    WorkState::Waiting => "Waiting".to_owned(),
-                                    WorkState::Failed => "Failed".to_owned(),
-                                    WorkState::Done => "Done".to_owned(),
-                                    WorkState::Idle => "Idle".to_owned(),
+                                    WorkState::Running if agents > 0 => trf("{n} active", &[("n", &agents)]),
+                                    WorkState::Running => tr("Running").to_owned(),
+                                    WorkState::Waiting if agents > 0 => trf("{n} waiting", &[("n", &agents)]),
+                                    WorkState::Waiting => tr("Waiting").to_owned(),
+                                    WorkState::Failed => tr("Failed").to_owned(),
+                                    WorkState::Done => tr("Done").to_owned(),
+                                    WorkState::Idle => tr("Idle").to_owned(),
                                 };
                                 let mark = if agent_state == WorkState::Failed && agents == 0 {
                                     Some(
@@ -857,12 +930,12 @@ impl Desktop {
                             }
                             PanelId::Processes => (
                                 crate::dock::path_icon(14, "M2.2 2.8h9.6v8.4H2.2zM4.4 5.6 6 7 4.4 8.4M7.4 8.6h2.2").size(px(16.)).into_any_element(),
-                                if running_processes > 0 { format!("{running_processes} running") } else { "Idle".to_owned() },
+                                if running_processes > 0 { trf("{n} running", &[("n", &running_processes)]) } else { tr("Idle").to_owned() },
                                 (running_processes > 0).then(|| badge(palette.accent_text).child(running_processes.to_string())),
                             ),
                             PanelId::Files => (
                                 crate::dock::path_icon(14, "M3.4 1.8h4.8l2.4 2.4v8H3.4zM8 1.8v2.6h2.6").size(px(16.)).into_any_element(),
-                                format!("{files} changed this session"),
+                                trf("{files} changed this session", &[("files", &files)]),
                                 (files > 0).then(|| badge(palette.ink).child(files.to_string())),
                             ),
                             // SideCard.tsx: always offered; the badge counts the branch PR's failing checks.
@@ -870,23 +943,24 @@ impl Desktop {
                                 let failing = self.gh_failing();
                                 (
                                     github::github_icon(16.).into_any_element(),
-                                    if failing > 0 { format!("{failing} {} failing", if failing == 1 { "check" } else { "checks" }) } else { String::new() },
+                                    if failing > 0 { trf(if failing == 1 { "{n} check failing" } else { "{n} checks failing" }, &[("n", &failing)]) } else { String::new() },
                                     (failing > 0).then(|| badge(palette.surface).bg(palette.red).child(failing.to_string())),
                                 )
                             }
                             PanelId::Call => (gpui::Empty.into_any_element(), String::new(), None),
                         };
+                        let label = tr(title);
                         let tooltip = if id == PanelId::Files {
-                            format!("{files} files changed this session")
+                            trf("{n} files changed this session", &[("n", &files)])
                         } else if status.is_empty() {
-                            title.to_string()
+                            label.to_owned()
                         } else {
-                            format!("{title} · {status}")
+                            format!("{label} · {status}")
                         };
                         let tab = div()
                             .id(*title)
                             .role(Role::Tab)
-                            .aria_label(*title)
+                            .aria_label(tr(title))
                             .aria_description(status)
                             .tooltip(move |window, cx| {
                                 gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
@@ -937,11 +1011,11 @@ impl Desktop {
                         // SideCard.tsx: the Call tab stays until the call view is closed, even after the call ends.
                         let call_selected = shown == PanelId::Call;
                         let call = (github && self.call.is_some()).then(|| WorkRailTab {
-                            title: "Call",
+                            title: tr("Call"),
                             divider: None,
                             label_size: px(11. * self.text_scale.multiplier().max(1.)),
                             tab: div().id("work-call").role(Role::Tab)
-                                .aria_label("Call")
+                                .aria_label(tr("Call"))
                                 .aria_selected(call_selected)
                                 .track_focus(self.panel_tab_focus(PanelId::Call))
                                 .tab_stop(true).cursor_pointer().rounded(px(9.))
@@ -952,7 +1026,7 @@ impl Desktop {
                                 .active(|tab| tab.bg(palette.hover))
                                 .focus_visible(|tab| tab.border_1().border_color(palette.accent))
                                 .tooltip({
-                                    let tip = if self.call_active { "Call · Active" } else { "Call" };
+                                    let tip = if self.call_active { tr("Call · Active") } else { tr("Call") };
                                     move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
                                 })
                                 .child(div().relative().size(px(18.)).flex().items_center().justify_center()
@@ -968,7 +1042,7 @@ impl Desktop {
                                 })),
                         });
                         call.into_iter().chain(std::iter::once(WorkRailTab {
-                            tab, title, divider: github.then_some(palette.line),
+                            tab, title: label, divider: github.then_some(palette.line),
                             label_size: px(11. * self.text_scale.multiplier().max(1.)),
                         }))
                     }));
@@ -1035,7 +1109,7 @@ impl Desktop {
                         .min_w_0()
                         .truncate()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(active.1),
+                        .child(tr(active.1)),
                 ),
             })
             .when(matches!(shown, PanelId::Agents | PanelId::Processes), |head| {
@@ -1051,9 +1125,9 @@ impl Desktop {
                         IconName::Maximize
                     })
                     .accessibility_label(if expanded {
-                        "Restore session panel size"
+                        tr("Restore session panel size")
                     } else {
-                        "Expand session panel"
+                        tr("Expand session panel")
                     })
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if expanded {
@@ -1071,7 +1145,7 @@ impl Desktop {
                     .small()
                     .icon(IconName::Minus)
                     .when(expanded, |button| button.hidden())
-                    .accessibility_label("Minimize session panel")
+                    .accessibility_label(tr("Minimize session panel"))
                     .on_click(cx.listener(|app, _, window, cx| {
                         app.set_side_panel_hidden(true, window, cx);
                         app.panel_ui.expanded = false;
@@ -1103,7 +1177,7 @@ impl Desktop {
         let body = div()
             .id("panel-content")
             .role(Role::TabPanel)
-            .aria_label(active.1)
+            .aria_label(tr(active.1))
             .flex()
             .flex_col()
             .flex_1()
@@ -1130,17 +1204,17 @@ impl Desktop {
                 let (all, local) = if active.0 == PanelId::Tasks {
                     let ((done, total), _, _) = self.work_task_status();
                     let ((own_done, own_total), _, _) = self.task_status();
-                    let summary = if total > 0. { format!("{done} of {total} steps") } else { "no tasks yet".into() };
-                    (summary, format!("{own_done} of {own_total}"))
+                    let summary = if total > 0. { trf("{current} of {total} steps", &[("current", &done), ("total", &total)]) } else { tr("no tasks yet").into() };
+                    (summary, trf("{current} of {total}", &[("current", &own_done), ("total", &own_total)]))
                 } else {
                     let (_, all) = self.work_agent_status();
                     let (_, local) = self.agent_state();
-                    (format!("{all} active"), format!("{local} active"))
+                    (trf("{n} active", &[("n", &all)]), trf("{n} active", &[("n", &local)]))
                 };
                 panel.child(div().flex_none().px(px(12.)).py(px(7.)).border_b_1().border_color(p.soft)
-                    .text_color(p.muted).child(format!("All sessions · {all}")))
+                    .text_color(p.muted).child(trf("All sessions · {status}", &[("status", &all)])))
                     .child(div().flex_none().flex().justify_between().px(px(12.)).py(px(5.))
-                        .text_color(p.muted).child("This session").child(local))
+                        .text_color(p.muted).child(tr("This session")).child(local))
             })
             .child(
                 div().relative().flex().flex_col().flex_1().min_h_0().child(body)
@@ -1215,17 +1289,17 @@ impl Desktop {
                 let status = if let Some(tasks) = tasks {
                     totals.0 += tasks.done;
                     totals.1 += tasks.total;
-                    format!("{} of {}", tasks.done, tasks.total)
+                    trf("{current} of {total}", &[("current", &tasks.done), ("total", &tasks.total)])
                 } else {
                     active += work.live;
-                    format!("{} active", work.live)
+                    trf("{n} active", &[("n", &work.live)])
                 };
                 let represented = work.agents.iter().filter(|agent| matches!(agent.state, AgentState::Running | AgentState::Waiting));
                 let more = (work.live - represented.clone().count() as f64).max(0.);
                 div().flex().flex_col().min_w_0().gap(px(4.)).rounded(px(12.)).p(px(8.))
                     .border_1().border_color(p.line).bg(p.surface)
                     .child(Button::new(id.clone()).ghost().small().w_full().min_w_0()
-                        .accessibility_label(format!("Go to {}", session.name))
+                        .accessibility_label(trf("Go to {name}", &[("name", &session.name)]))
                         .child(div().flex().items_center().gap(px(6.)).w_full().min_w_0()
                             .child(div().min_w_0().flex_1().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(session.name.clone()))
                             .children(provider.map(|name| div().flex_none().text_color(p.faint).child(name)))
@@ -1252,7 +1326,7 @@ impl Desktop {
                                     .child(step.text.clone()))
                         }))
                         .when(extra > 0., |tile| tile.child(div().px(px(7.)).text_color(p.muted)
-                            .child(if tasks.steps.is_empty() { "All tasks done".into() } else { format!("+{extra} more") })))
+                            .child(if tasks.steps.is_empty() { tr("All tasks done").into() } else { trf("+{n} more", &[("n", &extra)]) })))
                     })
                     .when(agents, |tile| tile.children(represented.map(|agent| {
                         let id = session.id.clone();
@@ -1271,7 +1345,7 @@ impl Desktop {
                     })).when(more > 0., |tile| {
                         let id = session.id.clone();
                         tile.child(Button::new(format!("commander-more-{id}")).ghost().small().justify_start()
-                            .label(format!("+{more} more"))
+                            .label(trf("+{n} more", &[("n", &more)]))
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 app.open_session(id.clone(), window, cx);
                                 if app.is_selected(&id) {
@@ -1285,10 +1359,10 @@ impl Desktop {
         let empty = tiles.is_empty();
         div().flex().flex_col().gap(px(8.)).mt(px(8.)).pt(px(8.)).border_t_1().border_color(p.soft)
             .child(div().flex().justify_between().gap(px(8.)).text_color(p.muted)
-                .child("Other sessions")
-                .when(!empty, |head| head.child(if agents { format!("{active} active") } else { format!("{} of {}", totals.0, totals.1) })))
+                .child(tr("Other sessions"))
+                .when(!empty, |head| head.child(if agents { trf("{n} active", &[("n", &active)]) } else { trf("{current} of {total}", &[("current", &totals.0), ("total", &totals.1)]) })))
             .when(empty, |section| section.child(div().text_color(p.muted)
-                .child(if agents { "No active agents" } else { "No task lists" })))
+                .child(if agents { tr("No active agents") } else { tr("No task lists") })))
             .child(CommanderTiles { full, tiles })
     }
 
@@ -1341,7 +1415,7 @@ impl Desktop {
             .map(|a| a.id.clone())
             .collect();
         let search_open = self.panel_ui.agent_search.is_some();
-        let search_label = if tab == PanelId::Processes { "Search processes or owners" } else { "Search agents or files" };
+        let search_label = if tab == PanelId::Processes { tr("Search processes or owners") } else { tr("Search agents or files") };
         div()
             .flex()
             .flex_none()
@@ -1351,15 +1425,15 @@ impl Desktop {
                 let running = self.processes().filter(|proc| proc.state == ProcState::Running).count();
                 tools.child(
                     div().px(px(4.)).text_size(meta).text_color(p.muted).font_family(CODE_FONT)
-                        .child(format!("{running} running")),
+                        .child(trf("{n} running", &[("n", &running)])),
                 )
             })
             .when(tab == PanelId::Agents && stoppable.len() >= 2, |tools| {
                 let armed = self.panel_ui.agent_stop_armed.as_ref() == Some(&session);
                 let stop_label = if armed {
-                    format!("Stop {} agents?", stoppable.len())
+                    trf("Stop {n} agents?", &[("n", &stoppable.len())])
                 } else {
-                    "Stop all".to_owned()
+                    tr("Stop all").to_owned()
                 };
                 tools.child(
                     Button::new("stop-all-agents").cursor_pointer()
@@ -1374,7 +1448,7 @@ impl Desktop {
                                 .child(div().size(px(8.)).rounded(px(2.)).bg(if armed { p.red } else { p.muted }))
                                 .child(stop_label.clone()),
                         )
-                        .accessibility_label(if armed { stop_label } else { "Stop all running agents".to_owned() })
+                        .accessibility_label(if armed { stop_label } else { tr("Stop all running agents").to_owned() })
                         .text_size(meta)
                         .disabled(!self.can_write())
                         .on_click(cx.listener(move |app, _, _, cx| {
@@ -1414,7 +1488,7 @@ impl Desktop {
                         IconName::Search
                     })
                     .accessibility_label(if search_open {
-                        "Close search"
+                        tr("Close search")
                     } else {
                         search_label
                     })
@@ -1447,9 +1521,9 @@ impl Desktop {
                 .line_height(px(16.))
                 .text_color(p.muted)
                 .child(if total > 0. {
-                    format!("{done} of {total} steps")
+                    trf("{current} of {total} steps", &[("current", &done), ("total", &total)])
                 } else {
-                    "No tasks yet".to_owned()
+                    tr("No tasks yet").to_owned()
                 }))
     }
 
@@ -1462,7 +1536,7 @@ impl Desktop {
             let done = plan.steps.iter().filter(|step| step.status == StepStatus::Done).count();
             groups.push(TaskGroup {
                 id: "main",
-                title: if plan.title.trim().is_empty() { "Plan" } else { &plan.title },
+                title: if plan.title.trim().is_empty() { tr("Plan") } else { &plan.title },
                 steps: plan.steps.iter().map(|step| (step.text.as_str(), &step.status)).collect(),
                 done: done as f64,
                 total: plan.steps.len() as f64,
@@ -1546,7 +1620,7 @@ impl Desktop {
                         .p(px(6.))
                         .whitespace_normal()
                         .text_color(p.muted)
-                        .child("No task list. One shows up on longer jobs."),
+                        .child(tr("No task list. One shows up on longer jobs.")),
                 )
             })
             .children(groups.into_iter().filter_map(|group| {
@@ -1555,9 +1629,9 @@ impl Desktop {
                 let previous = previous_finished.replace(finished);
                 let divider = previous == Some(false) && finished;
                 let end_label = match end {
-                    Some(AgentState::Done) => ", done",
-                    Some(AgentState::Failed) => ", failed",
-                    Some(AgentState::Stopped) => ", stopped",
+                    Some(AgentState::Done) => tr(", done"),
+                    Some(AgentState::Failed) => tr(", failed"),
+                    Some(AgentState::Stopped) => tr(", stopped"),
                     _ => "",
                 };
                 let session = self.store.current.as_ref()?;
@@ -1584,25 +1658,25 @@ impl Desktop {
                         .text_size(meta)
                         .text_color(p.muted)
                         .children(agent.map(|agent| {
-                            let elapsed = agent.ended_at.unwrap_or(now) - agent.started_at;
+                            let elapsed = crate::display_time::run_time(agent.started_at, agent.ended_at, now);
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .gap_x(px(10.))
                                 .child(div().truncate().child(agent.name.clone()))
-                                .children(switcher::clock(agent.started_at).map(|at| format!("started {at}")))
-                                .child(format!("{} {}", if running { "running" } else { "ran" }, duration(elapsed)))
+                                .children(switcher::clock(agent.started_at).map(|at| trf("started {time}", &[("time", &at)])))
+                                .child(trf(if running { "running {duration}" } else { "ran {duration}" }, &[("duration", &duration(elapsed))]))
                         }))
                         .child(if running {
-                            format!("{done} steps done of {total}")
+                            trf("{n} steps done of {total}", &[("n", &done), ("total", &total)])
                         } else {
-                            format!("{done} steps done")
+                            trf("{n} steps done", &[("n", &done)])
                         })
                 });
                 let header = div()
                                 .id(format!("task-group-{id}"))
                                 .role(Role::Button)
-                                .aria_label(format!("{title}, {done} of {total} steps{end_label}"))
+                                .aria_label(format!("{title}, {}{end_label}", trf("{current} of {total} steps", &[("current", &done), ("total", &total)])))
                                 .focusable()
                                 .tab_stop(true)
                                 .aria_expanded(expanded)
@@ -1663,7 +1737,7 @@ impl Desktop {
                                         .bg(p.soft)
                                         .text_size(caption)
                                         .text_color(p.muted)
-                                        .child(agent.map_or("Main", agent_chip)),
+                                        .child(agent.map_or(tr("Main"), agent_chip)),
                                 )
                                 .child(
                                     div()
@@ -1672,9 +1746,9 @@ impl Desktop {
                                         .text_size(meta)
                                         .text_color(if running { p.accent_text } else { p.muted })
                                         .child(if finished && !expanded {
-                                            format!("{total} {}", if total == 1. { "step" } else { "steps" })
+                                            trf(if total == 1. { "{n} step" } else { "{n} steps" }, &[("n", &total)])
                                         } else {
-                                            format!("{progress} of {total}")
+                                            trf("{current} of {total}", &[("current", &progress), ("total", &total)])
                                         }),
                                 )
                                 .child(
@@ -1719,7 +1793,7 @@ impl Desktop {
                                         .ghost().w_full().justify_start().h(px(28.))
                                         .text_size(meta).text_color(p.muted)
                                         .icon(crate::dock::chrome_icon(if old_open { IconName::ChevronDown } else { IconName::ChevronRight }))
-                                        .label(format!("{fold} done · {}", if old_open { "Collapse" } else { "Expand" }))
+                                        .label(trf("{count} done · {action}", &[("count", &fold), ("action", &tr(if old_open { "Collapse" } else { "Expand" }))]))
                                         .on_click(cx.listener(move |app, _, _, cx| {
                                             app.panel_ui.task_groups.insert(old_key.clone(), !old_open);
                                             cx.notify();
@@ -1728,11 +1802,11 @@ impl Desktop {
                                     let done = *state == StepStatus::Done;
                                     let doing = *state == StepStatus::Doing;
                                     let status = if done {
-                                        "Done"
+                                        tr("Done")
                                     } else if doing {
-                                        "In progress"
+                                        tr("In progress")
                                     } else {
-                                        "Pending"
+                                        tr("Pending")
                                     };
                                     div()
                                         .id(("task-step", i))
@@ -1863,9 +1937,8 @@ impl Desktop {
                                             .pl(px(35.))
                                             .text_size(meta)
                                             .text_color(p.muted)
-                                            .child(format!(
-                                                "{more} more step{}",
-                                                if more == 1. { "" } else { "s" }
+                                            .child(trf(
+                                                if more == 1. { "{n} more step" } else { "{n} more steps" }, &[("n", &more)],
                                             )),
                                     )
                                 })
@@ -1944,11 +2017,11 @@ impl Desktop {
             })
             .collect();
         let empty = if !started {
-            Some("No agents yet. They show up here once the session starts working.".to_owned())
+            Some(tr("No agents yet. They show up here once the session starts working.").to_owned())
         } else if agents.is_empty() && !query.is_empty() {
-            Some(format!("No agent touched “{query}”"))
+            Some(trf("No agent touched “{query}”", &[("query", &query)]))
         } else if agents.is_empty() {
-            Some("No subagents yet. The main thread shows in the conversation.".to_owned())
+            Some(tr("No subagents yet. The main thread shows in the conversation.").to_owned())
         } else {
             None
         };
@@ -1986,13 +2059,13 @@ impl Desktop {
                         div().p(px(6.)).text_color(p.muted).whitespace_normal().child(text)
                     }))
                     .children(agents.map(|(agent, nested)| {
-                        let status = match agent.state {
+                        let status = tr(match agent.state {
                             AgentState::Running => "working",
                             AgentState::Waiting => "needs you",
                             AgentState::Done => "finished",
                             AgentState::Failed => "failed",
                             _ => "stopped",
-                        };
+                        });
                         let running = live(agent);
                         let tier = tier_label(agent);
                         let status_name = tier.map_or_else(
@@ -2005,9 +2078,6 @@ impl Desktop {
                             .task_id
                             .clone()
                             .filter(|_| agent.can_stop && live(agent));
-                        let elapsed = agent
-                            .duration_ms
-                            .unwrap_or_else(|| agent.ended_at.unwrap_or(now) - agent.started_at);
                         let open = self
                             .store
                             .current
@@ -2033,7 +2103,7 @@ impl Desktop {
                         let hovered = ui.agent_hovered.as_ref() == Some(&hover_key);
                         let stop_visible = task_id.is_some() && hovered;
                         let stop = self.stop_mark(&session, agent);
-                        let quiet = quiet_for(agent, now).map(rough_duration);
+                        let quiet = quiet_for(agent, now).map(|ms| rough_duration(ms, now));
                         let icon = self.agent_state_icon(agent, false);
                         let doing = if running || agent.said.is_empty() {
                             &agent.now
@@ -2116,7 +2186,7 @@ impl Desktop {
                                         tier.into_iter()
                                             .chain(
                                                 (agent.kind == AgentRowKind::Workflow)
-                                                    .then_some("workflow"),
+                                                    .then_some(tr("workflow")),
                                             )
                                             .map(|label| {
                                                 div()
@@ -2142,10 +2212,12 @@ impl Desktop {
                                                 .text_size(meta)
                                                 // Web `RowClock`: how a stop sent from here is going, else the wait or the time.
                                                 .child(match stop {
-                                                    Some(agent::StopMark::Stopping) => "Stopping…".to_owned(),
-                                                    Some(agent::StopMark::Failed) => "Did not stop".to_owned(),
-                                                    None if agent.state == AgentState::Waiting => "needs you".to_owned(),
-                                                    None => duration(elapsed),
+                                                    Some(agent::StopMark::Stopping) => tr("Stopping…").to_owned(),
+                                                    Some(agent::StopMark::Failed) => tr("Did not stop").to_owned(),
+                                                    None if agent.state == AgentState::Waiting => tr("needs you").to_owned(),
+                                                    None => duration(agent.duration_ms.unwrap_or_else(|| {
+                                                        crate::display_time::run_time(agent.started_at, agent.ended_at, now)
+                                                    })),
                                                 }),
                                         )
                                     })
@@ -2161,11 +2233,11 @@ impl Desktop {
                                             .icon(IconName::Square)
                                             .text_color(p.muted)
                                             .tooltip(match stop {
-                                                Some(agent::StopMark::Stopping) => "Stopping…",
-                                                Some(agent::StopMark::Failed) => "Did not stop; try again",
-                                                None => "Stop agent",
+                                                Some(agent::StopMark::Stopping) => tr("Stopping…"),
+                                                Some(agent::StopMark::Failed) => tr("Did not stop; try again"),
+                                                None => tr("Stop agent"),
                                             })
-                                            .accessibility_label(format!("Stop {}", agent.name))
+                                            .accessibility_label(trf("Stop {name}", &[("name", &agent.name)]))
                                             .disabled(!self.can_write() || stop == Some(agent::StopMark::Stopping))
                                             .on_click(cx.listener(move |app, _, _, cx| {
                                                 cx.stop_propagation();
@@ -2183,14 +2255,14 @@ impl Desktop {
                                     .text_size(meta)
                                     .child(div().truncate().child(agent_match(&model, &query, p)))
                                     .children(quiet.map(|quiet| {
-                                        let title = format!("No new activity for {quiet}{}", if agent.shell.is_some() {
-                                            " while a command runs"
-                                        } else { "" });
+                                        let title = trf(if agent.shell.is_some() {
+                                            "No new activity for {duration} while a command runs"
+                                        } else { "No new activity for {duration}" }, &[("duration", &quiet)]);
                                         div().id("agent-quiet").flex_none().text_color(p.amber)
                                             .tooltip(move |window, cx| {
                                                 gpui_component::tooltip::Tooltip::new(title.clone()).build(window, cx)
                                             })
-                                            .child(format!("· quiet {quiet}"))
+                                            .child(trf("· quiet {duration}", &[("duration", &quiet)]))
                                     }))
                                     .children(agent.tokens.map(|tokens| {
                                         div()
@@ -2199,7 +2271,7 @@ impl Desktop {
                                             .flex()
                                             .gap(px(4.))
                                             .items_center()
-                                            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Context in use").build(window, cx))
+                                            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(tr("Context in use")).build(window, cx))
                                             .child("·")
                                             .children(agent.window.filter(|max| *max > 0.).map(
                                                 |max| {
@@ -2220,19 +2292,18 @@ impl Desktop {
                                                         )
                                                 },
                                             ))
-                                            .child(format!(
-                                                "{}{} ctx",
-                                                token_count(tokens),
-                                                agent.window.map_or_else(
+                                            .child(trf(
+                                                "{used}{window} ctx",
+                                                &[("used", &token_count(tokens)), ("window", &agent.window.map_or_else(
                                                     String::new,
                                                     |max| format!("/{}", token_count(max))
-                                                )
+                                                ))],
                                             ))
                                     }))
                                     .children(agent.used.filter(|used| *used > 0.).map(|used| {
                                         div()
                                             .flex_none()
-                                            .child(format!("· {} used", token_count(used)))
+                                            .child(trf("· {count} used", &[("count", &token_count(used))]))
                                     }))
                                     .when(agent.follow_up_count > 0., |row| {
                                         let count = agent.follow_up_count;
@@ -2241,9 +2312,8 @@ impl Desktop {
                                             div()
                                                 .id(format!("follow-ups-{}", agent.id))
                                                 .flex_none()
-                                                .child(format!(
-                                                    "· {count} follow-up{}",
-                                                    if count > 1. { "s" } else { "" }
+                                                .child(trf(
+                                                    if count > 1. { "· {n} follow-ups" } else { "· {n} follow-up" }, &[("n", &count)],
                                                 ))
                                                 .when_some(note, |chip, note| chip.tooltip(move |window, cx| {
                                                     gpui_component::tooltip::Tooltip::new(note.clone()).build(window, cx)
@@ -2280,12 +2350,7 @@ impl Desktop {
                                 } else {
                                     steps.done
                                 };
-                                let eta = steps
-                                    .avg_ms
-                                    .map(|avg| {
-                                        avg * (steps.total - steps.done) - (now - steps.last_at)
-                                    })
-                                    .filter(|ms| *ms > 0.);
+                                let eta = steps_left(steps, now);
                                 div()
                                     .flex()
                                     .flex_col()
@@ -2307,9 +2372,9 @@ impl Desktop {
                                                 "{}/{}{}",
                                                 steps.done,
                                                 steps.total,
-                                                eta.map_or_else(String::new, |ms| format!(
-                                                    " · ~{} left",
-                                                    duration(ms)
+                                                eta.map_or_else(String::new, |ms| trf(
+                                                    " · ~{duration} left",
+                                                    &[("duration", &duration(ms))],
                                                 ))
                                             )),
                                     )
@@ -2372,7 +2437,7 @@ impl Desktop {
                                                 div()
                                                     .flex_none()
                                                     .text_color(faint)
-                                                    .child(format!("{more} more")),
+                                                    .child(trf("{n} more", &[("n", &more)])),
                                             )
                                         }),
                                 )
@@ -2393,7 +2458,7 @@ impl Desktop {
                                     Button::new("agent-conversation").cursor_pointer()
                                         .small()
                                         .ghost()
-                                        .label("Agent conversation")
+                                        .label(tr("Agent conversation"))
                                         .on_click(cx.listener(move |app, _, window, cx| {
                                             app.open_agent_detail(detail_id.clone(), window, cx);
                                             cx.stop_propagation();
@@ -2471,7 +2536,7 @@ impl Desktop {
                 .when(!finished.is_empty(), |row| {
                     let session = session.to_owned();
                     let count = finished.len();
-                    let label = format!("Clear {count} finished");
+                    let label = trf("Clear {n} finished", &[("n", &count)]);
                     let id = if tab == PanelId::Processes { "clear-processes" } else { "clear-agents" };
                     row.child(button(id, label).on_click(cx.listener(
                         move |app, _, _, cx| {
@@ -2488,7 +2553,7 @@ impl Desktop {
                 .when(cleared > 0, |row| {
                     let session = session.to_owned();
                     let id = if tab == PanelId::Processes { "show-cleared-processes" } else { "show-cleared-agents" };
-                    row.child(button(id, format!("Show {cleared} cleared")).on_click(cx.listener(
+                    row.child(button(id, trf("Show {n} cleared", &[("n", &cleared)])).on_click(cx.listener(
                         move |app, _, _, cx| {
                             if tab == PanelId::Processes {
                                 app.panel_ui.process_cleared.remove(&session);
@@ -2505,14 +2570,41 @@ impl Desktop {
                             .ml_auto()
                             .text_size(meta)
                             .text_color(faint)
-                            .child(format!("{} tokens used", token_count(used))),
+                            .child(trf("{count} tokens used", &[("count", &token_count(used))])),
                     )
                 })
                 .into_any_element(),
         )
     }
 
-    fn changed_files(&self) -> BTreeMap<String, ChangedFile> {
+    // Memoized on everything the build below reads; a frame with no change reuses the last map.
+    fn changed_files(&self) -> std::rc::Rc<BTreeMap<String, ChangedFile>> {
+        use std::hash::{Hash, Hasher};
+        let mut key = std::collections::hash_map::DefaultHasher::new();
+        {
+            let mut events = self.panel_ui.events.borrow_mut();
+            events.refresh(&self.store);
+            (&events.session, events.version).hash(&mut key);
+        }
+        (&self.store.current, self.panel_ui.files_gen, self.panel_ui.files_ready, &self.panel_ui.files_request).hash(&mut key);
+        for agent in self.agents() {
+            (&agent.id, &agent.name, agent_chip(agent)).hash(&mut key);
+            for file in agent.files.iter().filter(|file| file.mode == FileTouchMode::Edited) {
+                (&file.path, file.add.to_bits(), file.rm.to_bits(), file.at.to_bits()).hash(&mut key);
+            }
+        }
+        let key = key.finish();
+        if let Some((memo, files)) = &*self.panel_ui.changed_memo.borrow()
+            && *memo == key
+        {
+            return std::rc::Rc::clone(files);
+        }
+        let files = std::rc::Rc::new(self.build_changed_files());
+        *self.panel_ui.changed_memo.borrow_mut() = Some((key, std::rc::Rc::clone(&files)));
+        files
+    }
+
+    fn build_changed_files(&self) -> BTreeMap<String, ChangedFile> {
         let mut files: BTreeMap<String, ChangedFile> = BTreeMap::new();
         let mut events = self.panel_ui.events.borrow_mut();
         events.refresh(&self.store);
@@ -2590,7 +2682,7 @@ impl Desktop {
         let p = self.palette;
         let meta = self.text_scale.size(TypeRole::Meta);
         let caption = self.text_scale.size(TypeRole::Caption);
-        let mut files = self.changed_files().into_iter().collect::<Vec<_>>();
+        let mut files = self.changed_files().iter().map(|(path, file)| (path.clone(), file.clone())).collect::<Vec<_>>();
         let view_root = self.store.selected_view_root();
         if let Some(root) = view_root {
             files.retain(|(path, _)| std::path::Path::new(path).starts_with(root));
@@ -2681,7 +2773,7 @@ impl Desktop {
         }
         let list = div()
             .id("work-files")
-            .when(full, |list| list.role(Role::ListBox).aria_label("Changed files").flex_1().min_h_0()
+            .when(full, |list| list.role(Role::ListBox).aria_label(tr("Changed files")).flex_1().min_h_0()
                 .track_scroll(&self.panel_ui.work_file_scroll).overflow_y_scroll())
             .p(px(6.))
             .flex()
@@ -2697,20 +2789,18 @@ impl Desktop {
                         .text_size(meta)
                         .text_color(p.muted)
                         .child(div().flex_1().truncate().child(if root_label.is_empty() {
-                            "Changed this session".to_owned()
+                            tr("Changed this session").to_owned()
                         } else {
                             root_label.to_owned()
                         }))
                         .when(view_root.is_some(), |row| row.child(
                             Button::new("work-root-files").ghost().xsmall()
                                 .icon(crate::dock::chrome_icon(IconName::Folder))
-                                .tooltip("Browse files").accessibility_label("Browse files")
+                                .tooltip(tr("Browse files")).accessibility_label(tr("Browse files"))
                                 .on_click(cx.listener(|app, _, window, cx| app.open_file_tree(window, cx))),
                         ))
-                        .child(format!(
-                            "{} file{}",
-                            files.len(),
-                            if files.len() == 1 { "" } else { "s" }
+                        .child(trf(
+                            if files.len() == 1 { "{n} file" } else { "{n} files" }, &[("n", &files.len())],
                         ))
                         .child(
                             div()
@@ -2720,7 +2810,7 @@ impl Desktop {
                         .child(div().text_color(p.red).child(format!("−{removals}"))),
             )
             .when(files.is_empty(), |list| {
-                list.child(div().pt(px(4.)).text_color(p.muted).child("Nothing changed yet."))
+                list.child(div().pt(px(4.)).text_color(p.muted).child(tr("Nothing changed yet.")))
             })
             .children(files.iter().enumerate().map(|(index, (path, file))| {
                 let relative = std::path::Path::new(&path)
@@ -2867,7 +2957,7 @@ impl Desktop {
             view.clone().into_any_element()
         } else if let Some(path) = picked {
             let path = path.to_owned();
-            div().p(px(12.)).child(Button::new("open-work-file").ghost().small().label("Open file")
+            div().p(px(12.)).child(Button::new("open-work-file").ghost().small().label(tr("Open file"))
                 .on_click(cx.listener(move |app, _, window, cx| app.open_file_diff(&path, window, cx))))
                 .into_any_element()
         } else {

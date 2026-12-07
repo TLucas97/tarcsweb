@@ -1,3 +1,4 @@
+import { tr, locale } from './i18n.ts';
 import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { create } from 'zustand';
@@ -21,13 +22,13 @@ const AgentChat = lazy(() => import('./AgentChat.tsx'));
 const tok = (n: number) => (n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
 // "Codex · gpt-5.5 · low", so Codex rows stand apart from Claude's. A workflow run has no model: its agent count, and its agents their phase.
 const modelLine = (a: AgentRow) => {
-  if (a.kind === 'workflow') return `${a.agents ?? 0} agent${a.agents === 1 ? '' : 's'}`;
-  if (a.parent) return a.phase || 'workflow agent';
+  if (a.kind === 'workflow') return tr(a.agents === 1 ? "{n} agent" : "{n} agents", { n: a.agents ?? 0 });
+  if (a.parent) return a.phase || tr("workflow agent");
   return `${KIND_PREFIX[a.kind] ?? ''}${a.model}${a.effort ? ` · ${a.effort}` : ''}`;
 };
 const KIND_PREFIX: Partial<Record<AgentRow['kind'], string>> = { codex: 'Codex · ', opencode: 'OpenCode · ' };
-const WfTag = ({ a }: { a: AgentRow }) => (a.kind === 'workflow' ? <span className="wf-tag">workflow</span> : null);
-const tierLabel = (a: AgentRow) => a.serviceTier === 'priority' ? 'Fast' : a.serviceTier === 'ultrafast' ? 'Ultrafast' : null;
+const WfTag = ({ a }: { a: AgentRow }) => (a.kind === 'workflow' ? <span className="wf-tag">{tr("workflow")}</span> : null);
+const tierLabel = (a: AgentRow) => a.serviceTier === 'priority' ? tr("Fast##tier") : a.serviceTier === 'ultrafast' ? tr("Ultrafast##tier") : null;
 
 // A running agent's text reloads at most this often; the trailing load brings the last rev.
 const AGENT_LOAD_MS = 1000;
@@ -119,7 +120,7 @@ function Elapsed({ x, flap = false }: { x: { startedAt: number; endedAt: number 
 // "now" or how long ago, refreshed every few seconds.
 function Ago({ at }: { at: number }) {
   const now = useClock(5000);
-  return <>{now - at < 5000 ? 'now' : dur(now - at)}</>;
+  return <>{now - at < 5000 ? tr("now") : dur(now - at)}</>;
 }
 
 // A running agent with no message, tool result or task event for this long looks stuck; builds get longer.
@@ -136,7 +137,7 @@ function useQuiet(a: AgentRow) {
 function Quiet({ a }: { a: AgentRow }) {
   const q = useQuiet(a);
   if (!q) return null;
-  return <span className="ag-quiet" title={`No new activity for ${roughDur(q)}${a.shell ? ' while a command runs' : ''}`}>· quiet {roughDur(q)}</span>;
+  return <span className="ag-quiet" title={tr(a.shell ? "No new activity for {duration} while a command runs" : "No new activity for {duration}", { duration: roughDur(q) })}>{tr("· quiet {duration}", { duration: roughDur(q) })}</span>;
 }
 
 // Stop sent from this page: "Stopping…" until the row ends, "Did not stop" if it still runs after STOP_WAIT_MS.
@@ -195,23 +196,23 @@ const Stop = () => (
 );
 
 // The row's state as words: its icon alone says nothing to a screen reader.
-const STATE_WORD: Record<AgentRow['state'], string> = { running: 'working', waiting: 'needs you', done: 'finished', failed: 'failed', stopped: 'stopped' };
+const STATE_WORD: Record<AgentRow['state'], string> = { running: tr("working"), waiting: tr("needs you"), done: tr("finished"), failed: tr("failed"), stopped: tr("stopped") };
 
 // still: the detail's header, where the chat's end line is the one that animates.
 function StateIcon({ a, still = false }: { a: AgentRow; still?: boolean }) {
   const quiet = useQuiet(a);
-  if (quiet) return <span className="g gled" title={`Quiet for ${roughDur(quiet)}`}><span className="dot qled"></span></span>;
+  if (quiet) return <span className="g gled" title={tr("Quiet for {duration}", { duration: roughDur(quiet) })}><span className="dot qled"></span></span>;
   if (live(a.state)) return <span className="g gled"><Robot size={GLYPH} state={a.state === 'waiting' ? 'needs' : activityOf(a.now)} still={still} /></span>;
   if (a.state === 'done') return <span className="ic ok"><Check /></span>;
   // A red "!" like the rail's failed badge, so failure never reads as the running dot grid.
   if (a.state === 'failed') {
     return (
-      <span className="ic bad" title="Failed">
+      <span className="ic bad" title={tr("Failed")}>
         <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="6" fill="currentColor" /><path d="M7 3.6v4.2" stroke="var(--surface)" strokeWidth="1.6" strokeLinecap="round" /><circle cx="7" cy="10.3" r=".95" fill="var(--surface)" /></svg>
       </span>
     );
   }
-  return <span className="ic off" title="Stopped"><Stop /></span>;
+  return <span className="ic off" title={tr("Stopped")}><Stop /></span>;
 }
 
 function FileChip({ f, q, full }: { f: FileTouch; q: string; full: boolean }) {
@@ -234,13 +235,13 @@ function StepsText({ s }: { s: Steps }) {
   const counting = s.avgMs !== null && s.done < s.total;
   const now = useClock(counting ? 1000 : 0);
   const left = counting ? s.avgMs! * (s.total - s.done) - (now - s.lastAt) : null;
-  return <Flap text={`${s.done}/${s.total}${left !== null && left > 0 ? ` · ~${dur(left)} left` : ''}`} />;
+  return <Flap text={`${s.done}/${s.total}${left !== null && left > 0 ? tr(" · ~{duration} left", { duration: dur(left) }) : ''}`} />;
 }
 
 // The clock slot: elapsed time, or the wait, or how a stop sent from here is going.
 function RowClock({ a, stop }: { a: AgentRow; stop: 'stopping' | 'failed' | null }) {
   const now = useClock(a.endedAt === null && a.state !== 'waiting' && !stop ? 1000 : 0);
-  const text = stop === 'stopping' ? 'Stopping…' : stop === 'failed' ? 'Did not stop' : a.state === 'waiting' ? 'needs you' : elapsed(a, now);
+  const text = stop === 'stopping' ? tr("Stopping…") : stop === 'failed' ? tr("Did not stop") : a.state === 'waiting' ? tr("needs you") : elapsed(a, now);
   return <Flap text={text} hops={TIMER_HOPS} />;
 }
 
@@ -293,8 +294,8 @@ function Agent({ a, q, open, onToggle, sessionId }: { a: AgentRow; q: string; op
         )}
         <span className={`t${stop === 'failed' ? ' ag-nostop' : ''}`}><RowClock a={a} stop={stop} /></span>
         {a.canStop && (
-          <button className="ag-stop" aria-label={stop === 'stopping' ? `Stopping ${a.name}` : a.main ? 'Stop this turn' : `Stop ${a.name}`}
-            title={stop === 'stopping' ? 'Stopping…' : stop === 'failed' ? 'Did not stop; try again' : a.main ? 'Stop this turn' : 'Stop agent'}
+          <button className="ag-stop" aria-label={stop === 'stopping' ? tr("Stopping {name}", { name: a.name }) : a.main ? tr("Stop this turn") : tr("Stop {name}", { name: a.name })}
+            title={stop === 'stopping' ? tr("Stopping…") : stop === 'failed' ? tr("Did not stop; try again") : a.main ? tr("Stop this turn") : tr("Stop agent")}
             disabled={stop === 'stopping'} onClick={(e) => { e.stopPropagation(); stopAgent(sessionId, a); }}>
             <Stop />
           </button>
@@ -304,11 +305,11 @@ function Agent({ a, q, open, onToggle, sessionId }: { a: AgentRow; q: string; op
         <span>{hl(modelLine(a), q)}</span>
         <Quiet a={a} />
         {a.tokens !== null && (
-          <span className="ctx" title="Context in use">·{a.window && <i><b style={{ width: pct(a.tokens, a.window) }}></b></i>}{tok(a.tokens)}{a.window && `/${tok(a.window)}`} ctx</span>
+          <span className="ctx" title={tr("Context in use")}>·{a.window && <i><b style={{ width: pct(a.tokens, a.window) }}></b></i>}{tok(a.tokens)}{a.window && `/${tok(a.window)}`}{tr(" ctx")}</span>
         )}
-        {!!a.used && <span title="Tokens used so far">· {tok(a.used)} used</span>}
+        {!!a.used && <span title={tr("Tokens used so far")}>{tr("· {count} used", { count: tok(a.used) })}</span>}
         {a.followUpCount > 0 && (
-          <span className="fu" title={a.lastFollowUp ?? undefined}>· {a.followUpCount} follow-up{a.followUpCount > 1 ? 's' : ''}</span>
+          <span className="fu" title={a.lastFollowUp ?? undefined}>{tr(a.followUpCount > 1 ? "· {n} follow-ups" : "· {n} follow-up", { n: a.followUpCount })}</span>
         )}
       </div>
       {(err || doing) && (
@@ -322,7 +323,7 @@ function Agent({ a, q, open, onToggle, sessionId }: { a: AgentRow; q: string; op
       {shown.length > 0 && (
         <div className={`files mono${full ? ' full' : ''}`}>
           {shown.map((f) => <FileChip key={f.path} f={f} q={q} full={full} />)}
-          {more > 0 && <span className="fmore">{more.toLocaleString('en-US')} more</span>}
+          {more > 0 && <span className="fmore">{tr("{n} more", { n: more.toLocaleString(locale) })}</span>}
         </div>
       )}
     </div>
@@ -330,7 +331,7 @@ function Agent({ a, q, open, onToggle, sessionId }: { a: AgentRow; q: string; op
 }
 
 // Full screen: agents in start order on one time axis, and what the picked one was asked and reported.
-const hhmm = (t: number) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const hhmm = (t: number) => new Date(t).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
 const AXIS_STEPS = [1, 2, 5, 10, 15, 20, 30, 45, 60, 90, 120].map((m) => m * 60_000);
 
 function AgentsFull({ agents, procs, sessionId, sel, onSel }: {
@@ -363,7 +364,7 @@ function AgentsFull({ agents, procs, sessionId, sel, onSel }: {
   };
   return (
     <div className="afull">
-      <div className="tline" aria-label="Agents" role="group" onKeyDown={onKey}>
+      <div className="tline" aria-label={tr("Agents")} role="group" onKeyDown={onKey}>
         {order.map((a) => {
           const i = subs.indexOf(a);
           const left = ((a.startedAt - t0) / span) * 100;
@@ -375,14 +376,14 @@ function AgentsFull({ agents, procs, sessionId, sel, onSel }: {
             >
               <span className="no">{a.main ? '' : i + 1}</span>
               <span className="st"><StateIcon a={a} /></span>
-              <span className="nm"><b>{a.name}</b><small>{a.kind === 'workflow' ? `workflow · ${modelLine(a)}` : modelLine(a)}</small>{live(a.state) && <small>{a.steps && <><StepsText s={a.steps} /> · </>}{a.now}</small>}</span>
+              <span className="nm"><b>{a.name}</b><small>{a.kind === 'workflow' ? tr("workflow · {model}", { model: modelLine(a) }) : modelLine(a)}</small>{live(a.state) && <small>{a.steps && <><StepsText s={a.steps} /> · </>}{a.now}</small>}</span>
               {a.main ? <span className="gantt none"></span> : (
-                <span className="gantt" title={`Started ${hhmm(a.startedAt)} · ${live(a.state) ? 'running' : 'ran'} ${elapsed(a, now)}`}>
+                <span className="gantt" title={tr(live(a.state) ? "Started {time} · running {duration}" : "Started {time} · ran {duration}", { time: hhmm(a.startedAt), duration: elapsed(a, now) })}>
                   <i className={a.state} style={{ left: `${Math.max(0, Math.min(100, left))}%`, width: `${Math.max(0.6, Math.min(100 - left, width))}%` }}></i>
                   <em className="now" style={{ left: `${nowAt}%` }}></em>
                 </span>
               )}
-              <span className="t">{a.state === 'waiting' ? 'needs you' : elapsed(a, now)}</span>
+              <span className="t">{a.state === 'waiting' ? tr("needs you") : elapsed(a, now)}</span>
             </button>
           );
         })}
@@ -390,7 +391,7 @@ function AgentsFull({ agents, procs, sessionId, sel, onSel }: {
       </div>
       {picked
         ? <AgentDetail key={`${sessionId}|${picked.id}`} a={picked} sessionId={sessionId} procs={procs.filter((p) => p.owner?.id === picked.id)} />
-        : <div className="adet"><div className="empty">No subagents yet.</div></div>}
+        : <div className="adet"><div className="empty">{tr("No subagents yet.")}</div></div>}
     </div>
   );
 }
@@ -398,7 +399,7 @@ function AgentsFull({ agents, procs, sessionId, sel, onSel }: {
 // Stops a running process from a log's header; the row's own state says when it ended.
 function LogStop({ sessionId, p }: { sessionId: string; p: ProcRow | undefined }) {
   if (p?.state !== 'running') return null;
-  return <button type="button" className="btnx" onClick={() => send({ type: 'stop-task', sessionId, taskId: p.id })}><Stop /> Stop</button>;
+  return <button type="button" className="btnx" onClick={() => send({ type: 'stop-task', sessionId, taskId: p.id })}><Stop />{" "}{tr("Stop")}</button>;
 }
 
 // One agent run: who it is and how it stands up top, then the run read as a chat (AgentChat.tsx, loaded on first open).
@@ -407,7 +408,7 @@ function AgentDetail({ a, sessionId, procs }: { a: AgentRow; sessionId: string; 
   const tier = tierLabel(a);
   const stop = useStopMark(sessionId, a);
   const t = useAgentText(sessionId, a);
-  const what = a.main ? 'Stop turn' : a.kind === 'workflow' ? 'Stop workflow' : 'Stop agent';
+  const what = a.main ? tr("Stop turn") : a.kind === 'workflow' ? tr("Stop workflow") : tr("Stop agent");
   // A picked process's log takes the chat's place until it is picked again or closed.
   const [logId, setLogId] = useState<string | null>(null);
   const log = useStore((s) => s.log);
@@ -425,7 +426,7 @@ function AgentDetail({ a, sessionId, procs }: { a: AgentRow; sessionId: string; 
     setLogId(p.id);
   };
   const back = (
-    <button type="button" className="fx-btn" aria-label="Back to the chat" title="Back to the chat" onClick={() => setLogId(null)}>
+    <button type="button" className="fx-btn" aria-label={tr("Back to the chat")} title={tr("Back to the chat")} onClick={() => setLogId(null)}>
       <XIcon />
     </button>
   );
@@ -438,7 +439,7 @@ function AgentDetail({ a, sessionId, procs }: { a: AgentRow; sessionId: string; 
           <WfTag a={a} />
           {a.canStop && (
             <button className="btnx" disabled={stop === 'stopping'} onClick={() => stopAgent(sessionId, a)}>
-              <Stop /> {stop === 'stopping' ? 'Stopping…' : stop === 'failed' ? `Did not stop · ${what}` : what}
+              <Stop /> {stop === 'stopping' ? tr("Stopping…") : stop === 'failed' ? tr("Did not stop · {action}", { action: what }) : what}
             </button>
           )}
         </div>
@@ -446,16 +447,16 @@ function AgentDetail({ a, sessionId, procs }: { a: AgentRow; sessionId: string; 
           <span>{modelLine(a)}</span>
           {tier && <span className="ag-tier">{tier}</span>}
           {running && <span>{a.steps && <><StepsText s={a.steps} /> · </>}{a.now}</span>}
-          <span>{a.state === 'waiting' ? 'needs you' : running ? <>running <Elapsed x={a} /></> : `${a.state} in ${a.durationMs ? dur(a.durationMs) : elapsed(a, a.endedAt ?? a.startedAt)}`}</span>
+          <span>{a.state === 'waiting' ? tr("needs you") : running ? <>{tr("running")}{" "}<Elapsed x={a} /></> : tr(a.state === 'done' ? "done in {duration}" : a.state === 'failed' ? "failed in {duration}" : "stopped in {duration}", { duration: a.durationMs ? dur(a.durationMs) : elapsed(a, a.endedAt ?? a.startedAt) })}</span>
           <Quiet a={a} />
           {/* Wall clock, like the timeline axis; an offset from the first agent read 0:00 whenever it was the only one. */}
-          {!a.main && <span>started {hhmm(a.startedAt)}</span>}
-          {a.tokens !== null && <span>{tok(a.tokens)}{a.window && `/${tok(a.window)}`} context</span>}
-          {!!a.used && <span>{tok(a.used)} tokens used</span>}
-          {!!a.toolUses && <span>{a.toolUses} tool call{a.toolUses > 1 ? 's' : ''}</span>}
+          {!a.main && <span>{tr("started {time}", { time: hhmm(a.startedAt) })}</span>}
+          {a.tokens !== null && <span>{tr("{count} context", { count: tok(a.tokens) + (a.window ? `/${tok(a.window)}` : a.window === 0 ? '0' : '') })}</span>}
+          {!!a.used && <span>{tr("{count} tokens used", { count: tok(a.used) })}</span>}
+          {!!a.toolUses && <span>{tr(a.toolUses > 1 ? "{n} tool calls" : "{n} tool call", { n: a.toolUses })}</span>}
         </div>
         {procs.length > 0 && (
-          <div className="ad-procs" role="group" aria-label={`Processes ${a.name} started`}>
+          <div className="ad-procs" role="group" aria-label={tr("Processes {name} started", { name: a.name })}>
             {procs.map((p) => {
               const note = procNote(p);
               return (
@@ -481,13 +482,13 @@ function AgentDetail({ a, sessionId, procs }: { a: AgentRow; sessionId: string; 
   );
 }
 
-const PROC_LABEL = { running: 'running', done: 'done', failed: 'failed', stopped: 'stopped' } as const;
+const PROC_LABEL = { running: tr("running"), done: tr("done##process"), failed: tr("failed"), stopped: tr("stopped") } as const;
 const PROC_CLASS = { running: 'run', done: 'done', failed: 'fail', stopped: 'off' } as const;
 
 // The Bash description when there is one; otherwise the command without its leading `cd <dir> &&`.
 export const procName = (p: ProcRow) => p.label || p.command.replace(/^cd\s+("[^"]*"|'[^']*'|\S+)\s*&&\s*/, '');
 // Running and done read from the dot and the clock; only the outcomes worth a look get a word.
-const procNote = (p: ProcRow) => (p.state === 'failed' ? (p.exit ? `exit ${p.exit}` : 'failed') : p.state === 'stopped' ? 'stopped' : null);
+const procNote = (p: ProcRow) => (p.state === 'failed' ? (p.exit ? tr("exit {code}", { code: p.exit }) : tr("failed")) : p.state === 'stopped' ? tr("stopped") : null);
 // Finished rows only need a rough age, so the column stays short and quiet.
 const roughDur = (ms: number) => {
   const m = Math.floor(ms / 60000);
@@ -507,7 +508,7 @@ const OWNER_TAG: Partial<Record<Owner['kind'], string>> = { codex: 'Codex', open
 function OwnerTag({ o, q }: { o: Owner; q: string }) {
   const tag = OWNER_TAG[o.kind];
   return (
-    <span className={`pr-own ${o.kind}`} title={`Started by ${tag ? `${tag} · ` : ''}${o.label}`}>
+    <span className={`pr-own ${o.kind}`} title={tr("Started by {name}", { name: `${tag ? `${tag} · ` : ''}${o.label}` })}>
       {tag && <i>{tag}</i>}<span>{hl(o.label, q)}</span>
     </span>
   );
@@ -515,7 +516,7 @@ function OwnerTag({ o, q }: { o: Owner; q: string }) {
 
 const procMatch = (p: ProcRow, q: string) => `${p.command}\n${p.label ?? ''}\n${p.owner?.label ?? ''}`.toLowerCase().includes(q);
 
-const OWNER_KIND: Record<Owner['kind'], string> = { main: 'Main', agent: 'Subagent', codex: 'Codex', opencode: 'OpenCode' };
+const OWNER_KIND: Record<Owner['kind'], string> = { main: tr("Main"), agent: tr("Subagent"), codex: 'Codex', opencode: 'OpenCode' };
 const MAIN: Owner = { kind: 'main', label: 'Main session' };
 
 // Processes split by who started them, in order of each owner's first process.
@@ -538,7 +539,7 @@ function OwnerHead({ o, rows, q }: { o: Owner; rows: ProcRow[]; q: string }) {
       <b aria-hidden="true">{OWNER_KIND[o.kind][0]}</b>
       <span>{o.kind === 'main' ? OWNER_KIND.main : hl(o.label, q)}</span>
       {o.kind !== 'main' && <i>{OWNER_KIND[o.kind]}</i>}
-      <small>{running ? `${running} running` : rows.length}</small>
+      <small>{running ? tr(running === 1 ? "{n} running##singular" : "{n} running", { n: running }) : rows.length}</small>
     </div>
   );
 }
@@ -549,7 +550,7 @@ function ProcItem({ p, q, sessionId, own = true }: { p: ProcRow; q: string; sess
   const note = procNote(p);
   return (
     <div className={`pr ${PROC_CLASS[p.state]}`}>
-      <button className="pr-open" data-proc={p.id} title={p.command} aria-label={`${name}, ${note ?? PROC_LABEL[p.state]}${p.owner ? `, started by ${p.owner.label}` : ''}`} onClick={() => openLog(sessionId, p.id)}>
+      <button className="pr-open" data-proc={p.id} title={p.command} aria-label={`${name}, ${note ?? PROC_LABEL[p.state]}${p.owner ? tr(", started by {name}", { name: p.owner.label }) : ''}`} onClick={() => openLog(sessionId, p.id)}>
         <ProcLed state={p.state} />
         <span className={`c${p.label ? '' : ' mono'}`}>{hl(name, q)}</span>
         {note && <span className="i">{note}</span>}
@@ -557,7 +558,7 @@ function ProcItem({ p, q, sessionId, own = true }: { p: ProcRow; q: string; sess
         <span className="t"><ProcClock p={p} /></span>
       </button>
       {p.state === 'running' && (
-        <button className="pr-stop" aria-label={`Stop ${name}`} title="Stop" onClick={() => send({ type: 'stop-task', sessionId, taskId: p.id })}><Stop /></button>
+        <button className="pr-stop" aria-label={`Stop ${name}`} title={tr("Stop")} onClick={() => send({ type: 'stop-task', sessionId, taskId: p.id })}><Stop /></button>
       )}
     </div>
   );
@@ -590,7 +591,7 @@ function ProcsFull({ procs, sessionId }: { procs: ProcRow[]; sessionId: string }
   const shown = log?.inline && picked && log.taskId === picked.id ? log : null;
   return (
     <div className="afull pfull">
-      <div className="tline" aria-label="Processes" role="group" onKeyDown={onKey}>
+      <div className="tline" aria-label={tr("Processes")} role="group" onKeyDown={onKey}>
         {procs.map((p) => {
           const note = procNote(p);
           return (
@@ -656,13 +657,13 @@ export function Processes({ on, full, slot }: { on: boolean; full: boolean; slot
   }, [on, full, list.length]);
 
   const tools = (
-    <HeaderSearch searching={searching} setSearch={setSearch} query={query} placeholder="Search processes or owners" what="processes"
+    <HeaderSearch searching={searching} setSearch={setSearch} query={query} placeholder={tr("Search processes or owners")} what={tr("processes")}
       onQuery={(v) => {
         setQuery(v);
         if (listRef.current) listRef.current.scrollTop = 0;
       }}
     >
-      {!!all?.length && !searching && <span className="pr-run">{running} running</span>}
+      {!!all?.length && !searching && <span className="pr-run">{tr(running === 1 ? "{n} running##singular" : "{n} running", { n: running })}</span>}
     </HeaderSearch>
   );
 
@@ -684,13 +685,13 @@ export function Processes({ on, full, slot }: { on: boolean; full: boolean; slot
                       </div>
                     ))
                   : list.map((p) => <ProcItem key={p.id} p={p} q={q} sessionId={sessionId} />)
-                : <div className="empty">{q ? `No process matches “${query.trim()}”` : 'No processes yet.'}</div>}
+                : <div className="empty">{q ? tr("No process matches “{query}”", { query: query.trim() }) : tr("No processes yet.")}</div>}
             </div>
           )}
           {sessionId && (finished.length > 0 || hidden.size > 0) && (
             <div className="aclean">
-              {finished.length > 0 && <button className="btnx" onClick={clearFinished}>Clear {finished.length} finished</button>}
-              {hidden.size > 0 && <button className="btnx" onClick={showCleared}>Show {hidden.size} cleared</button>}
+              {finished.length > 0 && <button className="btnx" onClick={clearFinished}>{tr(finished.length === 1 ? "Clear {n} finished##singular" : "Clear {n} finished", { n: finished.length })}</button>}
+              {hidden.size > 0 && <button className="btnx" onClick={showCleared}>{tr(hidden.size === 1 ? "Show {n} cleared##singular" : "Show {n} cleared", { n: hidden.size })}</button>}
             </div>
           )}
         </div></div>
@@ -720,23 +721,23 @@ export function closeLog() {
 }
 
 const FOOT = {
-  live: 'Live output from the CLI, last 8 KB · keeps streaming while it runs',
-  file: 'Read from the output file the SDK reported',
-  summary: 'No output to read; this is the task summary from the SDK',
+  live: tr("Live output from the CLI, last 8 KB · keeps streaming while it runs"),
+  file: tr("Read from the output file the SDK reported"),
+  summary: tr("No output to read; this is the task summary from the SDK"),
 };
 
 // "last output 12s ago", or "no new output in 2m" when older output has no time.
-const quietLine = (q: NonNullable<ProcLogState['quiet']>, now: number) => (q.exact ? `last output ${dur(now - q.at)} ago` : `no new output in ${dur(now - q.at)}`);
+const quietLine = (q: NonNullable<ProcLogState['quiet']>, now: number) => (tr(q.exact ? "last output {duration} ago" : "no new output in {duration}", { duration: dur(now - q.at) }));
 
 // Output, then each file the command writes to; shown only when there is more than one.
 function SourceTabs({ log }: { log: ProcLogState }) {
   if (log.sources.length < 2) return null;
   return (
-    <div className="plog-src" role="group" aria-label="Output source">
+    <div className="plog-src" role="group" aria-label={tr("Output source")}>
       {log.sources.map((s) => (
         <button
           key={s.key} type="button" aria-pressed={s.key === log.shown} onClick={() => pickLogSource(s.key)}
-          title={s.path ?? (s.kind === 'summary' ? 'Task summary from the SDK' : 'What the command printed')}
+          title={s.path ?? (tr(s.kind === 'summary' ? "Task summary from the SDK" : "What the command printed"))}
         >
           {s.label}
         </button>
@@ -761,7 +762,7 @@ export function LogBody({ log, expand }: { log: ProcLogState; expand?: ReactNode
       <div className={`fh${proc?.label ? '' : ' mono'}`}>
         <span className="n" title={proc?.command}>{proc ? procName(proc) : log.taskId}</span>
         {proc && <span className={`st${proc.state === 'failed' ? ' fail' : ''}`}>{PROC_LABEL[proc.state]}</span>}
-        {proc?.state === 'running' && log.quiet && <span className="quiet" title="Time since any of its outputs last grew" ref={tickText((now) => quietLine(log.quiet!, now), true)}></span>}
+        {proc?.state === 'running' && log.quiet && <span className="quiet" title={tr("Time since any of its outputs last grew")} ref={tickText((now) => quietLine(log.quiet!, now), true)}></span>}
         {proc && <span className="end" ref={tickText((now) => elapsed(proc, now), running)}></span>}
         {expand}
       </div>
@@ -775,7 +776,7 @@ export function LogBody({ log, expand }: { log: ProcLogState; expand?: ReactNode
           }}
         />
       </Suspense>
-      <div className="plog-foot">{log.source === 'redirect' ? `Read from ${log.path ?? 'the file'}, where the command writes its output · keeps updating while it runs` : log.source ? FOOT[log.source] : ' '}{log.truncated && ' · older output cut'}</div>
+      <div className="plog-foot">{log.source === 'redirect' ? tr("Read from {path}, where the command writes its output · keeps updating while it runs", { path: log.path ?? tr("the file") }) : log.source ? FOOT[log.source] : ' '}{log.truncated && tr(" · older output cut")}</div>
     </>
   );
 }
@@ -802,10 +803,10 @@ function ProcLog() {
 
   const expand = (
     <button
-      type="button" className="fx-btn" aria-label="Open the log full screen" title="Full screen"
+      type="button" className="fx-btn" aria-label={tr("Open the log full screen")} title={tr("Full screen")}
       onClick={() => {
         if (!log) return;
-        openLogView(log.taskId, ref.current!, proc ? procName(proc) : 'Process');
+        openLogView(log.taskId, ref.current!, proc ? procName(proc) : tr("Process"));
         ref.current!.hidePopover();
       }}
     >
@@ -814,7 +815,7 @@ function ProcLog() {
   );
 
   return (
-    <div className="pop plog" popover="auto" ref={ref} aria-label="Process output">
+    <div className="pop plog" popover="auto" ref={ref} aria-label={tr("Process output")}>
       {log && !log.inline && <LogBody key={`${log.sessionId}:${log.taskId}`} log={log} expand={expand} />}
     </div>
   );
@@ -850,7 +851,7 @@ function HeaderSearch({ searching, setSearch, query, onQuery, placeholder, what,
           }}
         />
       </label>
-      <button className="min sbtn" aria-label={searching ? 'Close search' : `Search ${what}`} title={searching ? 'Close search' : placeholder} onClick={() => setSearch(!searching)}>
+      <button className="min sbtn" aria-label={searching ? tr("Close search") : tr("Search {what}", { what })} title={searching ? tr("Close search") : placeholder} onClick={() => setSearch(!searching)}>
         <SearchIcon />
         <svg className="x" width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" /></svg>
       </button>
@@ -992,15 +993,15 @@ export function Agents({ on, full, head, others, slot }: { on: boolean; full: bo
 
   // Search and Stop all live in the card's header while this tab shows, so the list starts right under it.
   const tools = (
-    <HeaderSearch searching={searching} setSearch={setSearch} query={query} placeholder="Search agents or files" what="agents"
+    <HeaderSearch searching={searching} setSearch={setSearch} query={query} placeholder={tr("Search agents or files")} what={tr("agents")}
       onQuery={(v) => {
         setQuery(v);
         if (listRef.current) listRef.current.scrollTop = 0;
       }}
     >
       {sessionId && stoppable.length >= 2 && (
-        <button className={`btnx ph-stopall${armed ? ' armed' : ''}`} aria-label={armed ? `Stop ${stoppable.length} agents?` : 'Stop all running agents'} title={armed ? `Click again to stop ${stoppable.length} agents` : 'Stop every running agent'} onClick={(e) => { e.stopPropagation(); stopAll(); }}>
-          <Stop /><span className="lbl">{armed ? `Stop ${stoppable.length} agents?` : 'Stop all'}</span>
+        <button className={`btnx ph-stopall${armed ? ' armed' : ''}`} aria-label={armed ? tr("Stop {n} agents?", { n: stoppable.length }) : tr("Stop all running agents")} title={armed ? tr("Click again to stop {n} agents", { n: stoppable.length }) : tr("Stop every running agent")} onClick={(e) => { e.stopPropagation(); stopAll(); }}>
+          <Stop /><span className="lbl">{armed ? tr("Stop {n} agents?", { n: stoppable.length }) : tr("Stop all")}</span>
         </button>
       )}
     </HeaderSearch>
@@ -1012,31 +1013,31 @@ export function Agents({ on, full, head, others, slot }: { on: boolean; full: bo
       <section className={`panel${full ? ' full' : ''}`} id="sc-agents" role="tabpanel" aria-labelledby="sc-t-agents" hidden={!on}>
         {head !== undefined && <div className="ph"><span className="now">{head}</span></div>}
         <div className="body"><div>
-          {head !== undefined && <div className="pr-h cmd-sec"><span>This session</span>{runningCount > 0 && <span><Flap text={`${runningCount} running`} /></span>}</div>}
+          {head !== undefined && <div className="pr-h cmd-sec"><span>{tr("This session")}</span>{runningCount > 0 && <span><Flap text={`${runningCount} running`} /></span>}</div>}
           {full && sessionId && active ? (
             <AgentsFull agents={rows} procs={panel?.procs ?? []} sessionId={sessionId} sel={sel} onSel={setSel} />
           ) : (
           <div className="alist" ref={listRef} onScroll={fades}>
             {!active || !sessionId ? (
-              <div className="empty">No agents yet. They show up here once the session starts working.</div>
+              <div className="empty">{tr("No agents yet. They show up here once the session starts working.")}</div>
             ) : subRows.length ? (
               topRows.map((a) => {
                 const kids = kidsOf.get(a.id);
                 if (!kids) return agentRow(a);
                 kids.sort((x, y) => x.startedAt - y.startedAt);
-                return [agentRow(a), <div key={`${a.id}:kids`} className="wf-kids" role="group" aria-label={`${a.name} agents`}>{kids.map(agentRow)}</div>];
+                return [agentRow(a), <div key={`${a.id}:kids`} className="wf-kids" role="group" aria-label={tr("{name} agents", { name: a.name })}>{kids.map(agentRow)}</div>];
               })
             ) : (
-              <div className="empty">{q ? `No agent touched “${query.trim()}”` : 'No subagents yet. The main thread shows in the conversation.'}</div>
+              <div className="empty">{q ? tr("No agent touched “{query}”", { query: query.trim() }) : tr("No subagents yet. The main thread shows in the conversation.")}</div>
             )}
           </div>
           )}
           {others}
           {sessionId && (finished.length > 0 || hidden.size > 0 || usedSum > 0) && (
             <div className="aclean">
-              {finished.length > 0 && <button className="btnx" onClick={clearFinished}>Clear {finished.length} finished</button>}
-              {hidden.size > 0 && <button className="btnx" onClick={showCleared}>Show {hidden.size} cleared</button>}
-              {usedSum > 0 && <span className="aused" title="Tokens used by the subagents in this panel, cleared ones included">{tok(usedSum)} tokens used</span>}
+              {finished.length > 0 && <button className="btnx" onClick={clearFinished}>{tr(finished.length === 1 ? "Clear {n} finished##singular" : "Clear {n} finished", { n: finished.length })}</button>}
+              {hidden.size > 0 && <button className="btnx" onClick={showCleared}>{tr(hidden.size === 1 ? "Show {n} cleared##singular" : "Show {n} cleared", { n: hidden.size })}</button>}
+              {usedSum > 0 && <span className="aused" title={tr("Tokens used by the subagents in this panel, cleared ones included")}>{tr("{count} tokens used", { count: tok(usedSum) })}</span>}
             </div>
           )}
         </div></div>

@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::{
     protocol::{
         ClientMessage, SkillCatalog, SkillDeep, SkillInfo, SkillOriginKind, SkillPick, SkillUse,
@@ -100,9 +101,9 @@ impl gpui::RenderOnce for IndexProgress {
         }
         let p = self.palette;
         div().id("skills-index-progress").role(Role::ProgressIndicator)
-            .aria_label("Index progress").aria_numeric_value(self.done)
+            .aria_label(tr("Index progress")).aria_numeric_value(self.done)
             .aria_min_numeric_value(0.).aria_max_numeric_value(self.total)
-            .aria_value(format!("{} of {}", self.done, self.total))
+            .aria_value(trf("{at} of {total}", &[("at", &self.done), ("total", &self.total)]))
             .h(px(3.)).mx(px(2.)).mt(px(8.)).mb(px(2.)).rounded(px(2.)).overflow_hidden()
             .bg(p.appearance.color("--track").unwrap_or(p.line))
             .child(div().h_full().w(gpui::relative(fill))
@@ -121,12 +122,12 @@ impl Desktop {
         let query = self.panel_ui.skill_location.query.clone();
         let search = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search skills")
+                .placeholder(tr("Search skills"))
                 .default_value(query)
         });
         let deep_note = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("What are you trying to do?")
+                .placeholder(tr("What are you trying to do?"))
                 .auto_grow(3, 3)
         });
         let view = cx.new(|cx: &mut Context<SkillsView>| {
@@ -213,6 +214,12 @@ impl SkillsView {
 
 impl Render for SkillsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::display_time::render(window, cx, |window, cx| self.render_content(window, cx))
+    }
+}
+
+impl SkillsView {
+    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let app = self.desktop().read(cx);
         let p = app.palette;
         let location = app.panel_ui.skill_location.clone();
@@ -220,7 +227,7 @@ impl Render for SkillsView {
         let mut root = div()
             .id("skills-library")
             .role(Role::Region)
-            .aria_label("Skills library")
+            .aria_label(tr("Skills library"))
             .track_focus(&self.focus)
             .size_full()
             .p(px(8.))
@@ -282,7 +289,7 @@ impl Render for SkillsView {
                             .child(
                                 Input::new(&self.search)
                                     .cleanable(true)
-                                    .aria_label("Search skills")
+                                    .aria_label(tr("Search skills"))
                                     .prefix(gpui_component::Icon::new(IconName::Search))
                                     .h_full()
                                     .appearance(false)
@@ -292,7 +299,7 @@ impl Render for SkillsView {
             );
         if !self.requested {
             return root.children(self.index_status(app, 0., cx))
-                .child(div().p(px(8.)).text_color(p.muted).child("Not connected to the server"));
+                .child(div().p(px(8.)).text_color(p.muted).child(tr("Not connected to the server")));
         }
         if self.session != app.store.current {
             return root;
@@ -320,9 +327,9 @@ impl Render for SkillsView {
                             if busy
                                 && !suggestion.is_some_and(|suggestion| suggestion.deep.is_some())
                             {
-                                "Suggesting…"
+                                tr("Suggesting…")
                             } else {
-                                "Suggest skills"
+                                tr("Suggest skills")
                             },
                         )
                         .disabled(busy || self.session.is_none())
@@ -337,7 +344,7 @@ impl Render for SkillsView {
                         .icon(gpui_component::Icon::empty()
                             .data(br#"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h6M2.5 12h4"/><circle cx="11.75" cy="10.75" r="2.25"/><path d="m13.4 12.4 1.35 1.35"/></svg>"#)
                             .text_color(p.accent_text))
-                        .label("Describe and search deeper")
+                        .label(tr("Describe and search deeper"))
                         .selected(self.deep_open)
                         .disabled(self.session.is_none())
                         .on_click(cx.listener(|view, _, _, cx| {
@@ -352,9 +359,9 @@ impl Render for SkillsView {
                         .text_size(px(12.))
                         .text_color(p.muted)
                         .child(if self.session.is_some() {
-                            "Reads your draft and this chat"
+                            tr("Reads your draft and this chat")
                         } else {
-                            "Open a session to get suggestions"
+                            tr("Open a session to get suggestions")
                         }),
                 ),
         );
@@ -391,7 +398,7 @@ impl Render for SkillsView {
                                 Button::new("skill-recent-switch").cursor_pointer()
                                     .ghost()
                                     .small()
-                                    .label("Recent messages")
+                                    .label(tr("Recent messages"))
                                     .selected(self.recent_messages)
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.recent_messages = !view.recent_messages;
@@ -402,7 +409,7 @@ impl Render for SkillsView {
                                 Button::new("skill-summary-switch").cursor_pointer()
                                     .ghost()
                                     .small()
-                                    .label("Session summary")
+                                    .label(tr("Session summary"))
                                     .selected(self.session_summary)
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.session_summary = !view.session_summary;
@@ -414,7 +421,7 @@ impl Render for SkillsView {
                                 Button::new("run-deep-skills").cursor_pointer()
                                     .primary()
                                     .small()
-                                    .label("Search deeper")
+                                    .label(tr("Search deeper"))
                                     .disabled(!can_search)
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         let note =
@@ -435,7 +442,7 @@ impl Render for SkillsView {
         let index_status = self.index_status(app, pending, cx);
         let Some(catalog) = app.panel_ui.skills_catalog.clone() else {
             return root.children(index_status).child(div().id("skills-catalog-loading").role(Role::Status)
-                .aria_label("Loading skills").flex_1().min_h_0().overflow_hidden()
+                .aria_label(tr("Loading skills")).flex_1().min_h_0().overflow_hidden()
                 .when(self.load_started.elapsed() >= Duration::from_millis(150), |body| {
                     body.children([112., 86., 132., 104., 121., 91.].into_iter().map(|width| {
                         div().flex().items_center().gap(px(8.)).px(px(8.)).h(px(44.)).flex_none()
@@ -495,7 +502,7 @@ impl Render for SkillsView {
                     .items_center()
                     .px(px(6.))
                     .py(px(4.))
-                    .child(div().flex_1().child("All skills"))
+                    .child(div().flex_1().child(tr("All skills")))
                     .child(
                         div()
                             .flex()
@@ -515,8 +522,8 @@ impl Render for SkillsView {
                                     Button::new(label).cursor_pointer()
                                         .ghost()
                                         .small()
-                                        .accessibility_label(label)
-                                        .child(div().text_size(px(13.)).child(label))
+                                        .accessibility_label(tr(label))
+                                        .child(div().text_size(px(13.)).child(tr(label)))
                                         .text_color(if group == location.group_by {
                                             p.ink
                                         } else {
@@ -555,7 +562,7 @@ impl Render for SkillsView {
                             .ghost()
                             .small()
                             .icon(IconName::ChevronLeft)
-                            .tooltip("Back")
+                            .tooltip(tr("Back"))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 let _ = view.desktop.update(cx, |app, cx| {
                                     let location = &mut app.panel_ui.skill_location;
@@ -572,7 +579,7 @@ impl Render for SkillsView {
                         Button::new("skills-all").cursor_pointer()
                             .ghost()
                             .small()
-                            .label("All skills")
+                            .label(tr("All skills"))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 search.update(cx, |search, cx| search.set_value("", window, cx));
                                 let _ = view.desktop.update(cx, |app, cx| {
@@ -605,7 +612,7 @@ impl Render for SkillsView {
                     div()
                         .p(px(8.))
                         .text_color(p.muted)
-                        .child(format!("No skill matches “{}”", location.query)),
+                        .child(trf("No skill matches “{query}”", &[("query", &location.query)])),
                 )
             } else {
                 body.child(
@@ -613,7 +620,7 @@ impl Render for SkillsView {
                         .p(px(8.))
                         .text_color(p.muted)
                         .text_size(px(12.))
-                        .child(format!("Results for “{}”", location.query)),
+                        .child(trf("Results for “{query}”", &[("query", &location.query)])),
                 )
                 .children(
                     skills
@@ -626,7 +633,7 @@ impl Render for SkillsView {
                 div()
                     .p(px(8.))
                     .text_color(p.muted)
-                    .child("No skills found in ~/.claude/skills, plugins or ~/.codex/skills"),
+                    .child(tr("No skills found in ~/.claude/skills, plugins or ~/.codex/skills")),
             );
         } else if let Some(folder) = &location.folder {
             let mut skills: Vec<_> = catalog
@@ -706,10 +713,10 @@ impl Render for SkillsView {
             {
                 body = body.child(div().flex_none().flex().items_center().gap(px(10.))
                     .mt(px(8.)).pt(px(10.)).pb(px(2.)).px(px(8.)).border_t_1().border_color(p.soft)
-                    .child(div().flex_1().font_weight(FontWeight::MEDIUM).child("Index"))
+                    .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(tr("Index")))
                     .child(Button::new("skills-index-agent").cursor_pointer().ghost().small()
                         .icon(crate::dock::chrome_icon(IconName::Sparkles))
-                        .label("Run agent").accessibility_label("Run the skills indexing agent")
+                        .label(tr("Run agent")).accessibility_label(tr("Run the skills indexing agent"))
                         .disabled(!self.can_index(app))
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.index_confirm = true;
@@ -740,7 +747,7 @@ impl SkillsView {
                 app.panel_ui.skills_organize_progress = Some((0., pending));
                 app.panel_ui.skills_organize_result = None;
             } else {
-                app.panel_ui.skills_organize_result = Some(Err("Not connected to the server".to_owned()));
+                app.panel_ui.skills_organize_result = Some(Err(tr("Not connected to the server").to_owned()));
             }
             cx.notify();
         });
@@ -758,12 +765,12 @@ impl SkillsView {
             let done = done.min(total);
             return Some(block.child(row()
                 .child(div().id("skills-index-running").role(Role::Status).flex_1()
-                    .child(format!("Indexing {done} of {total}…")))
-                .child(Button::new("stop-skills-index").cursor_pointer().ghost().small().label("Stop")
+                    .child(trf("Indexing {done} of {total}…", &[("done", &done), ("total", &total)])))
+                .child(Button::new("stop-skills-index").cursor_pointer().ghost().small().label(tr("Stop"))
                     .on_click(cx.listener(|view, _, _, cx| {
                         let _ = view.desktop.update(cx, |app, cx| {
                             if !app.request(ClientMessage::SkillsOrganizeStop) {
-                                app.panel_ui.skills_organize_result = Some(Err("Not connected to the server".to_owned()));
+                                app.panel_ui.skills_organize_result = Some(Err(tr("Not connected to the server").to_owned()));
                             }
                             app.panel_ui.skills_organize_progress = None;
                             cx.notify();
@@ -773,7 +780,7 @@ impl SkillsView {
         }
         if let Some(result) = &app.panel_ui.skills_organize_result {
             let dismiss = Button::new("dismiss-skills-index").cursor_pointer().ghost().small()
-                .icon(IconName::Close).accessibility_label("Dismiss index result")
+                .icon(IconName::Close).accessibility_label(tr("Dismiss index result"))
                 .on_click(cx.listener(|view, _, _, cx| {
                     let _ = view.desktop.update(cx, |app, cx| {
                         app.panel_ui.skills_organize_result = None;
@@ -786,15 +793,15 @@ impl SkillsView {
                     let mut summary = Vec::new();
                     if report.checked > 0. {
                         summary.push(if report.found > 0. {
-                            format!("Found authors for {}", plural(report.found))
+                            trf("Found authors for {skills}", &[("skills", &plural(report.found))])
                         } else {
-                            format!("No authors named in the {} read", plural(report.checked))
+                            trf("No authors named in the {skills} read", &[("skills", &plural(report.checked))])
                         });
                     }
                     if let Some(sorted) = report.sorted.filter(|&n| n > 0.) {
-                        summary.push(format!("Sorted {} by theme", plural(sorted)));
+                        summary.push(trf("Sorted {skills} by theme", &[("skills", &plural(sorted))]));
                     }
-                    if summary.is_empty() { "Nothing left to index".into() } else { summary.join(" · ") }
+                    if summary.is_empty() { tr("Nothing left to index").into() } else { summary.join(" · ") }
                 }
                 Err(error) => error.clone(),
             };
@@ -802,17 +809,17 @@ impl SkillsView {
                 .child(div().id("skills-index-result").flex_1().min_w_0()
                     .role(if result.is_err() { Role::Alert } else { Role::Status })
                     .when(result.is_err(), |text| text.text_color(p.red)).child(message))
-                .when(result.is_err(), |row| row.child(start("retry-skills-index", "Try again")))
+                .when(result.is_err(), |row| row.child(start("retry-skills-index", tr("Try again"))))
                 .child(dismiss)).into_any_element());
         }
         self.index_confirm.then(|| block.child(row()
-            .child(div().flex_1().child("Index skills with an agent?"))
-            .child(Button::new("cancel-skills-index").cursor_pointer().ghost().small().label("Cancel")
+            .child(div().flex_1().child(tr("Index skills with an agent?")))
+            .child(Button::new("cancel-skills-index").cursor_pointer().ghost().small().label(tr("Cancel"))
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.index_confirm = false;
                     cx.notify();
                 })))
-            .child(start("start-skills-index", "Index"))).into_any_element())
+            .child(start("start-skills-index", tr("Index")))).into_any_element())
     }
 
     // Web .sk-scroll shows a soft cut at the bottom edge while more rows remain.
@@ -852,7 +859,7 @@ impl SkillsView {
                 session,
                 step: 0,
                 deep,
-                result: (!started).then(|| Err("Not connected to the server".to_owned())),
+                result: (!started).then(|| Err(tr("Not connected to the server").to_owned())),
             });
             cx.notify();
         });
@@ -866,9 +873,9 @@ impl SkillsView {
     ) -> AnyElement {
         let p = self.desktop().read(cx).palette;
         let title = if suggestion.deep.is_some() {
-            "Best fits for what you described"
+            tr("Best fits for what you described")
         } else {
-            "Suggested for this chat"
+            tr("Suggested for this chat")
         };
         let running = suggestion.result.is_none();
         let block = div()
@@ -893,7 +900,7 @@ impl SkillsView {
                         Button::new("dismiss-skill-suggestions").cursor_pointer()
                             .ghost()
                             .small()
-                            .label(if running { "Stop" } else { "Dismiss" })
+                            .label(if running { tr("Stop") } else { tr("Dismiss") })
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 let _ = view.desktop.update(cx, |app, cx| {
                                     if running {
@@ -908,10 +915,10 @@ impl SkillsView {
         match &suggestion.result {
             None if suggestion.deep.is_some() => block.children(
                 [
-                    "Reading this chat".to_owned(),
-                    format!("Shortlisting from {} skills", catalog.skills.len()),
-                    "Opening the best candidates".to_owned(),
-                    "Ranking the best fits".to_owned(),
+                    tr("Reading this chat").to_owned(),
+                    trf("Shortlisting from {n} skills", &[("n", &catalog.skills.len())]),
+                    tr("Opening the best candidates").to_owned(),
+                    tr("Ranking the best fits").to_owned(),
                 ]
                 .into_iter()
                 .enumerate()
@@ -928,7 +935,7 @@ impl SkillsView {
                     ))
                 }),
             ),
-            None => block.child(div().p(px(4.)).text_color(p.muted).child("Suggesting…")),
+            None => block.child(div().p(px(4.)).text_color(p.muted).child(tr("Suggesting…"))),
             Some(Err(error)) => {
                 let deep = suggestion.deep.clone();
                 block.child(
@@ -941,7 +948,7 @@ impl SkillsView {
                             Button::new("retry-skill-suggestions").cursor_pointer()
                                 .ghost()
                                 .small()
-                                .label("Try again")
+                                .label(tr("Try again"))
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.suggest(deep.clone(), cx)
                                 })),
@@ -960,23 +967,23 @@ impl SkillsView {
                     })
                     .collect();
                 let used = suggestion.deep.as_ref().map(|deep| {
-                    let mut parts = vec!["your note"];
+                    let mut parts = vec![tr("your note")];
                     if deep.recent {
-                        parts.push("recent messages");
+                        parts.push(tr("recent messages"));
                     }
                     if deep.summary {
-                        parts.push("session summary");
+                        parts.push(tr("session summary"));
                     }
-                    format!("Used: {}", parts.join(" · "))
+                    trf("Used: {parts}", &[("parts", &parts.join(" · "))])
                 });
                 block
                     .children(used.map(|used| div().p(px(4.)).text_color(p.muted).child(used)))
                     .when(picks.is_empty(), |block| {
                         block.child(div().p(px(4.)).text_color(p.muted).child(
                             if suggestion.deep.is_some() {
-                                "No skill fits what you described."
+                                tr("No skill fits what you described.")
                             } else {
-                                "No skill stands out for this chat."
+                                tr("No skill stands out for this chat.")
                             },
                         ))
                     })
@@ -1028,7 +1035,7 @@ impl SkillsView {
                         .pb(px(2.))
                         .text_size(px(12.))
                         .text_color(p.muted)
-                        .child("Recent"),
+                        .child(tr("Recent")),
                 )
                 .children(recent.into_iter().map(|(entry, skill)| {
                     let remove = usage
@@ -1073,7 +1080,7 @@ impl SkillsView {
                                                 .text_size(px(12.))
                                                 .text_color(p.muted)
                                                 .child(if skill.desc.is_empty() {
-                                                    "No description".to_owned()
+                                                    tr("No description").to_owned()
                                                 } else {
                                                     skill
                                                         .desc
@@ -1101,7 +1108,7 @@ impl SkillsView {
                             div()
                                 .id(format!("skill-recent-remove-{}", entry.id))
                                 .role(Role::Button)
-                                .aria_label(format!("Remove {} from Recent", skill.name))
+                                .aria_label(trf("Remove {name} from Recent", &[("name", &skill.name)]))
                                 .focusable()
                                 .tab_stop(true)
                                 .cursor_pointer()
@@ -1150,7 +1157,7 @@ impl SkillsView {
         div()
             .id(gpui::SharedString::from(format!("skill-folder-{key}")))
             .role(Role::Button)
-            .aria_label(format!("{label}, {count} skills"))
+            .aria_label(trf("{label}, {count} skills", &[("label", &label), ("count", &count)]))
             .focusable()
             .tab_stop(true)
             .flex()
@@ -1276,13 +1283,13 @@ impl SkillsView {
             .and_then(|key| catalog.skills.iter().find(|parent| &parent.key == key));
         let source = parent.map_or_else(
             || source.to_owned(),
-            |parent| format!("{source} · inside {}", parent.name),
+            |parent| trf("{source} · inside {parent}", &[("source", &source), ("parent", &parent.name)]),
         );
         let author = format!(
             "{}{}",
-            skill.author.as_deref().unwrap_or("Unknown author"),
+            skill.author.as_deref().unwrap_or(tr("Unknown author")),
             if skill.author_inferred.is_some() {
-                " · inferred"
+                tr(" · inferred")
             } else {
                 ""
             }
@@ -1327,7 +1334,7 @@ impl SkillsView {
                         Button::new("skill-attach").cursor_pointer()
                             .primary()
                             .small()
-                            .label("Add to message")
+                            .label(tr("Add to message"))
                             .disabled(app.store.selected().is_none())
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 let _ = view.desktop.update(cx, |app, cx| {
@@ -1344,17 +1351,17 @@ impl SkillsView {
                     ),
             )
             .child(div().text_color(p.muted).child(if skill.desc.is_empty() {
-                "This skill has no description.".to_owned()
+                tr("This skill has no description.").to_owned()
             } else {
                 skill.desc.clone()
             }))
-            .child(field("From", source))
-            .child(field("Author", author))
+            .child(field(tr("From"), source))
+            .child(field(tr("Author"), author))
             .children(
                 skill
                     .theme
                     .as_ref()
-                    .map(|theme| field("Theme", theme.clone())),
+                    .map(|theme| field(tr("Theme"), theme.clone())),
             )
             .child(
                 div()
@@ -1366,7 +1373,7 @@ impl SkillsView {
                             .w(px(70.))
                             .flex_none()
                             .text_color(p.muted)
-                            .child("File"),
+                            .child(tr("File")),
                     )
                     .child(
                         div()
@@ -1381,8 +1388,8 @@ impl SkillsView {
                             .ghost()
                             .small()
                             .icon(IconName::Copy)
-                            .accessibility_label("Copy skill file path")
-                            .tooltip("Copy path")
+                            .accessibility_label(tr("Copy skill file path"))
+                            .tooltip(tr("Copy path"))
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
                             }),
@@ -1392,7 +1399,7 @@ impl SkillsView {
                 skill
                     .cmd
                     .as_ref()
-                    .map(|command| field("Command", format!("/{command}"))),
+                    .map(|command| field(tr("Command"), format!("/{command}"))),
             )
             .children(
                 skill
@@ -1410,7 +1417,7 @@ impl SkillsView {
                                     .w(px(70.))
                                     .flex_none()
                                     .text_color(p.muted)
-                                    .child("Source"),
+                                    .child(tr("Source")),
                             )
                             .child(
                                 Button::new("skill-source").cursor_pointer()
@@ -1423,7 +1430,7 @@ impl SkillsView {
             )
             .when(!children.is_empty(), |detail| {
                 detail
-                    .child(div().font_weight(FontWeight::MEDIUM).child("Sub-skills"))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(tr("Sub-skills")))
                     .children(
                         children
                             .into_iter()
@@ -1465,12 +1472,13 @@ fn folder_label<'a>(
 ) -> (&'a str, Option<&'a str>) {
     match group {
         GroupBy::Author if key.is_empty() => (
-            "Unknown author",
-            (catalog.authors_pending > 0.).then_some("Organize can look for more"),
+            tr("Unknown author"),
+            (catalog.authors_pending > 0.).then_some(tr("Organize can look for more")),
         ),
         GroupBy::Theme if key.is_empty() => {
-            ("Not sorted yet", Some("Organize sorts them by theme"))
+            (tr("Not sorted yet"), Some(tr("Organize sorts them by theme")))
         }
+        GroupBy::Theme => (SKILL_THEMES.iter().find(|&&theme| theme == key).map_or(key, |theme| tr(theme)), None),
         GroupBy::Source => catalog
             .origins
             .iter()
@@ -1478,11 +1486,11 @@ fn folder_label<'a>(
             .map_or((key, None), |origin| {
                 let sub = match origin.kind {
                     SkillOriginKind::User => Some("~/.claude/skills"),
-                    SkillOriginKind::Project => Some(".claude/skills in this folder"),
-                    SkillOriginKind::Plugin => Some("Claude Code plugin"),
-                    SkillOriginKind::Synced => Some("Synced from claude.ai"),
+                    SkillOriginKind::Project => Some(tr(".claude/skills in this folder")),
+                    SkillOriginKind::Plugin => Some(tr("Claude Code plugin")),
+                    SkillOriginKind::Synced => Some(tr("Synced from claude.ai")),
                     SkillOriginKind::Codex => Some("~/.codex/skills"),
-                    SkillOriginKind::CodexPlugin => Some("Codex plugin"),
+                    SkillOriginKind::CodexPlugin => Some(tr("Codex plugin")),
                     _ => None,
                 };
                 (origin.label.as_str(), sub)
@@ -1523,14 +1531,27 @@ fn relative_time(at: f64) -> String {
     let minutes = ((now - at).max(0.) / 60_000.).round() as u64;
     let hours = (minutes + 30) / 60;
     let days = (hours + 12) / 24;
+    let next_minute = if minutes < 60 {
+        minutes + 1
+    } else if hours < 24 {
+        (hours + 1) * 60 - 30
+    } else {
+        let next_day = match days {
+            0..=6 => days + 1,
+            7..=13 => 14,
+            _ => ((days + 3) / 7 + 1) * 7 - 3,
+        };
+        ((next_day * 24 - 12) * 60) - 30
+    };
+    crate::display_time::change_at(at + (next_minute as f64 - 0.5) * 60_000.);
     match (minutes, hours, days) {
-        (0, _, _) => "just now".to_owned(),
-        (1..=59, _, _) => format!("{minutes}m ago"),
-        (_, 1..=23, _) => format!("{hours}h ago"),
-        (_, _, 1) => "yesterday".to_owned(),
-        (_, _, 2..=6) => format!("{days} days ago"),
-        (_, _, 7..=13) => "last week".to_owned(),
-        _ => format!("{} weeks ago", (days + 3) / 7),
+        (0, _, _) => tr("just now").to_owned(),
+        (1..=59, _, _) => trf("{n}m ago", &[("n", &minutes)]),
+        (_, 1..=23, _) => trf("{n}h ago", &[("n", &hours)]),
+        (_, _, 1) => tr("yesterday").to_owned(),
+        (_, _, 2..=6) => trf("{n} days ago", &[("n", &days)]),
+        (_, _, 7..=13) => tr("last week").to_owned(),
+        _ => trf("{n} weeks ago", &[("n", &((days + 3) / 7))]),
     }
 }
 

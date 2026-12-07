@@ -5,9 +5,13 @@ import { basename, isAbsolute, join, resolve } from 'node:path';
 import { CACHE_DIR } from '../config.ts';
 import { imageSize } from '../files.ts';
 import { oneLine } from '../text.ts';
+import { tr } from '../i18n.ts';
+import { say } from '../modelText.ts';
 import { IMAGE_STARTED } from '../tools.ts';
 import { tuning } from '../profile.ts';
 import { codexAccount } from './account.ts';
+import { codexMissing, codexSignedOut } from './agents.ts';
+import { resetText } from './main.ts';
 import { startThread, type CodexPolicy, type CodexThread } from './threads.ts';
 import type { ThreadItem, Turn, UserInput } from './types.ts';
 
@@ -20,11 +24,17 @@ const POLICY: CodexPolicy = { approvalPolicy: 'never', approvalsReviewer: 'user'
 // An empty folder as the thread's cwd, so no project config or files come along.
 const SCRATCH = resolve(CACHE_DIR, 'codex-image');
 
-const DEV_NOTE = `You make raster images for another agent (Claude Code in the tarcsweb web UI) with your built-in image generation tool.
+const devNote = () => say(`You make raster images for another agent (Claude Code in the tarcsweb web UI) with your built-in image generation tool.
 - Call the image generation tool once per requested image, with the brief as its prompt. Keep the brief's intent and add nothing unrelated.
 - Attached images are references, numbered Image 1, Image 2 and so on in the order given.
 - Do not run commands, edit files, or make the image any other way (no SVG, HTML, canvas or scripts). Do not copy or move the results; the host saves them.
-- When done, reply with one short line.`;
+- When done, reply with one short line.`,
+`Você faz imagens raster para outro agente (Claude Code, na interface web tarcsweb) com a sua ferramenta embutida de geração de imagens.
+- Chame a ferramenta de geração de imagens uma vez por imagem pedida, com o briefing como prompt. Mantenha a intenção do briefing e não acrescente nada alheio a ele.
+- As imagens anexadas são referências, numeradas Image 1, Image 2 e assim por diante, na ordem dada.
+- Não rode comandos, não edite arquivos nem faça a imagem de nenhum outro jeito (nada de SVG, HTML, canvas ou scripts). Não copie nem mova os resultados; o host os salva.
+- Ao terminar, responda com uma linha curta.`);
+const stoppedText = () => tr('Image generation was stopped.');
 
 export type ImageArgs = { prompt: string; filename?: string; output_dir?: string; reference_images?: string[]; count?: number };
 type SavedImage = { path: string; width: number | null; height: number | null };
@@ -88,7 +98,7 @@ async function place(dir: string, stem: string, ext: string, data: Buffer) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
     }
   }
-  throw new Error(`No free file name for ${stem}${ext} in ${dir}.`);
+  throw new Error(tr('No free file name for {name} in {folder}.', { name: stem + ext, folder: dir }));
 }
 
 // A Codex main thread's own image, copied into the folder generate_image uses so every picture lands in one place.
@@ -102,19 +112,17 @@ export async function keepImage(item: ImageItem): Promise<string | null> {
 }
 
 async function references(paths: string[], cwd: string) {
-  if (paths.length > REFS_MAX) throw new Error(`At most ${REFS_MAX} reference images.`);
+  if (paths.length > REFS_MAX) throw new Error(say(`At most ${REFS_MAX} reference images.`, `No máximo ${REFS_MAX} imagens de referência.`));
   const out: string[] = [];
   for (const p of paths) {
     const full = resolve(cwd, expandHome(p));
     const head = await readFile(full).then((b) => b.subarray(0, 16), () => null);
-    if (!head) throw new Error(`Reference image not found: ${full}`);
-    if (!mimeOf(head) && head.toString('latin1', 0, 3) !== 'GIF') throw new Error(`Reference is not a PNG, JPEG, WebP or GIF image: ${full}`);
+    if (!head) throw new Error(say(`Reference image not found: ${full}`, `Imagem de referência não encontrada: ${full}`));
+    if (!mimeOf(head) && head.toString('latin1', 0, 3) !== 'GIF') throw new Error(say(`Reference is not a PNG, JPEG, WebP or GIF image: ${full}`, `A referência não é uma imagem PNG, JPEG, WebP ou GIF: ${full}`));
     out.push(full);
   }
   return out;
 }
-
-const resetText = (at: number | null) => (at ? ` It resets ${new Date(at > 1e12 ? at : at * 1000).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' })}.` : '');
 
 type Outcome = { turn: Turn; items: ImageItem[]; said: string; error: string | null };
 
@@ -128,8 +136,8 @@ function runTurn(thread: CodexThread, input: UserInput[], signal: AbortSignal | 
       end();
       fail(e);
     };
-    const timer = setTimeout(() => stop(new Error(`Image generation took longer than ${TIMEOUT_MS / 60_000} minutes and was stopped.`)), TIMEOUT_MS);
-    const onAbort = () => stop(new Error('Image generation was stopped.'));
+    const timer = setTimeout(() => stop(new Error(tr('Image generation took longer than {n} minutes and was stopped.', { n: TIMEOUT_MS / 60_000 }))), TIMEOUT_MS);
+    const onAbort = () => stop(new Error(stoppedText()));
     const unsub = thread.subscribe((e) => {
       if (e.type === 'item-completed' && e.item.type === 'imageGeneration') items.push(e.item);
       else if (e.type === 'item-completed' && e.item.type === 'agentMessage') said = e.item.text;
@@ -155,25 +163,25 @@ type Plan = { prompt: string; count: number; refs: string[]; dir: string; filena
 // The brief, references and sign-in, checked before the call answers, so those errors come back from the call itself.
 async function planImages(args: ImageArgs, cwd: string): Promise<Plan> {
   const prompt = args.prompt?.trim();
-  if (!prompt) throw new Error('The prompt is empty.');
+  if (!prompt) throw new Error(say('The prompt is empty.', 'O prompt está vazio.'));
   const count = Math.min(IMAGE_COUNT_MAX, Math.max(1, Math.round(args.count ?? 1)));
   const refs = await references(args.reference_images ?? [], cwd);
   const dir = args.output_dir ? resolve(cwd, expandHome(args.output_dir)) : join(await desktopDir(), 'AI Images');
   const status = codexAccount.status?.signedIn ? codexAccount.status : await codexAccount.check();
-  if (!status.installed) throw new Error('The codex CLI is not installed on this machine. Install it, then sign in from Settings > Account in tarcsweb.');
-  if (!status.signedIn) throw new Error(`Codex is not signed in${status.error ? ` (${status.error})` : ''}. The user can sign in from Settings > Account in tarcsweb.`);
+  if (!status.installed) throw new Error(codexMissing());
+  if (!status.signedIn) throw new Error(codexSignedOut(status.error));
   await mkdir(dir, { recursive: true });
   await mkdir(SCRATCH, { recursive: true });
   return { prompt, count, refs, dir, filename: args.filename };
 }
 
-// The lines tools.ts reads back for the card ("Generated … in Ns.", "Saved: …").
+// The lines tools.ts reads back for the card ("Generated … in Ns.", "Saved: …") stay English.
 function runText(r: ImageRun) {
   const n = r.images.length;
   return [
-    `Generated ${n} image${n > 1 ? 's' : ''} in ${Math.round(r.ms / 1000)}s.${n < r.asked ? ` Codex returned ${n} of the ${r.asked} asked for.` : ''}`,
+    `Generated ${n} image${n > 1 ? 's' : ''} in ${Math.round(r.ms / 1000)}s.${n < r.asked ? say(` Codex returned ${n} of the ${r.asked} asked for.`, ` O Codex devolveu ${n} das ${r.asked} pedidas.`) : ''}`,
     ...r.images.map((i) => `Saved: ${i.path}${i.width && i.height ? ` (${i.width}x${i.height})` : ''}`),
-    ...r.revised.map((p, i) => `Revised prompt${r.revised.length > 1 ? ` ${i + 1}` : ''}: ${p}`),
+    ...r.revised.map((p, i) => `${say('Revised prompt', 'Prompt revisado')}${r.revised.length > 1 ? ` ${i + 1}` : ''}: ${p}`),
   ].join('\n');
 }
 
@@ -185,18 +193,21 @@ type EndWhy = 'user' | 'session';
 export class ImageJobs {
   private jobs = new Map<string, AbortController>();
   private cwd: string;
+  private accountId: string;
   private note: (text: string) => void;
   private closed = false;
 
-  constructor(cwd: string, note: (text: string) => void) {
+  constructor(cwd: string, note: (text: string) => void, accountId = 'main') {
+    this.accountId = accountId;
     this.cwd = cwd;
     this.note = note;
   }
 
   async start(args: ImageArgs, id: string, look: boolean) {
-    if (this.closed) throw new Error('The session tab was closed.');
+    if (this.closed) throw new Error(tr('The session tab was closed.'));
     const max = tuning().imageJobs;
-    if (this.jobs.size >= max) throw new Error(`${max} image job${max > 1 ? 's are' : ' is'} already running in this tab. Wait for a task-notification, then call again.`);
+    if (this.jobs.size >= max) throw new Error(say(`${max} image job${max > 1 ? 's are' : ' is'} already running in this tab. Wait for a task-notification, then call again.`,
+      `${max > 1 ? `${max} trabalhos de imagem já estão` : '1 trabalho de imagem já está'} rodando nesta aba. Espere uma task-notification e chame de novo.`));
     // Registered before the checks, so a close or Stop meanwhile cancels it before any quota is spent.
     const ctl = new AbortController();
     this.jobs.set(id, ctl);
@@ -206,32 +217,35 @@ export class ImageJobs {
     });
     if (ctl.signal.aborted) {
       this.jobs.delete(id);
-      throw new Error('Image generation was stopped before it started.');
+      throw new Error(tr('Image generation was stopped before it started.'));
     }
     const brief = oneLine(plan.prompt, 60);
+    // The summary's opening words are read back (IMAGE_NOTE in tools.ts), so the summary stays English.
     const tell = (status: string, how: string, body: string, tail: string) => this.note([
       '<task-notification>', `<task-id>${id}</task-id>`, `<tool-use-id>${id}</tool-use-id>`, `<status>${status}</status>`,
       `<summary>Image generation "${brief}" ${how}</summary>`, `<result>\n${body}\n</result>`, '</task-notification>', tail,
     ].join('\n'));
-    const stopped = 'Do not start it again unless the user asks.';
+    const stopped = say('Do not start it again unless the user asks.', 'Não comece de novo, a menos que o usuário peça.');
     // The abort reason decides the status: a Stop after some threads finished still reports the pictures already saved.
-    void generateImages(plan, ctl.signal).then(
+    void generateImages(plan, ctl.signal, this.accountId).then(
       (r) => {
         const why = ctl.signal.reason as EndWhy | undefined;
         if (why === 'session') return;
         if (why === 'user') tell('killed', 'was stopped by the user', runText(r), stopped);
-        else tell('completed', 'completed', runText(r), look ? 'Read each saved path to look at the images; the user already sees them in the chat.' : 'The user already sees the images in the chat.');
+        else tell('completed', 'completed', runText(r), look ? say('Read each saved path to look at the images; the user already sees them in the chat.', 'Abra cada caminho salvo com Read para ver as imagens; o usuário já as vê no chat.') : say('The user already sees the images in the chat.', 'O usuário já vê as imagens no chat.'));
       },
       (e: unknown) => {
         const why = ctl.signal.reason as EndWhy | undefined;
         if (why === 'session') return;
-        if (why === 'user') tell('killed', 'was stopped by the user', 'Image generation was stopped.', stopped);
-        else tell('failed', 'failed', errText(e), 'The user sees this error on the image card.');
+        if (why === 'user') tell('killed', 'was stopped by the user', stoppedText(), stopped);
+        else tell('failed', 'failed', errText(e), say('The user sees this error on the image card.', 'O usuário vê este erro no card da imagem.'));
       },
     ).finally(() => this.jobs.delete(id));
     const n = plan.count;
-    return `${IMAGE_STARTED} ${n} image${n > 1 ? 's' : ''}, job ${id}. The user sees the progress and then the images in the chat. `
-      + `A task-notification brings the saved paths when it ends${look ? '; Read them then to look at the images' : ''}. Do not poll or wait for it.`;
+    return `${IMAGE_STARTED} ${say(`${n} image${n > 1 ? 's' : ''}, job ${id}. The user sees the progress and then the images in the chat. `
+      + `A task-notification brings the saved paths when it ends${look ? '; Read them then to look at the images' : ''}. Do not poll or wait for it.`,
+    `${n > 1 ? `${n} imagens` : '1 imagem'}, trabalho ${id}. O usuário vê o progresso e depois as imagens no chat. `
+      + `Uma task-notification traz os caminhos salvos quando terminar${look ? '; abra-os então com Read para ver as imagens' : ''}. Não fique consultando nem esperando por ela.`)}`;
   }
 
   // The card's Stop; false when the job already ended.
@@ -248,15 +262,16 @@ export class ImageJobs {
 }
 
 // One ephemeral Codex thread per image calls its image tool; the pictures are copied out under new names.
-async function generateImages({ prompt, count, refs, dir, filename }: Plan, signal: AbortSignal): Promise<ImageRun> {
+async function generateImages({ prompt, count, refs, dir, filename }: Plan, signal: AbortSignal, accountId: string): Promise<ImageRun> {
   const started = Date.now();
-  const att = refs.length ? ` ${refs.length} reference image${refs.length > 1 ? 's are' : ' is'} attached (Image 1${refs.length > 1 ? `-Image ${refs.length}` : ''}).` : '';
+  const named = `(Image 1${refs.length > 1 ? `-Image ${refs.length}` : ''})`;
+  const att = refs.length ? say(` ${refs.length} reference image${refs.length > 1 ? 's are' : ' is'} attached ${named}.`, refs.length > 1 ? ` ${refs.length} imagens de referência estão anexadas ${named}.` : ` 1 imagem de referência está anexada ${named}.`) : '';
   const input: UserInput[] = [
-    { type: 'text', text: `Generate one image.${att}\n\n--- BRIEF ---\n${prompt}\n--- END BRIEF ---`, text_elements: [] },
+    { type: 'text', text: say(`Generate one image.${att}\n\n--- BRIEF ---\n${prompt}\n--- END BRIEF ---`, `Gere uma imagem.${att}\n\n--- BRIEFING ---\n${prompt}\n--- FIM DO BRIEFING ---`), text_elements: [] },
     ...refs.map((path) => ({ type: 'localImage' as const, path })),
   ];
   // One thread per image: in a shared thread Codex feeds each result into the next call, so variants come out near-identical.
-  const runs = await Promise.allSettled(Array.from({ length: count }, () => oneImage(input, signal)));
+  const runs = await Promise.allSettled(Array.from({ length: count }, () => oneImage(input, signal, accountId)));
   const done = runs.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
   if (!done.length) throw (runs[0] as PromiseRejectedResult).reason;
   const out = done[0];
@@ -275,15 +290,17 @@ async function generateImages({ prompt, count, refs, dir, filename }: Plan, sign
     images.push({ path, width: size?.w ?? null, height: size?.h ?? null });
   }
   if (!images.length) {
-    if (limit) throw new Error(`Codex hit its image generation limit (${limit.limitId}).${resetText(limit.resetsAt)}`);
-    const why = out.error ?? out.turn.error?.message ?? (out.said ? `Codex said: ${oneLine(out.said, 300)}` : null);
-    throw new Error(`Codex made no image${out.turn.status !== 'completed' ? ` (turn ${out.turn.status})` : ''}.${why ? ` ${why}` : ''}`);
+    const at = limit?.resetsAt;
+    if (limit) throw new Error(`${tr('Codex hit its image generation limit ({limit}).', { limit: limit.limitId })}${resetText(at ? (at > 1e12 ? at : at * 1000) : null)}`);
+    const why = out.error ?? out.turn.error?.message ?? (out.said ? tr('Codex said: {text}', { text: oneLine(out.said, 300) }) : null);
+    const made = out.turn.status !== 'completed' ? tr('Codex made no image (turn {status}).', { status: out.turn.status }) : tr('Codex made no image.');
+    throw new Error(`${made}${why ? ` ${why}` : ''}`);
   }
   return { images, asked: count, revised: items.flatMap((i) => (i.revisedPrompt ? [i.revisedPrompt] : [])), ms: Date.now() - started };
 }
 
-async function oneImage(input: UserInput[], signal: AbortSignal | undefined) {
-  const thread = await startThread({ cwd: SCRATCH, mode: 'default', policy: POLICY, ephemeral: true, effort: 'low', developerInstructions: DEV_NOTE });
+async function oneImage(input: UserInput[], signal: AbortSignal | undefined, accountId: string) {
+  const thread = await startThread({ accountId, cwd: SCRATCH, mode: 'default', policy: POLICY, ephemeral: true, effort: 'low', developerInstructions: devNote() });
   try {
     return await runTurn(thread, input, signal);
   } catch (e) {

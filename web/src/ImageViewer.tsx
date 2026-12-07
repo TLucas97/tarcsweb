@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useLayoutEffect, useReducer, useRef, type MouseEvent, type PointerEvent } from 'react';
 import { useStore } from './store.ts';
 import { reduceMotion, useEscape } from './bits.tsx';
@@ -152,7 +153,7 @@ export function ImageViewer() {
   const to = fit(v.ratio);
   return (
     <div
-      ref={rootRef} className="iv" role="dialog" aria-modal="true" aria-label={v.alt || 'Image'}
+      ref={rootRef} className="iv" role="dialog" aria-modal="true" aria-label={v.alt || tr("Image")}
       onPointerDownCapture={() => pointers.current.size || (moved.current = false)}
       onClick={(e) => {
         // A pan that ended outside the picture is not a backdrop click.
@@ -172,7 +173,7 @@ export function ImageViewer() {
       </div>
       {/* Closes once the image is in the composer, so typing goes there. */}
       <SendImageBtn src={v.full ?? v.src} name={v.alt || 'Image'} className="stc-iv" onAdded={() => setTimeout(close, 650)} />
-      <button className="iv-x" aria-label="Close" title="Close (esc)" autoFocus>
+      <button className="iv-x" aria-label={tr("Close")} title={tr("Close (esc)")} autoFocus>
         <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
       </button>
     </div>

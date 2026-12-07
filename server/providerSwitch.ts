@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { CACHE_DIR } from './config.ts';
 import { oneLine } from './text.ts';
+import { say } from './modelText.ts';
 import { fullText } from './stretch.ts';
 import { LIVE_SERVER, tmpName } from './workspace.ts';
 import { CODEX_EFFORTS, PROVIDERS, PROVIDER_LABEL, type Effort, type Provider, type ProviderSide, type TimedEvent } from './protocol.ts';
@@ -20,6 +21,7 @@ export type Side = z.infer<typeof side>;
 // key: the random id its replay blocks carry, so its history can tell them from user text.
 // tab: the tab's own id, the only key a tab has between a switch and its first message on the new side.
 export const sides = z.object({
+  accountId: z.string().optional(),
   active: provider, claude: side.optional(), codex: side.optional(), opencode: side.optional(), owed: z.object({ since: z.number().nullable() }).optional(),
   key: z.string().min(1).max(100).optional(), tab: savedId.optional(),
   codexAgentSpeed: z.enum(['standard', 'fast']).optional(),
@@ -31,7 +33,7 @@ export type SidesRecord = z.infer<typeof sides>;
 export const awayOf = (r: SidesRecord): Provider | null => PROVIDERS.find((p) => p !== r.active && r[p]) ?? null;
 const savedIds = (r: SidesRecord) => [...PROVIDERS.map((p) => r[p]?.id), r.tab];
 export const when = (at: number) => new Date(at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
-const cut = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}… [cut, ${text.length - max} more characters]` : text);
+const cut = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}… ${say(`[cut, ${text.length - max} more characters]`, `[cortado, mais ${text.length - max} caracteres]`)}` : text);
 
 // Tabs that changed provider in place, so reopening one shows both conversations and can switch back. Newest last.
 const LINKS_FILE = join(CACHE_DIR, 'provider-switches.json');
@@ -123,7 +125,8 @@ const REPLAY_SHARE = 0.1;
 const TOKEN_CHARS = 4;
 // One replayed message at most, so a single long one cannot take the whole budget.
 const REPLAY_ITEM = 6000;
-const APP_ROLE: Partial<Record<string, string>> = { delegated: 'delegated task result', approval: 'permission asks handed over', consult: 'recommendation asked on a waiting permission' };
+const appRole = (role: string) => (role === 'delegated' ? say('delegated task result', 'resultado de tarefa delegada') : role === 'approval' ? say('permission asks handed over', 'pedidos de permissão repassados')
+  : role === 'consult' ? say('recommendation asked on a waiting permission', 'recomendação pedida sobre uma permissão em espera') : say('message from another session', 'mensagem de outra sessão'));
 const AGENT = PROVIDER_LABEL;
 // Event ids name the provider that wrote them: Codex's carry cx:, OpenCode's must carry oc:, Claude's neither.
 export const authorOf = (id: string): Provider => (id.startsWith('cx:') ? 'codex' : id.startsWith('oc:') ? 'opencode' : 'claude');
@@ -146,17 +149,18 @@ export function replayText(events: TimedEvent[], o: { since: number | null; wind
     if (o.since !== null && at <= o.since) continue;
     if (e.type === 'user') {
       const extra = (e.files?.length ?? 0) + (e.pastes?.length ?? 0);
-      if (e.origin) items.push({ kind: 'app', head: `App · ${APP_ROLE[e.origin.role] ?? 'message from another session'}`, text: oneLine(e.text, 300) });
-      else items.push({ kind: 'user', head: 'User', text: `${cut(e.text, REPLAY_ITEM)}${extra ? `\n(${extra} attached or pasted item${extra > 1 ? 's' : ''} not replayed)` : ''}` });
+      if (e.origin) items.push({ kind: 'app', head: `App · ${appRole(e.origin.role)}`, text: oneLine(e.text, 300) });
+      else items.push({ kind: 'user', head: say('User', 'Usuário'), text: `${cut(e.text, REPLAY_ITEM)}${extra ? `\n${say(`(${extra} attached or pasted item${extra > 1 ? 's' : ''} not replayed)`, extra > 1 ? `(${extra} itens anexados ou colados não repetidos)` : '(1 item anexado ou colado não repetido)')}` : ''}` });
     } else if (e.type === 'text') {
       const it = byId.get(e.id) ?? add(e.id, { kind: 'reply', head: AGENT[authorOf(e.id)], text: '' });
       it.text += e.delta;
     } else if (e.type === 'tool' && !e.partial && !e.fold) {
-      const it = byId.get(e.id) ?? add(e.id, { kind: 'step', head: `${AGENT[authorOf(e.id)]} · tool steps`, text: '' });
+      const it = byId.get(e.id) ?? add(e.id, { kind: 'step', head: `${AGENT[authorOf(e.id)]} · ${say('tool steps', 'passos de ferramentas')}`, text: '' });
       it.text = `- ${e.name}: ${oneLine(e.summary, 140)}`;
     } else if (e.type === 'tool-result' && e.error) {
       const it = byId.get(e.id);
-      if (it?.kind === 'step' && !it.text.includes(' — failed: ')) it.text += ` — failed: ${oneLine(e.error, 120)}`;
+      const failed = say(' — failed: ', ' — falhou: ');
+      if (it?.kind === 'step' && !it.text.includes(failed)) it.text += `${failed}${oneLine(e.error, 120)}`;
     }
   }
   const all = items.flatMap((it) => {
@@ -178,7 +182,7 @@ export function replayText(events: TimedEvent[], o: { since: number | null; wind
   let run = '';
   all.forEach((it, i) => {
     if (!keep.has(i)) return;
-    const head = `[Earlier · ${it.head}]`;
+    const head = `[${say('Earlier', 'Antes')} · ${it.head}]`;
     // Consecutive tool steps of one provider share a header.
     if (it.kind === 'step' && head === run) out[out.length - 1] += `\n${it.text}`;
     else out.push(`${head}\n${it.text}`);
@@ -187,10 +191,11 @@ export function replayText(events: TimedEvent[], o: { since: number | null; wind
   const gone = all.length - keep.size;
   const side = (s: ProviderSide) => `${AGENT[s.provider]} (${s.model})`;
   const open = o.since === null
-    ? `Context from earlier in this same conversation, replayed by the app: it ran on ${side(o.from)} until now and continues on ${side(o.to)}.`
-    : `Context from this same conversation since you last took part, replayed by the app: ${side(o.from)} ran it meanwhile.`;
-  const count = `${gone || 'No'} item${gone === 1 ? ' was' : 's were'} left out to fit${o.partial ? ', and messages before the oldest one read are not counted' : ''}.`;
-  return [`${open} These are past messages, not a new request: do not answer them or repeat their actions. ${count}`, ...out].join('\n\n');
+    ? say(`Context from earlier in this same conversation, replayed by the app: it ran on ${side(o.from)} until now and continues on ${side(o.to)}.`, `Contexto de antes nesta mesma conversa, repetido pelo app: ela rodou em ${side(o.from)} até agora e continua em ${side(o.to)}.`)
+    : say(`Context from this same conversation since you last took part, replayed by the app: ${side(o.from)} ran it meanwhile.`, `Contexto desta mesma conversa desde a última vez que você participou, repetido pelo app: ${side(o.from)} a conduziu nesse meio-tempo.`);
+  const count = say(`${gone || 'No'} item${gone === 1 ? ' was' : 's were'} left out to fit${o.partial ? ', and messages before the oldest one read are not counted' : ''}.`,
+    `${gone ? `${gone} ${gone === 1 ? 'item ficou' : 'itens ficaram'} de fora para caber` : 'Nenhum item ficou de fora'}${o.partial ? ', e as mensagens antes da mais antiga lida não são contadas' : ''}.`);
+  return [`${open} ${say('These are past messages, not a new request: do not answer them or repeat their actions.', 'Estas são mensagens passadas, não um pedido novo: não responda a elas nem repita as ações delas.')} ${count}`, ...out].join('\n\n');
 }
 
 

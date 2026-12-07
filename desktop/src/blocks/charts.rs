@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use super::*;
 use crate::theme::block_motion::duration::{CHART_AXIS, CHART_BAR, CHART_LINE, DONUT_LEGEND, DONUT_SWEEP};
 use gpui::{
@@ -7,6 +8,28 @@ use gpui_component::chart::{AreaChart, LineChart};
 use std::{f32::consts::{FRAC_PI_2, TAU}, time::Instant};
 
 const Y_AXIS_LABEL_WIDTH: Pixels = px(34.);
+
+fn display_number(number: f64, decimals: usize) -> String {
+    if !crate::i18n::pt_br() {
+        return number.to_string();
+    }
+    let rounded = format!("{number:.decimals$}");
+    let (whole, fraction) = rounded.split_once('.').unwrap_or((&rounded, ""));
+    let (sign, digits) = whole.strip_prefix('-').map_or(("", whole), |digits| ("-", digits));
+    let mut text = sign.to_owned();
+    for (index, digit) in digits.bytes().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            text.push('.');
+        }
+        text.push(char::from(digit));
+    }
+    let fraction = fraction.trim_end_matches('0');
+    if !fraction.is_empty() {
+        text.push(',');
+        text.push_str(fraction);
+    }
+    text
+}
 
 fn colors(p: Palette) -> [Hsla; 6] {
     ["--c1", "--c2", "--c3", "--c4", "--c5", "--c6"]
@@ -81,12 +104,12 @@ pub(super) fn chart(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
                                 div()
                                     .font_weight(FontWeight::BOLD)
                                     .text_size(px(24.))
-                                    .child(format!("{value}{unit}")),
+                                    .child(format!("{}{unit}", display_number(value, 2))),
                             )
                             .child(muted(p, name)),
                     )
                 }));
-        return Some(card(data, ctx, "Stats", 640., body));
+        return Some(card(data, ctx, tr("Stats"), 640., body));
     }
     let kind = match raw {
         "bar" | "column" | "line" | "area" => raw,
@@ -110,7 +133,7 @@ pub(super) fn chart(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
         .map(|(i, series)| {
             let name = optional(field(series, &["name", "label"]), strict_string)?
                 .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| format!("Series {}", i + 1));
+                .unwrap_or_else(|| trf("Series {n}", &[("n", &(i + 1))]));
             Some(Series {
                 name,
                 values: values(field(series, &["values", "data"])?, 1, usize::MAX)?,
@@ -128,7 +151,7 @@ pub(super) fn chart(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
         .map(|(i, label)| {
             let values = series
                 .iter()
-                .filter_map(|s| s.values.get(i).map(|n| format!("{} {n}{unit}", s.name)))
+                .filter_map(|s| s.values.get(i).map(|n| format!("{} {}{unit}", s.name, display_number(*n, 6))))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{label}: {values}")
@@ -137,10 +160,10 @@ pub(super) fn chart(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
         .join("; ");
     let stacked = stacked && matches!(kind, "bar" | "column");
     let heading = {
-        let mut cells = vec!["Label".to_owned()];
+        let mut cells = vec![tr("Label").to_owned()];
         cells.extend(series.iter().map(|s| s.name.clone()));
         if stacked {
-            cells.push("Total".into());
+            cells.push(tr("Total").into());
         }
         cells
     };
@@ -152,11 +175,11 @@ pub(super) fn chart(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
             fields.extend(series.iter().map(|s| {
                 s.values
                     .get(i)
-                    .map_or_else(|| "—".into(), |value| format!("{value}{unit}"))
+                    .map_or_else(|| "—".into(), |value| format!("{}{unit}", display_number(*value, 2)))
             }));
             if stacked {
                 let total: f64 = series.iter().filter_map(|s| s.values.get(i)).sum();
-                fields.push(format!("{total}{unit}"));
+                fields.push(format!("{}{unit}", display_number(total, 2)));
             }
             fields
         })
@@ -251,14 +274,20 @@ pub(super) fn chart(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
     Some(card_with_header(
         data,
         ctx,
-        "Chart",
+        tr("Chart"),
         640.,
         // Horizontal bars pad inside the readout so it spans the card, as the web's `.ub-plot`.
         div().when(!horizontal, |el| el.px(px(16.))).pt(px(if horizontal { 16. } else { 14. })).pb(px(if horizontal { 2. } else { 14. })).child(DataReadout {
-            title: format!(
-                "{}, {}{kind} chart. Arrow keys read the values.",
-                data.get("title").and_then(Value::as_str).unwrap_or("Chart"),
-                if stacked { "stacked " } else { "" }
+            title: trf(
+                if stacked { "{title}, stacked {kind} chart. Arrow keys read the values." }
+                else { "{title}, {kind} chart. Arrow keys read the values." },
+                &[("title", &data.get("title").and_then(Value::as_str).unwrap_or(tr("Chart"))),
+                  ("kind", &tr(match kind {
+                      "bar" => "bar##chart",
+                      "line" => "line##chart",
+                      "area" => "area##chart",
+                      _ => "column##chart",
+                  }))],
             ),
             focus_last: !bars,
             stride: 1,
@@ -351,12 +380,12 @@ fn multi_plot(
                 .iter()
                 .filter_map(|series| {
                     let value = series.values.get(i)?;
-                    Some((series.tint, series.name.clone(), format!("{value}{unit}")))
+                    Some((series.tint, series.name.clone(), format!("{}{unit}", display_number(*value, 2))))
                 })
                 .collect::<Vec<_>>();
             if stacked {
                 let total: f64 = series.iter().filter_map(|s| s.values.get(i)).sum();
-                rows.push((p.surface, "Total".to_owned(), format!("{total}{unit}")));
+                rows.push((p.surface, tr("Total").to_owned(), format!("{}{unit}", display_number(total, 2))));
             }
             let accessibility = rows
                 .iter()
@@ -393,7 +422,7 @@ fn multi_plot(
         .collect::<Vec<_>>();
     let value_unit = if horizontal { String::new() } else { unit.to_owned() };
     let value_room = ranges.iter().flatten()
-        .map(|(_, start, end)| format!("{}{value_unit}", end - start).chars().count())
+        .map(|(_, start, end)| format!("{}{value_unit}", display_number(end - start, 2)).chars().count())
         .max().unwrap_or_default() as f32 * 6. + 10.;
     // Where the web's readout points for row i: past the bar's value label, a column's top, a line's mean.
     let anchor: TipAnchor = {
@@ -412,7 +441,7 @@ fn multi_plot(
                     let label = if stacked {
                         0.
                     } else {
-                        5. + text_width(window, &format!("{}{value_unit}", end - start), px(11.))
+                        5. + text_width(window, &format!("{}{value_unit}", display_number(end - start, 2)), px(11.))
                     };
                     far.max(x(start).max(x(end)) + px(label))
                 });
@@ -522,7 +551,7 @@ fn multi_plot(
                             if label_opacity <= 0. {
                                 continue;
                             }
-                            let label: SharedString = format!("{value}{value_unit}").into();
+                            let label: SharedString = format!("{}{value_unit}", display_number(value, 2)).into();
                             let style = window.text_style();
                             let run = gpui::TextRun {
                                 len: label.len(),
@@ -820,7 +849,7 @@ impl RenderOnce for DataReadout {
             div()
                 .id("plot-data")
                 .role(Role::Table)
-                .aria_label("Chart values")
+                .aria_label(tr("Chart values"))
                 .absolute()
                 .size(px(0.))
                 .overflow_hidden()
@@ -1046,7 +1075,7 @@ pub(super) fn stats(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
                 .child(muted(p, label).min_w_0().text_size(ctx.text_scale.reading_size(crate::theme::TypeRole::Meta)))
                 .children(hint.map(|s| muted(p, s).text_size(px(12.))))
                 .children(trend.map(|series| {
-                    let summary = format!("Trend: {series:?}");
+                    let summary = trf("Trend: {series}", &[("series", &format_args!("{series:?}"))]);
                     let chart = LineChart::new(series.into_iter().enumerate())
                         .id(("spark", i))
                         .x(|(i, _)| i.to_string())
@@ -1065,7 +1094,7 @@ pub(super) fn stats(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
     Some(card(
         data,
         ctx,
-        "Stats",
+        tr("Stats"),
         columns as f32 * 190. - 1.,
         StatsGrid { tiles, columns },
     ))
@@ -1123,7 +1152,7 @@ pub(super) fn donut(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
     } else {
         format!(" {unit}")
     };
-    let center = optional(data.get("center"), strict_string)?.unwrap_or_else(|| "Total".into());
+    let center = optional(data.get("center"), strict_string)?.unwrap_or_else(|| tr("Total").into());
     let title = optional(data.get("total"), text)?;
     let shades = colors(p);
     let items = list(data, &["items"], 1, 6)?
@@ -1142,12 +1171,12 @@ pub(super) fn donut(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
         .iter()
         .map(|(name, value, _)| format!("{name} {value}{suffix}, {:.0}%", value / total * 100.))
         .collect();
-    let summary = format!("Total {total}{suffix}; {}", parts.join("; "));
+    let summary = trf("Total {total}{suffix}; {parts}", &[("total", &display_number(total, 2)), ("suffix", &suffix), ("parts", &parts.join("; "))]);
     let labels = items.iter().map(|(label, _, _)| found_text(ctx, label.clone())).collect();
     Some(card_with_header(
         data,
         ctx,
-        "Share",
+        tr("Share"),
         500.,
         DonutPlot {
             items, labels, total, suffix, center, summary, p,
@@ -1257,7 +1286,7 @@ impl RenderOnce for DonutPlot {
         }).absolute().size_full();
         let (main, caption) = active.and_then(|i| self.items.get(i)).map_or_else(
             || (self.title, self.center),
-            |(label, value, _)| (format!("{value}{}", self.suffix), format!("{} · {label}", donut_percent(*value, self.total))),
+            |(label, value, _)| (format!("{}{}", display_number(*value, 2), self.suffix), format!("{} · {label}", donut_percent(*value, self.total))),
         );
         let width = self.items.iter().map(|(_, n, _)| n.to_string().len()).max().unwrap_or(1);
         let ring_state = state.clone();
@@ -1407,15 +1436,15 @@ pub(super) fn progress(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyE
                 || "—".into(),
                 |target| {
                     if item.value >= target {
-                        format!("{target}{unit}, reached")
+                        trf("{target}{unit}, reached", &[("target", &display_number(target, 2)), ("unit", unit)])
                     } else {
-                        format!("{target}{unit}, {}{unit} to go", target - item.value)
+                        trf("{target}{unit}, {delta}{unit} to go", &[("target", &display_number(target, 2)), ("delta", &display_number(target - item.value, 2)), ("unit", unit)])
                     }
                 },
             );
             vec![
                 item.label.clone(),
-                format!("{}{unit}", item.value),
+                format!("{}{unit}", display_number(item.value, 2)),
                 format!("{:.0}%", 100. * item.value / item.max),
                 detail,
             ]
@@ -1441,13 +1470,13 @@ pub(super) fn progress(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyE
     Some(card(
         data,
         ctx,
-        "Progress",
+        tr("Progress"),
         width,
         DataReadout {
-            title: "Progress. Arrow keys read the values.".into(),
+            title: tr("Progress. Arrow keys read the values.").into(),
             focus_last: false,
             stride: 1,
-            columns: ["Item", "Value", "Of maximum", "Target"]
+            columns: [tr("Item"), tr("Value"), tr("Of maximum"), tr("Target")]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
@@ -1462,32 +1491,32 @@ impl Progress {
     fn render(self, p: Palette, gauge: bool) -> AnyElement {
         let value = self.value / self.max;
         let max = if self.unit.is_empty() {
-            self.max.to_string()
+            display_number(self.max, 2)
         } else {
-            format!("{} {}", self.max, self.unit)
+            format!("{} {}", display_number(self.max, 2), self.unit)
         };
         let total = if self.unit.is_empty() && self.max == 100. {
-            format!("{}%", self.value)
+            format!("{}%", display_number(self.value, 2))
         } else {
-            format!("{} / {max}", self.value)
+            format!("{} / {max}", display_number(self.value, 2))
         };
-        let target = self.target.map(|n| format!("target {n}"));
+        let target = self.target.map(|n| trf("target {n}", &[("n", &display_number(n, 2))]));
         let marker = self.target.map(|n| (n / self.max).clamp(0., 1.) as f32);
         let summary = format!(
             "{}: {total}{}",
             self.label,
             target.as_ref().map_or(String::new(), |t| format!(", {t}"))
         );
-        let readout = format!(
-            "{summary}, {:.0}% of maximum{}",
-            value * 100.,
-            self.target.map_or_else(String::new, |target| {
+        let remaining = self.target.map_or_else(String::new, |target| {
                 if self.value >= target {
-                    " · target reached".into()
+                    tr(" · target reached").into()
                 } else {
-                    format!(" · {} to go", target - self.value)
+                    trf(" · {n} to go", &[("n", &display_number(target - self.value, 2))])
                 }
-            })
+        });
+        let readout = trf(
+            "{summary}, {pct}% of maximum{remaining}",
+            &[("summary", &summary), ("pct", &format_args!("{:.0}", value * 100.)), ("remaining", &remaining)],
         );
         let track = color(p, "--track", p.soft);
         let tint = self.tint;
@@ -1582,9 +1611,10 @@ impl Progress {
             .when(gauge, |el| {
                 el.child(self.label).child(muted(
                     p,
-                    format!(
-                        "of {max}{}",
-                        target.map_or_else(String::new, |target| format!(" · {target}"))
+                    trf(
+                        "of {max}{target}",
+                        &[("max", &max),
+                          ("target", &target.map_or_else(String::new, |target| format!(" · {target}")))],
                     ),
                 ))
             })
@@ -1651,7 +1681,7 @@ pub(super) fn heatmap(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyEl
                     .and_then(|row| row.get(c))
                     .copied()
                     .flatten()
-                    .map_or_else(|| "No data".into(), |value| format!("{value}{unit}"));
+                    .map_or_else(|| tr("No data").into(), |value| format!("{}{unit}", display_number(value, 2)));
                 vec![format!("{name} · {col}"), value]
             })
         })
@@ -1698,7 +1728,7 @@ pub(super) fn heatmap(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyEl
                             let shade = index.map_or(p.soft, |i| ramp[i]);
                             let label = format!(
                                 "{name} · {col}: {}",
-                                value.map_or_else(|| "No data".into(), |n| format!("{n}{unit_label}"))
+                                value.map_or_else(|| tr("No data").into(), |n| format!("{}{unit_label}", display_number(n, 6)))
                             );
                             div()
                                 .id(format!("heat-{r}-{c}"))
@@ -1735,7 +1765,7 @@ pub(super) fn heatmap(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyEl
                 .gap(px(6.))
                 .pt(px(8.))
                 .pl(px(74.))
-                .child(muted(p, format!("{lo}{unit}")))
+                .child(muted(p, format!("{}{unit}", display_number(lo, 2))))
                 .child(
                     div()
                         .flex()
@@ -1745,21 +1775,21 @@ pub(super) fn heatmap(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyEl
                         .overflow_hidden()
                         .children(ramp.map(|shade| div().flex_1().bg(shade))),
                 )
-                .child(muted(p, format!("{hi}{unit}")))
+                .child(muted(p, format!("{}{unit}", display_number(hi, 2))))
                 .when(missing, |key| key
                     .child(div().ml(px(10.)).size(px(10.)).rounded(px(2.)).bg(p.soft))
-                    .child(muted(p, "No data"))),
+                    .child(muted(p, tr("No data")))),
         );
     Some(card(
         data,
         ctx,
-        "Heatmap",
+        tr("Heatmap"),
         640.,
         DataReadout {
-            title: "Heatmap. Arrow keys read the cells.".into(),
+            title: tr("Heatmap. Arrow keys read the cells.").into(),
             focus_last: false,
             stride: cols.len(),
-            columns: vec!["Cell".into(), "Value".into()],
+            columns: vec![tr("Cell").into(), tr("Value").into()],
             records,
             p,
             body: body.into_any_element(),

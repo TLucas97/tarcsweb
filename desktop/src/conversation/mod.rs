@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 mod activity;
 mod advisor;
 mod find;
@@ -8,6 +9,7 @@ mod markdown;
 mod memory;
 mod notes;
 mod notices;
+mod practice;
 mod reading;
 mod recovery;
 mod rows;
@@ -22,6 +24,7 @@ pub(crate) use markdown::{local_image_path, markdown_view, tool_image_thumbnail}
 pub(crate) use markdown::open_app_link;
 pub(crate) use notices::PluginAttachment;
 pub(crate) use notices::notice_rows;
+pub(crate) use practice::{PracticeUi, mark_label as practice_mark_label, secondary as practice_secondary};
 pub(crate) use reading::ConversationReading;
 pub(crate) use rows::{Kind, Row, Transcript};
 pub(crate) use scroll::ConversationScroll;
@@ -260,7 +263,7 @@ impl Desktop {
         window_center_offset: gpui::Pixels,
         narrow: bool,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let row_entity = cx.entity();
         let palette = self.palette;
         if self.can_write() && !self.conversation_scroll.queued_visual_reports.is_empty() {
@@ -293,11 +296,19 @@ impl Desktop {
         if total != measured {
             self.list.splice(row_count.min(measured)..measured, total - row_count);
         }
+        let pt_br = crate::i18n::pt_br();
+        if self.conversation_scroll.pt_br.replace(pt_br) != pt_br {
+            self.list.remeasure_items(0..total);
+        }
         if let Some((id, mut anchor)) = self.conversation_scroll.outgoing_anchor.take()
             && let Some(index) = transcript.lookup(Kind::User, &id)
         {
             anchor.item_ix = index;
             self.list.scroll_to(anchor);
+        }
+        // Practice mode is a Focus view over this column; the list keeps its place underneath.
+        if let Some(practice) = self.render_practice(width, cx) {
+            return practice;
         }
         let show_latest = self.conversation_scroll.updates_held || self.latest_is_far();
         let show_footer = !self.latest_is_far();
@@ -307,15 +318,15 @@ impl Desktop {
         let session = self.store.selected();
         let message = if matches!(self.store.connection, crate::state::ConnectionState::Disconnected) {
             session.map_or_else(
-                || "Can't reach the local server. Retrying…".to_owned(),
-                |session| format!("{} · Can't reach the local server. Retrying…", session.name),
+                || tr("Can't reach the local server. Retrying…").to_owned(),
+                |session| trf("{name} · Can't reach the local server. Retrying…", &[("name", &session.name)]),
             )
         } else if !self.store.connected() {
-            "Connecting to the local server…".to_owned()
+            tr("Connecting to the local server…").to_owned()
         } else if self.opening.is_some() {
             session.map_or_else(
-                || "Loading the conversation…".to_owned(),
-                |session| format!("{} · Loading the conversation…", session.name),
+                || tr("Loading the conversation…").to_owned(),
+                |session| trf("{name} · Loading the conversation…", &[("name", &session.name)]),
             )
         } else {
             String::new()
@@ -325,7 +336,7 @@ impl Desktop {
             .id("conversation")
             .relative()
             .role(Role::Log)
-            .aria_label("Conversation")
+            .aria_label(tr("Conversation"))
             .track_focus(&self.conversation_focus)
             .tab_stop(true)
             .key_context("Conversation")
@@ -381,8 +392,8 @@ impl Desktop {
                             .icon(crate::dock::chrome_icon(gpui_kit_assets::IconName::GitBranch))
                             .child(div()
                                 .text_size(self.text_scale.reading_size(TypeRole::Meta))
-                                .child(format!("Branched from {}", parent.name)))
-                            .tooltip("Open the conversation this one was branched from")
+                                .child(trf("Branched from {name}", &[("name", &parent.name)])))
+                            .tooltip(tr("Open the conversation this one was branched from"))
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 app.select(id.clone(), window, cx);
                                 cx.notify();
@@ -566,6 +577,7 @@ impl Desktop {
                         }
                     }),
             )
+            .into_any_element()
     }
 
     fn history_top(&self, entity: &Entity<Self>, cx: &App) -> impl IntoElement {
@@ -584,21 +596,21 @@ impl Desktop {
             .text_size(font_size)
             .text_color(p.faint);
         if self.store.active.history_loading {
-            return control.role(Role::Status).child("Loading earlier messages…");
+            return control.role(Role::Status).child(tr("Loading earlier messages…"));
         }
         if self.store.active.older.is_none() {
             return control
                 .role(Role::Splitter)
                 .child(div().flex_1().h(px(1.)).bg(p.line))
-                .child("Start of conversation")
+                .child(tr("Start of conversation"))
                 .child(div().flex_1().h(px(1.)).bg(p.line));
         }
         let failed = self.conversation_scroll.history_error.is_some();
-        let label = if failed { "Retry" } else { "Older messages" };
+        let label = if failed { "Retry" } else { tr("Older messages") };
         let desktop = entity.downgrade();
         control
             .role(Role::Status)
-            .when(failed, |el| el.child("Couldn't load earlier messages"))
+            .when(failed, |el| el.child(tr("Couldn't load earlier messages")))
             .child(
                 action("older", label)
                     .rounded(px(6.))
@@ -643,19 +655,20 @@ impl Desktop {
 
     fn render_fresh_conversation(&self, session: &crate::protocol::SessionSummary) -> AnyElement {
         let p = self.palette;
-        div().id("fresh-conversation").flex_1().flex().items_end().px(px(16.)).pb(px(8.))
+        // Web `.conv` bottom adds --hh: the greeting ends above the heads-ups, not behind them.
+        div().id("fresh-conversation").flex_1().flex().items_end().px(px(16.)).pb(px(8.) + self.transcript_lift.get())
             .child(div().w_full().max_w(px(640.)).flex().items_center().gap(px(14.))
                 .child(div().flex_none().child(self.start_mascot()))
                 .child(div().min_w_0().flex().flex_wrap().items_baseline().gap(px(5.))
                     .text_size(px(16. * self.text_scale.multiplier())).text_color(p.muted)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child("New session"))
-                    .child("in")
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child(tr("New session")))
+                    .child(tr("in"))
                     .child(div().max_w_full().truncate().font_family(CODE_FONT).child(session.cwd.clone()))
                     .children(session.branch.as_ref().map(|branch| {
-                        div().flex().min_w_0().gap(px(5.)).child("on")
+                        div().flex().min_w_0().gap(px(5.)).child(tr("on"))
                             .child(div().min_w_0().truncate().font_family(CODE_FONT).child(branch.clone()))
                     }))
-                    .child("Ask anything to start.")))
+                    .child(tr("Ask anything to start."))))
             .into_any_element()
     }
 
@@ -710,9 +723,9 @@ impl Desktop {
             .bg(p.surface).rounded(px(9.)).border_1().border_color(p.line).cursor_pointer();
         let mut counts = [0; 5];
         for session in &open { counts[status(session)] += 1; }
-        let states = ["need you", "finished", "working", "with agents running", "idle"];
+        let states = [tr("need you"), "finished", "working", tr("with agents running"), "idle"];
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
-        div().id("conversation-start").role(Role::Group).aria_label("Start")
+        div().id("conversation-start").role(Role::Group).aria_label(tr("Start"))
             .tab_group().tab_index(0).flex_1().min_h_0().flex().flex_col().overflow_y_scroll().px(px(16.))
             .on_key_down(|event, window, cx| {
                 match event.keystroke.key.as_str() {
@@ -728,33 +741,33 @@ impl Desktop {
                 .child(div().flex().items_center().gap(px(14.))
                     .child(div().flex_none().child(self.start_mascot()))
                     .child(div().min_w_0().flex().flex_col().gap(px(6.))
-                        .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child("No session open"))
+                        .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(tr("No session open")))
                         .child(div().id("start-status").role(Role::Status)
                             .flex().flex_wrap().gap(px(10.)).text_size(body).text_color(p.muted)
-                            .when(open.is_empty(), |el| el.child("Nothing is running."))
+                            .when(open.is_empty(), |el| el.child(tr("Nothing is running.")))
                             .children([0, 2, 3, 1, 4].into_iter().filter(|&index| counts[index] > 0).map(|index| {
                                 let label = if index == 0 && counts[index] == 1 { "needs you" } else { states[index] };
                                 let ink = if index == 0 { p.accent_text } else { p.muted };
                                 div().flex().items_center().gap(px(7.)).text_color(ink)
                                     .child(div().size(px(7.)).rounded_full().bg(ink))
-                                    .child(format!("{} {label}", counts[index]))
+                                    .child(format!("{} {}", counts[index], tr(label)))
                             })))))
-                .when(!open.is_empty(), |layout| layout.child(div().child(bar("Open now"))
+                .when(!open.is_empty(), |layout| layout.child(div().child(bar(tr("Open now##sessions")))
                     .child(card()
                         .children(open.iter().take(6).map(|session| {
                             let index = status(session);
                             let state = match index {
-                                0 => "Needs you",
-                                1 => "Finished",
-                                2 => "Working",
-                                3 => "Agents running",
-                                _ => "Idle",
+                                0 => tr("Needs you"),
+                                1 => tr("Finished"),
+                                2 => tr("Working"),
+                                3 => tr("Agents running"),
+                                _ => tr("Idle"),
                             };
                             row(session.id.clone(), &session.name, &session.cwd, state.into(),
                                 crate::dock::path_icon(12, "M6 2a4 4 0 1 0 0 8 4 4 0 1 0 0-8"), index == 0)
                         }))
-                        .children((open.len() > 6).then(|| more("start-more", format!("{} more open…", open.len() - 6).into())))))))
-                .child(div().child(bar("New session in"))
+                        .children((open.len() > 6).then(|| more("start-more", trf("{n} more open…", &[("n", &(open.len() - 6))]).into())))))))
+                .child(div().child(bar(tr("New session in")))
                     .child(div().flex().flex_wrap().gap(px(8.))
                         .children(folders.into_iter().take(3).map(|(cwd, _)| {
                             let name = folder_name(cwd);
@@ -766,10 +779,10 @@ impl Desktop {
                                     cx.notify();
                                 }))
                         }))
-                        .child(chip(ElementId::from("start-other-folder")).icon(IconName::Plus).label("Other folder")
+                        .child(chip(ElementId::from("start-other-folder")).icon(IconName::Plus).label(tr("Other folder"))
                             .on_click(cx.listener(|app, _, window, cx| app.open_all_folders(window, cx)))))
                 .when(!recent.is_empty(), |layout| layout.child(div()
-                    .child(bar("Pick up again").child(more("start-all-sessions", "All sessions".into())))
+                    .child(bar(tr("Pick up again")).child(more("start-all-sessions", tr("All sessions").into())))
                     .child(card().children(recent.iter().take(5).map(|session| {
                         row(session.id.clone(), &session.name, &session.cwd,
                             crate::panels::relative_session_time(session.last_modified as i64, now),
@@ -806,11 +819,11 @@ impl Desktop {
         let (scale, press_animating) = self.conversation_scroll.navigation_press.sample(0.18, crate::theme::OUT, motion);
         let p = self.palette;
         let label: SharedString = match (up, self.conversation_scroll.updates) {
-            (true, _) => "Back to where you were".into(),
-            (_, 1) => "1 new update".into(),
-            (_, count) if count > 1 => format!("{count} new updates").into(),
-            _ if self.store.active.transcript.status == Status::Working => "Jump to live".into(),
-            _ => "Jump to latest".into(),
+            (true, _) => tr("Back to where you were").into(),
+            (_, 1) => tr("1 new update").into(),
+            (_, count) if count > 1 => trf("{count} new updates", &[("count", &count)]).into(),
+            _ if self.store.active.transcript.status == Status::Working => tr("Jump to live").into(),
+            _ => tr("Jump to latest").into(),
         };
         let shadow_color = match p.appearance {
             crate::theme::Appearance::Light => gpui::Hsla::from(gpui::rgb(0x3c321e)).opacity(0.55),
@@ -1060,7 +1073,7 @@ impl Desktop {
             Kind::Notice if row.summary.as_ref() == "provider-switch" => div()
                 .id("provider-switch")
                 .role(Role::Status)
-                .aria_label(format!("Switched from {}", row.text.replace(" → ", " to ")))
+                .aria_label(row.text.split_once(" → ").map_or_else(|| format!("Switched from {}", row.text), |(from, to)| trf("Switched from {from} to {to}", &[("from", &from), ("to", &to)])))
                 .flex()
                 .w_full()
                 .items_center()
@@ -1098,10 +1111,12 @@ impl Desktop {
                     .child(div().flex_1().h(px(1.)).bg(palette.line))
                     .into_any_element()
             }
-            Kind::Notice => div()
+            Kind::Notice => {
+                let (notice, wake_subject) = row.display_notice();
+                div()
                 .id("transcript-notice")
                 .role(Role::Status)
-                .aria_label(row.text.clone())
+                .aria_label(notice.clone())
                 .flex()
                 .items_center()
                 .gap(px(9.))
@@ -1137,20 +1152,20 @@ impl Desktop {
                         )),
                 )
                 .child(if row.wake {
-                    let highlights = row.wake_subject.clone().map(|range| {
+                    let highlights = wake_subject.map(|range| {
                         (range, HighlightStyle {
                             color: Some(palette.ink),
                             font_weight: Some(FontWeight::SEMIBOLD),
                             ..Default::default()
                         })
                     });
-                    let text = StyledText::new(SharedString::from(row.text.clone()))
+                    let text = StyledText::new(SharedString::from(notice))
                         .with_highlights(highlights);
                     div().min_w_0().truncate().child(text).into_any_element()
                 } else {
                     markdown_view(
                         "update",
-                        row.text.clone(),
+                        notice,
                         palette,
                         self.text_scale.multiplier(),
                     )
@@ -1158,7 +1173,8 @@ impl Desktop {
                 })
                 .children(self.quiet_action(row, index, entity))
                 .children(self.row_time(row))
-                .into_any_element(),
+                .into_any_element()
+            }
             Kind::Permission => {
                 let context = BlockContext {
                     session_id: self.store.current.as_deref().unwrap_or_default(),
@@ -1223,7 +1239,7 @@ impl Desktop {
             Kind::Error => div()
                 .id((ElementId::from("error"), row.id.clone()))
                 .role(Role::Alert)
-                .aria_label("Conversation error")
+                .aria_label(tr("Conversation error"))
                 .text_color(palette.red)
                 .child(row.text.clone())
                 .when(
@@ -1245,7 +1261,7 @@ impl Desktop {
             div()
                 .id("relayed-card")
                 .role(Role::Group)
-                .aria_label(format!("From {name}"))
+                .aria_label(trf("From {name}", &[("name", &name)]))
                 .border_l_2()
                 .border_color(palette.line)
                 .pl(px(10.))
@@ -1256,11 +1272,11 @@ impl Desktop {
                         .gap(px(8.))
                         .text_color(palette.muted)
                         .text_size(self.text_scale.reading_size(TypeRole::Meta))
-                        .child(format!("From {name}"))
-                        .when(relay.gone, |el| el.child("No longer waiting"))
+                        .child(trf("From {name}", &[("name", &name)]))
+                        .when(relay.gone, |el| el.child(tr("No longer waiting")))
                         .child(
                             action("open-relay-source", "Open source conversation")
-                                .label("Open source")
+                                .label(tr("Open source"))
                                 .on_click(move |_, window, cx| {
                                     let _ = desktop.update(cx, |app, cx| {
                                         if app.store.current == session {
@@ -1388,7 +1404,7 @@ impl Desktop {
                                     .text_color(palette.accent_text)
                                     .child(div().flex_none().w(px(18.)).h(px(1.)).bg(coral))
                                     .child(
-                                        at.map_or_else(|| "New".into(), |at| format!("New · {at}")),
+                                        at.map_or_else(|| "New".into(), |at| trf("New · {at}", &[("at", &at)])),
                                     )
                                     .child(div().flex_1().h(px(1.)).bg(coral))
                                     .children((fading.is_some() && fade < 1. && self.window_visible).then(|| {
@@ -1479,7 +1495,7 @@ impl Desktop {
             .id("assistant")
             .group("assistant-reply")
             .role(Role::Article)
-            .aria_label("Assistant reply")
+            .aria_label(tr("Assistant reply"))
             .a11y_synthetic_children(move |tree| {
                 if live {
                     tree.parent_node().set_live(Live::Polite);
@@ -1599,7 +1615,7 @@ impl Desktop {
                             palette,
                             cx,
                         )
-                        .tooltip("Check factual claims in this reply")
+                        .tooltip(tr("Check factual claims in this reply"))
                         .into_any_element()
                     });
                 let send = draft_reply(current, raw.clone(), action_size, entity);
@@ -1635,7 +1651,7 @@ impl Desktop {
                                 "reply-reader-trigger".into(),
                                 reply_action_style(
                                     action("read-reply", "Read full screen")
-                                        .tooltip("Read full screen")
+                                        .tooltip(tr("Read full screen"))
                                         .on_click(move |_, window, cx| {
                                             let _ = desktop.update(cx, |app, cx| {
                                                 app.open_reply_reader(row_id.clone(), reader_source.clone(), window, cx);
@@ -1698,9 +1714,9 @@ impl Desktop {
                 }
             })
             .aria_label(if via {
-                "Message from another agent"
+                tr("Message from another agent")
             } else {
-                "You"
+                tr("You")
             })
             .w_full()
             .flex()
@@ -1734,6 +1750,7 @@ impl Desktop {
                                         let travel = 1. - (phase / 1.6 - 1.).abs();
                                         let ease = crate::theme::bezier([0.42, 0., 0.58, 1.], travel);
                                         size *= 0.85 + 0.3 * ease;
+                                        crate::shell::part::mark_ambient_frame(window, cx);
                                         window.request_animation_frame();
                                     }
                                     let bead = gpui::Bounds::centered_at(bounds.center(), gpui::size(size, size));
@@ -1744,18 +1761,18 @@ impl Desktop {
                         },
                     )
                     .child(if status == "Queued" {
-                        "Queued · read at the next step"
+                        tr("Queued · read at the next step")
                     } else if status == "Not sent" && !details.is_some_and(|user| user.retryable) {
-                        "Not sent. Send it again."
+                        tr("Not sent. Send it again.")
                     } else {
-                        status
+                        tr(status)
                     })
                     .when(queued, |el| {
                         let queued_action = |id, label, tooltip, then: ClientMessageUnqueueThen| {
                             let item = item.clone();
                             request_button(
                                 id, label, current, entity,
-                                div().text_size(self.text_scale.reading_size(TypeRole::Caption)).child(label),
+                                div().text_size(self.text_scale.reading_size(TypeRole::Caption)).child(tr(label)),
                                 move |session_id| ClientMessage::Unqueue {
                                     session_id,
                                     id: item.clone(),
@@ -1768,14 +1785,14 @@ impl Desktop {
                         el.child(
                             div().flex().flex_none().items_center().gap(px(2.))
                                 .child(queued_action(
-                                    "send-now", "Send now", "Stop the current step and send this now",
+                                    "send-now", "Send now", tr("Stop the current step and send this now"),
                                     ClientMessageUnqueueThen::Now,
                                 ))
                                 .children(details.filter(|user| user.files.is_empty()).map(|_| {
                                     self.edit_queued(&item, row.text.clone().into(), entity)
                                 }))
                                 .child(queued_action(
-                                    "remove-queued", "Remove", "Remove this queued message",
+                                    "remove-queued", "Remove", tr("Remove this queued message"),
                                     ClientMessageUnqueueThen::Remove,
                                 )),
                         )
@@ -1787,7 +1804,7 @@ impl Desktop {
                         let item = item.clone();
                         let session = current.to_owned();
                         let entity = entity.downgrade();
-                        el.child(action("retry", "Retry").label("Retry").on_click(
+                        el.child(action("retry", "Retry").label(tr("Retry")).on_click(
                             move |_, _, cx| {
                                 let _ = entity.update(cx, |app, cx| {
                                     if !app.is_selected(&session) || app.stress.is_some() {
@@ -1800,7 +1817,7 @@ impl Desktop {
                                         });
                                     } else {
                                         app.store.notice =
-                                            Some("Not connected to the server".into());
+                                            Some(tr("Not connected to the server").into());
                                     }
                                     cx.notify();
                                 });
@@ -1892,30 +1909,30 @@ impl Desktop {
                                     .iter()
                                     .find(|s| s.id == origin.session_id)
                                     .map(|s| s.name.as_str());
-                                let closed = name.unwrap_or("a closed session");
+                                let closed = name.unwrap_or(tr("a closed session"));
                                 let label = match origin.role {
-                                    SessionOriginRole::Call => "From voice call".to_owned(),
-                                    SessionOriginRole::Commander => "From commander".to_owned(),
+                                    SessionOriginRole::Call => tr("From voice call").to_owned(),
+                                    SessionOriginRole::Commander => tr("From commander").to_owned(),
                                     SessionOriginRole::Approval => {
-                                        "Asks for auto-approve".to_owned()
+                                        tr("Asks for auto-approve").to_owned()
                                     }
                                     SessionOriginRole::Delegated => {
-                                        format!("Task ended in {closed}")
+                                        trf("Task ended in {closed}", &[("closed", &closed)])
                                     }
                                     SessionOriginRole::Consult => {
-                                        format!("About an ask in {closed}")
+                                        trf("About an ask in {closed}", &[("closed", &closed)])
                                     }
                                     SessionOriginRole::Main => name.map_or_else(
-                                        || "From the main session".to_owned(),
-                                        |name| format!("From main session {name}"),
+                                        || tr("From the main session").to_owned(),
+                                        |name| trf("From main session {name}", &[("name", &name)]),
                                     ),
                                     SessionOriginRole::Child => name.map_or_else(
-                                        || "From a sub-session".to_owned(),
-                                        |name| format!("From sub-session {name}"),
+                                        || tr("From a sub-session").to_owned(),
+                                        |name| trf("From sub-session {name}", &[("name", &name)]),
                                     ),
                                     _ => name.map_or_else(
-                                        || "From another session".to_owned(),
-                                        |name| format!("From session {name}"),
+                                        || tr("From another session").to_owned(),
+                                        |name| trf("From session {name}", &[("name", &name)]),
                                     ),
                                 };
                                 div()
@@ -1966,7 +1983,7 @@ impl Desktop {
                                             )
                                             .small(),
                                         )
-                                        .child("From your phone"),
+                                        .child(tr("From your phone")),
                                 )
                             })
                             .children(details.filter(|user| {
@@ -2007,7 +2024,7 @@ impl Desktop {
                                                         .size_full()
                                                         .rounded(px(9.))
                                                         .object_fit(gpui::ObjectFit::Cover)
-                                                        .with_fallback(|| div().child("Image unavailable").into_any_element())
+                                                        .with_fallback(|| div().child(tr("Image unavailable")).into_any_element())
                                                         .into_any_element(),
                                                 )
                                             } else if src.starts_with("data:image/") {
@@ -2034,7 +2051,7 @@ impl Desktop {
                                                 let attachment = if links.is_empty() {
                                                     file.name.clone()
                                                 } else {
-                                                    format!("Attachment {}: {}", i + 1, file.name)
+                                                    trf("Attachment {n}: {name}", &[("n", &(i + 1)), ("name", &file.name)])
                                                 };
                                                 let attach = file
                                                     .src
@@ -2042,7 +2059,7 @@ impl Desktop {
                                                     .and_then(markdown::local_image_path)
                                                     .or_else(|| markdown::local_image_path(src))
                                                     .map(|path| images::attach_thumbnail(path, desktop.clone()));
-                                                let trigger = action(("image", i), "Image attachment")
+                                                let trigger = action(("image", i), tr("Image attachment"))
                                                     .w(px(width))
                                                     .h(px(120.))
                                                     .p_0()
@@ -2101,15 +2118,15 @@ impl Desktop {
                                         };
                                         let src = file.src.clone();
                                         let desktop = entity.downgrade();
-                                        action(("file", i), "File attachment")
+                                        action(("file", i), tr("File attachment"))
                                             .accessibility_label(name.clone())
                                             .label(format!(
                                                 "{} · {}",
                                                 activity::middle_cut(&name),
                                                 match file.kind {
-                                                    FileKind::Image => "Image",
+                                                    FileKind::Image => tr("Image"),
                                                     FileKind::Pdf => "PDF",
-                                                    _ => "Text",
+                                                    _ => tr("Text"),
                                                 }
                                             ))
                                             .disabled(url.is_none())
@@ -2127,17 +2144,17 @@ impl Desktop {
                                     }))))
                                     .children(user.pastes.iter().enumerate().map(|(i, text)| {
                                         let title = if links.is_empty() {
-                                            "Pasted text".to_owned()
+                                            tr("Pasted text").to_owned()
                                         } else {
-                                            format!(
-                                                "Attachment {}: Pasted text",
-                                                user.files.len() + i + 1
+                                            trf(
+                                                "Attachment {n}: Pasted text",
+                                                &[("n", &(user.files.len() + i + 1))],
                                             )
                                         };
-                                        let label = format!(
-                                            "Pasted text · {} lines · {} chars",
-                                            text.split('\n').count(),
-                                            text.encode_utf16().count()
+                                        let label = trf(
+                                            "Pasted text · {lines} lines · {chars} chars",
+                                            &[("lines", &text.split('\n').count()),
+                                              ("chars", &text.encode_utf16().count())],
                                         );
                                         let source = text.clone();
                                         let trigger = action(("read-paste", i), "Open the pasted text")
@@ -2165,11 +2182,11 @@ impl Desktop {
                                                     .child(label),
                                             )
                                             .accessibility_label(title)
-                                            .tooltip("Open the pasted text")
+                                            .tooltip(tr("Open the pasted text"))
                                             .on_click(move |_, window, cx| {
                                                 let source = source.clone();
                                                 open_focus(FocusOverlay::new(
-                                                    "Pasted text",
+                                                    tr("Pasted text"),
                                                     p,
                                                     FocusMode::Text,
                                                     move |_, _, _| {
@@ -2191,7 +2208,7 @@ impl Desktop {
                                     div()
                                         .id("sent-skills")
                                         .role(Role::List)
-                                        .aria_label("Skills in this message")
+                                        .aria_label(tr("Skills in this message"))
                                         .flex()
                                         .flex_wrap()
                                         .gap(px(4.))
@@ -2201,7 +2218,7 @@ impl Desktop {
                                                 div()
                                                     .id(("sent-skill", index))
                                                     .role(Role::ListItem)
-                                                    .aria_label(format!("Skill {name}"))
+                                                    .aria_label(trf("Skill {name}", &[("name", &name)]))
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(5.))
@@ -2341,9 +2358,9 @@ impl Desktop {
         }
         let user = row.kind == Kind::User;
         let tooltip = if user {
-            "Branch from here: a new tab with this turn and everything before it"
+            tr("Branch from here: a new tab with this turn and everything before it")
         } else {
-            "Branch from here: a new tab with the conversation up to this reply"
+            tr("Branch from here: a new tab with the conversation up to this reply")
         };
         let icon = ConversationIcon(gpui_kit_assets::IconName::GitBranch, px(12.));
         let button = transcript_action_style(action("branch-row", "Branch from here"), self.palette, cx)
@@ -2352,7 +2369,7 @@ impl Desktop {
         let button = if user {
             button.size(px(24.)).px_0().child(icon)
         } else {
-            button.child(reply_action_content(icon, "Branch", TypeRole::Meta.scaled(self.text_scale.multiplier())))
+            button.child(reply_action_content(icon, tr("Branch"), TypeRole::Meta.scaled(self.text_scale.multiplier())))
         };
         let item = row.id.to_string();
         let session_id = session.to_owned();
@@ -2400,8 +2417,8 @@ impl Desktop {
         let session = self.store.current.clone().unwrap_or_default();
         let entity = entity.downgrade();
         action("edit-queued", "Edit")
-            .label("Edit")
-            .tooltip("Take it back into the message box")
+            .label(tr("Edit"))
+            .tooltip(tr("Take it back into the message box"))
             .disabled(!self.can_write())
             .on_click(move |_, window, cx| {
                 let (item, session, text) = (item.clone(), session.clone(), text.clone());
@@ -2457,10 +2474,10 @@ impl Desktop {
     ) -> Button {
         use gpui_kit_assets::IconName as Icon;
         let (action_id, label, tooltip, icon) = match state {
-            ReplyListen::Listen => ("listen-reply", "Listen", "Listen to a spoken summary", Icon::Volume2),
-            ReplyListen::Preparing => ("prepare-reply", "Preparing", "Preparing audio", Icon::Loader),
-            ReplyListen::Stop => ("stop-reply", "", "Stop and close", Icon::Square),
-            ReplyListen::Replay => ("replay-reply", "Replay", "Listen to a spoken summary", Icon::Volume2),
+            ReplyListen::Listen => ("listen-reply", tr("Listen"), tr("Listen to a spoken summary"), Icon::Volume2),
+            ReplyListen::Preparing => ("prepare-reply", tr("Preparing"), tr("Preparing audio"), Icon::Loader),
+            ReplyListen::Stop => ("stop-reply", "", tr("Stop and close"), Icon::Square),
+            ReplyListen::Replay => ("replay-reply", tr("Replay"), tr("Listen to a spoken summary"), Icon::Volume2),
         };
         let icon = if state == ReplyListen::Preparing && self.window_visible && !cx.reduce_motion() {
             gpui_component::spinner::Spinner::new().color(self.palette.faint).with_size(px(12.))
@@ -2477,7 +2494,7 @@ impl Desktop {
                     .text_size(self.text_scale.reading_size(TypeRole::Meta))
                     .child(icon)
                     .child(div().relative()
-                        .child(div().invisible().child("Preparing"))
+                        .child(div().invisible().child(tr("Preparing")))
                         .child(div().absolute().inset_0().child(label))),
             )
             .disabled(row.text.is_empty() || !self.can_write())
@@ -2510,13 +2527,13 @@ impl Desktop {
         }
         let session = self.store.current.as_deref()?;
         let cut = self.store.notifications.get(session)?.cut_turn.as_ref()?;
-        let resume = if cut.pending { "Resuming…" } else { "Resume" };
+        let resume = if cut.pending { tr("Resuming…") } else { tr("Resume") };
         let font_size = self.text_scale.reading_size(TypeRole::Meta);
         Some(
             div()
                 .id("cut-turn")
                 .role(Role::Status)
-                .aria_label("Interrupted turn")
+                .aria_label(tr("Interrupted turn"))
                 .mt(px(12.))
                 .max_w(px(1000.))
                 .text_color(self.palette.muted)
@@ -2551,7 +2568,7 @@ impl Desktop {
                             "Stop",
                             session,
                             entity,
-                            div().text_size(font_size).child("Stop"),
+                            div().text_size(font_size).child(tr("Stop")),
                             |session_id| ClientMessage::Interrupt { session_id },
                         )
                         .bg(self.palette.soft)
@@ -2692,7 +2709,7 @@ impl Desktop {
                                         "Dismiss",
                                     )
                                     .icon(IconName::Close)
-                                    .tooltip("Dismiss")
+                                    .tooltip(tr("Dismiss"))
                                     .disabled(!self.can_write())
                                     .on_click(cx.listener(
                                         move |app, _, _, cx| {
@@ -2776,7 +2793,7 @@ impl RenderOnce for ReplySummary {
         div()
             .id("summary")
             .role(Role::Complementary)
-            .aria_label("Summary")
+            .aria_label(tr("Summary"))
             .relative()
             .top(px(-2. * (1. - opacity)))
             .opacity(opacity)
@@ -2792,8 +2809,8 @@ impl RenderOnce for ReplySummary {
             .child(
                 div().flex().items_baseline().gap(px(4.)).mb(px(2.))
                     .text_size(meta_size).line_height(meta_size * 1.55).text_color(p.faint)
-                    .child(div().text_color(p.muted).font_weight(FontWeight::SEMIBOLD).child("TL;DR"))
-                    .child(format!("· {words} words")),
+                    .child(div().text_color(p.muted).font_weight(FontWeight::SEMIBOLD).child(tr("TL;DR")))
+                    .child(trf("· {words} words", &[("words", &words)])),
             )
             .child(text)
             .when(opacity < 1., |summary| {
@@ -2906,7 +2923,7 @@ impl RenderOnce for ReplyActions {
                 div()
                     .id("reply-toolbar")
                     .role(Role::Toolbar)
-                    .aria_label("Reply actions")
+                    .aria_label(tr("Reply actions"))
                     .self_start()
                     .max_w_full()
                     .ml(px(-7.))
@@ -3009,10 +3026,10 @@ fn reader_button(
     scale: f32,
 ) -> Button {
     action(id, label)
-        .label(label)
-        .tooltip(label)
+        .label(tr(label))
+        .tooltip(tr(label))
         .on_click(move |_, window, cx| {
-            open_reader(title, source.clone(), palette, scale, window, cx);
+            open_reader(tr(title), source.clone(), palette, scale, window, cx);
         })
 }
 
@@ -3157,7 +3174,18 @@ fn action(id: impl Into<ElementId>, label: &'static str) -> Button {
         .small()
         .ghost()
         .compact()
-        .accessibility_label(label)
+        .accessibility_label(tr(label))
+}
+
+pub(crate) fn refresh_placeholder<M: gpui_base::input::InputModeKind>(
+    input: &Entity<gpui_base::input::InputBaseState<M>>,
+    placeholder: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if input.read(cx).presentation().placeholder().as_ref() != placeholder {
+        input.update(cx, |input, cx| input.set_placeholder(placeholder.to_owned(), window, cx));
+    }
 }
 
 fn reply_action_style(button: Button, palette: crate::theme::Palette) -> Button {
@@ -3226,10 +3254,10 @@ impl RenderOnce for CopyButton {
         };
         let icon = gpui_component::Icon::new(if copied { IconName::Check } else { IconName::Copy })
             .size(px(14.));
-        let label = if copied { "Copied" } else { "Copy" };
+        let label = tr(if copied { "Copied" } else { "Copy" });
         button
-            .tooltip(self.label)
-            .accessibility_label(if copied { "Copied" } else { self.label })
+            .tooltip(tr(self.label))
+            .accessibility_label(tr(if copied { "Copied" } else { self.label }))
             .when(self.id == "copy-prompt", |el| {
                 el.size(px(24.)).px_0().child(icon.clone())
             })
@@ -3427,7 +3455,7 @@ struct DraftText {
 impl RenderOnce for DraftText {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state("draft-text-status", cx, |_, _| None::<&'static str>);
-        let label = state.read(cx).unwrap_or("Send to chat");
+        let label = tr(state.read(cx).unwrap_or("Send to chat"));
         let button = action("draft-text", "Send to chat");
         let button = self.desktop.upgrade().map_or_else(
             || action("draft-text", "Send to chat"),
@@ -3440,7 +3468,7 @@ impl RenderOnce for DraftText {
             button.child(reply_action_content(icon, label, self.font_size))
         };
         button
-            .tooltip(self.tooltip)
+            .tooltip(tr(self.tooltip))
             .on_click(move |_, window, cx| {
                 let result = if self.text.trim().is_empty() {
                     "Nothing to send"

@@ -1,8 +1,9 @@
+import { tr, locale } from './i18n.ts';
 import { useEffect, useId, useState } from 'react';
 import type { AdvisorItem } from './store.ts';
 import { Led } from './led.tsx';
 
-const TITLE = { consulting: 'Consulting Fable', reviewed: 'Fable reviewed the work', declined: 'Fable declined to advise', unavailable: 'Fable unavailable' } as const;
+const TITLE = { consulting: tr('Consulting Fable'), reviewed: tr('Fable reviewed the work'), declined: tr('Fable declined to advise'), unavailable: tr('Fable unavailable') } as const;
 
 // "claude-fable-5-1" reads "Fable 5.1".
 const modelName = (id: string) => id.replace(/^claude-([a-z]+)-(\d+)-(\d+).*$/, (_, f: string, a: string, b: string) => `${f[0].toUpperCase()}${f.slice(1)} ${a}.${b}`);
@@ -23,7 +24,7 @@ export function AdvisorRow({ item }: { item: AdvisorItem }) {
   const [open, setOpen] = useState(false);
   const panel = useId();
   const live = item.state === 'consulting';
-  const title = item.state === 'unavailable' && item.error === 'stopped' ? 'Fable consult stopped' : TITLE[item.state];
+  const title = item.state === 'unavailable' && item.error === 'stopped' ? tr('Fable consult stopped') : TITLE[item.state];
   const u = item.usage;
   const head = (
     <>
@@ -34,7 +35,7 @@ export function AdvisorRow({ item }: { item: AdvisorItem }) {
           {u && <span className="mono">{kTokens(u.input + u.output)} tokens</span>}
           {u?.costUsd != null && <span className="mono">{usd(u.costUsd)}</span>}
           {item.state === 'unavailable' && item.error !== 'stopped' && <span className="mono">{item.error}</span>}
-          {u && item.billing && <span className={`adv-tag ${item.billing}`}>{item.billing === 'plan' ? 'plan' : 'credits'}</span>}
+          {u && item.billing && <span className={`adv-tag ${item.billing}`}>{item.billing === 'plan' ? tr('plan') : tr('credits')}</span>}
         </span>
       )}
     </>
@@ -49,16 +50,16 @@ export function AdvisorRow({ item }: { item: AdvisorItem }) {
       {open && (
         <div className="adv-d" id={panel}>
           <dl>
-            {item.model && <><dt>Model</dt><dd>{modelName(item.model)}</dd></>}
-            {u && <><dt>Read</dt><dd><span className="mono">{u.input.toLocaleString('en-US')}</span> tokens <span className="adv-n">· the whole conversation</span></dd></>}
-            {u && <><dt>Wrote</dt><dd><span className="mono">{u.output.toLocaleString('en-US')}</span> tokens</dd></>}
-            {u?.costUsd != null && <><dt>Cost</dt><dd><span className="mono">{usd(u.costUsd)}</span> <span className="adv-n">· estimate</span></dd></>}
-            {item.billing && <><dt>Billed to</dt><dd>{item.billing === 'plan' ? 'Your plan' : 'Usage credits'} <span className="adv-n">· from your account's usage state at the time</span></dd></>}
-            {item.state === 'unavailable' && <><dt>Error</dt><dd className="mono">{item.error}</dd></>}
-            {!u && item.state !== 'unavailable' && <><dt>Tokens</dt><dd>not reported</dd></>}
+            {item.model && <><dt>{tr('Model')}</dt><dd>{modelName(item.model)}</dd></>}
+            {u && <><dt>{tr('Read##past')}</dt><dd><span className="mono">{u.input.toLocaleString(locale)}</span> tokens <span className="adv-n">{tr('· the whole conversation')}</span></dd></>}
+            {u && <><dt>{tr('Wrote')}</dt><dd><span className="mono">{u.output.toLocaleString(locale)}</span> tokens</dd></>}
+            {u?.costUsd != null && <><dt>{tr('Cost')}</dt><dd><span className="mono">{usd(u.costUsd)}</span> <span className="adv-n">{tr('· estimate')}</span></dd></>}
+            {item.billing && <><dt>{tr('Billed to')}</dt><dd>{tr(item.billing === 'plan' ? 'Your plan' : 'Usage credits')} <span className="adv-n">{tr("· from your account's usage state at the time")}</span></dd></>}
+            {item.state === 'unavailable' && <><dt>{tr('Error')}</dt><dd className="mono">{item.error}</dd></>}
+            {!u && item.state !== 'unavailable' && <><dt>Tokens</dt><dd>{tr('not reported')}</dd></>}
           </dl>
           {item.state !== 'unavailable' && (
-            item.text ? <p className="adv-text">{item.text}</p> : <p className="adv-note">The advice is encrypted. Claude reads it; the app can only show that it arrived.</p>
+            item.text ? <p className="adv-text">{item.text}</p> : <p className="adv-note">{tr('The advice is encrypted. Claude reads it; the app can only show that it arrived.')}</p>
           )}
         </div>
       )}

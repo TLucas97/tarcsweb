@@ -22,6 +22,7 @@ export type Closed = { id: string; model: string; effort: Effort; speed?: CodexS
 
 // One open tab as the dock showed it; the conversation itself stays in its transcript or Codex thread.
 export type Tab = {
+  accountId?: string;
   id: string;
   cwd: string;
   name: string;
@@ -74,6 +75,7 @@ function tabOf(v: unknown): Tab | null {
   if (!MODES.includes(t.mode as Mode) || !CODEX_EFFORTS.includes(t.effort as Effort)) return null;
   return {
     id: t.id, cwd: t.cwd, name: t.name, branch: strOrNull(t.branch), provider: t.provider as Provider, transcriptId: strOrNull(t.transcriptId),
+    ...(str(t.accountId) ? { accountId: t.accountId } : {}),
     codexThreadId: strOrNull(t.codexThreadId), ...(str(t.opencodeSessionId) ? { opencodeSessionId: t.opencodeSessionId } : {}),
     mode: t.mode as Mode, model: t.model, effort: t.effort as Effort,
     speed: t.speed === 'fast' ? 'fast' : 'standard',

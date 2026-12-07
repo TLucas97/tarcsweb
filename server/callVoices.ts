@@ -1,4 +1,5 @@
 import { CALL_VOICES } from './protocol.ts';
+import { tr } from './i18n.ts';
 import { callCodex } from './codex/realtime.ts';
 import type { Method } from './codex/types.ts';
 
@@ -36,5 +37,5 @@ async function load(): Promise<string[] | null> {
 export async function unknownCallVoice(voice: unknown): Promise<string | null> {
   if (voice === undefined || voice === null) return null;
   const list = await known();
-  return !list || list.includes(voice as string) ? null : 'Unknown call voice';
+  return !list || list.includes(voice as string) ? null : tr('Unknown call voice');
 }

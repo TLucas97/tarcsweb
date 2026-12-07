@@ -1,4 +1,6 @@
+use crate::i18n::{tr, trf};
 use super::*;
+use crate::composer::AttachmentIssue;
 use crate::protocol::{FileKind, Upload};
 use gpui::{
     AppContext as _, Entity, ExternalPaths, Global, Image, PathPromptOptions, RenderOnce,
@@ -24,14 +26,14 @@ pub(super) fn upload(
     ctx: &BlockContext<'_>,
 ) -> AnyElement {
     let p = ctx.palette;
-    let name = title(prompt, "Files");
+    let name = title(prompt, tr("Files"));
     if let Some(ServerEvent::ToolResult { error, uploads, .. }) = result {
         let body = if let Some(error) = error {
             let cancelled = error == "The user did not answer."
                 || error.to_ascii_lowercase().contains("interrupt");
             message(
                 p,
-                if cancelled { "No files sent" } else { error },
+                if cancelled { tr("No files sent") } else { error },
                 !cancelled,
             )
             .into_any_element()
@@ -45,7 +47,7 @@ pub(super) fn upload(
                 .gap(px(6.))
                 .child(muted(
                     p,
-                    format!("{count} {} sent", if count == 1 { "file" } else { "files" }),
+                    trf(if count == 1 { "{count} file sent" } else { "{count} files sent" }, &[("count", &count)]),
                 ))
                 .children(files.iter().map(|file| {
                     div()
@@ -85,7 +87,7 @@ struct UploadState {
     files: Vec<Upload>,
     busy: bool,
     sent: Option<(Instant, usize)>,
-    error: Option<String>,
+    error: Option<Vec<AttachmentIssue>>,
 }
 
 #[derive(Default)]
@@ -108,7 +110,7 @@ pub(crate) fn observe_upload_notice(message: &str, cx: &mut App) {
     if let Some(draft) = waiting {
         draft.update(cx, |draft, cx| {
             draft.sent = None;
-            draft.error = Some(message.to_owned());
+            draft.error = Some(vec![AttachmentIssue::Server(message.to_owned())]);
             cx.notify();
         });
     }
@@ -165,7 +167,7 @@ impl RenderOnce for UploadBody {
         let enabled =
             !self.partial && !draft.busy && draft.sent.is_none() && self.target.available(cx);
         let select = Button::new("choose-files").cursor_pointer()
-            .label("Choose files")
+            .label(tr("Choose files"))
             .small()
             .disabled(!enabled || draft.files.len() >= MAX_FILES)
             .on_click({
@@ -180,7 +182,7 @@ impl RenderOnce for UploadBody {
                         files: true,
                         directories: false,
                         multiple: limit > 1,
-                        prompt: Some("Choose files".into()),
+                        prompt: Some(tr("Choose files").into()),
                     };
                     let picker = cx.prompt_for_paths(options);
                     state.update(cx, |state, cx| {
@@ -199,12 +201,12 @@ impl RenderOnce for UploadBody {
                                     .spawn(async move { read_uploads(paths, &accept, limit, &svg) })
                                     .await,
                                 Ok(Ok(None)) => (vec![], vec![]),
-                                _ => (vec![], vec!["The file picker could not open.".into()]),
+                                _ => (vec![], vec![AttachmentIssue::Message("The file picker could not open.")]),
                             };
                         let _ = read.update(cx, |state, cx| {
                             state.files.extend(result.0);
                             state.busy = false;
-                            state.error = (!result.1.is_empty()).then(|| result.1.join(". "));
+                            state.error = (!result.1.is_empty()).then_some(result.1);
                             cx.notify();
                         });
                     })
@@ -223,7 +225,7 @@ impl RenderOnce for UploadBody {
                     && draft.files.iter().map(|f| f.data.len()).sum::<usize>() > MAX_PAYLOAD_BYTES
                 {
                     state.update(cx, |state, cx| {
-                        state.error = Some("These files are too large to send together. Remove some and try again.".into());
+                        state.error = Some(vec![AttachmentIssue::Message("These files are too large to send together. Remove some and try again.")]);
                         cx.notify();
                     });
                     return;
@@ -237,7 +239,7 @@ impl RenderOnce for UploadBody {
                 });
                 state.update(cx, |state, cx| {
                     state.error =
-                        (!accepted).then(|| "Not connected. Try again in a moment.".to_owned());
+                        (!accepted).then(|| vec![AttachmentIssue::Message("Not connected. Try again in a moment.")]);
                     cx.notify();
                     if !accepted {
                         return;
@@ -260,14 +262,14 @@ impl RenderOnce for UploadBody {
                                         return true;
                                     }
                                     upload.sent = None;
-                                    upload.error = Some(
+                                    upload.error = Some(vec![AttachmentIssue::Message(
                                         if connected {
                                             "No answer from the server. Try again."
                                         } else {
                                             "Connection lost. Try again."
-                                        }
-                                        .into(),
-                                    );
+                                        },
+                                    )]);
+
                                     cx.notify();
                                     false
                                 })
@@ -287,27 +289,27 @@ impl RenderOnce for UploadBody {
             .flex_col()
             .gap(px(8.))
             .when(!self.accept.is_empty(), |el| {
-                el.child(muted(p, format!("Accepted: {}", self.accept.join(", "))))
+                el.child(muted(p, trf("Accepted: {types}", &[("types", &self.accept.join(", "))])))
             })
             .when_some(draft.sent, |el, (_, count)| {
                 el.child(muted(
                     p,
                     if count == 0 {
-                        "Cancelling…".into()
+                        tr("Cancelling…").into()
                     } else {
-                        format!(
-                            "Sending {count} {}…",
-                            if count == 1 { "file" } else { "files" }
+                        trf(
+                            if count == 1 { "Sending {n} file…" } else { "Sending {n} files…" },
+                            &[("n", &count)],
                         )
                     },
                 ))
             })
-            .when(draft.busy, |el| el.child(muted(p, "Reading files…")))
+            .when(draft.busy, |el| el.child(muted(p, tr("Reading files…"))))
             .children(
                 draft
                     .error
-                    .clone()
-                    .map(|error| muted(p, error).text_color(p.red)),
+                    .as_ref()
+                    .map(|issues| muted(p, issues.iter().map(AttachmentIssue::display).collect::<Vec<_>>().join(". ")).text_color(p.red)),
             )
             .children(draft.files.iter().enumerate().map(|(i, file)| {
                 let state = state.clone();
@@ -319,7 +321,7 @@ impl RenderOnce for UploadBody {
                     .child(div().min_w_0().child(file.name.clone()))
                     .child(
                         Button::new(("remove", i)).cursor_pointer()
-                            .label("Remove")
+                            .label(tr("Remove"))
                             .small()
                             .ghost()
                             .disabled(!enabled)
@@ -343,7 +345,7 @@ impl RenderOnce for UploadBody {
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.))
-                        .child(muted(p, "Drop files here, or"))
+                        .child(muted(p, tr("Drop files here, or")))
                         .child(select)
                         .when(enabled, |el| {
                             el.border_1()
@@ -375,8 +377,7 @@ impl RenderOnce for UploadBody {
                                         let _ = read.update(cx, |state, cx| {
                                             state.files.extend(files);
                                             state.busy = false;
-                                            state.error =
-                                                (!errors.is_empty()).then(|| errors.join(". "));
+                                            state.error = (!errors.is_empty()).then_some(errors);
                                             cx.notify();
                                         });
                                     })
@@ -386,7 +387,7 @@ impl RenderOnce for UploadBody {
                         .child(div().flex_1())
                         .child(
                             Button::new("cancel-upload").cursor_pointer()
-                                .label("Cancel")
+                                .label(tr("Cancel"))
                                 .small()
                                 .ghost()
                                 .disabled(!enabled)
@@ -394,7 +395,7 @@ impl RenderOnce for UploadBody {
                         )
                         .child(
                             Button::new("send-upload").cursor_pointer()
-                                .label("Send files")
+                                .label(tr("Send files"))
                                 .small()
                                 .primary()
                                 .disabled(!enabled || draft.files.is_empty())
@@ -410,14 +411,14 @@ fn read_uploads(
     accept: &[String],
     limit: usize,
     svg: &SvgRenderer,
-) -> (Vec<Upload>, Vec<String>) {
+) -> (Vec<Upload>, Vec<AttachmentIssue>) {
     let mut files = Vec::new();
     let mut errors = Vec::new();
     if paths.len() > limit {
-        errors.push(format!(
-            "{MAX_FILES} files max, {} not added",
-            paths.len() - limit
-        ));
+        errors.push(AttachmentIssue::Limit {
+            max: MAX_FILES,
+            count: paths.len() - limit,
+        });
     }
     for path in paths.into_iter().take(limit) {
         match read_upload(&path, accept, svg) {
@@ -428,14 +429,14 @@ fn read_uploads(
     (files, errors)
 }
 
-fn read_upload(path: &Path, accept: &[String], svg: &SvgRenderer) -> Result<Upload, String> {
+fn read_upload(path: &Path, accept: &[String], svg: &SvgRenderer) -> Result<Upload, AttachmentIssue> {
     let mut name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or("The file name could not be read")?
+        .ok_or(AttachmentIssue::Message("The file name could not be read"))?
         .to_owned();
     if name.encode_utf16().count() > 300 {
-        return Err(format!("{name} has a long file name"));
+        return Err(AttachmentIssue::file("{name} has a long file name", &name));
     }
     let extension = path
         .extension()
@@ -464,26 +465,26 @@ fn read_upload(path: &Path, accept: &[String], svg: &SvgRenderer) -> Result<Uplo
             }
         })
     {
-        return Err(format!("{name} is not an accepted file type"));
+        return Err(AttachmentIssue::file("{name} is not an accepted file type", &name));
     }
-    let file = std::fs::File::open(path).map_err(|_| format!("{name} could not be read"))?;
+    let file = std::fs::File::open(path).map_err(|_| AttachmentIssue::file("{name} could not be read", &name))?;
     if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
-        return Err(format!("{name} is not a regular file"));
+        return Err(AttachmentIssue::file("{name} is not a regular file", &name));
     }
     let mut bytes = Vec::new();
     file.take(max + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| format!("{name} could not be read"))?;
+        .map_err(|_| AttachmentIssue::file("{name} could not be read", &name))?;
     if bytes.len() as u64 > max {
-        return Err(format!("{name} is too large"));
+        return Err(AttachmentIssue::file("{name} is too large", &name));
     }
     let data = if let Some(format) = format {
         if bytes.is_empty() {
-            return Err(format!("{name} is empty"));
+            return Err(AttachmentIssue::file("{name} is empty", &name));
         }
         let image = Image::from_bytes(format, bytes);
         let converted = crate::composer::prepare_upload_image(&image, svg)
-            .ok_or_else(|| format!("{name} could not be decoded or resized"))?;
+            .ok_or_else(|| AttachmentIssue::file("{name} could not be decoded or resized", &name))?;
         if let Some(converted) = converted {
             name = format!(
                 "{}.png",
@@ -497,12 +498,12 @@ fn read_upload(path: &Path, accept: &[String], svg: &SvgRenderer) -> Result<Uplo
         }
     } else if matches!(kind, FileKind::Text) {
         if bytes.iter().take(8192).any(|b| *b == 0) {
-            return Err(format!("{name} is not a text file"));
+            return Err(AttachmentIssue::file("{name} is not a text file", &name));
         }
-        String::from_utf8(bytes).map_err(|_| format!("{name} is not a UTF-8 text file"))?
+        String::from_utf8(bytes).map_err(|_| AttachmentIssue::file("{name} is not a UTF-8 text file", &name))?
     } else {
         if bytes.is_empty() {
-            return Err(format!("{name} is empty"));
+            return Err(AttachmentIssue::file("{name} is empty", &name));
         }
         encode_bytes(&bytes)
     };

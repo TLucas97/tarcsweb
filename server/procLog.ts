@@ -1,4 +1,5 @@
 // Finds where a background command writes its output and tails every place, so the log pane is never stuck on stale text.
+import { tr } from './i18n.ts';
 import { open, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, resolve } from 'node:path';
@@ -241,15 +242,15 @@ export class LogWatch {
     }
     const srcs: Src[] = [];
     if (live && (live.total_bytes > 0 || !p.ended)) {
-      srcs.push({ key: 'live', kind: 'live', label: 'Output', bytes: live.total_bytes, changedAt: this.liveAt, sig: `live:${live.total_bytes}`, read: async () => ({ text: live.output, truncated: live.truncated }) });
+      srcs.push({ key: 'live', kind: 'live', label: tr('Output'), bytes: live.total_bytes, changedAt: this.liveAt, sig: `live:${live.total_bytes}`, read: async () => ({ text: live.output, truncated: live.truncated }) });
     } else if (p.ended && p.outputFile) {
-      const f = await fileSrc(p.outputFile, 'file', 'file', 'Output');
+      const f = await fileSrc(p.outputFile, 'file', 'file', tr('Output'));
       if (f?.bytes) srcs.push(f);
     }
     for (const f of await Promise.all(this.targets.map((t) => fileSrc(t, t, 'redirect', basename(t))))) if (f) srcs.push(f);
     if (!srcs.some((s) => s.bytes > 0) && (p.ended || !live)) {
       const text = p.summary ?? '';
-      srcs.splice(0, srcs.length, { key: 'summary', kind: 'summary', label: 'Summary', bytes: text.length, changedAt: null, sig: `summary:${text}`, read: async () => ({ text, truncated: false }) });
+      srcs.splice(0, srcs.length, { key: 'summary', kind: 'summary', label: tr('Summary'), bytes: text.length, changedAt: null, sig: `summary:${text}`, read: async () => ({ text, truncated: false }) });
     }
 
     const at = (s: Src) => s.changedAt ?? -1;
@@ -265,7 +266,7 @@ export class LogWatch {
     if (cur.sig !== this.sentSig) {
       try {
         body = await cur.read();
-        if (body.text.includes('\0')) body = { text: '(binary data, not shown)', truncated: false };
+        if (body.text.includes('\0')) body = { text: tr('(binary data, not shown)'), truncated: false };
       } catch {}
     }
     // Relative times, so a client with another clock still shows the right age.

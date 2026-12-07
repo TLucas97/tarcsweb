@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { sendImage } from '../SendToChat.tsx';
 import type { BoardEngine } from './engine.ts';
 import { elementsPng } from './overview.ts';
@@ -7,7 +8,7 @@ import { elementsPng } from './overview.ts';
 export type Scope = 'selection' | 'board';
 
 const NAMES: Record<Scope, string> = { selection: 'board-selection.png', board: 'board.png' };
-const EMPTY: Record<Scope, string> = { selection: 'Nothing selected', board: 'The board is empty' };
+const EMPTY: Record<Scope, string> = { selection: tr("Nothing selected"), board: tr("The board is empty") };
 const MAX_PX = 1600;
 const PAD = 32;
 

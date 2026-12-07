@@ -1,4 +1,6 @@
 import { basename } from 'node:path';
+import { tr } from '../i18n.ts';
+import { say } from '../modelText.ts';
 import { ask, type Asking } from '../titles.ts';
 import { oneLine } from '../text.ts';
 import type { AiHit, SearchHit } from '../protocol.ts';
@@ -31,12 +33,13 @@ export function orQuery(question: string) {
   return words.length ? words.map((w) => `"${w}"*`).join(' OR ') : null;
 }
 
-const SYSTEM = 'You find past coding sessions that a question is about. Reply with JSON only, no prose and no code fence.';
+const system = () => say('You find past coding sessions that a question is about. Reply with JSON only, no prose and no code fence.',
+  'Você encontra as sessões de programação anteriores de que trata uma pergunta. Responda só com JSON, sem prosa e sem cerca de código.');
 const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
 function promptFor(question: string, hits: SearchHit[]) {
   const list = hits.map((h, i) => `${i + 1}. ${h.name} · ${basename(h.cwd) || '?'} · ${day(h.lastModified)}\n   ${oneLine(h.snippet.replace(/[\u0002\u0003]/g, ''), SNIP)}`);
-  return [
+  return say([
     `Question: ${oneLine(question, 300)}`,
     '',
     'Below are past coding sessions: title · folder · last active, then a short excerpt.',
@@ -45,7 +48,16 @@ function promptFor(question: string, hits: SearchHit[]) {
     'Answer with a JSON array like [{"i":3,"why":"..."}], or [] if none fits.',
     '',
     list.join('\n'),
-  ].join('\n');
+  ].join('\n'), [
+    `Pergunta: ${oneLine(question, 300)}`,
+    '',
+    'Abaixo estão sessões de programação anteriores: título · pasta · última atividade, e depois um trecho curto.',
+    `Escolha as sessões de que a pergunta trata, a melhor primeiro, no máximo ${PICKS}. Pule as que só têm uma palavra em comum com ela.`,
+    'Em cada escolha, "why" diz em até 12 palavras o que naquela sessão combina, no idioma da pergunta.',
+    'Responda com um array JSON como [{"i":3,"why":"..."}], ou [] se nenhuma combinar.',
+    '',
+    list.join('\n'),
+  ].join('\n'));
 }
 
 function parse(text: string, n: number) {
@@ -76,16 +88,16 @@ export class AiSearch {
     const t0 = performance.now();
     const { hits: found, indexing } = await search.candidates(orQuery(question), cwd, MATCHES, RECENT);
     if (n !== this.n) return null;
-    if (!found.length) return { hits: [], ...(indexing ? { error: 'Past conversations are still being indexed' } : {}) };
+    if (!found.length) return { hits: [], ...(indexing ? { error: tr('Past conversations are still being indexed') } : {}) };
     const prompt = promptFor(question, found);
     let text: string | null = null;
     try {
-      text = await ask(prompt, (q) => n === this.n && (this.q = q), SYSTEM, { maxTokens: 1000, timeoutMs: TIMEOUT_MS });
+      text = await ask(prompt, (q) => n === this.n && (this.q = q), system(), { maxTokens: 1000, timeoutMs: TIMEOUT_MS });
     } catch (e) {
       if (n === this.n) console.error(`search: AI search failed: ${e instanceof Error ? e.message : String(e)}`);
     }
     if (n !== this.n) return null;
-    if (text === null) return { hits: [], error: 'AI search failed, try again' };
+    if (text === null) return { hits: [], error: tr('AI search failed, try again') };
     const picks = parse(text, found.length);
     console.log(`search: AI picked ${picks.length} of ${found.length} sessions (${prompt.length} chars) in ${Math.round(performance.now() - t0)} ms`);
     return { hits: picks.map((p) => ({ ...found[p.i - 1], why: p.why })) };

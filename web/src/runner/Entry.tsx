@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { Suspense, lazy, useEffect, type Ref } from 'react';
 import { createPortal } from 'react-dom';
 import { useLite } from '../perf.ts';
@@ -14,9 +15,9 @@ export function EggPop({ ref }: { ref: Ref<HTMLDivElement> }) {
     setRunner(true);
   };
   return (
-    <div ref={ref} className="rn-egg" popover="auto" role="dialog" aria-label="A hidden game">
-      <span className="rn-say mono">me. run. away!!!</span>
-      <button type="button" className="rn-go" onClick={(e) => start(e.currentTarget)}>Start</button>
+    <div ref={ref} className="rn-egg" popover="auto" role="dialog" aria-label={tr("A hidden game")}>
+      <span className="rn-say mono">{tr("me. run. away!!!")}</span>
+      <button type="button" className="rn-go" onClick={(e) => start(e.currentTarget)}>{tr('Start##game')}</button>
     </div>
   );
 }

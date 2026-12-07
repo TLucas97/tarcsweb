@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { create } from 'zustand';
 import type { RunClientMessage, RunCommand, RunFolder, RunState } from '../../../server/runbar/types.ts';
 import { onRun, send } from '../socket.ts';
@@ -51,7 +52,7 @@ watch();
 type FolderMsg = Extract<RunClientMessage, { folder: string }>;
 type Omitted<T> = T extends unknown ? Omit<T, 'folder'> : never;
 export function runSend(msg: Omitted<FolderMsg>) {
-  if (!watched || !send({ ...msg, folder: watched } as FolderMsg)) useStore.setState({ notice: 'Not connected', noticeInfo: false });
+  if (!watched || !send({ ...msg, folder: watched } as FolderMsg)) useStore.setState({ notice: tr("Not connected"), noticeInfo: false });
 }
 
 export function toggleLog(id: string) {
@@ -76,19 +77,19 @@ export function summarize(f: RunFolder | null): { tone: 'idle' | 'on' | 'busy' |
   const failed = runs.find((r) => r.phase === 'failed');
   if (failed) {
     const c = cmd.get(failed.id)!;
-    return { tone: 'bad', text: c.kind === 'prod' ? (failed.step?.[0] === 2 ? 'Start failed' : 'Build failed') : `${c.label} failed` };
+    return { tone: 'bad', text: c.kind === 'prod' ? (tr(failed.step?.[0] === 2 ? "Start failed" : "Build failed")) : tr("{name} failed", { name: c.label }) };
   }
   const blocked = runs.find((r) => r.phase === 'blocked');
-  if (blocked?.holder) return { tone: 'bad', text: `Port :${blocked.holder.port} is busy` };
+  if (blocked?.holder) return { tone: 'bad', text: tr("Port :{port} is busy", { port: blocked.holder.port }) };
   const starting = runs.find((r) => r.phase === 'starting');
   if (starting) {
     const c = cmd.get(starting.id)!;
-    return { tone: 'busy', text: c.kind === 'prod' ? (starting.step && starting.step[0] < starting.step[1] ? 'Building…' : 'Starting production…') : c.kind === 'action' ? `Running ${c.label}…` : `Starting ${c.label}…` };
+    return { tone: 'busy', text: c.kind === 'prod' ? (tr(starting.step && starting.step[0] < starting.step[1] ? "Building…" : "Starting production…")) : c.kind === 'action' ? tr("Running {name}…", { name: c.label }) : tr("Starting {name}…", { name: c.label }) };
   }
   const up = runs.filter((r) => r.phase === 'running' && cmd.get(r.id)!.kind !== 'action');
   if (up.length) {
     const web = up.find((r) => cmd.get(r.id)!.web && r.ports.length);
-    return { tone: 'on', text: web ? `${cmd.get(web.id)!.label} :${web.ports[0]} · ${up.length} running` : `${up.length} running` };
+    return { tone: 'on', text: web ? tr("{name} :{port} · {status}", { name: cmd.get(web.id)!.label, port: web.ports[0], status: tr(up.length === 1 ? "{n} running##singular" : "{n} running", { n: up.length }) }) : tr(up.length === 1 ? "{n} running##singular" : "{n} running", { n: up.length }) };
   }
-  return { tone: 'idle', text: f.commands.some((c) => !c.hidden) ? 'Nothing running' : 'No commands found' };
+  return { tone: 'idle', text: tr(f.commands.some((c) => !c.hidden) ? "Nothing running" : "No commands found") };
 }

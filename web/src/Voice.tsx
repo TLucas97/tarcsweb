@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useRef, useState } from 'react';
 import { dismissRecap, markListened, openReplay, useStore, type VoiceTrack } from './store.ts';
 import { openSession, send } from './socket.ts';
@@ -85,7 +86,7 @@ export function playTrack(t: Omit<VoiceTrack, 'phase'>) {
   applyRate(a);
   if (media && typeof MediaMetadata === 'function') {
     const s = useStore.getState();
-    const title = t.kind === 'replay' ? s.replays[t.id]?.title || 'Replay summary' : 'Recap';
+    const title = t.kind === 'replay' ? s.replays[t.id]?.title || tr("Replay summary") : tr("Recap");
     media.metadata = new MediaMetadata({ title, artist: s.roster.find((r) => r.id === t.sessionId)?.name ?? 'tarcsweb' });
   }
   void start();
@@ -158,7 +159,7 @@ function RateBtn({ className }: { className: string }) {
     if (audio) applyRate(audio, next);
   };
   return (
-    <button type="button" className={`${className} vrate`} onClick={click} aria-label={`Speed ${rate}×, change to ${next}×`} title={`Speed: click for ${next}×`}>
+    <button type="button" className={`${className} vrate`} onClick={click} aria-label={tr("Speed {rate}×, change to {next}×", { rate, next })} title={tr("Speed: click for {next}×", { next })}>
       {rate}×
     </button>
   );
@@ -202,16 +203,16 @@ export function ListenBtn({ id, text }: { id: string; text: string }) {
   };
   return (
     <button
-      type="button" className={`cpb${busy ? ' busy' : ''}`} aria-busy={busy} aria-label={busy ? 'Preparing audio' : 'Listen to a spoken summary'}
-      title={busy ? 'Preparing audio…' : 'Listen to a spoken summary'} onClick={click}
+      type="button" className={`cpb${busy ? ' busy' : ''}`} aria-busy={busy} aria-label={tr(busy ? "Preparing audio" : "Listen to a spoken summary")}
+      title={tr(busy ? "Preparing audio…" : "Listen to a spoken summary")} onClick={click}
     >
       {busy ? <span className="g spin"></span> : <SpeakerIcon size={13} />}
-      <span>{busy ? 'Preparing' : state ? 'Replay' : 'Listen'}</span>
+      <span>{tr(busy ? "Preparing" : state ? "Replay##animation" : "Listen")}</span>
     </button>
   );
 }
 
-const STEP = { script: 'Writing the summary…', audio: 'Recording the voice…' } as const;
+const STEP = { script: tr("Writing the summary…"), audio: tr("Recording the voice…") } as const;
 
 // The replay viewer's Listen button: one spoken summary of the whole replay, made once by the server and cached per replay.
 // It drives the shared player, so closing the viewer leaves the summary playing in the header.
@@ -248,7 +249,7 @@ export function ReplayListen({ replayKey }: { replayKey: string }) {
 
   if (preparing) {
     return (
-      <button type="button" className="rp-say busy" aria-busy="true" aria-disabled="true" title="This takes up to a minute or two; you can keep reading or close the replay">
+      <button type="button" className="rp-say busy" aria-busy="true" aria-disabled="true" title={tr("This takes up to a minute or two; you can keep reading or close the replay")}>
         <span className="spin" aria-hidden="true"></span>
         <span aria-live="polite">{STEP[v.step ?? 'script']}</span>
         {secs >= 10 && <span className="rp-say-t" aria-hidden="true">{clock(secs)}</span>}
@@ -258,30 +259,30 @@ export function ReplayListen({ replayKey }: { replayKey: string }) {
   if (phase === 'failed' || v?.state === 'failed') {
     return (
       <span className="rp-say-grp">
-        <span className="rp-say-err" role="status">{phase === 'failed' ? 'The audio did not load' : v?.error || 'The summary failed'}</span>
-        <button type="button" className="rp-say" onClick={request} title="Try the spoken summary again">Retry</button>
+        <span className="rp-say-err" role="status">{phase === 'failed' ? tr("The audio did not load") : v?.error || tr("The summary failed")}</span>
+        <button type="button" className="rp-say" onClick={request} title={tr("Try the spoken summary again")}>{tr("Retry")}</button>
       </span>
     );
   }
   if (phase) {
-    const label = phase === 'playing' ? 'Pause' : phase === 'done' ? 'Play again' : 'Resume';
+    const label = tr(phase === 'playing' ? "Pause" : phase === 'done' ? "Play again" : "Resume");
     return (
-      <span className="rp-say-grp" role="group" aria-label="Spoken summary">
-        <button type="button" className="rp-say" onClick={toggle} aria-label={`${label} the summary`} title={`${label} the summary`}>
+      <span className="rp-say-grp" role="group" aria-label={tr("Spoken summary")}>
+        <button type="button" className="rp-say" onClick={toggle} aria-label={tr(phase === 'playing' ? "Pause the summary" : phase === 'done' ? "Play again the summary" : "Resume the summary")} title={tr(phase === 'playing' ? "Pause the summary" : phase === 'done' ? "Play again the summary" : "Resume the summary")}>
           {phase === 'playing' ? <PauseIcon /> : phase === 'done' ? <ReplayIcon /> : <PlayIcon />}
-          <span>{phase === 'done' ? 'Play again' : at.d ? `${clock(at.t)} / ${clock(at.d)}` : label}</span>
+          <span>{phase === 'done' ? label : at.d ? `${clock(at.t)} / ${clock(at.d)}` : label}</span>
         </button>
         <RateBtn className="rp-ic" />
         {phase !== 'done' && (
-          <button type="button" className="rp-ic" onClick={closeTrack} aria-label="Stop the summary" title="Stop the summary"><StopIcon /></button>
+          <button type="button" className="rp-ic" onClick={closeTrack} aria-label={tr("Stop the summary")} title={tr("Stop the summary")}><StopIcon /></button>
         )}
       </span>
     );
   }
   return (
-    <button type="button" className="rp-say" onClick={ask} title="Listen to a spoken summary of the whole replay">
+    <button type="button" className="rp-say" onClick={ask} title={tr("Listen to a spoken summary of the whole replay")}>
       <SpeakerIcon size={14} />
-      <span>Listen</span>
+      <span>{tr("Listen")}</span>
     </button>
   );
 }
@@ -319,7 +320,7 @@ export function VoiceQueue() {
     useStore.setState({ voiceWant: null });
     if (wanted.state === 'ready' && wanted.url) return playTrack({ kind: 'replay', id: want, sessionId: wanted.sessionId, url: wanted.url, text: wanted.text });
     // The viewer shows its own error; with it closed the header says so.
-    if (useStore.getState().replayView?.key !== want) useStore.setState({ notice: wanted.error || 'The spoken summary failed', noticeInfo: false });
+    if (useStore.getState().replayView?.key !== want) useStore.setState({ notice: wanted.error || tr("The spoken summary failed"), noticeInfo: false });
   }, [want, wanted]);
 
   useEffect(() => {
@@ -352,15 +353,15 @@ export function VoicePlayer() {
   const recapPrep = track ? undefined : recaps.find((r) => r.state === 'preparing');
   if (!track && !recapPrep && !summaryPrep) return null;
   return (
-    <div className={`hpl ${track ? track.phase : 'prep'}`} role="region" aria-label="Voice player">
+    <div className={`hpl ${track ? track.phase : 'prep'}`} role="region" aria-label={tr("Voice player")}>
       {track ? (
         <TrackRow key={track.id} track={track} waiting={recaps.filter((r) => r.id !== track.id).length} />
       ) : (
         <div className="hpl-row">
           <span className="hpl-b"><span className="g spin"></span></span>
-          <span className="hpl-lab"><b aria-live="polite">{recapPrep ? 'Preparing recap…' : 'Preparing summary…'}</b></span>
+          <span className="hpl-lab"><b aria-live="polite">{tr(recapPrep ? "Preparing recap…" : "Preparing summary…")}</b></span>
           <button
-            type="button" className="hpl-b" aria-label={recapPrep ? 'Skip this recap' : 'Do not play the summary'} title={recapPrep ? 'Skip this recap' : 'Do not play the summary'}
+            type="button" className="hpl-b" aria-label={tr(recapPrep ? "Skip this recap" : "Do not play the summary")} title={tr(recapPrep ? "Skip this recap" : "Do not play the summary")}
             onClick={() => {
               if (recapPrep) {
                 send({ type: 'voice-cancel', sessionId: recapPrep.sessionId, id: recapPrep.id, kind: 'recap' });
@@ -414,8 +415,8 @@ function TrackRow({ track, waiting }: { track: VoiceTrack; waiting: number }) {
   }, []);
 
   const other = track.kind === 'recap' && track.sessionId !== current ? name : undefined;
-  const status = phase === 'blocked' ? 'Tap to play' : phase === 'failed' ? 'Audio did not load' : at.d ? `${clock(at.t)} / ${clock(at.d)}` : '';
-  const main = phase === 'playing' ? 'Pause' : 'Play';
+  const status = phase === 'blocked' ? tr("Tap to play") : phase === 'failed' ? tr("Audio did not load") : at.d ? `${clock(at.t)} / ${clock(at.d)}` : '';
+  const main = tr(phase === 'playing' ? "Pause" : "Play");
   const release = () => (held.current = false);
 
   return (
@@ -426,26 +427,26 @@ function TrackRow({ track, waiting }: { track: VoiceTrack; waiting: number }) {
         </button>
         <button
           type="button" className="hpl-lab" aria-expanded={track.text ? showText : undefined} disabled={!track.text}
-          title={track.text ? (showText ? 'Hide the text' : 'Show the text') : undefined} onClick={() => setShowText(!showText)}
+          title={track.text ? (tr(showText ? "Hide the text" : "Show the text")) : undefined} onClick={() => setShowText(!showText)}
         >
-          <b>{track.kind === 'recap' ? 'Recap' : 'Summary'}</b>
+          <b>{tr(track.kind === 'recap' ? "Recap" : "Summary")}</b>
           {status && <span className="hpl-t" role={phase === 'blocked' || phase === 'failed' ? 'status' : undefined}>{status}</span>}
-          {waiting > 0 && <span className="hpl-t" title={`${waiting} more waiting`}>+{waiting}</span>}
+          {waiting > 0 && <span className="hpl-t" title={tr(waiting === 1 ? "{n} more waiting##singular" : "{n} more waiting", { n: waiting })}>+{waiting}</span>}
         </button>
         {track.kind === 'replay' && replayTitle && (
-          <button type="button" className="hpl-ses" title={`Open the replay: ${replayTitle}`} onClick={() => openReplay({ key: track.id, page: 0 })}>{replayTitle}</button>
+          <button type="button" className="hpl-ses" title={tr("Open the replay: {title}", { title: replayTitle })} onClick={() => openReplay({ key: track.id, page: 0 })}>{replayTitle}</button>
         )}
         {other && (
-          <button type="button" className="hpl-ses" title={`Go to ${other}`} onClick={() => openSession(track.sessionId)}>{other}</button>
+          <button type="button" className="hpl-ses" title={tr("Go to {name}", { name: other })} onClick={() => openSession(track.sessionId)}>{other}</button>
         )}
         <RateBtn className="hpl-b" />
-        <button type="button" className="hpl-b hpl-re" aria-label="Play from the start" title="Play from the start" onClick={restart} disabled={phase === 'failed'}><ReplayIcon /></button>
-        <button type="button" className="hpl-b" aria-label="Stop and close" title="Stop and close" onClick={closeTrack}><XIcon /></button>
+        <button type="button" className="hpl-b hpl-re" aria-label={tr("Play from the start")} title={tr("Play from the start")} onClick={restart} disabled={phase === 'failed'}><ReplayIcon /></button>
+        <button type="button" className="hpl-b" aria-label={tr("Stop and close")} title={tr("Stop and close")} onClick={closeTrack}><XIcon /></button>
       </div>
       <div className="hpl-bar">
         <i ref={fill}></i>
         <input
-          ref={range} type="range" min={0} step="any" defaultValue={0} aria-label="Position" aria-valuetext={`${clock(at.t)} of ${clock(at.d)}`} disabled={phase === 'failed'}
+          ref={range} type="range" min={0} step="any" defaultValue={0} aria-label={tr("Position")} aria-valuetext={tr("{current} of {total}", { current: clock(at.t), total: clock(at.d) })} disabled={phase === 'failed'}
           onPointerDown={() => (held.current = true)} onPointerUp={release} onPointerCancel={release} onInput={(e) => seekTo(Number(e.currentTarget.value))}
         />
       </div>

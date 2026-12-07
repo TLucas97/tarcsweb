@@ -4,9 +4,13 @@ import { MODEL_IDS, providerOf, type ClaudeEffort, type Mode } from './protocol.
 import { modelLabel, type AgentTracker } from './agents.ts';
 import { PromptQueue } from './promptQueue.ts';
 import { progressServer } from './modTools.ts';
-import { connect } from './connect.ts';
+import { connectFor } from './connect.ts';
+import { accountEnv, accountSettings, accountToolHooks } from './claudeAccounts.ts';
+import { serversFor } from './mcp.ts';
 import { PROGRESS_TOOL } from './tools.ts';
 import { oneLine } from './text.ts';
+import { agentResultNote, agentSummary, modelLanguage, reportCut, say } from './modelText.ts';
+import { tr } from './i18n.ts';
 import { tuning } from './profile.ts';
 
 // Each run is a Claude Code process (~300 MB), so few run at once and few stay for follow-ups.
@@ -16,16 +20,24 @@ const IDLE_CLOSE_MS = 5 * 60_000;
 const REPORT_MAX = 6000;
 const DEFAULT_MODEL = 'claude-sonnet-5-5';
 
-const SUB_NOTE = `# Background subagent
+const subNote = () => say(`# Background subagent
 
 You run as a background subagent of another coding agent (OpenAI Codex, in the tarcsweb web UI). The user watches you in an agents panel; nobody reads your messages until you finish.
 - For work with 3 or more steps, call ${PROGRESS_TOOL} with {task, total, done: 0, step} at the start and again each time a step finishes (done + 1, next step).
-- End with a short report for the agent that started you: what you did, the files you changed, and anything left undone or uncertain.`;
+- End with a short report for the agent that started you: what you did, the files you changed, and anything left undone or uncertain.`,
+`# Subagente em segundo plano
+
+Você roda como subagente em segundo plano de outro agente de código (OpenAI Codex, na interface web tarcsweb). O usuário acompanha você em um painel de agentes; ninguém lê suas mensagens até você terminar.
+- Para trabalho com 3 ou mais passos, chame ${PROGRESS_TOOL} com {task, total, done: 0, step} no começo e de novo cada vez que um passo terminar (done + 1, próximo passo).
+- Termine com um relatório curto para o agente que iniciou você: o que você fez, os arquivos que mudou e o que ficou por fazer ou incerto.
+- Escreva suas mensagens e o relatório em português do Brasil. Código, identificadores e conteúdo de arquivos mantêm o idioma que o projeto já usa.`);
 
 export type ClaudeStartArgs = { description: string; prompt: string; model?: string; effort?: ClaudeEffort };
 
 // What the runner needs from its session; rows, text, progress and file touches go through the session's AgentTracker.
 export type ClaudeHost = {
+  packs: () => string[];
+  accountId: string;
   cwd: string;
   mode: () => Mode;
   tracker: AgentTracker;
@@ -56,14 +68,18 @@ export class ClaudeAgents {
 
   // Throws with a message the main agent can relay when Claude cannot run.
   async start(args: ClaudeStartArgs, id: string) {
-    const status = connect.status?.loggedIn ? connect.status : await connect.check();
-    if (!status.loggedIn) throw new Error(`Claude Code is not signed in${status.error ? ` (${status.error})` : ''}. The user can sign in from Settings > Account in tarcsweb.`);
+    const connection = connectFor(this.host.accountId);
+    const status = connection.status?.loggedIn ? connection.status : await connection.check();
+    if (!status.loggedIn) {
+      const why = status.error ? ` (${status.error})` : '';
+      throw new Error(say(`Claude Code is not signed in${why}. The user can sign in from Settings > Account in tarcsweb.`, `O Claude Code não está conectado${why}. O usuário pode entrar em Configurações > Conta no tarcsweb.`));
+    }
     if ([...this.runs.values()].filter((r) => r.busy).length >= tuning().claudeAgents) {
-      throw new Error(`${tuning().claudeAgents} Claude agents are already running. Wait for one to finish or stop one first.`);
+      throw new Error(say(`${tuning().claudeAgents} Claude agents are already running. Wait for one to finish or stop one first.`, `${tuning().claudeAgents} agentes Claude já estão rodando. Espere um terminar ou pare um antes.`));
     }
     const model = args.model?.trim() || DEFAULT_MODEL;
-    if (providerOf(model) !== 'claude') throw new Error(`${model} is not a Claude model. Use one of ${MODEL_IDS.join(', ')}.`);
-    const name = oneLine(args.description || 'Claude agent', 80);
+    if (providerOf(model) !== 'claude') throw new Error(say(`${model} is not a Claude model. Use one of ${MODEL_IDS.join(', ')}.`, `${model} não é um modelo Claude. Use um destes: ${MODEL_IDS.join(', ')}.`));
+    const name = oneLine(args.description || tr('Claude agent'), 80);
     const queue = new PromptQueue();
     const mode = this.host.mode();
     const fileHook: HookCallback = async (input) => {
@@ -77,8 +93,9 @@ export class ClaudeAgents {
     const q = query({
       prompt: queue,
       options: {
-        systemPrompt: { type: 'preset', preset: 'claude_code', append: SUB_NOTE },
+        systemPrompt: { type: 'preset', preset: 'claude_code', append: subNote() },
         cwd: this.host.cwd,
+        ...(this.host.accountId !== 'main' ? { env: accountEnv(this.host.accountId), settingSources: ['user', 'project', 'local'] } : {}),
         model,
         ...(args.effort ? { effort: args.effort } : {}),
         permissionMode: mode,
@@ -86,14 +103,14 @@ export class ClaudeAgents {
         includePartialMessages: true,
         // No transcript: it is not a session of its own, and follow-ups only reach it while its process lives.
         persistSession: false,
-        mcpServers: { 'agents-panel': progressServer() },
+        mcpServers: { ...(this.host.accountId === 'main' ? {} : serversFor(this.host.packs(), this.host.accountId)), 'agents-panel': progressServer() },
         allowedTools: [PROGRESS_TOOL],
         // Nested agents would not show in the panel, and a plan approval would switch the main tab's mode.
         disallowedTools: ['Agent', 'Task', 'ExitPlanMode'],
         canUseTool: this.host.ask(id, name),
-        hooks: { PostToolUse: [{ matcher: 'Edit|MultiEdit|Write|NotebookEdit', hooks: [fileHook] }] },
+        hooks: { PreToolUse: accountToolHooks(this.host.accountId, this.host.cwd, this.host.ask(id, name), true), PostToolUse: [{ matcher: 'Edit|MultiEdit|Write|NotebookEdit', hooks: [fileHook] }] },
         ...(process.env.CW_CLAUDE_BIN ? { pathToClaudeCodeExecutable: process.env.CW_CLAUDE_BIN } : {}),
-        extraArgs: { settings: JSON.stringify({ env: { TARCSWEB: '1', CLAUDE_WEB: '1' } }) },
+        extraArgs: { settings: JSON.stringify({ ...accountSettings(this.host.accountId), ...(modelLanguage() === 'pt-BR' ? { language: 'portuguese' } : {}), env: { TARCSWEB: '1', CLAUDE_WEB: '1' } }) },
       },
     });
     const run: Run = { id, name, model, q, queue, busy: true, open: true, stopping: null, idleAt: 0, idle: undefined };
@@ -107,8 +124,8 @@ export class ClaudeAgents {
   // Queues a message: a running agent reads it after its current step; an idle one starts a new turn.
   message(id: string, text: string) {
     const run = this.runs.get(id);
-    if (!run) throw new Error(`No Claude agent with id ${id}.`);
-    if (!run.open) throw new Error(`Claude agent "${run.name}" has ended and its process is closed. Start a new Claude agent instead.`);
+    if (!run) throw new Error(tr('No Claude agent with id {id}.', { id }));
+    if (!run.open) throw new Error(tr('Claude agent "{name}" has ended and its process is closed. Start a new Claude agent instead.', { name: run.name }));
     clearTimeout(run.idle);
     const was = run.busy;
     run.busy = true;
@@ -164,11 +181,11 @@ export class ClaudeAgents {
         }
       }
     } catch (e) {
-      if (run.busy && !run.stopping) this.end(run, 'failed', '', `Claude Code stopped: ${oneLine(errText(e), 300)}`);
+      if (run.busy && !run.stopping) this.end(run, 'failed', '', tr('Claude Code stopped: {error}', { error: oneLine(errText(e), 300) }));
     } finally {
       run.open = false;
       clearTimeout(run.idle);
-      if (run.busy) this.end(run, run.stopping ? 'stopped' : 'failed', '', run.stopping ? null : 'Claude Code exited before it finished');
+      if (run.busy) this.end(run, run.stopping ? 'stopped' : 'failed', '', run.stopping ? null : tr('Claude Code exited before it finished'));
       this.host.tracker.settle(run.id, run.stopping ? 'stopped' : 'done', null, null, true);
       this.runs.delete(run.id);
     }
@@ -178,7 +195,7 @@ export class ClaudeAgents {
     const ok = m.subtype === 'success' && !m.is_error;
     const report = m.subtype === 'success' ? m.result || text : text;
     const why = m.subtype === 'success' ? '' : m.errors?.filter(Boolean).at(-1) ?? '';
-    const error = ok ? null : m.subtype === 'success' ? 'it reported an error' : why ? oneLine(why, 300) : m.subtype.replace(/_/g, ' ');
+    const error = ok ? null : m.subtype === 'success' ? tr('it reported an error') : why ? oneLine(why, 300) : m.subtype.replace(/_/g, ' ');
     this.end(run, run.stopping ? 'stopped' : ok ? 'done' : 'failed', report, error);
     run.idleAt = Date.now();
     run.idle = setTimeout(() => this.close(run), IDLE_CLOSE_MS);
@@ -193,17 +210,16 @@ export class ClaudeAgents {
     this.host.tracker.settle(run.id, state, report || error || null, null, false, error);
     if (run.stopping === 'agent' || run.stopping === 'session') return;
     const status = state === 'done' ? 'completed' : state === 'stopped' ? 'killed' : 'failed';
-    const how = state === 'done' ? 'completed' : state === 'stopped' ? 'was stopped by the user' : `failed${error ? `: ${error}` : ''}`;
-    const body = report.length > REPORT_MAX ? `${report.slice(0, REPORT_MAX)}\n[cut; the full report is in the agents panel]` : report;
+    const body = report.length > REPORT_MAX ? `${report.slice(0, REPORT_MAX)}\n${reportCut()}` : report;
     this.host.report([
       '<task-notification>',
       `<task-id>${run.id}</task-id>`,
       `<tool-use-id>${run.id}</tool-use-id>`,
       `<status>${status}</status>`,
-      `<summary>Claude agent "${run.name}" (${modelLabel(run.model)}) ${how}</summary>`,
+      `<summary>${agentSummary('Claude', run.name, modelLabel(run.model), state, error)}</summary>`,
       ...(body ? [`<result>${body}</result>`] : []),
       '</task-notification>',
-      `This is the result of Claude agent ${run.id}.${state === 'done' && run.open ? ' Send it a follow-up with mcp__app__claude_message if needed.' : ''}`,
+      agentResultNote('Claude', run.id, state === 'done' && run.open ? 'mcp__app__claude_message' : null),
     ].join('\n'), run.id);
   }
 

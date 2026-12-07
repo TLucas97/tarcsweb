@@ -2,11 +2,11 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { markBuilt, openIndex, type Source, type Titles } from './db.ts';
-import { claude } from './claude.ts';
+import { claudeSource } from './claude.ts';
 import { codex } from './codex.ts';
 
 // Every provider that feeds the index.
-const SOURCES: Source[] = [claude, codex];
+const SOURCES: Source[] = [claudeSource(), codex, ...(workerData.accounts as { name: string; root: string }[]).map(a => claudeSource(a.name, a.root))];
 // Text kept per session: the start (what it was about) and the newest part.
 const CAP = 200_000;
 const HEAD = 40_000;

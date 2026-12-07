@@ -1,4 +1,5 @@
 import type { Attachment, SessionOrigin, TextLink, Upload } from './protocol.ts';
+import { say } from './modelText.ts';
 import { readOrigin } from './sessionOrigin.ts';
 
 // A prompt in send order once it has links: typed text and attachments interleaved.
@@ -24,8 +25,8 @@ function readRef(text: string): Ref | null {
 
 export const hasRef = (text: string) => text.startsWith('[Attachment ', text[0] === '\n' ? 1 : 0) && !!readRef(text);
 
-export const pdfNote =(path: string) => `The user attached a PDF, saved at ${path}.`;
-export const PDF_NOTE = /^The user attached a PDF, saved at (.+)\.$/;
+export const pdfNote = (path: string) => say(`The user attached a PDF, saved at ${path}.`, `O usuário anexou um PDF, salvo em ${path}.`);
+export const PDF_NOTE = /^(?:The user attached a PDF, saved at|O usuário anexou um PDF, salvo em) (.+)\.$/;
 
 const quoted = (s: string) => JSON.stringify(s.length > SPAN_MAX ? `${s.slice(0, 240)}…${s.slice(-240)}` : s);
 

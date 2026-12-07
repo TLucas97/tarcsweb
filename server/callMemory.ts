@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { t } from './config.ts';
+import { say } from './modelText.ts';
 import { tuning } from './profile.ts';
 import type { CallActivity } from './protocol.ts';
 import type { Session } from './session.ts';
@@ -16,7 +17,7 @@ const FILE = 'summary.json';
 // A previous call older than this stays out of a new one; by then the session summary has moved past it.
 const EARLIER_MS = 24 * 3600_000;
 const EARLIER_LINES = 12;
-// The heading of the saved conversation's actions, which the next call reads back.
+// The heading of the saved conversation's actions, which the next call reads back; a saved file keeps it in English.
 const ACTS_HEAD = 'What the call did';
 
 const SUMMARY_UPDATE = {
@@ -90,7 +91,7 @@ export class CallSummaries {
   private async make(dir: string, s: Session, msgs: ReturnType<Session['recentMessages']>, system: string, entry: Job): Promise<Summarized | null> {
     const file = join(dir, FILE);
     const sys = hash(system);
-    const cached = await readFile(file, 'utf8').then((x) => JSON.parse(x) as Cached, () => null);
+    const cached = s.accountId !== 'main' ? null : await readFile(file, 'utf8').then((x) => JSON.parse(x) as Cached, () => null);
     const usable = cached?.sys === sys ? cached : null;
     // The newest message the cached summary covers, by id, or by its text when the ids changed on a reload.
     let at = usable ? msgs.findLastIndex((m) => m.id === usable.id) : -1;
@@ -99,23 +100,25 @@ export class CallSummaries {
     if (usable && at === msgs.length - 1 && !grew) return { text: usable.summary, usage: 'cached' };
     const update = usable && at >= 0 && usable.updates < UPDATES_MAX ? usable : null;
     const list = (ms: typeof msgs) => ms.map((m) => `${m.who}: ${m.text}`).join('\n\n');
+    const head = [`${say('Session', 'Sessão')}: ${s.name}`, `${say('Folder', 'Pasta')}: ${s.cwd}`];
     let input: string;
     if (update) {
-      input = [`Session: ${s.name}`, `Folder: ${s.cwd}`, '', 'Current summary:', update.summary, '', 'New messages since that summary, oldest first:', list(msgs.slice(grew ? at : at + 1))].join('\n');
+      input = [...head, '', say('Current summary:', 'Resumo atual:'), update.summary, '', say('New messages since that summary, oldest first:', 'Mensagens novas desde esse resumo, da mais antiga à mais nova:'), list(msgs.slice(grew ? at : at + 1))].join('\n');
     } else {
       const outline = s.chapterTitles();
       input = [
-        `Session: ${s.name}`, `Folder: ${s.cwd}`,
-        ...(outline.length > 1 ? ['', 'Parts of the session, oldest first:', ...outline.map((x) => `- ${x}`)] : []),
-        '', 'Latest messages:', list(msgs),
+        ...head,
+        ...(outline.length > 1 ? ['', say('Parts of the session, oldest first:', 'Partes da sessão, da mais antiga à mais nova:'), ...outline.map((x) => `- ${x}`)] : []),
+        '', say('Latest messages:', 'Últimas mensagens:'), list(msgs),
       ].join('\n');
     }
     let usage: AskUsage | null = null;
     const text = (await ask(input, (q) => (entry.asking = q), update ? t(SUMMARY_UPDATE) : system, {
-      provider: s.provider, timeoutMs: tuning().callSummaryMs, maxTokens: 3000, usage: (u) => (usage = u),
+      accountId: s.accountId, provider: s.provider, timeoutMs: tuning().callSummaryMs, maxTokens: 3000, usage: (u) => (usage = u),
     }))?.trim();
     // A failed update still has the older summary, with the latest messages next to it in the call.
     if (!text) return usable ? { text: usable.summary, usage } : null;
+    if (s.accountId !== 'main') return { text, usage };
     const last = msgs.at(-1)!;
     const next: Cached = { summary: text, id: last.id, hash: hash(last.text), len: last.text.length, updates: update ? update.updates + 1 : 0, sys };
     await mkdir(dir, { recursive: true });
@@ -135,7 +138,7 @@ export class CallSummaries {
 
 // The saved conversation's list of what the call did, which the next call reads back.
 export function actsSection(acts: Iterable<CallActivity>) {
-  const rows = [...acts].map((a) => `- ${oneLine(a.text, 300)}${a.state === 'running' ? ' (still running when the call ended)' : a.state === 'failed' ? ' (failed)' : ''}`);
+  const rows = [...acts].map((a) => `- ${oneLine(a.text, 300)}${a.state === 'running' ? say(' (still running when the call ended)', ' (ainda em andamento quando a chamada acabou)') : a.state === 'failed' ? say(' (failed)', ' (falhou)') : ''}`);
   return rows.length ? `## ${ACTS_HEAD}\n\n${rows.join('\n')}\n\n` : '';
 }
 

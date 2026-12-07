@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use super::DraftPersistence;
 use crate::{
     conversation::Row,
@@ -27,7 +28,7 @@ impl io::Write for WireBudget {
         self.0 = self
             .0
             .checked_sub(bytes.len())
-            .ok_or_else(|| io::Error::other("Message and attachments are too large"))?;
+            .ok_or_else(|| io::Error::other(crate::i18n::tr("Message and attachments are too large")))?;
         Ok(bytes.len())
     }
 
@@ -206,7 +207,7 @@ impl Outbox {
     fn persist(saved: &Saved) -> io::Result<()> {
         serde_json::to_writer(WireBudget(WIRE_LIMIT), &saved.message)?;
         let path = Self::path(saved.ids().0)
-            .ok_or_else(|| io::Error::other("Outbox directory unavailable"))?;
+            .ok_or_else(|| io::Error::other(crate::i18n::tr("Outbox directory unavailable")))?;
         fs::create_dir_all(path.parent().expect("outbox directory"))?;
         let mut saved = saved.clone();
         if let ClientMessage::Send {
@@ -321,7 +322,7 @@ impl Desktop {
         };
         if let Err(error) = Outbox::persist(&saved) {
             self.store.notice =
-                Some(format!("Could not save the outgoing message: {error}").into());
+                Some(trf("Could not save the outgoing message: {error}", &[("error", &error)]).into());
             return false;
         }
         let (id, session) = saved.ids();
@@ -454,7 +455,7 @@ impl Desktop {
             }
             if self.edit_outbox_message(id, window, cx) {
                 let notice =
-                    gpui::SharedString::from(format!("{message} It is back in the message box."));
+                    gpui::SharedString::from(trf("{message} It is back in the message box.", &[("message", &message)]));
                 self.show_restored_prompt_notice(notice);
                 return true;
             }
@@ -575,7 +576,7 @@ impl Desktop {
             text,
             position + lead.len(),
         ) {
-            self.store.notice = Some("No room in the message box for these attachments".into());
+            self.store.notice = Some(tr("No room in the message box for these attachments").into());
             return false;
         }
         let content = format!("{}{lead}{text}", self.composer.read(cx).value());
@@ -663,9 +664,9 @@ impl Desktop {
             },
         };
         let note: gpui::SharedString = if row.saved.missing.is_empty() {
-            note.into()
+            tr(note).into()
         } else {
-            format!("{note} · re-add {}", row.saved.missing.join(", ")).into()
+            trf("{note} · re-add {files}", &[("note", &tr(note)), ("files", &row.saved.missing.join(", "))]).into()
         };
         let status = div()
             .id("outgoing-status")
@@ -692,7 +693,7 @@ impl Desktop {
                     .gap(px(2.))
                     .ml(px(6.))
                     .children(retry.then(|| {
-                        action("retry-outbox", "Send again", |app, id, window, cx| {
+                        action("retry-outbox", tr("Send again"), |app, id, window, cx| {
                             let Some(row) = app
                                 .composer_ui
                                 .outbox
@@ -709,11 +710,11 @@ impl Desktop {
                         })
                     }))
                     .children(failed.then(|| {
-                        action("edit-outbox", "Edit", |app, id, window, cx| {
+                        action("edit-outbox", tr("Edit"), |app, id, window, cx| {
                             app.edit_outbox_message(id, window, cx);
                         })
                     }))
-                    .child(action("discard-outbox", "Discard", |app, id, _, _| {
+                    .child(action("discard-outbox", tr("Discard"), |app, id, _, _| {
                         app.composer_ui.outbox.remove(id);
                     }))
             }));

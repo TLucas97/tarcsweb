@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useState, type KeyboardEvent } from 'react';
 import { ROUND_CANCELLED, type ChecklistAnswer, type ChecklistSpec, type RichDetail } from '../../server/protocol.ts';
 import { pickChoiceLocal, useSession, type RichItem } from './store.ts';
@@ -35,24 +36,24 @@ function ChecklistDone({ id, spec, answer, fresh, error }: { id: string; spec: C
   if (answer && !answer.ticked.length && !answer.note) {
     return (
       <div className={`say old aqd rnd-done${fresh ? ' in' : ''}`} data-id={id}>
-        <div className="rnd-t">{spec.title}<span className="pick-none">{spec.title ? ' · ' : ''}Closed to reply in chat</span></div>
+        <div className="rnd-t">{spec.title}<span className="pick-none">{spec.title ? ' · ' : ''}{tr('Closed to reply in chat')}</span></div>
       </div>
     );
   }
   const on = new Set(answer?.ticked ?? []);
   return (
     <div className={`say old aqd rnd-done ckl-done${fresh ? ' in' : ''}`} data-id={id}>
-      {(spec.title || !answer) && <div className="rnd-t">{spec.title}{!answer && <span className="pick-none">{spec.title ? ' · ' : ''}Checklist cancelled</span>}</div>}
+      {(spec.title || !answer) && <div className="rnd-t">{spec.title}{!answer && <span className="pick-none">{spec.title ? ' · ' : ''}{tr('Checklist cancelled')}</span>}</div>}
       <ul className="ckl-sent">
         {spec.items.map((it, i) => (
           <li key={i} className={on.has(i) ? 'on' : undefined}>
-            <span className="ckl-mk" role="img" aria-label={on.has(i) ? 'Ticked' : 'Not ticked'}>{on.has(i) ? '✓' : '·'}</span>
+            <span className="ckl-mk" role="img" aria-label={tr(on.has(i) ? 'Ticked' : 'Not ticked')}>{on.has(i) ? '✓' : '·'}</span>
             {on.has(i) ? <b className="pick">{it.label}</b> : <span className="pick-none">{it.label}</span>}
           </li>
         ))}
       </ul>
       {answer?.note && <div className="rnd-ex">{answer.note}</div>}
-      {answer && <SendTextBtn text={() => checklistText(spec, answer.ticked, answer.note)} what="the checklist and your picks" />}
+      {answer && <SendTextBtn text={() => checklistText(spec, answer.ticked, answer.note)} what={tr('the checklist and your picks')} />}
     </div>
   );
 }
@@ -105,30 +106,30 @@ export function Checklist({ item }: { item: RichItem }) {
   return (
     <form className="frame choice aq ckl" data-id={item.id} onSubmit={(e) => (e.preventDefault(), submit())} onKeyDown={onKey}>
       <div className="fh">
-        <span className="n">{spec.title || (total === 1 ? '1 item' : `${total} items`)}</span>
-        {!item.partial && <SendTextBtn text={() => checklistText(spec, ticked, note.trim())} what="the checklist and your current picks" />}
+        <span className="n">{spec.title || tr(total === 1 ? '{n} item' : '{n} items', { n: total })}</span>
+        {!item.partial && <SendTextBtn text={() => checklistText(spec, ticked, note.trim())} what={tr('the checklist and your current picks')} />}
       </div>
       <div className="ckl-items">
         {spec.items.map((it, i) => (
           <label key={i} className={`co${it.recommended ? ' rec' : ''}`}>
             <input type="checkbox" checked={ticked.includes(i)} onChange={() => toggle(i)} />
             <span>
-              <b>{it.label}</b>{it.recommended && <span className="rnd-badge">recommended</span>}
+              <b>{it.label}</b>{it.recommended && <span className="rnd-badge">{tr('recommended')}</span>}
               {it.note && <small>{it.note}</small>}
             </span>
           </label>
         ))}
       </div>
       <div className="rnd-x">
-        <textarea ref={autosizeRef} className="aqo" rows={1} aria-label="Note" placeholder="Note (optional), e.g. do 2 first"
+        <textarea ref={autosizeRef} className="aqo" rows={1} aria-label={tr('Note')} placeholder={tr('Note (optional), e.g. do 2 first')}
           value={note} onChange={(e) => changeNote(e.target.value)} />
       </div>
       <div className="cf">
-        <span className="rnd-count">{ticked.length} of {total} ticked</span>
+        <span className="rnd-count">{tr('{n} of {total} ticked', { n: ticked.length, total })}</span>
         <span className="rnd-acts">
-          <button type="button" className="opt" disabled={item.partial} onClick={() => submit(true)}>Reply in chat</button>
-          {recs.length > 0 && <button type="button" className="opt rnd-acc" disabled={allRec} onClick={() => update([...new Set([...ticked, ...recs])])}>{allRec ? 'Recommended ticked' : 'Tick recommended'}</button>}
-          <button className="go2" type="submit" disabled={item.partial || (!ticked.length && !note.trim())} data-robot-react="happy">Send<kbd aria-hidden="true">Ctrl ↵</kbd></button>
+          <button type="button" className="opt" disabled={item.partial} onClick={() => submit(true)}>{tr('Reply in chat')}</button>
+          {recs.length > 0 && <button type="button" className="opt rnd-acc" disabled={allRec} onClick={() => update([...new Set([...ticked, ...recs])])}>{tr(allRec ? 'Recommended ticked' : 'Tick recommended')}</button>}
+          <button className="go2" type="submit" disabled={item.partial || (!ticked.length && !note.trim())} data-robot-react="happy">{tr('Send')}<kbd aria-hidden="true">Ctrl ↵</kbd></button>
         </span>
       </div>
     </form>

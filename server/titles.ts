@@ -5,7 +5,9 @@ import { tuning } from './profile.ts';
 import { oneLine } from './session.ts';
 import type { ClaudeEffort as Effort, Provider } from './protocol.ts';
 import { fullText } from './stretch.ts';
+import { say } from './modelText.ts';
 import { connect } from './connect.ts';
+import { accountEnv } from './claudeAccounts.ts';
 import { askCodex, type Asking } from './codex/helper.ts';
 import type { ThreadTokenUsage } from './codex/types.ts';
 
@@ -21,10 +23,15 @@ type Pending = TitleJob & { name: boolean; done: (r: TitleResult) => void };
 export type Named = { name: string | null; spoken: string | null };
 type Speak = { name: string; done: (spoken: string | null) => void };
 
-const SYSTEM = 'You name parts of a coding session. Reply with JSON only, no prose and no code fence.';
+const systemText = () => say('You name parts of a coding session. Reply with JSON only, no prose and no code fence.', 'Você dá nome a partes de uma sessão de código. Responda só com JSON, sem prosa e sem cerca de código.');
 
 // What the English notification voice reads instead of a name in another language.
-const SPOKEN_RULE = 'translated into natural English. It is always English, even when the source is in Portuguese or another language: an English text-to-speech voice reads it. Same meaning, symbols spelled out, no paths, code or file names.';
+const spokenRule = () => say('translated into natural English. It is always English, even when the source is in Portuguese or another language: an English text-to-speech voice reads it. Same meaning, symbols spelled out, no paths, code or file names.',
+  'traduzido para um inglês natural. É sempre em inglês, mesmo quando o original está em português ou outro idioma: uma voz sintética em inglês o lê. O mesmo significado, símbolos por extenso, sem caminhos, código ou nomes de arquivos.');
+const noReply = () => say('(no reply text)', '(sem texto de resposta)');
+const replyLabel = () => say('Reply, trimmed', 'Resposta, cortada');
+const jsonObject = () => say('Answer with one JSON object like {"name":"...","spoken":"..."}.', 'Responda com um objeto JSON no formato {"name":"...","spoken":"..."}.');
+const spokenLine = () => `"spoken": ${say('that name', 'esse nome')} ${spokenRule()}`;
 
 function clean(s: unknown, maxWords: number) {
   if (typeof s !== 'string') return null;
@@ -35,16 +42,16 @@ function clean(s: unknown, maxWords: number) {
 
 function promptFor(batch: Pending[]) {
   const items = batch.map((j, i) => {
-    const reply = j.reply.trim() ? oneLine(fullText(j.reply).slice(-600), 600) : '(no reply text)';
-    const files = j.files.length ? `\nFiles changed: ${j.files.slice(0, 8).join(', ')}` : '';
-    return `Item ${i + 1}${j.name ? ' (also name the session)' : ''}\nPrompt: ${oneLine(j.prompt, 700)}\nReply, trimmed: ${reply}${files}`;
+    const reply = j.reply.trim() ? oneLine(fullText(j.reply).slice(-600), 600) : noReply();
+    const files = j.files.length ? `\n${say('Files changed', 'Arquivos alterados')}: ${j.files.slice(0, 8).join(', ')}` : '';
+    return `Item ${i + 1}${j.name ? say(' (also name the session)', ' (dê nome também à sessão)') : ''}\nPrompt: ${oneLine(j.prompt, 700)}\n${replyLabel()}: ${reply}${files}`;
   });
   return [
-    'Give each item a title of 2 to 5 words that says what this part of the session was about.',
-    "Write each title in the same language as that item's prompt. Sentence case, no quotes, no final period.",
-    'For an item marked "also name the session", add "name": 3 to 5 words naming the whole session, in the same language,',
-    `and "spoken": that name ${SPOKEN_RULE}`,
-    `Answer with a JSON array of ${batch.length} objects, in order, like [{"title":"..."},{"title":"...","name":"...","spoken":"..."}].`,
+    say('Give each item a title of 2 to 5 words that says what this part of the session was about.', 'Dê a cada item um título de 2 a 5 palavras que diz do que tratou esta parte da sessão.'),
+    say('Write each title in English, whatever language the prompt is in. Sentence case, no quotes, no final period.', 'Escreva cada título em português do Brasil, seja qual for o idioma do prompt. Só a primeira letra maiúscula, sem aspas, sem ponto final.'),
+    say('For an item marked "also name the session", add "name": 3 to 5 words naming the whole session, in English,', 'Para um item marcado com "dê nome também à sessão", acrescente "name": 3 a 5 palavras que dão nome à sessão inteira, em português do Brasil,'),
+    `${say('and', 'e')} ${spokenLine()}`,
+    say(`Answer with a JSON array of ${batch.length} objects, in order, like [{"title":"..."},{"title":"...","name":"...","spoken":"..."}].`, `Responda com um array JSON de ${batch.length} objetos, em ordem, no formato [{"title":"..."},{"title":"...","name":"...","spoken":"..."}].`),
     '',
     items.join('\n\n'),
   ].join('\n');
@@ -65,29 +72,31 @@ function parse(text: string, n: number): TitleResult[] {
 
 function namePrompt(prompt: string) {
   return [
-    "Name a coding session after the goal of its first message: what the user wants done, not the words they used.",
-    '"name": at most 5 words, in the same language the message is written in (an English message gets an English name), spelled correctly with its accents, sentence case, no quotes, no final period.',
-    `"spoken": that name ${SPOKEN_RULE}`,
-    'Answer with one JSON object like {"name":"...","spoken":"..."}.',
+    say('Name a coding session after the goal of its first message: what the user wants done, not the words they used.', 'Dê nome a uma sessão de código pelo objetivo da primeira mensagem dela: o que o usuário quer que seja feito, não as palavras que usou.'),
+    say('"name": at most 5 words, in English, whatever language the message is in, spelled correctly, sentence case, no quotes, no final period.',
+      '"name": no máximo 5 palavras, em português do Brasil, seja qual for o idioma da mensagem, com ortografia e acentos corretos, só a primeira letra maiúscula, sem aspas, sem ponto final.'),
+    spokenLine(),
+    jsonObject(),
     '',
-    `Message: ${oneLine(prompt, 1500)}`,
+    `${say('Message', 'Mensagem')}: ${oneLine(prompt, 1500)}`,
   ].join('\n');
 }
 
 function wholePrompt(current: string, ctx: { titles: string[]; turns: { prompt: string; reply: string }[] }) {
   const parts = ctx.turns.map((t, i) => `${i + 1}. ${ctx.titles[i]}: ${oneLine(t.prompt, 240)}`);
-  const last = ctx.turns.slice(-3).map((t) => `Prompt: ${oneLine(t.prompt, 500)}\nReply, trimmed: ${t.reply.trim() ? oneLine(fullText(t.reply).slice(-400), 400) : '(no reply text)'}`);
+  const last = ctx.turns.slice(-3).map((t) => `Prompt: ${oneLine(t.prompt, 500)}\n${replyLabel()}: ${t.reply.trim() ? oneLine(fullText(t.reply).slice(-400), 400) : noReply()}`);
   return [
-    'Name a coding session after the work it has done as a whole, not only its first request. Weigh what most of it was about and where it is now.',
-    `Its current name may be outdated: ${oneLine(current, 80)}`,
-    '"name": at most 5 words, in the language most of the prompts are written in, spelled correctly with its accents, sentence case, no quotes, no final period.',
-    `"spoken": that name ${SPOKEN_RULE}`,
-    'Answer with one JSON object like {"name":"...","spoken":"..."}.',
+    say('Name a coding session after the work it has done as a whole, not only its first request. Weigh what most of it was about and where it is now.', 'Dê nome a uma sessão de código pelo trabalho que ela fez como um todo, não só pelo primeiro pedido. Pese do que tratou a maior parte dela e onde ela está agora.'),
+    `${say('Its current name may be outdated', 'O nome atual dela pode estar desatualizado')}: ${oneLine(current, 80)}`,
+    say('"name": at most 5 words, in English, whatever language the prompts are in, spelled correctly, sentence case, no quotes, no final period.',
+      '"name": no máximo 5 palavras, em português do Brasil, seja qual for o idioma dos prompts, com ortografia e acentos corretos, só a primeira letra maiúscula, sem aspas, sem ponto final.'),
+    spokenLine(),
+    jsonObject(),
     '',
-    'Every part of the session, oldest first (title: prompt):',
+    say('Every part of the session, oldest first (title: prompt):', 'Todas as partes da sessão, da mais antiga à mais nova (título: prompt):'),
     parts.join('\n'),
     '',
-    'The latest turns:',
+    say('The latest turns:', 'Os últimos turnos:'),
     last.join('\n\n'),
   ].join('\n');
 }
@@ -115,19 +124,20 @@ function parseSpoken(text: string, n: number) {
 
 // input counts every input token, cached includes the ones read from the prompt cache. Codex reports no cost (null).
 export type AskUsage = { input: number; cached: number; output: number; costUsd: number | null };
-type Extra = { effort?: Effort; maxTokens?: number; timeoutMs?: number; model?: string; provider?: Provider; usage?: (u: AskUsage) => void };
+type Extra = { accountId?: string; effort?: Effort; maxTokens?: number; timeoutMs?: number; model?: string; provider?: Provider; usage?: (u: AskUsage) => void };
 
 // One cheap call (Haiku unless told otherwise): no settings, hooks, plugins, MCP or tools, and nothing saved to the session list.
 // provider is the tab's; without one Claude answers while signed in, else a small Codex model. OpenCode tabs have no
 // side-call runtime, so they get that default too.
-export async function ask(prompt: string, track: (q: Asking | null) => void, system = SYSTEM, extra: Extra = {}) {
-  const provider = extra.provider && extra.provider !== 'opencode' ? extra.provider : (connect.status?.loggedIn === false ? 'codex' : 'claude');
+export async function ask(prompt: string, track: (q: Asking | null) => void, system = systemText(), extra: Extra = {}) {
+  const accountId = extra.accountId ?? 'main';
+  const provider = extra.provider && extra.provider !== 'opencode' ? extra.provider : (accountId === 'main' && connect.status?.loggedIn === false ? 'codex' : 'claude');
   if (provider === 'codex') {
     const { usage } = extra;
     const tokens = usage && ((u: ThreadTokenUsage['total']) => usage({ input: u.inputTokens, cached: u.cachedInputTokens, output: u.outputTokens, costUsd: null }));
-    return askCodex(prompt, track, system, extra.timeoutMs ?? TIMEOUT_MS, tokens);
+    return askCodex(prompt, track, system, extra.timeoutMs ?? TIMEOUT_MS, tokens, accountId);
   }
-  const env: Record<string, string | undefined> = { ...process.env, ...(extra.maxTokens ? { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(extra.maxTokens) } : {}) };
+  const env = { ...accountEnv(accountId), ...(extra.maxTokens ? { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(extra.maxTokens) } : {}) } as NodeJS.ProcessEnv;
   delete env.CLAUDE_CODE_PLUGIN_DIRS;
   const abortController = new AbortController();
   const timer = setTimeout(() => abortController.abort(), extra.timeoutMs ?? TIMEOUT_MS);
@@ -135,6 +145,7 @@ export async function ask(prompt: string, track: (q: Asking | null) => void, sys
     prompt,
     options: {
       model: extra.model ?? MODEL, systemPrompt: system, maxTurns: 1, tools: [], allowedTools: [], settingSources: [], persistSession: false,
+      ...(process.env.CW_CLAUDE_BIN ? { pathToClaudeCodeExecutable: process.env.CW_CLAUDE_BIN } : {}),
       strictMcpConfig: true, mcpServers: {}, thinking: { type: 'disabled' }, cwd: homedir(), env, abortController,
       ...(extra.effort ? { effort: extra.effort } : {}),
     },
@@ -163,6 +174,8 @@ export async function ask(prompt: string, track: (q: Asking | null) => void, sys
 
 // Queues title requests from every session; a short debounce lets turns that end together share one call.
 export class Titles {
+  readonly accountId: string;
+  constructor(accountId = 'main') { this.accountId = accountId; }
   private queue: Pending[] = [];
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
@@ -193,7 +206,7 @@ export class Titles {
         if (mine) this.naming.delete(mine);
         mine = q;
         if (q) this.naming.add(q);
-      });
+      }, undefined, { accountId: this.accountId });
       return text ? parseNamed(text) : { name: null, spoken: null };
     } catch (err) {
       console.error(`session name call failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -216,7 +229,7 @@ export class Titles {
     try {
       this.calls++;
       const list = batch.map((b, i) => `${i + 1}. ${oneLine(b.name, 80)}`).join('\n');
-      const text = await ask(`Write each session name ${SPOKEN_RULE}\nAnswer with a JSON array of ${batch.length} strings, in order.\n\n${list}`, () => {});
+      const text = await ask(`${say('Write each session name', 'Escreva cada nome de sessão')} ${spokenRule()}\n${say(`Answer with a JSON array of ${batch.length} strings, in order.`, `Responda com um array JSON de ${batch.length} strings, em ordem.`)}\n\n${list}`, () => {}, undefined, { accountId: this.accountId });
       if (text) out = parseSpoken(text, batch.length);
     } catch (err) {
       console.error(`spoken name call failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -249,7 +262,7 @@ export class Titles {
     let results: TitleResult[] = batch.map(() => ({ title: null, name: null, spoken: null }));
     try {
       this.calls++;
-      const text = await ask(promptFor(batch), (q) => (this.active = q));
+      const text = await ask(promptFor(batch), (q) => (this.active = q), undefined, { accountId: this.accountId });
       if (text) results = parse(text, batch.length);
     } catch (err) {
       console.error(`title call failed: ${err instanceof Error ? err.message : String(err)}`);

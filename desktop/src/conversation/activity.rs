@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use super::{
     DraftText, Row, action, disclosure,
     images::{ConversationImage, ViewerTrigger, attach_thumbnail, open_viewer},
@@ -220,7 +221,7 @@ impl Desktop {
                             div()
                                 .id("running-tool-group")
                                 .role(Role::Status)
-                                .aria_label("Running")
+                                .aria_label(tr("Running"))
                                 .flex_none()
                                 .size(px(5.))
                                 .rounded_full()
@@ -298,7 +299,7 @@ impl Desktop {
                     .role(Role::Button)
                     .focusable()
                     .tab_stop(true)
-                    .aria_label(format!("Open image: {label}"))
+                    .aria_label(trf("Open image: {label}", &[("label", &label)]))
                     .cursor_pointer()
                     .max_w_full()
                     .rounded(px(10.))
@@ -330,13 +331,13 @@ impl Desktop {
             return Some(ViewerTrigger(
                 id.clone().into(),
                 action(id, "Open image")
-                    .label("Open image")
+                    .label(tr("Open image"))
                     .on_click(move |_, window, cx| image.open(label.clone(), desktop.clone(), window, cx)),
             ).into_any_element());
         }
         browser_url(src, origin.as_deref()).map(|url| {
             action(id, "Open image")
-                .label("Open image")
+                .label(tr("Open image"))
                 .on_click(move |_, _, cx| cx.open_url(&url))
                 .into_any_element()
         })
@@ -407,7 +408,7 @@ impl Desktop {
                 .rev()
                 .take_while(|item| matches!(item, Activity::Thought { .. }))
                 .any(|candidate| std::ptr::eq(candidate, item));
-        let label = if live { "Thinking" } else { "Thought" };
+        let label = if live { tr("Thinking") } else { tr("Thought") };
         let time = since
             .zip(*end)
             .map(|(since, end)| format!("{}s", thought_seconds(since, end)));
@@ -507,7 +508,7 @@ impl Desktop {
                         div()
                             .id("reasoning-body")
                             .role(Role::Group)
-                            .aria_label("Reasoning summary")
+                            .aria_label(tr("Reasoning summary"))
                             .tab_stop(true)
                             .overflow_y_scroll()
                             .max_h(px(240.))
@@ -589,7 +590,7 @@ impl Desktop {
         let summary = tool.summary.clone();
         let key = tool.id.clone();
         let open = row.open.contains(&key);
-        let label = format!("{} {summary} {}", tool.name, if running { "Running" } else { status });
+        let label = format!("{} {summary} {}", tool.name, tr(if running { "Running" } else { status }));
         let expandable = !children.is_empty();
         let failed = children
             .iter()
@@ -647,8 +648,8 @@ impl Desktop {
                     .text_size(self.text_scale.reading_size(TypeRole::Caption))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(palette.muted)
-                    .child(format!("{} {}", children.len(), if children.len() == 1 { "call" } else { "calls" }))
-                    .when(failed > 0, |count| count.child(div().text_color(palette.red).child(format!("· {failed} failed")))))
+                    .child(trf(if children.len() == 1 { "{n} call" } else { "{n} calls" }, &[("n", &children.len())]))
+                    .when(failed > 0, |count| count.child(div().text_color(palette.red).child(trf("· {n} failed", &[("n", &failed)])))))
             })
             .when(status == "Done", |el| {
                 el.child(
@@ -668,7 +669,7 @@ impl Desktop {
                         } else {
                             palette.muted
                         })
-                        .child(status),
+                         .child(tr(status)),
                 )
             });
         let control = if diff.is_some() || expandable {
@@ -681,10 +682,10 @@ impl Desktop {
                 open,
                 label: label.clone().into(),
                 tooltip: match (diff.is_some(), open) {
-                    (true, true) => "Hide inline diff",
-                    (true, false) => "Show inline diff",
-                    (false, true) => "Hide the calls",
-                    (false, false) => "Show the calls the program made",
+                    (true, true) => tr("Hide inline diff"),
+                    (true, false) => tr("Show inline diff"),
+                    (false, true) => tr("Hide the calls"),
+                    (false, false) => tr("Show the calls the program made"),
                 },
                 palette,
                 height: self.text_scale.reading_size(TypeRole::Meta) * 1.9,
@@ -875,7 +876,7 @@ impl Desktop {
             .id("diff")
             .group("diff-frame")
             .role(Role::Group)
-            .aria_label(format!("Diff of {path}"))
+            .aria_label(trf("Diff of {path}", &[("path", &path)]))
             .flex()
             .flex_col()
             .when(fit, |el| el.max_w_full())
@@ -913,7 +914,7 @@ impl Desktop {
                     .children(applied.map(|ok| {
                         div()
                             .text_color(if ok { self.green() } else { p.red })
-                            .child(if ok { "applied" } else { "failed" })
+                            .child(tr(if ok { "applied" } else { "failed" }))
                     }))
                     .child(div().id("diff-actions").flex().items_center().gap(px(10.)).when(fit, |el| {
                         el.ml_auto().opacity(0.).group_hover("diff-frame", |style| style.opacity(1.))
@@ -929,7 +930,7 @@ impl Desktop {
                     .child(
                         action("read-diff", "Open diff viewer")
                             .icon(gpui_kit_assets::IconName::Maximize)
-                            .tooltip("Open diff viewer")
+                            .tooltip(tr("Open diff viewer"))
                             .on_click(move |_, window, cx| {
                                 let _ = desktop.update(cx, |app, cx| {
                                     app.open_tool_diff(&detail, window, cx);
@@ -968,7 +969,7 @@ impl Desktop {
                             ))
                     }))
                     .when(*more > 0., |el| {
-                        el.child(div().px(px(12.)).child(format!("… {more} more lines")))
+                        el.child(div().px(px(12.)).child(trf("… {more} more lines", &[("more", &more)])))
                     }),
             )
             .into_any_element()
@@ -990,7 +991,7 @@ impl Desktop {
         div()
             .id("turn-changes")
             .role(Role::Group)
-            .aria_label("Turn changes")
+            .aria_label(tr("Turn changes"))
             .flex()
             .flex_wrap()
             .gap(px(8.))
@@ -1002,12 +1003,13 @@ impl Desktop {
                     .filter(|change| !change.files.is_empty() || change.more > 0.)
                     .map(|change| {
                         let count = change.files.len() as f64 + change.more;
-                        let files = if count == 1. { "file" } else { "files" };
+                        let files = trf(if count == 1. { "{n} file" } else { "{n} files" }, &[("n", &count)]);
                         let id = change.id.clone();
                         let desktop = entity.downgrade();
-                        let label = format!(
-                            "Open changes for {}: {count} {files}, +{}, −{}",
-                            change.name, change.add, change.rm
+                        let label = trf(
+                            "Open changes for {name}: {files}, +{add}, −{removed}",
+                            &[("name", &change.name), ("files", &files), ("add", &change.add),
+                              ("removed", &change.rm)],
                         );
                         let live = last
                             && panel.is_some_and(|panel| {
@@ -1022,16 +1024,16 @@ impl Desktop {
                             });
                         let tooltip = match change.kind {
                             Some(crate::protocol::ServerEventChangesKind::Revert) => {
-                                "Open the reverts; each one can be put back from there"
+                                tr("Open the reverts; each one can be put back from there")
                             }
                             Some(crate::protocol::ServerEventChangesKind::Shell) => {
-                                "Files changed by commands or other programs, not by a file tool"
+                                tr("Files changed by commands or other programs, not by a file tool")
                             }
-                            _ => "Open the full diff",
+                            _ => tr("Open the full diff"),
                         };
                         action((ElementId::from("change-card"), id.clone()), "Open changes")
                             .accessibility_label(if live {
-                                format!("{label}. Still working")
+                                trf("{label}. Still working", &[("label", &label)])
                             } else {
                                 label
                             })
@@ -1060,7 +1062,7 @@ impl Desktop {
                                             .child(change.name.clone()),
                                     )
                                     .child(
-                                        div().text_color(p.muted).child(format!("{count} {files}")),
+                                        div().text_color(p.muted).child(files),
                                     )
                                     .child(self.change_counts(
                                         change.add,
@@ -1092,8 +1094,8 @@ impl Desktop {
         let label = path.to_owned();
         let (path, line) = super::file_location(path);
         action(id, "Open file")
-            .accessibility_label(format!("Open {label}"))
-            .tooltip(format!("Open {label}"))
+            .accessibility_label(trf("Open {label}", &[("label", &label)]))
+            .tooltip(trf("Open {label}", &[("label", &label)]))
             .child(div().min_w_0().truncate().text_size(font_size).child(label))
             .on_click(move |_, window, cx| {
                 let _ = desktop.update(cx, |app, cx| {
@@ -1214,10 +1216,13 @@ impl RenderOnce for ToolDisclosure {
         }).read(cx).clone();
         let clicked = anchor.clone();
         let p = self.palette;
-        div().relative()
+        // Flex keeps the button at its content width; stretched, it centers its content.
+        div().relative().flex()
             .child(action("tool-disclosure", self.tooltip)
                 .accessibility_label(self.label)
                 .toggled(self.open)
+                .flex_shrink_1()
+                .min_w_0()
                 .h(self.height)
                 .px(px(6.))
                 .ml(px(-6.))
@@ -1371,9 +1376,9 @@ impl RenderOnce for FailedOutput {
                         .items_center()
                         .gap(px(8.))
                         .child(if *more {
-                            format!("Last {} lines", text.lines().count())
+                            trf("Last {n} lines", &[("n", &text.lines().count())])
                         } else {
-                            "Output".into()
+                            tr("Output").into()
                         })
                         .child(DraftText {
                             session: self.session.clone(),
@@ -1402,10 +1407,10 @@ impl RenderOnce for FailedOutput {
                         .text_size(self.text_scale.reading_size(TypeRole::Meta))
                         .child(text.clone()),
                 ),
-            Some(Output::Missing) => div().child("The full output is no longer kept."),
-            Some(Output::Failed) if connection.is_some() => div().child("Could not load the output. Reopen to retry."),
-            _ if connection.is_none() => div().child("Waiting for the connection…"),
-            _ => div().child("Loading output…"),
+            Some(Output::Missing) => div().child(tr("The full output is no longer kept.")),
+            Some(Output::Failed) if connection.is_some() => div().child(tr("Could not load the output. Reopen to retry.")),
+            _ if connection.is_none() => div().child(tr("Waiting for the connection…")),
+            _ => div().child(tr("Loading output…")),
         });
         div()
             .flex()
@@ -1435,7 +1440,7 @@ impl RenderOnce for FailedOutput {
                         action("tool-output", "Tool output")
                             .child(div()
                                 .text_size(self.text_scale.reading_size(TypeRole::Meta))
-                                .child(if open { "Hide output" } else { "Show output" }))
+                                .child(if open { tr("Hide output") } else { tr("Show output") }))
                             .h(px(20.))
                             .flex_none()
                             .on_click(move |_, _, cx| {
@@ -1630,9 +1635,9 @@ fn tool_summary(
             .collect::<HashSet<_>>()
             .len();
         let part = match cat {
-            Category::Read if files > 1 => format!("Read {files} files"),
-            Category::Read => format!("Read {}", middle_cut(target)),
-            Category::Edit if files > 1 => format!("Edited {files}"),
+            Category::Read if files > 1 => trf("Read {n} files", &[("n", &files)]),
+            Category::Read => trf("Read {target}", &[("target", &middle_cut(target))]),
+            Category::Edit if files > 1 => trf("Edited {files}", &[("files", &files)]),
             Category::Edit => {
                 let lead = if items.iter().all(|tool| tool.verb == "write") {
                     "Wrote"
@@ -1646,14 +1651,14 @@ fn tool_summary(
                         _ => None,
                     })
                     .fold((0., 0.), |(a, r), (add, rm)| (a + add, r + rm));
-                format!("{lead} {} +{add} −{rm}", middle_cut(target))
+                format!("{} {} +{add} −{rm}", tr(lead), middle_cut(target))
             }
-            Category::Run if n > 1 => format!("Ran {n} commands"),
-            Category::Run => format!("Ran {target}"),
-            Category::Search if n > 1 => format!("Searched {n} times"),
-            Category::Search => format!("Searched {target}"),
-            Category::Other if n > 1 => format!("Used {n} tools"),
-            Category::Other => format!("Used {}", first.verb),
+            Category::Run if n > 1 => trf("Ran {n} commands", &[("n", &n)]),
+            Category::Run => trf("Ran {target}", &[("target", &target)]),
+            Category::Search if n > 1 => trf("Searched {n} times", &[("n", &n)]),
+            Category::Search => trf("Searched {target}", &[("target", &target)]),
+            Category::Other if n > 1 => trf("Used {n} tools", &[("n", &n)]),
+            Category::Other => trf("Used {tool}", &[("tool", &first.verb)]),
         };
         let prefix = match cat {
             Category::Read | Category::Edit => files == 1,
@@ -1672,12 +1677,12 @@ fn tool_summary(
         })
         .count();
     if failed > 0 {
-        add_part(format!("{failed} failed"), None, false, Some(palette.red));
+        add_part(trf("{n} failed", &[("n", &failed)]), None, false, Some(palette.red));
     }
     let pending = roots.iter().filter(|tool| tool.result.is_none()).count();
     if pending > 0 && tail.is_none() {
         add_part(
-            format!("{pending} stopped"),
+            trf("{n} stopped", &[("n", &pending)]),
             None,
             false,
             palette.appearance.color("--faint"),
@@ -1685,9 +1690,9 @@ fn tool_summary(
     }
     if let Some(seconds) = thought_time {
         if seconds > 0 {
-            add_part(format!("Thought {seconds}s"), Some(8), false, None);
+            add_part(trf("Thought {seconds}s", &[("seconds", &seconds)]), Some(8), false, None);
         } else {
-            add_part("Thought".into(), None, false, None);
+            add_part(tr("Thought").into(), None, false, None);
         }
     }
     if let Some(tail) = tail {
@@ -1706,16 +1711,16 @@ fn tool_summary(
             (Category::Other, true) => ("Used", &tail.verb),
             (Category::Other, false) => ("Using", &tail.verb),
         };
-        let mut live = format!("{lead} {target}");
+        let mut live = format!("{} {target}", tr(lead));
         let mut calls = tools
             .iter()
             .filter(|tool| tool.parent.as_ref() == Some(&tail.id));
         if !done && let Some(last) = calls.next_back() {
             let count = calls.count() + 1;
             let noun = if count == 1 { "call" } else { "calls" };
-            live = format!("Running {} · {count} {noun} · {}", tail.verb, last.summary);
+            live = trf("Running {tool} · {count} {noun} · {summary}", &[("tool", &tail.verb), ("count", &count), ("noun", &tr(noun)), ("summary", &last.summary)]);
         } else if pending > usize::from(!done) {
-            live.push_str(&format!(" and {} more", pending - usize::from(!done)));
+            live.push_str(&trf(" and {n} more", &[("n", &(pending - usize::from(!done)))]));
         }
         let prefix = live.find(' ').map(|at| at + 1);
         add_part(live, prefix, false, Some(palette.ink));

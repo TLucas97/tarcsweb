@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::{
     conversation::local_time,
     protocol::{ClientMessage, LogSource, LogSourceInfo, ProcRow, ProcRowOwnerKind, ProcState, ServerMessage},
@@ -62,7 +63,13 @@ impl FocusLog {
 }
 
 impl Render for FocusLog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::display_time::render(window, cx, |window, cx| self.render_content(window, cx))
+    }
+}
+
+impl FocusLog {
+    fn render_content(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let Some(desktop) = self.desktop.upgrade() else { return div().into_any_element() };
         let app = desktop.read(cx);
         app.panel_ui.process_log.as_ref().filter(|log| self.matches(log))
@@ -490,7 +497,7 @@ impl Desktop {
                 .child(self.render_processes(None, &query, now, cx).unwrap_or_else(|| div()
                 .p(px(6.))
                 .text_color(p.muted)
-                .child("No processes yet")
+                .child(tr("No processes yet"))
                 .into_any_element())))
             .child(super::task_header::scroll_top_fade(scroll.clone(), p.surface))
             .child(crate::dock::menu_bottom_fade(scroll, p.surface, 28.))
@@ -564,19 +571,19 @@ impl Desktop {
         for proc in &rows {
             focus.entry(proc.id.clone()).or_insert_with(|| cx.focus_handle());
         }
-        let mut list = div().id("work-process-list").role(Role::ListBox).aria_label("Processes")
+        let mut list = div().id("work-process-list").role(Role::ListBox).aria_label(tr("Processes"))
             .flex_1().min_h_0().track_scroll(&self.panel_ui.process_rows_scroll).overflow_y_scroll().p(px(8.));
         if rows.is_empty() {
             list = list.child(div().p(px(6.)).text_color(p.muted)
-                .child(if query.is_empty() { "No processes yet".to_owned() } else { format!("No process matches “{query}”") }));
+                .child(if query.is_empty() { tr("No processes yet").to_owned() } else { trf("No process matches “{query}”", &[("query", &query)]) }));
         }
         if let Some(session) = self.store.current.as_ref() {
             list = list.children(rows.iter().enumerate().map(|(index, proc)| {
                 let (label, color) = match proc.state {
-                    ProcState::Running => ("Running", p.accent_text),
-                    ProcState::Done => ("Done", p.appearance.color("--green").unwrap_or(p.muted)),
-                    ProcState::Failed => ("Failed", p.red),
-                    _ => ("Stopped", p.muted),
+                    ProcState::Running => (tr("Running"), p.accent_text),
+                    ProcState::Done => (tr("Done"), p.appearance.color("--green").unwrap_or(p.muted)),
+                    ProcState::Failed => (tr("Failed"), p.red),
+                    _ => (tr("Stopped"), p.muted),
                 };
                 let on = selected.is_some_and(|log| log.task == proc.id);
                 let id = proc.id.clone();
@@ -702,7 +709,7 @@ impl Desktop {
             div()
                 .id(SharedString::from(format!("process-group-{key}")))
                 .role(Role::Button)
-                .aria_label(format!("{}, {members} processes", label.as_deref().unwrap_or(kind)))
+                .aria_label(trf("{name}, {members} processes", &[("name", &label.as_deref().unwrap_or(kind)), ("members", &members)]))
                 .aria_expanded(open)
                 .focusable()
                 .tab_stop(true)
@@ -742,7 +749,7 @@ impl Desktop {
                 ))
                 .child(
                     div().ml_auto().flex_none().text_color(p.faint).child(if running > 0 {
-                        format!("{running} running")
+                        trf("{n} running", &[("n", &running)])
                     } else {
                         members.to_string()
                     }),
@@ -767,7 +774,7 @@ impl Desktop {
                         .text_size(meta)
                         .text_color(p.muted)
                         .font_weight(FontWeight::MEDIUM)
-                        .child("Processes"),
+                        .child(tr("Processes")),
                 ))
                 .child(
                     div()
@@ -775,8 +782,8 @@ impl Desktop {
                         .when(inline, |list| list.min_h_0().overflow_y_scroll())
                         .when(empty, |list| {
                             list.child(div().p(px(6.)).text_color(p.muted).child(
-                                if query.is_empty() { "No processes yet".to_owned() }
-                                else { format!("No process matches “{query}”") },
+                                if query.is_empty() { tr("No processes yet").to_owned() }
+                                else { trf("No process matches “{query}”", &[("query", &query)]) },
                             ))
                         })
                         .children(groups.into_iter().enumerate().map(|(index, (key, members))| {
@@ -795,11 +802,11 @@ impl Desktop {
                                     IconName::Close,
                                     p.red,
                                     Some(proc.exit.filter(|exit| *exit != 0.).map_or_else(
-                                        || "failed".into(),
-                                        |exit| format!("exit {exit}"),
+                                        || tr("failed").into(),
+                                        |exit| trf("exit {code}", &[("code", &exit)]),
                                     )),
                                 ),
-                                _ => (IconName::Minus, p.muted, Some("stopped".into())),
+                                _ => (IconName::Minus, p.muted, Some(tr("stopped").into())),
                             };
                             let name = one_line(process_name(proc));
                             let is_running = proc.state == ProcState::Running;
@@ -808,7 +815,7 @@ impl Desktop {
                             let tip = {
                                 let command: SharedString = proc.command.trim().to_owned().into();
                                 let label = proc.label.clone().filter(|label| !label.is_empty());
-                                let status = note.clone().unwrap_or_else(|| if is_running { "running".into() } else { "done".into() });
+                                let status = note.clone().unwrap_or_else(|| tr(if is_running { "running" } else { "done" }).into());
                                 let facts = format!("{elapsed} · {}", local_time::clock(proc.started_at).unwrap_or_default());
                                 let owner = proc.owner.as_ref().filter(|_| !grouped || inline).map(|_| {
                                     let (kind, label) = owner_kind_label(proc);
@@ -851,7 +858,7 @@ impl Desktop {
                             let title = name.clone();
                             let owner = proc.owner.as_ref().map(|owner| owner.label.clone());
                             let selected = inline && self.inline_log_task() == Some(proc.id.as_str());
-                            let state = note.as_deref().unwrap_or(if is_running { "running" } else { "done" });
+                            let state = note.as_deref().unwrap_or(tr(if is_running { "running" } else { "done" }));
                             let label = owner.as_ref().map_or_else(
                                 || format!("{name}, {state}"),
                                 |owner| format!("{name}, {owner}, {state}"),
@@ -946,8 +953,8 @@ impl Desktop {
                                                     .ghost()
                                                     .xsmall()
                                                     .icon(IconName::Square)
-                                                    .tooltip("Stop")
-                                                    .accessibility_label(format!("Stop {name}"))
+                                                    .tooltip(tr("Stop"))
+                                                    .accessibility_label(trf("Stop {name}", &[("name", &name)]))
                                                     .disabled(!self.can_write())
                                                     .on_click(cx.listener(move |app, _, _, _| {
                                                         app.request(ClientMessage::StopTask {
@@ -1064,10 +1071,10 @@ impl Desktop {
         let proc = self.store.panels.get(&log.session).and_then(|panel| panel.procs.iter().find(|proc| proc.id == log.task));
         let name = proc.map_or(log.task.as_str(), process_name);
         let info = match log.source.as_ref() {
-            Some(LogSource::Live) => "Live output from the CLI, last 8 KB".to_owned(),
-            Some(LogSource::File) => "Read from the output file the SDK reported".to_owned(),
-            Some(LogSource::Summary) => "Task summary from the SDK".to_owned(),
-            Some(LogSource::Redirect) => format!("Read from {}", log.path.as_deref().unwrap_or("the output file")),
+            Some(LogSource::Live) => tr("Live output from the CLI, last 8 KB").to_owned(),
+            Some(LogSource::File) => tr("Read from the output file the SDK reported").to_owned(),
+            Some(LogSource::Summary) => tr("Task summary from the SDK").to_owned(),
+            Some(LogSource::Redirect) => trf("Read from {path}", &[("path", &log.path.as_deref().unwrap_or(tr("the output file")))]),
             _ => String::new(),
         };
         let stop = desktop.clone();
@@ -1081,10 +1088,10 @@ impl Desktop {
         let excerpt = log.excerpt.clone();
         let send_name = one_line(name);
         let state = proc.map(|proc| match proc.state {
-            ProcState::Running => "Running",
-            ProcState::Done => "Done",
-            ProcState::Failed => "Failed",
-            _ => "Stopped",
+            ProcState::Running => tr("Running"),
+            ProcState::Done => tr("Done"),
+            ProcState::Failed => tr("Failed"),
+            _ => tr("Stopped"),
         });
         let has_output = !log.text.trim().is_empty();
         div().flex().flex_col().size_full().min_h_0()
@@ -1093,22 +1100,22 @@ impl Desktop {
                     .text_size(meta).bg(p.appearance.color("--surface2").unwrap_or(p.soft))
                     .border_b_1().border_color(p.line)
                     .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
-                    .children(state.map(|state| div().text_color(if state == "Failed" { p.red } else { p.muted }).child(state)))
-                    .children(log.quiet.filter(|_| state == Some("Running")).map(|(at, exact)| {
-                        let elapsed = super::duration((now - at).max(0.));
+                    .children(state.map(|state| div().text_color(if state == tr("Failed") { p.red } else { p.muted }).child(state)))
+                    .children(log.quiet.filter(|_| state == Some(tr("Running"))).map(|(at, exact)| {
+                        let elapsed = super::duration(crate::display_time::run_time(at, None, now).max(0.));
                         div().id("log-quiet").flex_none().text_color(p.faint)
                             .text_size(self.text_scale.size(TypeRole::Caption))
-                            .tooltip(|window, cx| Tooltip::new("Time since any of its outputs last grew").build(window, cx))
+                            .tooltip(|window, cx| Tooltip::new(tr("Time since any of its outputs last grew")).build(window, cx))
                             .child(if exact {
-                                format!("last output {elapsed} ago")
+                                trf("last output {duration} ago", &[("duration", &elapsed)])
                             } else {
-                                format!("no new output in {elapsed}")
+                                trf("no new output in {duration}", &[("duration", &elapsed)])
                             })
                     }))
                     .children(proc.map(|proc| div().flex_none().text_color(p.muted).child(super::duration(run_ms(proc, now)))))
                     .when(proc.is_some_and(|proc| proc.state == ProcState::Running), |head| {
                         let message = ClientMessage::StopTask { session_id: log.session.clone(), task_id: log.task.clone() };
-                        head.child(Button::new("stop-work-process").ghost().xsmall().label("Stop")
+                        head.child(Button::new("stop-work-process").ghost().xsmall().label(tr("Stop"))
                             .icon(IconName::Square).disabled(!self.can_write())
                             .on_click(move |_, _, cx| {
                                 let _ = stop.update(cx, |app, _| { app.request(message.clone()); });
@@ -1116,7 +1123,7 @@ impl Desktop {
                     })
                     .when(log.mode == LogMode::Agent, |head| head.child(
                         Button::new("close-inline-process-log").ghost().xsmall().icon(IconName::Close)
-                            .tooltip("Back to the chat").accessibility_label("Back to the chat")
+                            .tooltip(tr("Back to the chat")).accessibility_label(tr("Back to the chat"))
                             .on_click(move |_, _, cx| {
                                 let _ = close.update(cx, |app, cx| { app.close_process_log(); cx.notify(); });
                             }),
@@ -1125,7 +1132,7 @@ impl Desktop {
             .child(div().flex().flex_none().items_center().flex_wrap().gap(px(6.)).px(px(12.)).py(px(6.))
                 .border_b_1().border_color(p.soft)
                 .when(log.sources.len() > 1, |bar| bar.child(
-                    div().id("log-source-tabs").role(Role::Group).aria_label("Output source")
+                    div().id("log-source-tabs").role(Role::Group).aria_label(tr("Output source"))
                     .flex().items_center().min_w_0().max_w(gpui::relative(0.6))
                     .overflow_x_scroll().rounded(px(8.)).p(px(2.)).bg(p.soft)
                     .children(log.sources.iter().map(|source| {
@@ -1133,9 +1140,9 @@ impl Desktop {
                     let choice = desktop.clone();
                     let command = log.watch(Some(key.clone()));
                     let tip = source.path.clone().unwrap_or_else(|| if source.kind == LogSource::Summary {
-                        "Task summary from the SDK".to_owned()
+                        tr("Task summary from the SDK").to_owned()
                     } else {
-                        "What the command printed".to_owned()
+                        tr("What the command printed").to_owned()
                     });
                     Button::new(key.clone()).ghost().xsmall().flex_none().h(px(22.)).max_w(px(180.))
                         .label(source.label.clone()).tooltip(tip)
@@ -1166,7 +1173,7 @@ impl Desktop {
                             let choice = desktop.clone();
                             Button::new(label).ghost().xsmall().h(px(24.)).rounded_full()
                                 .text_color(color).selected(log.filter == level)
-                                .label(format!("{label} {}", log.counts[level as usize]))
+                                .label(format!("{} {}", tr(label), log.counts[level as usize]))
                                 .on_click(move |_, _, cx| {
                                     let _ = choice.update(cx, |app, cx| {
                                         if let Some(log) = &mut app.panel_ui.process_log {
@@ -1179,7 +1186,7 @@ impl Desktop {
                         }))
                 })
                 .child(div().flex_1())
-                .child(Button::new("log-raw").ghost().xsmall().h(px(24.)).label("Raw").selected(log.raw)
+                .child(Button::new("log-raw").ghost().xsmall().h(px(24.)).label(tr("Raw")).selected(log.raw)
                     .on_click(move |_, _, cx| {
                         let _ = raw.update(cx, |app, cx| {
                             if let Some(log) = &mut app.panel_ui.process_log {
@@ -1190,7 +1197,7 @@ impl Desktop {
                         });
                     }))
                 .child(Button::new("log-copy").ghost().xsmall().h(px(24.)).icon(IconName::Copy)
-                    .tooltip("Copy raw output").accessibility_label("Copy raw output").disabled(!has_output)
+                    .tooltip(tr("Copy raw output")).accessibility_label(tr("Copy raw output")).disabled(!has_output)
                     .on_click(move |_, _, cx| {
                         if let Some(text) = copy.upgrade()
                             .and_then(|app| app.read(cx).panel_ui.process_log.as_ref().map(|log| log.text.clone()))
@@ -1199,7 +1206,7 @@ impl Desktop {
                         }
                     }))
                 .child(Button::new("log-send").ghost().xsmall().h(px(24.)).label(
-                    if log.excerpt.is_some() { "Send selection to chat" } else { "Send to chat" },
+                    if log.excerpt.is_some() { tr("Send selection to chat") } else { tr("Send to chat") },
                 )
                     .disabled(!has_output || !self.can_write() || !self.is_selected(&log.session))
                     .on_click(move |_, window, cx| {
@@ -1236,7 +1243,7 @@ impl Desktop {
                             }
                         });
                     })))
-            .child(div().id("process-output").role(Role::Log).aria_label("Process output")
+            .child(div().id("process-output").role(Role::Log).aria_label(tr("Process output"))
                 .flex_1().min_h_0().font_family(CODE_FONT).text_size(ui).line_height(gpui::relative(1.6))
                 .on_mouse_up(gpui::MouseButton::Left, move |_, window, cx| {
                     let desktop = selection.clone();
@@ -1250,9 +1257,9 @@ impl Desktop {
                     });
                 })
                 .text_color(p.muted).map(|body| if lines.is_empty() {
-                    body.px(px(16.)).py(px(14.)).child(if log.source.is_none() { "Loading output…" }
-                        else if !has_output { "No output yet" }
-                        else if log.filter == Level::Error { "No errors" } else { "No warnings" })
+                    body.px(px(16.)).py(px(14.)).child(if log.source.is_none() { tr("Loading output…") }
+                        else if !has_output { tr("No output yet") }
+                        else if log.filter == Level::Error { tr("No errors") } else { tr("No warnings") })
                 } else {
                     body.child(list(log.list.clone(), move |ix, _, cx| {
                         let LogRow { text, level, repeats, depth, group, selection, .. } = &lines[ix];
@@ -1291,7 +1298,7 @@ impl Desktop {
                 }))
             .when(!info.is_empty(), |view| view.child(div().flex_none().px(px(12.)).py(px(7.))
                 .border_t_1().border_color(p.soft).text_size(meta).text_color(p.faint)
-                .child(if log.truncated { format!("{info} · older output cut") } else { info })))
+                .child(if log.truncated { trf("{info} · older output cut", &[("info", &info)]) } else { info })))
             .into_any_element()
     }
 }
@@ -1300,7 +1307,7 @@ impl Desktop {
 pub(super) fn run_ms(proc: &ProcRow, now: f64) -> f64 {
     proc.ms
         .filter(|_| proc.state != ProcState::Running)
-        .unwrap_or(proc.ended_at.unwrap_or(now) - proc.started_at)
+        .unwrap_or_else(|| crate::display_time::run_time(proc.started_at, proc.ended_at, now))
 }
 
 // Multi-line scripts keep one row height: their lines join with " · ".
@@ -1310,12 +1317,12 @@ fn one_line(text: &str) -> String {
 
 fn owner_kind_label(proc: &ProcRow) -> (&'static str, Option<String>) {
     match proc.owner.as_ref().filter(|owner| owner.kind != ProcRowOwnerKind::Main) {
-        None => ("Main", None),
+        None => (tr("Main"), None),
         Some(owner) => (
             match owner.kind {
                 ProcRowOwnerKind::Codex => "Codex",
                 ProcRowOwnerKind::Opencode => "OpenCode",
-                _ => "Subagent",
+                _ => tr("Subagent"),
             },
             Some(owner.label.clone()),
         ),

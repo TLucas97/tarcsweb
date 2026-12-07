@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::{
     protocol::{ClientMessage, ExplainTurn, FindHit, ServerMessage},
     shell::{CloseConversationFind, Desktop, Interrupt},
@@ -472,12 +473,12 @@ impl Desktop {
                         .gap(px(8.))
                         .text_color(p.muted)
                         .text_size(ui)
-                        .child("Thinking…")
+                        .child(tr("Thinking…"))
                         .child(div().text_size(self.text_scale.size(TypeRole::Meta)).child(
                             if panel.deep {
-                                "whole conversation"
+                                tr("whole conversation")
                             } else {
-                                "recent messages"
+                                tr("recent messages")
                             },
                         )),
                 );
@@ -487,16 +488,17 @@ impl Desktop {
             body = body.child(
                 Button::new("explain-deeper").cursor_pointer()
                     .ghost()
-                    .label("Not quite? Ask with the whole conversation")
+                    .label(tr("Not quite? Ask with the whole conversation"))
                     .on_click(cx.listener(|app, _, window, cx| app.retry_deep_explain(window, cx))),
             );
         }
         if let Some(error) = &panel.error {
+            let error = if error == "Not connected" { tr("Not connected") } else { error };
             body = body.child(
                 div()
                     .text_color(p.red)
                     .text_size(ui)
-                    .child(format!("No answer: {error}")),
+                    .child(trf("No answer: {error}", &[("error", &error)])),
             );
         }
         let input = panel.input.clone();
@@ -504,7 +506,7 @@ impl Desktop {
         let surface = div()
             .id("explain-panel")
             .role(Role::Region)
-            .aria_label("Explain")
+            .aria_label(tr("Explain"))
             .occlude()
             .w(width)
             .max_h(height)
@@ -534,12 +536,12 @@ impl Desktop {
                     .pl(px(16.))
                     .pr(px(8.))
                     .text_size(ui)
-                    .child(div().font_weight(gpui::FontWeight::BOLD).child("Explain"))
+                    .child(div().font_weight(gpui::FontWeight::BOLD).child(tr("Explain")))
                     .children(deep_ok.then(|| {
                         Button::new("explain-context").cursor_pointer()
                             .ghost()
                             .small()
-                            .label("Whole conversation")
+                            .label(tr("Whole conversation"))
                             .selected(panel.deep)
                             .disabled(loading)
                             .on_click(cx.listener(|app, _, _, cx| {
@@ -554,7 +556,7 @@ impl Desktop {
                             .ghost()
                             .small()
                             .icon(gpui_component::IconName::Close)
-                            .tooltip("Close")
+                            .tooltip(tr("Close"))
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.conversation_find.explain = None;
                                 cx.notify();
@@ -582,7 +584,7 @@ impl Desktop {
                     .child(
                         Button::new("explain-submit").cursor_pointer()
                             .primary()
-                            .label("Send")
+                            .label(tr("Send"))
                             .disabled(disabled)
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 app.submit_explain(
@@ -733,7 +735,7 @@ impl Desktop {
                 };
                 let excerpt = spot.text.chars().take(4000).collect();
                 let input =
-                    cx.new(|cx| InputState::new(window, cx).placeholder("Still unsure? Ask here"));
+                    cx.new(|cx| InputState::new(window, cx).placeholder(tr("Still unsure? Ask here")));
                 cx.subscribe_in(
                     &input,
                     window,
@@ -781,7 +783,7 @@ impl Desktop {
                     TextareaState::new(window, cx)
                         .auto_grow(1, 5)
                         .submit_on_enter(true)
-                        .placeholder("What do you want to ask about it?")
+                        .placeholder(tr("What do you want to ask about it?"))
                 });
                 cx.subscribe_in(
                     &input,
@@ -846,9 +848,18 @@ impl Desktop {
 
     pub(crate) fn render_transcript_overlays(
         &self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        if let Some(input) = &self.conversation_find.input {
+            super::refresh_placeholder(input, tr("Find in conversation"), window, cx);
+        }
+        if let Some(panel) = &self.conversation_find.explain {
+            super::refresh_placeholder(&panel.input, tr("Still unsure? Ask here"), window, cx);
+        }
+        if let Some(input) = &self.conversation_find.selection.note {
+            super::refresh_placeholder(input, tr("What do you want to ask about it?"), window, cx);
+        }
         let p = self.palette;
         let selection = &self.conversation_find.selection;
         let toolbar_bounds = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
@@ -933,7 +944,7 @@ impl Desktop {
             .px(px(3.))
             .rounded(px(9.))
             .role(Role::Toolbar)
-            .aria_label("Selected text")
+            .aria_label(tr("Selected text"))
             .bg(p.fill)
             .text_color(p.on_fill)
             .text_size(self.text_scale.shell(14.))
@@ -954,7 +965,7 @@ impl Desktop {
             let enabled = !input.read(cx).value().trim().is_empty() && self.can_write();
             bar =
                 bar.role(Role::Group)
-                    .aria_label("Text to send with the attachment")
+                    .aria_label(tr("Text to send with the attachment"))
                     .w((width - px(16.)).min(px(460.)))
                     .h_auto()
                     .min_h(px(38.))
@@ -977,7 +988,7 @@ impl Desktop {
                     )
                     .child(
                         Button::new("submit-transcript-note").cursor_pointer()
-                            .label("Attach")
+                            .label(tr("Attach"))
                             .disabled(!enabled)
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.submit_transcript_note(window, cx)
@@ -1050,7 +1061,7 @@ impl Desktop {
                     div()
                         .id(id)
                         .role(Role::Button)
-                        .aria_label(label)
+                        .aria_label(tr(label))
                         .when(enabled, |el| el.focusable().tab_stop(true))
                         .h(px(24.))
                         .flex()
@@ -1067,7 +1078,7 @@ impl Desktop {
                             let data = SelectionAssets.load(&icon.path()).ok()??;
                             Some(gpui::svg().data(&data).size(px(13.)).text_color(p.on_fill))
                         }))
-                        .child(label)
+                        .child(tr(label))
                         .when(enabled, |el| {
                             el.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                                 .on_click(cx.listener(move |app, _, window, cx| {
@@ -1152,7 +1163,7 @@ impl Desktop {
                     && !text.contains(['\n', '\r'])
                     && text.chars().take(121).count() <= 120
             });
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in conversation"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Find in conversation")));
         cx.subscribe_in(
             &input,
             window,
@@ -1441,9 +1452,9 @@ impl Desktop {
         let input = find.input.as_ref()?;
         let count = find.count();
         let label = match find.status {
-            Some(status) => status.to_owned(),
+            Some(status) => tr(status).to_owned(),
             None if find.query.is_empty() => String::new(),
-            None if count == 0 => "No results".into(),
+            None if count == 0 => tr("No results").into(),
             None => format!(
                 "{} / {count}{}",
                 find.selected + 1,
@@ -1452,7 +1463,7 @@ impl Desktop {
         };
         // The web Find `Svg`: 14px, stroke 1.4, in `--muted`.
         let muted = self.palette.muted;
-        let result_color = if label == "No results" { self.palette.red } else { muted };
+        let result_color = if find.status.is_none() && !find.query.is_empty() && count == 0 { self.palette.red } else { muted };
         let icon = |path: &str| {
             gpui_component::Icon::empty().data(format!(
                 r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><path d="{path}" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
@@ -1464,7 +1475,7 @@ impl Desktop {
                 // A set colour would override Kit's dimmed disabled state.
                 .when(count > 0, |button| button.text_color(muted))
                 .icon(icon(path))
-                .tooltip(title)
+                 .tooltip(tr(title))
                 .disabled(count == 0)
                 .on_click(
                     cx.listener(move |app, _, window, cx| app.step_find(direction, window, cx)),
@@ -1487,7 +1498,7 @@ impl Desktop {
                             app.close_conversation_find(window, cx);
                         }))
                         .role(Role::Search)
-                        .aria_label("Find in conversation")
+                        .aria_label(tr("Find in conversation"))
                         .w(px(337.))
                         .max_w_full()
                         .h(px(32.))
@@ -1507,7 +1518,7 @@ impl Desktop {
                                 Input::new(input)
                                     .appearance(false)
                                     .px(px(0.))
-                                    .aria_label("Find in conversation"),
+                                    .aria_label(tr("Find in conversation")),
                             ),
                         )
                         .child(
@@ -1533,7 +1544,7 @@ impl Desktop {
                                 .size(px(26.))
                                 .text_color(muted)
                                 .icon(icon("M4 4l6 6M10 4l-6 6"))
-                                .tooltip("Close (Esc)")
+                                .tooltip(tr("Close (Esc)"))
                                 .on_click(cx.listener(|app, _, window, cx| {
                                     app.close_conversation_find(window, cx);
                                 })),
@@ -1584,7 +1595,7 @@ impl BlockFind {
                     div()
                         .id("current-card-match")
                         .role(Role::Status)
-                        .aria_label(format!("Current match: {}", self.query))
+                        .aria_label(trf("Current match: {query}", &[("query", &self.query)]))
                         .max_w_full()
                         .truncate()
                         .rounded(px(4.))
@@ -1614,6 +1625,67 @@ impl BlockFind {
             ).absolute().inset_0())
             .into_any_element()
     }
+}
+
+thread_local! {
+    static RETAINED_TEXT: std::cell::RefCell<super::markdown::Retained<(Entity<TextViewState>, Entity<PaintedMark>)>> =
+        std::cell::RefCell::new(super::markdown::Retained::new(80, 8 << 20));
+}
+
+struct TextSlot {
+    state: Entity<TextViewState>,
+    painted: Entity<PaintedMark>,
+    _observe: gpui::Subscription,
+}
+
+/// A message's text view state and the marks painted on it, kept across unmounts. A kept state is
+/// reused only while it shows `source` unmarked and unselected, so it draws what a fresh one would.
+fn retained_text(
+    source: &SharedString,
+    plain: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Entity<TextViewState>, Entity<PaintedMark>) {
+    let key = window.with_global_id("message-text".into(), |id, _| id.clone());
+    let lookup = key.clone();
+    let slot = window.use_keyed_state("message-text", cx, |_, cx| {
+        let kept = plain
+            .then(|| RETAINED_TEXT.with_borrow(|retained| retained.get(&lookup).cloned()))
+            .flatten()
+            .filter(|(state, painted)| {
+                let (state, painted) = (state.read(cx), painted.read(cx));
+                painted.supplied == *source
+                    && painted.mark.is_none()
+                    && painted.read_fill.is_none()
+                    && painted.ranges.is_empty()
+                    && painted.tints.is_empty()
+                    && painted.injected.is_none()
+                    && state.rendered_text().source() == source.as_ref()
+                    && state.selected_text().is_empty()
+            });
+        let (state, painted) = match kept {
+            Some((state, painted)) => {
+                painted.update(cx, |painted, _| *painted = PaintedMark { supplied: source.clone(), ..Default::default() });
+                (state, painted)
+            }
+            None => (
+                cx.new(|cx| TextViewState::markdown(source, cx)),
+                cx.new(|_| PaintedMark { supplied: source.clone(), ..Default::default() }),
+            ),
+        };
+        TextSlot {
+            _observe: cx.observe(&state, |_, _, cx| cx.notify()),
+            state,
+            painted,
+        }
+    });
+    let (state, painted) = {
+        let slot = slot.read(cx);
+        (slot.state.clone(), slot.painted.clone())
+    };
+    let bytes = source.len() + super::markdown::RETAINED_OVERHEAD;
+    RETAINED_TEXT.with_borrow_mut(|retained| retained.keep(key, (state.clone(), painted.clone()), bytes));
+    (state, painted)
 }
 
 #[derive(Default)]
@@ -1774,13 +1846,7 @@ impl<F: FnOnce(TextView, &App, &gpui_component::text::RenderedText, Option<f32>)
         let read_row = self.row.clone();
         let probe = matches!(&self.mark, Some(TextMark::Find { selected: Some(_), .. }))
             .then(|| (self.desktop.clone(), self.row.clone()));
-        let state = window.use_keyed_state("message-text", cx, |_, cx| {
-            TextViewState::markdown(&self.source, cx)
-        });
-        let painted = window.use_keyed_state("find-ranges", cx, |_, _| PaintedMark {
-            supplied: self.source.clone(),
-            ..Default::default()
-        });
+        let (state, painted) = retained_text(&self.source, self.mark.is_none() && self.tint_source.is_empty(), window, cx);
         let document = state.read(cx).rendered_text();
         let (ranges, selected, reveal, exhausted) = match &self.mark {
             Some(TextMark::Find {

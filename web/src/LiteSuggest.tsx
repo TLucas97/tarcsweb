@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useState, type KeyboardEvent } from 'react';
 import type { PerfProfile } from '../../server/protocol.ts';
 import { saveSettings } from './setup.ts';
@@ -22,14 +23,14 @@ export default function LiteSuggestCard({ reason }: { reason: string }) {
 
   return (
     <div className="toasts" onKeyDown={onKey}>
-      <section className="hub lsg" role="region" aria-label="Suggestion">
-        <b className="lsg-t">Make tarcsweb lighter?</b>
-        <p className="lsg-b">{reason} Lite mode turns off extras like the animated robot and live backgrounds. Your conversations and tools stay the same.</p>
+      <section className="hub lsg" role="region" aria-label={tr("Suggestion")}>
+        <b className="lsg-t">{tr("Make tarcsweb lighter?")}</b>
+        <p className="lsg-b">{tr('{reason} Lite mode turns off extras like the animated robot and live backgrounds. Your conversations and tools stay the same.', { reason: tr(reason) })}</p>
         {error && <p className="lsg-e" role="alert">{error}</p>}
         <div className="lsg-a">
-          <button type="button" className="hu-act allow" disabled={busy} onClick={() => choose('lite')}>Turn on Lite</button>
-          <button type="button" className="hu-act" disabled={busy} onClick={snooze}>Not now</button>
-          <button type="button" className="hu-act" disabled={busy} onClick={() => choose('standard')}>Don't ask again</button>
+          <button type="button" className="hu-act allow" disabled={busy} onClick={() => choose('lite')}>{tr("Turn on Lite")}</button>
+          <button type="button" className="hu-act" disabled={busy} onClick={snooze}>{tr("Not now")}</button>
+          <button type="button" className="hu-act" disabled={busy} onClick={() => choose('standard')}>{tr("Don't ask again")}</button>
         </div>
       </section>
     </div>

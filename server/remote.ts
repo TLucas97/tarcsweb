@@ -1,4 +1,6 @@
 import { open } from 'node:fs/promises';
+import { tr } from './i18n.ts';
+import { say } from './modelText.ts';
 import type { Attachment, RemoteState } from './protocol.ts';
 import { FILE_TEXT, NOISE, attachmentsOf, slashOf, type Block } from './history.ts';
 import { transcriptPath } from './watch.ts';
@@ -12,14 +14,15 @@ export const remoteUrl = (r: RemoteReply) => (typeof r?.session_url === 'string'
 // The CLI's bridge_state as the clients see it; failed is only final when the CLI says so.
 export function bridgeState(state: unknown, detail: unknown, kind: unknown, cur: RemoteState): RemoteState {
   if (state === 'connected' || state === 'ready') return { state: 'on', url: cur.url };
-  const why = typeof detail === 'string' && detail ? detail : 'The connection to claude.ai failed';
+  const why = typeof detail === 'string' && detail ? detail : tr('The connection to claude.ai failed');
   if (state === 'policy_disabled' || (state === 'failed' && kind === 'terminal')) return { state: 'error', url: cur.url, error: why };
   return { state: 'connecting', url: cur.url };
 }
 
 // Rides on a phone turn's prompt: the Claude app shows replies as plain Markdown and cannot answer the app's own pickers.
-export const PHONE_NOTE =
-  'This message was sent from the Claude app or claude.ai through Remote Control, and the reader sees this reply there as plain Markdown. For this reply, ignore the web UI instructions: no ```ui blocks, no {{short|long}} stretches, no ask_round, ask_predict, ask_upload, ask_prototype or ask_checklist (ask in plain text instead), and no show_image or show_url (they show only in the web UI).';
+export const phoneNote = () => say(
+  'This message was sent from the Claude app or claude.ai through Remote Control, and the reader sees this reply there as plain Markdown. For this reply, ignore the web UI instructions: no ```ui blocks, no {{short|long}} stretches, no ask_round, ask_predict, ask_upload, ask_prototype or ask_checklist (ask in plain text instead), no practice_offer or practice_open (practice mode runs only in the web UI), and no show_image or show_url (they show only in the web UI).',
+  'Esta mensagem foi enviada do app do Claude ou do claude.ai pelo Remote Control, e o leitor vê esta resposta lá em Markdown simples. Para esta resposta, ignore as instruções da interface web: sem blocos ```ui, sem stretches {{curto|longo}}, sem ask_round, ask_predict, ask_upload, ask_prototype ou ask_checklist (pergunte em texto simples), sem practice_offer ou practice_open (o modo prática só roda na interface web) e sem show_image ou show_url (só aparecem na interface web).');
 
 // How much of the transcript's end is searched; a line with an image can be large.
 const TAIL = 4 << 20;
@@ -64,11 +67,11 @@ async function readOnce(path: string, uuid: string): Promise<PhoneMessage | null
 }
 
 // The text of a message sent through Remote Control: the stream never carries it, the transcript does.
-export async function phoneMessage(cwd: string, transcriptId: string, uuid: string): Promise<PhoneMessage | null> {
+export async function phoneMessage(cwd: string, transcriptId: string, uuid: string, accountId = 'main'): Promise<PhoneMessage | null> {
   let path: string | null = null;
   for (const ms of RETRY_MS) {
     if (ms) await new Promise((r) => setTimeout(r, ms));
-    path ??= await transcriptPath(cwd, transcriptId);
+    path ??= await transcriptPath(cwd, transcriptId, accountId);
     if (!path) continue;
     try {
       const found = await readOnce(path, uuid);

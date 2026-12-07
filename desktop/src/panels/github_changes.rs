@@ -1,5 +1,6 @@
 //! The GitHub pane's Changes tree and its full-screen diff column (main's GitHubPane.tsx ChangesView, ChangeTree, DiffPane).
 
+use crate::i18n::{tr, trf};
 use super::github::{Mode, Picked, ago_iso, coral_t, chevron, disclosure_frame, disclosure_turn, green, no_git, num, outline, plural, ring, stroke_icon, tok};
 use crate::{
     protocol::gh::{GhChanges, GhCommit, GhDiffSpec, GhFileChange, GhKind, GhList, GhState},
@@ -117,7 +118,14 @@ fn file_nodes(pre: &str, files: &[GhFileChange], mode: Mode, spec: &dyn Fn(&GhFi
 }
 
 fn more_row(pre: &str, n: u64, what: &str) -> Option<Node> {
-    (n > 0).then(|| node(format!("{pre}more"), NodeKind::More, format!("+{} more {what}", num(n))))
+    (n > 0).then(|| {
+        let key = match what {
+            "files" => "+{n} more files",
+            "commits" => "+{n} more commits",
+            _ => "+{n} more changed files not listed",
+        };
+        node(format!("{pre}more"), NodeKind::More, trf(key, &[("n", &num(n))]))
+    })
 }
 
 fn change_nodes(ch: &GhChanges, mode: Mode) -> Vec<Node> {
@@ -127,21 +135,21 @@ fn change_nodes(ch: &GhChanges, mode: Mode) -> Vec<Node> {
     let more = ch.more_files + ch.files.len().saturating_sub(ROWS_MAX) as u64;
     let mut out = Vec::new();
     if !staged.is_empty() {
-        let mut sec = node("s:".into(), NodeKind::Sec, "Staged".into());
+        let mut sec = node("s:".into(), NodeKind::Sec, tr("Staged").into());
         sec.count = Some(staged.len() as u64);
-        sec.kids = file_nodes("s:", &staged, mode, &|f| GhDiffSpec { side: "staged".into(), sha: None, path: f.path.clone(), old_path: f.old_path.clone() }, "Staged");
+        sec.kids = file_nodes("s:", &staged, mode, &|f| GhDiffSpec { side: "staged".into(), sha: None, path: f.path.clone(), old_path: f.old_path.clone() }, tr("Staged"));
         out.push(sec);
     }
     if !work.is_empty() || staged.is_empty() {
-        let mut sec = node("w:".into(), NodeKind::Sec, "Changes".into());
+        let mut sec = node("w:".into(), NodeKind::Sec, tr("Changes").into());
         sec.count = Some(work.len() as u64);
-        sec.note = (work.is_empty() && more == 0).then(|| "Nothing to commit".into());
+        sec.note = (work.is_empty() && more == 0).then(|| tr("Nothing to commit").into());
         sec.kids = file_nodes(
             "w:",
             &work,
             mode,
             &|f| GhDiffSpec { side: if f.status == "untracked" { "untracked" } else { "work" }.into(), sha: None, path: f.path.clone(), old_path: None },
-            "Not staged",
+            tr("Not staged"),
         );
         out.push(sec);
     }
@@ -149,19 +157,19 @@ fn change_nodes(ch: &GhChanges, mode: Mode) -> Vec<Node> {
     out.extend(more_row("x:", more, "changed files not listed"));
     let commits = &ch.commits[..ch.commits.len().min(ROWS_MAX)];
     let more_commits = ch.more_commits + ch.commits.len().saturating_sub(ROWS_MAX) as u64;
-    let mut sec = node("c:".into(), NodeKind::Sec, "Committed, not pushed".into());
+    let mut sec = node("c:".into(), NodeKind::Sec, tr("Committed, not pushed").into());
     sec.count = Some(commits.len() as u64 + more_commits);
-    sec.extra = ch.base.as_ref().map(|b| format!("vs {b}"));
+    sec.extra = ch.base.as_ref().map(|b| trf("vs {base}", &[("base", &b)]));
     sec.note = if ch.base.is_none() {
-        Some("No remote branch to compare with".into())
+        Some(tr("No remote branch to compare with").into())
     } else if commits.is_empty() {
-        Some("Nothing to push".into())
+        Some(tr("Nothing to push").into())
     } else {
         None
     };
     for c in commits {
         let pre = format!("c:{}:", c.sha);
-        let place = format!("Commit {}", short_sha(&c.sha));
+        let place = trf("Commit {sha}", &[("sha", &short_sha(&c.sha))]);
         let cf = &c.files[..c.files.len().min(ROWS_MAX)];
         let sha = c.sha.clone();
         let mut row = node(pre.clone(), NodeKind::Commit, c.subject.clone());
@@ -195,12 +203,12 @@ fn rows_of<'a>(nodes: &'a [Node], toggled: &std::collections::HashSet<String>) -
 
 fn status_letter(status: &str) -> (&'static str, &'static str) {
     match status {
-        "added" => ("A", "Added"),
-        "deleted" => ("D", "Deleted"),
-        "renamed" => ("R", "Renamed"),
-        "untracked" => ("U", "Untracked"),
-        "conflict" => ("!", "Conflict"),
-        _ => ("M", "Modified"),
+        "added" => ("A", tr("Added")),
+        "deleted" => ("D", tr("Deleted")),
+        "renamed" => ("R", tr("Renamed")),
+        "untracked" => ("U", tr("Untracked")),
+        "conflict" => ("!", tr("Conflict")),
+        _ => ("M", tr("Modified")),
     }
 }
 
@@ -219,11 +227,11 @@ impl Desktop {
             let (add, del) = ch.files.iter().fold((0, 0), |(a, d), f| (a + f.add.unwrap_or(0), d + f.del.unwrap_or(0)));
             let files = ch.files.len() as u64 + ch.more_files;
             if files == 0 {
-                div().child("Working tree clean").into_any_element()
+                div().child(tr("Working tree clean")).into_any_element()
             } else {
                 div()
                     .flex()
-                    .child(format!("{} not committed", plural(files, "file")))
+                    .child(trf(if files == 1 { "{n} file not committed" } else { "{n} files not committed" }, &[("n", &files)]))
                     .child(div().ml(px(8.)).flex().gap(px(6.)).child(div().text_color(green(p)).child(format!("+{}", num(add)))).child(div().text_color(p.red).child(format!("−{}", num(del)))))
                     .into_any_element()
             }
@@ -268,11 +276,11 @@ impl Desktop {
                     .p(px(2.))
                     .rounded(px(8.))
                     .bg(p.soft)
-                    .child(toggle(Mode::List, "M2.5 3.5h9M2.5 7h9M2.5 10.5h9", "Show as a list"))
-                    .child(toggle(Mode::Tree, "M2.5 2.5h4M4.5 2.5v8h2.5M4.5 6.5h2.5M9 6.5h2.5M9 10.5h2.5", "Show as a folder tree")),
+                    .child(toggle(Mode::List, "M2.5 3.5h9M2.5 7h9M2.5 10.5h9", tr("Show as a list")))
+                    .child(toggle(Mode::Tree, "M2.5 2.5h4M4.5 2.5v8h2.5M4.5 6.5h2.5M9 6.5h2.5M9 10.5h2.5", tr("Show as a folder tree"))),
             );
         let body = match list {
-            None => self.gh_wait("Loading changes…").px(px(8.)).into_any_element(),
+            None => self.gh_wait(tr("Loading changes…")).px(px(8.)).into_any_element(),
             Some(GhList::Error(error)) => div()
                 .m(px(8.))
                 .flex()
@@ -284,7 +292,7 @@ impl Desktop {
                 .rounded(px(10.))
                 .bg(tok(p, "--redT", p.red.opacity(0.12)))
                 .child(div().min_w_0().text_color(tok(p, "--coralD", p.red)).child(error.clone()))
-                .child(self.gh_go("gh-retry-changes", "Try again", false).on_click(cx.listener(|app, _, _, _| app.gh_reload(Some(GhKind::Changes)))))
+                .child(self.gh_go("gh-retry-changes", tr("Try again"), false).on_click(cx.listener(|app, _, _, _| app.gh_reload(Some(GhKind::Changes)))))
                 .into_any_element(),
             Some(_) => ch.map(|ch| self.gh_tree(ch, state, wide, cx)).unwrap_or_else(|| div().into_any_element()),
         };
@@ -329,7 +337,7 @@ impl Desktop {
         div()
             .id("gh-tree")
             .role(Role::Tree)
-            .aria_label("Changes")
+            .aria_label(tr("Changes"))
             .flex()
             .flex_col()
             .children(rows.into_iter().enumerate().map(|(i, r)| {
@@ -417,7 +425,7 @@ impl Desktop {
                             .into_any_element()
                     }
                     NodeKind::Commit => {
-                        let c = n.commit.as_ref().expect("commit row");
+                        let c = n.commit.as_ref().expect(tr("commit row"));
                         let sub = format!("{} · {} · {} · {}", short_sha(&c.sha), c.author, ago_iso(&c.at), plural(n.count.unwrap_or(0), "file"));
                         let tip = c.subject.clone();
                         base.py(px(5.))
@@ -439,13 +447,13 @@ impl Desktop {
                     }
                     NodeKind::More => base.text_size(meta).text_color(p.faint).child(cv(None)).child(div().flex_1().min_w_0().truncate().child(n.label.clone())).into_any_element(),
                     NodeKind::File => {
-                        let (f, spec, place) = n.file.clone().expect("file row");
+                        let (f, spec, place) = n.file.clone().expect(tr("file row"));
                         let (letter, _) = status_letter(&f.status);
                         let folder = f.path.ends_with('/');
                         let deleted = f.status == "deleted";
                         let inert = !full && (deleted || folder);
                         let selected = full && picked.as_deref() == Some(k.as_str());
-                        let verb = if full { "Show the changes in" } else if deleted { "Deleted:" } else if folder { "New folder:" } else { "Open" };
+                        let verb = if full { tr("Show the changes in") } else if deleted { tr("Deleted:") } else if folder { tr("New folder:") } else { tr("Open") };
                         let tip = format!("{verb} {}{}", f.old_path.as_ref().map(|o| format!("{o} → ")).unwrap_or_default(), f.path);
                         let letter_color = match f.status.as_str() {
                             "added" | "untracked" => green(p),
@@ -480,7 +488,7 @@ impl Desktop {
                                             .when(deleted, |d| d.text_color(p.muted).line_through())
                                             .child(n.label.clone()),
                                     )
-                                    .when(miss, |d| d.child(div().ml(px(6.)).truncate().text_size(meta).text_color(p.accent_text).child("Not in this session\u{2019}s folder")))
+                                    .when(miss, |d| d.child(div().ml(px(6.)).truncate().text_size(meta).text_color(p.accent_text).child(tr("Not in this session\u{2019}s folder"))))
                                     .when(!miss && mode == Mode::List && (!dir.is_empty() || f.old_path.is_some()), |d| {
                                         d.child(
                                             div()
@@ -554,7 +562,7 @@ impl Desktop {
         let p = self.palette;
         let meta = self.text_scale.size(TypeRole::Meta);
         let session = self.gh_session().unwrap_or_default().to_owned();
-        let column = div().flex().flex_col().flex_1().min_w_0().min_h_0().child(self.gh_col_head("Diff", true));
+        let column = div().flex().flex_col().flex_1().min_w_0().min_h_0().child(self.gh_col_head(tr("Diff"), true));
         // A picked file that left the list (staged, committed, another branch) leaves the pane empty.
         let picked = self.github.picked.as_ref().filter(|(id, _)| *id == session).map(|(_, pk)| pk.clone()).filter(|pk| {
             match self.github.view(&session).and_then(|v| v.lists.get(&GhKind::Changes)) {
@@ -570,7 +578,7 @@ impl Desktop {
         });
         let Some(pk) = picked.filter(|_| !no_git(state)) else {
             return column
-                .child(div().flex_1().flex().items_center().justify_center().text_color(p.muted).child("Select a file to see its changes"))
+                .child(div().flex_1().flex().items_center().justify_center().text_color(p.muted).child(tr("Select a file to see its changes")))
                 .into_any_element();
         };
         let key = pk.spec.key();
@@ -637,7 +645,7 @@ impl Desktop {
                     .text_color(p.muted)
                     .cursor_pointer()
                     .hover(|d| d.bg(p.soft))
-                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Copy path").build(window, cx))
+                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(tr("Copy path")).build(window, cx))
                     .child(stroke_icon("M4.5 4.5V2.8c0-.4.3-.8.8-.8h5.9c.4 0 .8.3.8.8v5.9c0 .4-.3.8-.8.8H9.5M2.8 4.5h5.9c.4 0 .8.3.8.8v5.9c0 .4-.3.8-.8.8H2.8c-.4 0-.8-.3-.8-.8V5.3c0-.4.3-.8.8-.8z", 14.))
                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))),
             )
@@ -683,13 +691,13 @@ impl Desktop {
                                 .child(outline(p.line, 8.))
                                 .cursor_pointer()
                                 .hover(|d| d.bg(p.soft).text_color(p.ink))
-                                .child("Open file")
+                                .child(tr("Open file"))
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     app.open_file_view(&open_path, None, window, cx);
                                 })),
                         )
                     })
-                    .child(div().flex().p(px(2.)).rounded(px(9.)).bg(p.soft).child(seg("Split", split, false)).child(seg("Unified", !split, true))),
+                    .child(div().flex().p(px(2.)).rounded(px(9.)).bg(p.soft).child(seg(tr("Split"), split, false)).child(seg(tr("Unified"), !split, true))),
             );
         let body = match entry {
             None => {
@@ -702,7 +710,7 @@ impl Desktop {
                     .into_any_element()
             }
             Some(e) if e.error.is_some() => div().p(px(20.)).text_color(p.muted).child(e.error.clone().unwrap_or_default()).into_any_element(),
-            Some(e) if e.diff.is_none() => div().p(px(20.)).text_color(p.muted).child("No diff for this file").into_any_element(),
+            Some(e) if e.diff.is_none() => div().p(px(20.)).text_color(p.muted).child(tr("No diff for this file")).into_any_element(),
             // DiffViewer.tsx:419: a binary or skipped file shows its note instead of lines.
             Some(e) if e.diff.as_ref().is_some_and(|d| d.note.is_some()) => {
                 div().p(px(20.)).text_color(p.muted).child(e.diff.as_ref().and_then(|d| d.note.clone()).unwrap_or_default()).into_any_element()

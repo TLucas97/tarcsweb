@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { autosizeRef } from './autosize.ts';
 import { useStore, type ExplainView } from './store.ts';
@@ -19,7 +20,7 @@ const ADDED_MS = 900;
 function ask(x: ExplainView, question: string) {
   const turns = x.turns.map((t) => ({ question: t.question, text: t.text }));
   const sent = send({ type: 'explain', sessionId: x.sessionId, thread: x.thread, excerpt: x.excerpt, turns, question, deep: x.deep });
-  useStore.setState({ explain: { ...x, status: sent ? 'loading' : 'error', pending: sent ? question : '', error: sent ? '' : 'Not connected' } });
+  useStore.setState({ explain: { ...x, status: sent ? 'loading' : 'error', pending: sent ? question : '', error: sent ? '' : tr('Not connected') } });
 }
 
 // A new excerpt starts a new thread; answers still on their way for the old one are dropped.
@@ -182,8 +183,8 @@ export function ExplainButton() {
     return (
       <form className="xbtn stc-pair stc-ask" style={{ left: spot.left, top: spot.top }} onSubmit={submit} onKeyDown={onKey}>
         <textarea
-          ref={autosizeRef} autoFocus rows={1} value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="What do you want to ask about it?"
-          aria-label="Text to send with the attachment"
+          ref={autosizeRef} autoFocus rows={1} value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={tr('What do you want to ask about it?')}
+          aria-label={tr('Text to send with the attachment')}
           onKeyDown={(e) => {
             if (inTauri() && (e.nativeEvent.keyCode === 229 || e.key === 'Process')) return;
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) submit(e);
@@ -191,14 +192,14 @@ export function ExplainButton() {
         />
         <button type="submit" className="stc-act" disabled={!draft.trim()}>
           <SendIcon />
-          Attach
+          {tr('Attach')}
         </button>
       </form>
     );
   }
   return (
     <div
-      className="xbtn stc-pair" role="toolbar" aria-label="Selected text"
+      className="xbtn stc-pair" role="toolbar" aria-label={tr('Selected text')}
       style={{ left: spot.left, top: spot.top }}
       // Keeps the selection while the click lands.
       onPointerDown={(e) => e.preventDefault()}
@@ -209,23 +210,23 @@ export function ExplainButton() {
             <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
               <circle cx="8" cy="8" r="6.2" /><path d="M6.3 6.3a1.8 1.8 0 1 1 2.4 1.7c-.5.2-.7.6-.7 1.1v.3M8 11.6v.1" />
             </svg>
-            Explain
+            {tr('Explain')}
           </button>
           <i className="stc-sep" aria-hidden="true" />
         </>
       )}
-      <button type="button" className="stc-act" onClick={copy} title="Copy the selected text">
+      <button type="button" className="stc-act" onClick={copy} title={tr('Copy the selected text')}>
         {note === 'copied' ? <Check /> : <CopyIcon />}
-        <span aria-live="polite">{note === 'copied' ? 'Copied' : 'Copy'}</span>
+        <span aria-live="polite">{tr(note === 'copied' ? 'Copied' : 'Copy')}</span>
       </button>
       <i className="stc-sep" aria-hidden="true" />
-      <button type="button" className="stc-act" onClick={() => toChat()} title="Attach it to your message as a quote">
+      <button type="button" className="stc-act" onClick={() => toChat()} title={tr('Attach it to your message as a quote')}>
         <SendIcon />
-        <span aria-live="polite">{note === 'added' ? 'Attached' : 'Attach to chat'}</span>
+        <span aria-live="polite">{tr(note === 'added' ? 'Attached' : 'Attach to chat')}</span>
       </button>
       <i className="stc-sep" aria-hidden="true" />
-      <button type="button" className="stc-act" onClick={() => withText(true)} title="Attach it and type what you want to say about it">
-        Attach with text
+      <button type="button" className="stc-act" onClick={() => withText(true)} title={tr('Attach it and type what you want to say about it')}>
+        {tr('Attach with text')}
       </button>
     </div>
   );
@@ -273,19 +274,19 @@ export function ExplainPanel() {
   };
 
   return (
-    <section className="xp" ref={panelEl} aria-label="Explain" onKeyDown={onKey}>
+    <section className="xp" ref={panelEl} aria-label={tr('Explain')} onKeyDown={onKey}>
       <header className="xp-top">
-        <b>Explain</b>
+        <b>{tr('Explain')}</b>
         {deepOk && (
           <button
             className="xp-deep" aria-pressed={x.deep} disabled={loading}
-            title={x.deep ? 'Answers read the whole conversation with the session model' : 'Answers read only the recent messages, with Sonnet'}
+            title={tr(x.deep ? 'Answers read the whole conversation with the session model' : 'Answers read only the recent messages, with Sonnet')}
             onClick={() => useStore.setState({ explain: { ...x, deep: !x.deep } })}
           >
-            Whole conversation
+            {tr('Whole conversation')}
           </button>
         )}
-        <button className="xp-x" aria-label="Close" title="Close" onClick={close}>
+        <button className="xp-x" aria-label={tr('Close')} title={tr('Close')} onClick={close}>
           <svg width="12" height="12" viewBox="0 0 12 12" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" /></svg>
         </button>
       </header>
@@ -295,23 +296,23 @@ export function ExplainPanel() {
           <div className="xp-turn" key={i}>
             {t.question && <p className="xp-me">{t.question}</p>}
             <Markdown text={t.text.slice(0, 10000)} />
-            {t.svg && <img className="xp-draw" src={svgUrl(t.svg)} alt="Drawing for this explanation" onLoad={toEnd} onClick={(e) => openImage(e)} />}
+            {t.svg && <img className="xp-draw" src={svgUrl(t.svg)} alt={tr('Drawing for this explanation')} onLoad={toEnd} onClick={(e) => openImage(e)} />}
           </div>
         ))}
         {loading && (
           <div className="xp-turn">
             {x.pending && <p className="xp-me">{x.pending}</p>}
-            <p className="xp-wait"><Led pattern="think" size="sm" />Thinking…<small>{x.deep ? 'whole conversation' : 'recent messages'}</small></p>
+            <p className="xp-wait"><Led pattern="think" size="sm" />{tr('Thinking…')}<small>{tr(x.deep ? 'whole conversation' : 'recent messages')}</small></p>
           </div>
         )}
         {deepOk && x.status !== 'loading' && !x.deep && (x.turns.length > 0 || x.status === 'error') && (
-          <button className="xp-more" onClick={() => deeper(x)}>Not quite? Ask with the whole conversation</button>
+          <button className="xp-more" onClick={() => deeper(x)}>{tr('Not quite? Ask with the whole conversation')}</button>
         )}
-        {x.status === 'error' && <p className="xp-err">No answer: {x.error}</p>}
+        {x.status === 'error' && <p className="xp-err">{tr('No answer: {error}', { error: x.error })}</p>}
       </div>
       <form className="xp-ask" onSubmit={submit}>
-        <input ref={input} value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Still unsure? Ask here" disabled={loading} aria-label="Follow-up question" />
-        <button type="submit" disabled={loading || !draft.trim()}>Send</button>
+        <input ref={input} value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={tr('Still unsure? Ask here')} disabled={loading} aria-label={tr('Follow-up question')} />
+        <button type="submit" disabled={loading || !draft.trim()}>{tr('Send')}</button>
       </form>
     </section>
   );

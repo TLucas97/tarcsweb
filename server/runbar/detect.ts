@@ -1,6 +1,8 @@
 // Finds a folder's commands in its project files, without running anything.
-import { readFile, readdir, stat } from 'node:fs/promises';
-import { basename, extname, join, relative } from 'node:path';
+import { readFile, readdir, realpath, stat } from 'node:fs/promises';
+import { basename, dirname, extname, join, relative } from 'node:path';
+import { say } from '../modelText.ts';
+import { accountForFolder, hasClaudeAccounts } from '../claudeAccounts.ts';
 import type { RunCommand, RunKind, RunSource } from './types.ts';
 
 export const DESTRUCTIVE = /\b(reset|drop|clear|wipe|purge|nuke|destroy|flush(all|db)?|truncate)\b|rm\s+-[a-z]*r[a-z]*f|down\s+(-v|--volumes)|migrate\s+reset|db\s+drop/i;
@@ -221,11 +223,20 @@ export async function detect(dir: string): Promise<Found> {
 
 // What the finder agent reads: the project files that name commands, cut to a few KB each. Never .env files.
 export async function finderContext(dir: string) {
+  const scoped = hasClaudeAccounts();
+  if (scoped) dir = await realpath(dir);
   const parts: string[] = [];
   const ents = await readdir(dir, { withFileTypes: true }).catch(() => []);
-  parts.push(`Top-level entries: ${ents.slice(0, 80).map((e) => (e.isDirectory() ? `${e.name}/` : e.name)).join(', ')}`);
+  const entries = [];
+  for (const entry of ents.slice(0, 80)) {
+    if (scoped && (entry.isSymbolicLink() || entry.isDirectory() && (await accountForFolder(join(dir, entry.name))).id !== 'main')) continue;
+    entries.push(entry);
+  }
+  parts.push(`${say('Top-level entries', 'Itens na raiz')}: ${entries.map((e) => (e.isDirectory() ? `${e.name}/` : e.name)).join(', ')}`);
   for (const f of ['README.md', 'package.json', 'Makefile', 'justfile', 'compose.yaml', 'docker-compose.yml', 'Procfile', 'Cargo.toml', 'pyproject.toml', 'go.mod', 'Taskfile.yml', '.claude/skills/app-qa/SKILL.md', 'CLAUDE.md', 'AGENTS.md']) {
-    const text = await read(join(dir, f));
+    const path = join(dir, f);
+    if (scoped && (await realpath(path).catch(() => null) !== path || (await accountForFolder(dirname(path))).id !== 'main')) continue;
+    const text = await read(path);
     if (text) parts.push(`--- ${f} ---\n${text.slice(0, f === 'package.json' ? 6000 : 4000)}`);
   }
   return parts.join('\n\n');

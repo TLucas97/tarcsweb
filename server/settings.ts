@@ -7,57 +7,58 @@ import { BROWSER_DEFAULTS, MODES, PERF_PROFILES, PROVIDERS, PROVIDER_EFFORTS, VI
 import { perfForced, perfProfile, perfSaved } from './profile.ts';
 import { shellInfo } from './shell.ts';
 import { engines } from './engines.ts';
+import { tr } from './i18n.ts';
 
 const isObj = (v: unknown): v is Raw => !!v && typeof v === 'object' && !Array.isArray(v);
 
 // Only what the dialog edits; voice and the ntfy server stay hand-edited in the file.
 export function checkPatch(p: unknown): string | null {
-  if (!isObj(p) || !Object.keys(p).every((k) => ['openMode', 'askEngine', 'groupAutoCleanup', 'commander', 'language', 'ntfy', 'linkRelay', 'handoffAt', 'idleHandoff', 'codeMode', 'codeHookRewrites', 'tutor', 'showReasoning', 'keepAwake', 'youShouldKnow', 'claimCheck', 'claimAutoCheck', 'claimCheckers', 'perf', 'browserAgents', 'defaults', 'providerDefaults', 'browserDefault', 'callVoice', 'visualBuild', 'recapRenderer', 'recapVoice'].includes(k))) return 'Unknown setting';
-  if (p.linkRelay !== undefined && p.linkRelay !== '' && !parseLinkRelay(p.linkRelay)) return 'Invalid relay URL';
-  if (p.openMode !== undefined && !engines().some((e) => e.mode === p.openMode && e.available)) return 'This view engine is not available here';
-  if (p.askEngine !== undefined && typeof p.askEngine !== 'boolean') return 'Unknown view engine setting';
-  if (p.recapRenderer !== undefined && p.recapRenderer !== 'kokoro' && p.recapRenderer !== 'codex') return 'Unknown recap voice provider';
-  if (p.recapVoice !== undefined && p.recapVoice !== null && (typeof p.recapVoice !== 'string' || !VOICE_NAME.test(p.recapVoice))) return 'Unknown recap voice';
-  if (p.visualBuild !== undefined && !VISUAL_BUILDS.includes(p.visualBuild as never)) return 'Unknown visual build setting';
-  if (p.groupAutoCleanup !== undefined && typeof p.groupAutoCleanup !== 'boolean') return 'Unknown group cleanup setting';
-  if (p.commander !== undefined && typeof p.commander !== 'boolean') return 'Unknown commander setting';
+  if (!isObj(p) || !Object.keys(p).every((k) => ['openMode', 'askEngine', 'groupAutoCleanup', 'commander', 'language', 'ntfy', 'linkRelay', 'handoffAt', 'idleHandoff', 'codeMode', 'codeHookRewrites', 'tutor', 'showReasoning', 'keepAwake', 'youShouldKnow', 'claimCheck', 'claimAutoCheck', 'claimCheckers', 'perf', 'browserAgents', 'defaults', 'providerDefaults', 'browserDefault', 'callVoice', 'visualBuild', 'recapRenderer', 'recapVoice'].includes(k))) return tr('Unknown setting');
+  if (p.linkRelay !== undefined && p.linkRelay !== '' && !parseLinkRelay(p.linkRelay)) return tr('Invalid relay URL');
+  if (p.openMode !== undefined && !engines().some((e) => e.mode === p.openMode && e.available)) return tr('This view engine is not available here');
+  if (p.askEngine !== undefined && typeof p.askEngine !== 'boolean') return tr('Unknown view engine setting');
+  if (p.recapRenderer !== undefined && p.recapRenderer !== 'kokoro' && p.recapRenderer !== 'codex') return tr('Unknown recap voice provider');
+  if (p.recapVoice !== undefined && p.recapVoice !== null && (typeof p.recapVoice !== 'string' || !VOICE_NAME.test(p.recapVoice))) return tr('Unknown recap voice');
+  if (p.visualBuild !== undefined && !VISUAL_BUILDS.includes(p.visualBuild as never)) return tr('Unknown visual build setting');
+  if (p.groupAutoCleanup !== undefined && typeof p.groupAutoCleanup !== 'boolean') return tr('Unknown group cleanup setting');
+  if (p.commander !== undefined && typeof p.commander !== 'boolean') return tr('Unknown commander setting');
   if (p.defaults !== undefined) {
     const d = p.defaults;
-    if (isObj(d) && d.speed !== undefined && d.speed !== 'standard' && d.speed !== 'fast') return 'Unknown speed';
-    if (isObj(d) && d.codexAgentSpeed !== undefined && d.codexAgentSpeed !== 'standard' && d.codexAgentSpeed !== 'fast') return 'Unknown Codex agent speed';
+    if (isObj(d) && d.speed !== undefined && d.speed !== 'standard' && d.speed !== 'fast') return tr('Unknown speed');
+    if (isObj(d) && d.codexAgentSpeed !== undefined && d.codexAgentSpeed !== 'standard' && d.codexAgentSpeed !== 'fast') return tr('Unknown Codex agent speed');
     const ok = isObj(d) && MODES.includes(d.mode as never) && typeof d.model === 'string' && d.model.length <= 100
       && PROVIDER_EFFORTS[providerOf(d.model as string)].includes(d.effort as never);
-    if (!ok) return 'Unknown new session settings';
+    if (!ok) return tr('Unknown new session settings');
   }
-  if (p.browserAgents !== undefined && typeof p.browserAgents !== 'boolean') return 'Unknown browser setting';
+  if (p.browserAgents !== undefined && typeof p.browserAgents !== 'boolean') return tr('Unknown browser setting');
   if (p.providerDefaults !== undefined) {
-    if (!isObj(p.providerDefaults)) return 'Unknown provider defaults';
+    if (!isObj(p.providerDefaults)) return tr('Unknown provider defaults');
     for (const [provider, d] of Object.entries(p.providerDefaults)) {
-      if (isObj(d) && d.speed !== undefined && d.speed !== 'standard' && d.speed !== 'fast') return 'Unknown speed';
-      if (isObj(d) && d.codexAgentSpeed !== undefined && d.codexAgentSpeed !== 'standard' && d.codexAgentSpeed !== 'fast') return 'Unknown Codex agent speed';
+      if (isObj(d) && d.speed !== undefined && d.speed !== 'standard' && d.speed !== 'fast') return tr('Unknown speed');
+      if (isObj(d) && d.codexAgentSpeed !== undefined && d.codexAgentSpeed !== 'standard' && d.codexAgentSpeed !== 'fast') return tr('Unknown Codex agent speed');
       if (!PROVIDERS.includes(provider as Provider) || !isObj(d)
         || !MODES.includes(d.mode as never) || typeof d.model !== 'string' || d.model.length > 100
-        || providerOf(d.model) !== provider || !PROVIDER_EFFORTS[provider as Provider].includes(d.effort as never)) return 'Unknown provider defaults';
+        || providerOf(d.model) !== provider || !PROVIDER_EFFORTS[provider as Provider].includes(d.effort as never)) return tr('Unknown provider defaults');
     }
   }
-  if (p.browserDefault !== undefined && !BROWSER_DEFAULTS.includes(p.browserDefault as never)) return 'Unknown browser default';
+  if (p.browserDefault !== undefined && !BROWSER_DEFAULTS.includes(p.browserDefault as never)) return tr('Unknown browser default');
   // Shape only; the server checks the name against Codex's list (unknownCallVoice) before saving.
-  if (p.callVoice !== undefined && p.callVoice !== null && !VOICE_NAME.test(p.callVoice as string)) return 'Unknown call voice';
-  if (p.language !== undefined && !LANGUAGES.includes(p.language as never)) return 'Unknown language';
-  if (p.ntfy !== undefined && typeof p.ntfy !== 'boolean') return 'Unknown notification setting';
-  if (p.youShouldKnow !== undefined && typeof p.youShouldKnow !== 'boolean') return 'Unknown side notes setting';
-  if (p.claimCheck !== undefined && typeof p.claimCheck !== 'boolean') return 'Unknown claim check setting';
-  if (p.claimAutoCheck !== undefined && typeof p.claimAutoCheck !== 'boolean') return 'Unknown suspicion alert setting';
-  if (p.claimCheckers !== undefined && !validClaimCheckers(p.claimCheckers)) return 'Choose one to four different claim checkers';
-  if (p.idleHandoff !== undefined && typeof p.idleHandoff !== 'boolean') return 'Unknown idle handoff setting';
-  if (p.codeMode !== undefined && typeof p.codeMode !== 'boolean') return 'Unknown Code Mode setting';
-  if (p.codeHookRewrites !== undefined && typeof p.codeHookRewrites !== 'boolean') return 'Unknown Code Mode hook setting';
-  if (p.tutor !== undefined && typeof p.tutor !== 'boolean') return 'Unknown tutor setting';
-  if (p.showReasoning !== undefined && typeof p.showReasoning !== 'boolean') return 'Unknown reasoning setting';
-  if (p.keepAwake !== undefined && typeof p.keepAwake !== 'boolean') return 'Unknown keep awake setting';
-  if (p.perf !== undefined && !PERF_PROFILES.includes(p.perf as never)) return 'Unknown performance profile';
+  if (p.callVoice !== undefined && p.callVoice !== null && !VOICE_NAME.test(p.callVoice as string)) return tr('Unknown call voice');
+  if (p.language !== undefined && !LANGUAGES.includes(p.language as never)) return tr('Unknown language');
+  if (p.ntfy !== undefined && typeof p.ntfy !== 'boolean') return tr('Unknown notification setting');
+  if (p.youShouldKnow !== undefined && typeof p.youShouldKnow !== 'boolean') return tr('Unknown side notes setting');
+  if (p.claimCheck !== undefined && typeof p.claimCheck !== 'boolean') return tr('Unknown claim check setting');
+  if (p.claimAutoCheck !== undefined && typeof p.claimAutoCheck !== 'boolean') return tr('Unknown suspicion alert setting');
+  if (p.claimCheckers !== undefined && !validClaimCheckers(p.claimCheckers)) return tr('Choose one to four different claim checkers');
+  if (p.idleHandoff !== undefined && typeof p.idleHandoff !== 'boolean') return tr('Unknown idle handoff setting');
+  if (p.codeMode !== undefined && typeof p.codeMode !== 'boolean') return tr('Unknown Code Mode setting');
+  if (p.codeHookRewrites !== undefined && typeof p.codeHookRewrites !== 'boolean') return tr('Unknown Code Mode hook setting');
+  if (p.tutor !== undefined && typeof p.tutor !== 'boolean') return tr('Unknown tutor setting');
+  if (p.showReasoning !== undefined && typeof p.showReasoning !== 'boolean') return tr('Unknown reasoning setting');
+  if (p.keepAwake !== undefined && typeof p.keepAwake !== 'boolean') return tr('Unknown keep awake setting');
+  if (p.perf !== undefined && !PERF_PROFILES.includes(p.perf as never)) return tr('Unknown performance profile');
   const h = p.handoffAt;
-  if (h !== undefined && h !== false && !(Number.isInteger(h) && (h as number) >= 50_000 && (h as number) <= 2_000_000)) return 'Unknown handoff size';
+  if (h !== undefined && h !== false && !(Number.isInteger(h) && (h as number) >= 50_000 && (h as number) <= 2_000_000)) return tr('Unknown handoff size');
   return null;
 }
 
@@ -141,7 +142,7 @@ export function saveSettings(p: SavedPatch): Promise<string | null> {
     try {
       raw = obj(JSON.parse(await readFile(CONFIG_PATH, 'utf8')));
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return `Could not read ${CONFIG_PATH}: ${(e as Error).message}`;
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return tr('Could not read {path}: {error}', { path: CONFIG_PATH, error: (e as Error).message });
     }
     const next = merge(raw, p);
     try {
@@ -151,7 +152,7 @@ export function saveSettings(p: SavedPatch): Promise<string | null> {
       await chmod(tmp, 0o600);
       await rename(tmp, CONFIG_PATH);
     } catch (e) {
-      return `Could not save: ${(e as Error).message}`;
+      return tr('Could not save: {error}', { error: (e as Error).message });
     }
     rawConfig.value = next;
     const before = config.perf;

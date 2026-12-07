@@ -1,6 +1,7 @@
 use super::Desktop;
 use crate::{
     dock::chrome_icon,
+    i18n::{tr, trf},
     protocol::{
         ClientMessage, HeadsUp, HeadsUpActionKind, PeerAsk, PinnedAsk, ServerEvent, TerminalAsk,
         TerminalSession,
@@ -86,17 +87,42 @@ impl Entry {
     fn label(&self) -> String {
         match self {
             Self::Terminal(session, ask) => format!(
-                "Terminal · {} · {}",
-                session.name.as_deref().unwrap_or("Terminal"),
+                "{} · {} · {}",
+                tr("Terminal"),
+                session.name.as_deref().unwrap_or(tr("Terminal")),
                 ask.title
                     .as_deref()
                     .or(ask.command.as_deref())
                     .unwrap_or(&ask.summary),
             ),
-            Self::Notice(notice) => notice.text.clone(),
-            Self::Plugin => "Plugin heads-up".to_owned(),
+            // The server keeps these two in English: `local_heads_up_ask` matches on them.
+            Self::Notice(notice) => match notice.text.as_str() {
+                "A command is waiting for you" => tr("A command is waiting for you").to_owned(),
+                "A file edit is waiting for you" => tr("A file edit is waiting for you").to_owned(),
+                text => text.to_owned(),
+            },
+            Self::Plugin => tr("Plugin heads-up").to_owned(),
             Self::Capture(label) => (*label).to_owned(),
         }
+    }
+
+    // Web `.hu-draft`: a lone agent draft shows one line of its text under the title, so Send is an informed click.
+    fn link_draft_text(&self, p: crate::theme::Palette, meta: gpui::Pixels) -> Option<gpui::Div> {
+        let Self::Notice(notice) = self else { return None };
+        notice.link_draft.as_ref()?;
+        Some(
+            // `.tx:has(>.hu-draft)` pads 2px; `.hu-draft` stacks with a 1px gap and a 1.4 line under the title.
+            div()
+                .min_w_0()
+                .py(px(2.))
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(div().truncate().text_color(p.ink).child(notice.text.clone()))
+                .when(!notice.detail.is_empty(), |text| text.child(
+                    div().truncate().text_size(meta).line_height(meta * 1.4).text_color(p.muted).child(notice.detail.clone()),
+                )),
+        )
     }
 
     fn diff(&self) -> Option<&crate::protocol::DiffDetail> {
@@ -450,7 +476,7 @@ impl Desktop {
         let pins = notices.map_or(&[][..], |notices| {
             if commander { &notices.commander_asks } else { &notices.group_asks }
         });
-        let pin_scope = if commander { "other sessions" } else { "sub-sessions" };
+        let pin_scope = tr(if commander { "other sessions" } else { "sub-sessions" });
         let mut terminal: Vec<_> = self
             .store
             .terminal
@@ -556,7 +582,7 @@ impl Desktop {
             div()
                 .id("pinned-asks")
                 .role(Role::Group)
-                .aria_label(format!("Asks waiting in {pin_scope}"))
+                .aria_label(trf("Asks waiting in {where}", &[("where", &pin_scope)]))
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -566,7 +592,7 @@ impl Desktop {
                     div().flex_none().px(px(4.)).py(px(2.))
                         .text_size(self.text_scale.size(TypeRole::Meta))
                         .text_color(p.muted)
-                        .child(format!("{} asks waiting in {pin_scope}", pins.len()))
+                        .child(trf("{n} asks waiting in {where}", &[("n", &pins.len()), ("where", &pin_scope)]))
                 }))
                 .child(
                     div().id("pinned-ask-list")
@@ -584,7 +610,7 @@ impl Desktop {
         let mut column = div()
             .id("action-heads-ups")
             .role(Role::Group)
-            .aria_label("Heads-ups")
+            .aria_label(tr("Heads-ups"))
             .flex()
             .flex_col()
             .gap(px(5.))
@@ -617,11 +643,13 @@ impl Desktop {
             .and_then(|key| keys.iter().position(|id| id == key));
         let top = &entries[fresh.unwrap_or(0)];
         let label = top.label();
-        let accessible_label = format!("{label}, {} more heads-ups", entries.len() - 1);
+        let accessible_label = trf("{label}, {n} more heads-ups", &[("label", &label), ("n", &(entries.len() - 1))]);
         let urgent = matches!(top, Entry::Terminal(..))
             || matches!(top, Entry::Notice(notice) if notice.need);
         let dot_color = if urgent { p.accent } else { p.appearance.color("--coral-soft").unwrap_or(p.accent) };
-        let badge_label = div().min_w_0().truncate().text_color(p.ink).child(label);
+        let draft = top.link_draft_text(p, self.text_scale.size(TypeRole::Meta));
+        let wide_draft = draft.is_some();
+        let badge_label = draft.unwrap_or_else(|| div().min_w_0().truncate().text_color(p.ink).child(label));
         let badge_label = if motion {
             badge_label.with_animation(
                 (gpui::ElementId::from("heads-up-badge-label"), gpui::SharedString::from(top.key())),
@@ -650,7 +678,7 @@ impl Desktop {
             let key = top.key();
             self.heads_up_button(
                 "heads-up-badge-detail",
-                if top.diff().is_some() { "Diff" } else { "Show" },
+                tr(if top.diff().is_some() { "Diff" } else { "Show" }),
                 false,
                 cx,
             )
@@ -668,9 +696,10 @@ impl Desktop {
             .flex()
             .items_center()
             .gap(px(5.))
-            .max_w(px(420.).min(width))
+            .max_w(px(if wide_draft { 520. } else { 420. }).min(width))
             .min_h(px(36.))
             .pr(px(5.))
+            .when(wide_draft, |badge| badge.py(px(3.)))
             .rounded(px(9.))
             .border_1()
             .border_color(
@@ -692,13 +721,14 @@ impl Desktop {
                             .track_focus(&stack_trigger)
                             .ghost()
                             .small()
+                            .when(wide_draft, |button| button.h_auto())
                             .min_w_0()
                             .max_w_full()
-                            .tooltip(if open {
+                            .tooltip(tr(if open {
                                 "Hide heads-ups"
                             } else {
                                 "Show all heads-ups"
-                            })
+                            }))
                             .accessibility_label(accessible_label)
                             .child(
                                 div()
@@ -855,7 +885,7 @@ impl Desktop {
             };
             let key = key.clone();
             div().id("heads-up-disclosure").aria_expanded(open).child(
-                self.heads_up_button("toggle-heads-up-detail", label, false, cx)
+                self.heads_up_button("toggle-heads-up-detail", tr(label), false, cx)
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.heads_up.expanded = (app.heads_up.expanded.as_ref() != Some(&key)).then(|| key.clone());
                         cx.notify();
@@ -872,7 +902,8 @@ impl Desktop {
                         ask.command.as_deref().unwrap_or(&ask.summary),
                     )
                 })
-                .or_else(|| notice.detail.split_once(" · ")),
+                // Link cards carry note text in the detail, which may itself contain " · ".
+                .or_else(|| (!notice.id.starts_with("link-")).then(|| notice.detail.split_once(" · ")).flatten()),
             Entry::Terminal(_, ask) => Some((
                 ask.tool.as_str(),
                 ask.command.as_deref().unwrap_or(&ask.summary),
@@ -889,7 +920,11 @@ impl Desktop {
         let need = matches!(entry, Entry::Terminal(..))
             || matches!(entry, Entry::Notice(notice) if notice.need);
         let unfolded = open && (detail.is_some() || claims.is_some());
-        let text = if in_panel && unfolded {
+        let draft = entry.link_draft_text(p, self.text_scale.size(TypeRole::Meta));
+        let wide_draft = draft.is_some();
+        let text = if let Some(draft) = draft {
+            draft
+        } else if in_panel && unfolded {
             div()
                 .min_w_0()
                 .child(div().truncate().text_color(p.ink).child(label.clone()))
@@ -997,7 +1032,7 @@ impl Desktop {
                     .text_size(TypeRole::Ui.scaled(1.))
                     .when(!unfolded, |row| {
                         row.self_start()
-                            .max_w(px(420.))
+                            .max_w(px(if wide_draft { 520. } else { 420. }))
                             .min_h(px(36.))
                             .justify_center()
                             .pt(px(4.))
@@ -1070,17 +1105,21 @@ impl Desktop {
                 {
                     let action = action.clone();
                     let session = session.to_owned();
+                    // The secrets card opens the expanded chat with its rail; the others open the popover at the newest.
+                    let secrets = notice.id.starts_with("link-secrets:");
                     let label = match action.kind {
                         HeadsUpActionKind::Review => Some("Review"),
                         HeadsUpActionKind::Switch => Some("Switch"),
                         HeadsUpActionKind::ForceStop => Some("Force stop"),
                         HeadsUpActionKind::Agent => Some("Open agents"),
                         HeadsUpActionKind::Model => Some("Change model"),
+                        HeadsUpActionKind::Link => Some("Open"),
+                        HeadsUpActionKind::LinkCopy => Some("Copy"),
                         _ => None,
                     };
                     if let Some(label) = label {
                         buttons.push(
-                            self.heads_up_button(label, label, false, cx)
+                            self.heads_up_button(label, tr(label), false, cx)
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     if !app.is_selected(&session) {
                                         return;
@@ -1093,7 +1132,7 @@ impl Desktop {
                                                 cx,
                                             ) {
                                                 app.store.notice =
-                                                    Some("The message could not be opened.".into());
+                                                    Some(tr("The message could not be opened.").into());
                                             }
                                         }
                                         HeadsUpActionKind::Switch => {
@@ -1105,7 +1144,7 @@ impl Desktop {
                                             });
                                         }
                                         HeadsUpActionKind::ForceStop => {
-                                            app.store.notice = Some("Not connected".into());
+                                            app.store.notice = Some(tr("Not connected").into());
                                         }
                                         HeadsUpActionKind::Model => {
                                             app.open_composer_model_picker(window, cx)
@@ -1114,10 +1153,35 @@ impl Desktop {
                                             app.panel = crate::panels::PanelId::Agents;
                                             app.set_side_panel_hidden(false, window, cx);
                                         }
+                                        HeadsUpActionKind::Link if secrets => app.open_link_secrets(window, cx),
+                                        HeadsUpActionKind::Link => app.show_link_popover(window, cx),
+                                        // Older servers' per-secret card; the value comes from link-reveal.
+                                        HeadsUpActionKind::LinkCopy => app.reveal_link_secret(
+                                            &session,
+                                            &action.target,
+                                            crate::dock::LinkReveal::Notice,
+                                            cx,
+                                        ),
                                         _ => {}
                                     }
                                     app.heads_up.open = false;
                                     cx.notify();
+                                }))
+                                .into_any_element(),
+                        );
+                    }
+                }
+                // The agent's draft is answered right on the card: Open, Discard, Send.
+                if let Some(draft) = &notice.link_draft {
+                    for (send, label) in [(false, "Discard"), (true, "Send")] {
+                        let draft = draft.clone();
+                        let session = session.to_owned();
+                        buttons.push(
+                            self.heads_up_button(label, tr(label), send, cx)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if app.is_selected(&session) {
+                                        app.link_draft(&session, &draft, send, cx);
+                                    }
                                 }))
                                 .into_any_element(),
                         );
@@ -1131,7 +1195,7 @@ impl Desktop {
                         .map(|action| action.target.clone())
                         .unwrap_or_else(|| ask.session_id.clone());
                     buttons.push(
-                        self.heads_up_button("switch-heads-up", "Switch", false, cx)
+                        self.heads_up_button("switch-heads-up", tr("Switch"), false, cx)
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 app.open_session(destination.clone(), window, cx);
                             }))
@@ -1147,8 +1211,8 @@ impl Desktop {
                             .size(px(26.))
                             .rounded(px(6.))
                             .icon(chrome_icon(IconName::Close))
-                            .tooltip("Dismiss")
-                            .accessibility_label("Dismiss heads-up")
+                            .tooltip(tr("Dismiss"))
+                            .accessibility_label(tr("Dismiss heads-up"))
                             .disabled(!self.can_write())
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 if let Some(session_id) = app.store.current.clone()
@@ -1204,7 +1268,7 @@ impl Desktop {
                                 div().flex().items_center().min_w_0().gap(px(4.))
                                     .child(div().id("pinned-ask-session")
                                         .role(Role::Button).focusable().tab_stop(true)
-                                        .aria_label(format!("Open session {}", pin.name))
+                                        .aria_label(trf("Open session {name}", &[("name", &pin.name)]))
                                         .min_w_0().truncate().cursor_pointer().text_color(p.accent_text)
                                         .child(pin.name.clone())
                                         .on_click(cx.listener(move |app, _, window, cx| {
@@ -1220,7 +1284,7 @@ impl Desktop {
                     )
                     .children(pin.ask.detail.as_ref().map(|_| {
                         let key = pin.id.clone();
-                        self.heads_up_button("pinned-ask-diff", if open { "Hide" } else { "Diff" }, false, cx)
+                        self.heads_up_button("pinned-ask-diff", tr(if open { "Hide" } else { "Diff" }), false, cx)
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 if !app.heads_up.pin_diffs.remove(&key) {
                                     app.heads_up.pin_diffs.insert(key.clone());
@@ -1250,7 +1314,7 @@ impl Desktop {
             .into_iter()
             .map(|(allow, label)| {
                 let (session_id, id) = (session.to_owned(), id.to_owned());
-                self.heads_up_button(label, label, allow != default_to_no, cx)
+                self.heads_up_button(label, tr(label), allow != default_to_no, cx)
                     .disabled(!self.can_write() || self.permission_reply_pending(session, &id))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.send_permission_answer(

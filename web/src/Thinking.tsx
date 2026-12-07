@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { Suspense, lazy, useState } from 'react';
 import { ChevSmall, LiveLed } from './Tools.tsx';
 import { useAmbient, useLite } from './perf.ts';
@@ -38,16 +39,16 @@ function Thought({ item }: { item: Extract<Item, { kind: 'thinking' }> }) {
       <details className={`acts think-details${live ? ' live' : ''}`} onToggle={(e) => setOpen(e.currentTarget.open)}>
         <summary>
           <ChevSmall />
-          <span className="think-label">{live ? 'Thinking' : 'Thought'}</span>
+          <span className="think-label">{tr(live ? 'Thinking' : 'Thought')}</span>
           {seconds !== null && (!live || !still) && (
             <span className="think-time mono">
               {live && since !== undefined ? <Suspense fallback="0s"><Clock since={since} /></Suspense> : `${seconds}s`}
             </span>
           )}
           <span className="think-preview">{preview}</span>
-          {live && <LiveLed label="Thinking" />}
+          {live && <LiveLed label={tr('Thinking')} />}
         </summary>
-        {open && <div className="think-body" tabIndex={0} aria-label="Reasoning summary">
+        {open && <div className="think-body" tabIndex={0} aria-label={tr('Reasoning summary')}>
           {live ? (text.length > liveLimit ? `…${text.slice(-liveLimit)}` : text) : summaryText(text)}
         </div>}
       </details>

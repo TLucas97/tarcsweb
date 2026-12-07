@@ -38,7 +38,7 @@ pub(super) async fn show(
                 "tarcsweb",
                 title,
                 body,
-                ["default", "Open session"].as_slice(),
+                ["default", crate::i18n::tr("Open session")].as_slice(),
                 HashMap::from([("desktop-entry", Variant::from(crate::APP_ID))]),
                 6000_i32,
             ),

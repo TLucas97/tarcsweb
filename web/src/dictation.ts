@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useSyncExternalStore } from 'react';
 import type { ClientMessage, SttMessage, SttState } from '../../server/protocol.ts';
 import { onStt, send } from './socket.ts';
@@ -169,7 +170,7 @@ export function endHold() {
     sendStt({ type: 'stt-cancel', take });
     take = 0;
     setPhase('idle');
-    notice('Voice input is still starting. Hold again in a moment.', true);
+    notice(tr('Voice input is still starting. Hold again in a moment.'), true);
   } else {
     sendStt({ type: 'stt-stop', take });
     setPhase('transcribing');
@@ -178,7 +179,7 @@ export function endHold() {
 
 function answer(m: SttMessage) {
   if (m.text) sink?.(m.text);
-  else if (m.error) notice(m.error, m.error === 'No speech detected');
+  else if (m.error) notice(m.error === 'No speech detected' ? tr('No speech detected') : m.error, m.error === 'No speech detected');
 }
 
 onStt((m) => {

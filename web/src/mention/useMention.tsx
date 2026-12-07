@@ -1,3 +1,4 @@
+import { tr, trx } from '../i18n.ts';
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { useLayoutVars } from '../layoutVars.ts';
@@ -99,7 +100,7 @@ export function useMention(promptRef: RefObject<HTMLTextAreaElement | null>) {
     setLists((l) => ({ ...l, [dir]: 'loading' }));
     void askMentions({ type: 'mention-list', sessionId: sid, path: dir }).then((r) => {
       if (useStore.getState().current !== sid) return;
-      const st: ListState = !r ? { error: 'No answer from the server' } : r.error ? { error: r.error } : { entries: r.entries, base: r.base ?? dir, more: r.more };
+      const st: ListState = !r ? { error: tr('No answer from the server') } : r.error ? { error: r.error } : { entries: r.entries, base: r.base ?? dir, more: r.more };
       setLists((l) => {
         const keys = Object.keys(l).filter((k) => k !== dir);
         const kept = Object.fromEntries(keys.slice(Math.max(0, keys.length - LISTS_MAX + 1)).map((k) => [k, l[k]]));
@@ -114,7 +115,7 @@ export function useMention(promptRef: RefObject<HTMLTextAreaElement | null>) {
     timer.current = window.setTimeout(() => {
       void askMentions({ type: 'mention-find', sessionId: sid, query }).then((r) => {
         if (useStore.getState().current !== sid || latest.current !== query) return;
-        setFound({ query, entries: r?.entries ?? [], more: !!r?.more, ...(r ? (r.error ? { error: r.error } : {}) : { error: 'No answer from the server' }) });
+        setFound({ query, entries: r?.entries ?? [], more: !!r?.more, ...(r ? (r.error ? { error: r.error } : {}) : { error: tr('No answer from the server') }) });
       });
     }, FIND_DELAY_MS);
   };
@@ -135,7 +136,7 @@ export function useMention(promptRef: RefObject<HTMLTextAreaElement | null>) {
   let more = false;
   if (ask?.kind === 'list') {
     const st = lists[ask.dir];
-    if (!st || st === 'loading') status = 'Loading…';
+    if (!st || st === 'loading') status = tr('Loading…');
     else if ('error' in st) status = st.error;
     else {
       const f = ask.filter.toLowerCase();
@@ -148,7 +149,7 @@ export function useMention(promptRef: RefObject<HTMLTextAreaElement | null>) {
         ...hits.slice(0, SHOWN_MAX).map((entry) => ({ entry })),
       ];
       more = st.more || hits.length > SHOWN_MAX;
-      if (!hits.length) status = f ? 'Nothing here matches' : 'Empty folder';
+      if (!hits.length) status = tr(f ? 'Nothing here matches' : 'Empty folder');
     }
   } else if (ask?.kind === 'find') {
     if (found?.error) status = found.error;
@@ -156,7 +157,7 @@ export function useMention(promptRef: RefObject<HTMLTextAreaElement | null>) {
       rows = found.entries.map((entry) => ({ entry }));
       more = found.more;
     }
-    if (!rows.length && !status) status = found?.query === ask.query ? 'No file or folder matches' : 'Searching…';
+    if (!rows.length && !status) status = tr(found?.query === ask.query ? 'No file or folder matches' : 'Searching…');
   }
   // Goes into a folder: the token becomes its path and the menu lists it.
   const descend = (path: string) => {
@@ -248,11 +249,11 @@ export function useMention(promptRef: RefObject<HTMLTextAreaElement | null>) {
       >
         <span className="mn-nm">
           {e.dir ? <FolderIcon /> : <FileIcon />}
-          {row.self ? <span>Use this folder</span> : <span>{e.name}{e.dir ? '/' : ''}</span>}
+          {row.self ? <span>{tr('Use this folder')}</span> : <span>{e.name}{e.dir ? '/' : ''}</span>}
         </span>
         {e.dir && !row.self && (
           ask?.kind === 'find'
-            ? <span role="button" className="mn-open" title="Open folder" aria-label={`Open ${e.name}`} onClick={(ev) => { ev.stopPropagation(); descend(e.path); }}>›</span>
+            ? <span role="button" className="mn-open" title={tr('Open folder')} aria-label={tr('Open {name}', { name: e.name })} onClick={(ev) => { ev.stopPropagation(); descend(e.path); }}>›</span>
             : <span className="mn-open" aria-hidden="true">›</span>
         )}
         {(row.self || ask?.kind === 'find') && <small>{row.self ? e.path : parentOf(e.path) || './'}</small>}
@@ -260,13 +261,13 @@ export function useMention(promptRef: RefObject<HTMLTextAreaElement | null>) {
     );
   };
 
-  const head = ask?.kind === 'list' ? (ask.dir || 'Session folder') : 'Files and folders';
+  const head = ask?.kind === 'list' ? (ask.dir || tr('Session folder')) : tr('Files and folders');
   const panel = createPortal(
-    <div className="sl-pop mn-pop" popover="manual" ref={popEl} aria-label="Mention a file or folder">
-      <div className="sl-head"><span className="mn-head">{head}</span><span><kbd>↵</kbd> pick · <kbd>⇥</kbd> open folder · <kbd>esc</kbd> close</span></div>
+    <div className="sl-pop mn-pop" popover="manual" ref={popEl} aria-label={tr('Mention a file or folder')}>
+      <div className="sl-head"><span className="mn-head">{head}</span><span>{trx('{enter} pick · {tab} open folder · {escape} close', { enter: <kbd>↵</kbd>, tab: <kbd>⇥</kbd>, escape: <kbd>esc</kbd> })}</span></div>
       <MenuList count={rows.length} reset={tok?.query ?? ''} api={listApi} keyOf={(i) => (rows[i].self ? '.' : rows[i].entry.path)} render={renderRow}>
         {status && <div className="sl-empty">{status}</div>}
-        {more && !status && <div className="sl-empty">More results: type more to narrow them</div>}
+        {more && !status && <div className="sl-empty">{tr('More results: type more to narrow them')}</div>}
       </MenuList>
     </div>,
     document.body,

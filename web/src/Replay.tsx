@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
 import { openReplay, useStore } from './store.ts';
 import { reduceMotion } from './bits.tsx';
@@ -93,7 +94,7 @@ export function ReplayViewer() {
   const themed = info?.theme === 'auto';
   const doc = usePageDoc(view ? page?.url : undefined, themed);
   const png = page ? pagePng(pngs, page.id) : undefined;
-  const title = info?.title || 'Replay';
+  const title = info?.title || tr("Replay");
 
   useEffect(() => {
     const d = ref.current!;
@@ -208,7 +209,7 @@ export function ReplayViewer() {
       // Only after the user worked in the page (it has or just had focus), so a page cannot fill the composer on its own.
       const touched = document.activeElement === frame.current || performance.now() - frameLeft.current < QUIZ_FOCUS_MS;
       const answers = quizAnswers(e.data.quiz.answers);
-      const text = quizText(title, `${page.id} · ${page.title}`, info?.quiz, answers);
+      const text = quizText(info?.title || 'Replay', `${page.id} · ${page.title}`, info?.quiz, answers);
       const sent = touched && answers.length > 0 && (`${view.key}:${page.id}\n${text}` === lastQuiz.current || appendComposer(text));
       if (sent) lastQuiz.current = `${view.key}:${page.id}\n${text}`;
       // The page shows the outcome itself, next to the button that sent it; a refusal is said too, never silent.
@@ -240,7 +241,7 @@ export function ReplayViewer() {
   const frameH = height || page?.height || 0;
   return (
     <dialog
-      className="rp" ref={ref} aria-label={info?.title ? `Replay: ${info.title}` : 'Replay'}
+      className="rp" ref={ref} aria-label={info?.title ? tr("Replay: {title}", { title: info.title }) : tr("Replay")}
       // closedby is not in React's types yet; Esc and backdrop clicks close it.
       {...{ closedby: 'any' }}
       onClose={() => {
@@ -259,7 +260,7 @@ export function ReplayViewer() {
         tools={view && <ReplayListen key={view.key} replayKey={view.key} />}
         acts={
           <>
-            <button type="button" className="fv-ic" onClick={replay} aria-label="Replay the page animation" title="Replay the page animation (r)">{REPLAY_ICON}</button>
+            <button type="button" className="fv-ic" onClick={replay} aria-label={tr("Replay the page animation")} title={tr("Replay the page animation (r)")}>{REPLAY_ICON}</button>
             {png && <SendImageBtn icon key={png} className="fv-ic" src={() => sign(png)} name={`${title} ${page!.id}`} />}
             {/* The page's own URL serves it with its file:// links rewritten, so the tab needs no copy. */}
             {page && <OpenTabBtn className="fv-ic" page={() => ({ url: pageTabUrl(page.url, themed) })} />}
@@ -269,17 +270,17 @@ export function ReplayViewer() {
           <>
             <span className="rp-pos"><b>{n ? i + 1 : 0}</b> / {n}</span>
             {n > 1 && n <= SEG_MAX && (
-              <span className="rp-seg" role="group" aria-label="Pages">
+              <span className="rp-seg" role="group" aria-label={tr("Pages")}>
                 {pages.map((p, k2) => (
                   <button key={k2} type="button" className={k2 < i ? 'past' : undefined} aria-current={k2 === i ? 'page' : undefined} aria-label={`${p.id} · ${p.title}`} title={`${p.id} · ${p.title}`} onClick={() => go(k2)}><i /></button>
                 ))}
               </span>
             )}
-            <button type="button" className="fv-ic rp-prev" onClick={() => go(i - 1)} disabled={i === 0} aria-label="Previous page" title="Previous page (p)">{PREV_ICON}</button>
+            <button type="button" className="fv-ic rp-prev" onClick={() => go(i - 1)} disabled={i === 0} aria-label={tr("Previous page")} title={tr("Previous page (p)")}>{PREV_ICON}</button>
             {i < n - 1 ? (
-              <button type="button" className="rp-next" onClick={() => go(i + 1)} title="Next page (n)">Next{NEXT_ICON}</button>
+              <button type="button" className="rp-next" onClick={() => go(i + 1)} title={tr("Next page (n)")}>{tr("Next")}{NEXT_ICON}</button>
             ) : (
-              <button type="button" className="rp-next" onClick={() => openReplay(null)} title="Close (Esc)">Done</button>
+              <button type="button" className="rp-next" onClick={() => openReplay(null)} title={tr("Close (Esc)")}>{tr("Done")}</button>
             )}
           </>
         }
@@ -289,21 +290,21 @@ export function ReplayViewer() {
           {page && view && doc?.html && (k < 1 ? (
             <div className="rp-fit" style={{ width: page.width * k, height: frameH * k }}>
               <iframe
-                key={`${view.key}:${i}:${run}`} ref={frame} sandbox="allow-scripts" title="Replay page" srcDoc={doc.html} onLoad={loaded} onBlur={left}
+                key={`${view.key}:${i}:${run}`} ref={frame} sandbox="allow-scripts" title={tr("Replay page")} srcDoc={doc.html} onLoad={loaded} onBlur={left}
                 data-themed={themed ? '' : undefined} style={{ width: page.width, height: frameH, transform: `scale(${k})`, opacity: shown || reduceMotion() ? 1 : 0 }}
               />
             </div>
           ) : (
             <iframe
-              key={`${view.key}:${i}:${run}`} ref={frame} sandbox="allow-scripts" title="Replay page" srcDoc={doc.html} onLoad={loaded} onBlur={left}
+              key={`${view.key}:${i}:${run}`} ref={frame} sandbox="allow-scripts" title={tr("Replay page")} srcDoc={doc.html} onLoad={loaded} onBlur={left}
               data-themed={themed ? '' : undefined} style={{ width, height: height || page.height, opacity: shown || reduceMotion() ? 1 : 0 }}
             />
           ))}
         </div>
         {pill && (
-          <button type="button" className="xbtn rp-send" style={{ left: pill.left, top: pill.top }} onClick={toChat} title="Quote it in your message">
+          <button type="button" className="xbtn rp-send" style={{ left: pill.left, top: pill.top }} onClick={toChat} title={tr("Quote it in your message")}>
             <SendIcon />
-            <span aria-live="polite">{added ? 'Added' : 'Send to chat'}</span>
+            <span aria-live="polite">{tr(added ? "Added##attachment" : "Send to chat")}</span>
           </button>
         )}
       </ViewerChrome>

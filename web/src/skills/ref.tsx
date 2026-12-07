@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 // A skill attached to a message: the agent gets its SKILL.md path, the bubble shows a chip with the name.
 export type SkillRef = { name: string; path: string };
 
@@ -34,7 +35,7 @@ export function SkillChip({ skill, onRemove }: { skill: SkillRef; onRemove?: () 
     <span className="sk-chip" title={skill.path}>
       <SkillIcon size={13} />
       <span className="sk-chip-n">{skill.name}</span>
-      {onRemove && <button type="button" className="x" aria-label={`Remove skill ${skill.name}`} title="Remove" onClick={onRemove}>×</button>}
+      {onRemove && <button type="button" className="x" aria-label={tr("Remove skill {name}", { name: skill.name })} title={tr("Remove")} onClick={onRemove}>×</button>}
     </span>
   );
 }

@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+use crate::i18n::{tr, trf};
+
 mod cards;
 mod charts;
 mod diagram;
@@ -273,7 +275,7 @@ fn card_with_header(
     }
     let (source, send_label) = if let Some(spec) = data.get("legacySpec") {
         let source = serde_json::to_string_pretty(spec).unwrap_or_default();
-        (format!("Chart (show_chart spec):\n\n```json\n{source}\n```"), "Send chart spec")
+        (format!("Chart (show_chart spec):\n\n```json\n{source}\n```"), tr("Send chart spec"))
     } else {
         let source = serde_json::to_string_pretty(data).unwrap_or_default();
         (format!("```ui\n{source}\n```"), "Send to chat")
@@ -281,8 +283,8 @@ fn card_with_header(
     let send = draft_action(ctx, source.clone())
         .size(px(22.))
         .rounded(px(6.))
-        .accessibility_label(send_label)
-        .tooltip(send_label);
+        .accessibility_label(tr(send_label))
+        .tooltip(tr(send_label));
     let kind = data
         .get("type")
         .and_then(Value::as_str)
@@ -305,8 +307,8 @@ fn card_with_header(
         .rounded(px(6.))
         .ghost()
         .icon(gpui_kit_assets::IconName::Maximize)
-        .accessibility_label(format!("Open {title} full screen"))
-        .tooltip("Full screen")
+        .accessibility_label(trf("Open {title} full screen", &[("title", &title)]))
+        .tooltip(tr("Full screen"))
         .on_click(move |_, window, cx| {
             let (name, kind, data, session, desktop) = (
                 full_title.clone(),
@@ -340,7 +342,7 @@ fn card_with_header(
                     find: None,
                 }, action_source.clone())
                     .size(px(22.))
-                    .accessibility_label(send_label)
+                    .accessibility_label(tr(send_label))
                     .tooltip(send_label)
             });
             open_focus(overlay, window, cx);
@@ -651,8 +653,8 @@ impl RenderOnce for HoverFrame {
                             .icon(crate::dock::path_icon(16, "M2.8 8a5.2 5.2 0 1 0 1.6-3.8M2.6 2.4v2.9h2.9")
                                 .size(px(13.))
                                 .transform(gpui::Transformation::rotate(gpui::radians(replay.to_radians()))))
-                            .accessibility_label("Replay visual")
-                            .tooltip("Replay")
+                            .accessibility_label(tr("Replay visual"))
+                            .tooltip(tr("Replay"))
                             .on_click(move |_, window, cx| {
                                 state.update(cx, |(_, _, entrance, _), cx| {
                                     cx.default_global::<TranscriptMotion>().0.restart(motion.key.clone(), entrance);
@@ -679,7 +681,7 @@ impl RenderOnce for HoverFrame {
 }
 
 fn draft_button(ctx: &BlockContext<'_>, text: String) -> Button {
-    draft_action(ctx, text).label("Send to chat")
+    draft_action(ctx, text).label(tr("Send to chat"))
 }
 
 fn draft_action(ctx: &BlockContext<'_>, text: String) -> Button {
@@ -717,7 +719,7 @@ fn string(value: &Value, keys: &[&str]) -> Option<String> {
 fn fact(value: &Value) -> Option<String> {
     value
         .as_bool()
-        .map(|b| if b { "Yes" } else { "No" }.into())
+        .map(|b| if b { tr("Yes") } else { tr("No") }.into())
         .or_else(|| text(value))
 }
 
@@ -765,6 +767,14 @@ fn muted(p: Palette, value: impl Into<gpui::SharedString>) -> Div {
         .child(value.into())
 }
 
+// Muted text the reader can select and copy, as any text in a web block.
+fn muted_copy(p: Palette, id: impl Into<ElementId>, value: impl Into<gpui::SharedString>) -> Div {
+    div()
+        .text_size(px(13.))
+        .text_color(p.muted)
+        .child(gpui_base::SelectableText::new(id, value))
+}
+
 fn tag(p: Palette, value: impl Into<gpui::SharedString>, kind: &str) -> Div {
     let (fg, bg) = tone(p, kind);
     div()
@@ -795,7 +805,7 @@ fn resolved_permission(
     id: &str,
     tool: SharedString,
     prompt: SharedString,
-    status: &str,
+    status: &'static str,
     fit: bool,
     p: Palette,
     text_scale: TextScale,
@@ -813,7 +823,7 @@ fn resolved_permission(
     div()
         .id(format!("permission-card-{id}"))
         .role(Role::Group)
-        .aria_label(format!("{tool}: {status}"))
+        .aria_label(format!("{tool}: {}", tr(status)))
         .flex()
         .items_center()
         .gap(px(6.))
@@ -843,7 +853,7 @@ fn resolved_permission(
                 .flex_none()
                 .when(fit, |el| el.ml(px(8.)))
                 .text_color(status_color)
-                .child(status.to_owned()),
+                .child(tr(status)),
         )
         .into_any_element()
 }
@@ -869,18 +879,19 @@ pub(crate) fn render_permission(
             text_scale,
         );
     }
+    let title = row.permission_title();
     let answer = Rc::new(answer);
     let status = if !permission.simple {
-        Some("Open this request in the web client.")
+        Some(tr("Open this request in the web client."))
     } else if !can_answer {
-        Some("Waiting for the connection.")
+        Some(tr("Waiting for the connection."))
     } else {
         None
     };
     div()
         .id((ElementId::from("permission"), row.id.clone()))
         .role(Role::Group)
-        .aria_label(row.text.clone())
+        .aria_label(title.clone())
         .flex()
         .flex_col()
         .gap(px(8.))
@@ -895,7 +906,7 @@ pub(crate) fn render_permission(
             div()
                 .text_color(palette.amber)
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(row.text.clone()),
+                .child(title),
         )
         .child(div().text_size(px(14.)).child(permission.prompt.clone()))
         .when_some(status, |element, status| {
@@ -911,7 +922,7 @@ pub(crate) fn render_permission(
                 [(false, "Deny"), (true, "Allow")].map(|(allow, label)| {
                     let answer = Rc::clone(&answer);
                     Button::new(label).cursor_pointer()
-                        .label(label)
+                        .label(tr(label))
                         .when(allow, |button| button.primary())
                         .on_click(move |_, _, cx| {
                             answer(allow, cx);

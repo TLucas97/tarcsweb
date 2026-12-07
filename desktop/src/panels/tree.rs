@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::{
     protocol::{ClientMessage, ServerMessageTree, TreeFile},
     shell::Desktop,
@@ -60,7 +61,7 @@ impl Desktop {
         window.open_dialog(cx, move |dialog, window, _| {
             let desktop = desktop.clone();
             kit::compact_frame(dialog, 680., p, window)
-                .child(kit::titled_body("Browse files", p).child(view.clone()))
+                .child(kit::titled_body(tr("Browse files"), p).child(view.clone()))
                 .on_close(move |_, _, cx| {
                     let _ = desktop.update(cx, |app, cx| {
                         app.panel_ui.file_browse = None;
@@ -114,7 +115,7 @@ impl Render for TreeView {
             .to_owned();
         let contents = if browse.file.is_some() {
             let text = browse.preview.as_ref().map_or_else(
-                || "Loading…".to_owned(),
+                || tr("Loading…").to_owned(),
                 |preview| {
                     preview
                         .error
@@ -122,9 +123,9 @@ impl Render for TreeView {
                         .or_else(|| preview.text.clone())
                         .unwrap_or_else(|| {
                             if preview.binary {
-                                "Binary file"
+                                tr("Binary file")
                             } else {
-                                "File is too large to preview"
+                                tr("File is too large to preview")
                             }
                             .to_owned()
                         })
@@ -141,7 +142,7 @@ impl Render for TreeView {
                     .flex()
                     .flex_col()
                     .when(entries.is_empty(), |rows| {
-                        rows.child("This folder is empty")
+                        rows.child(tr("This folder is empty"))
                     })
                     .children(entries.iter().map(|entry| {
                         let folder = entry.dir;
@@ -184,7 +185,7 @@ impl Render for TreeView {
                             div()
                                 .px(px(6.))
                                 .text_color(p.muted)
-                                .child(format!("{more:.0} more entries")),
+                                .child(trf("{count} more entries", &[("count", &format!("{more:.0}"))])),
                         )
                     })
                     .into_any_element(),
@@ -194,7 +195,7 @@ impl Render for TreeView {
                     .into_any_element(),
                 None => div()
                     .text_color(p.muted)
-                    .child("Loading…")
+                    .child(tr("Loading…"))
                     .into_any_element(),
             }
         };
@@ -210,9 +211,9 @@ impl Render for TreeView {
                             .small()
                             .icon(IconName::ArrowLeft)
                             .accessibility_label(if browse.file.is_some() {
-                                "Back to files"
+                                tr("Back to files")
                             } else {
-                                "Parent folder"
+                                tr("Parent folder")
                             })
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.desktop.update(cx, |app, cx| {
@@ -233,7 +234,7 @@ impl Render for TreeView {
                         .truncate()
                         .child(browse.file.as_ref().cloned().unwrap_or_else(|| {
                             if path.is_empty() {
-                                "Project files".to_owned()
+                                tr("Project files").to_owned()
                             } else {
                                 path.clone()
                             }
@@ -244,7 +245,7 @@ impl Render for TreeView {
             div()
                 .id("folder-entries")
                 .role(Role::Region)
-                .aria_label("Project files")
+                .aria_label(tr("Project files"))
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()

@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import type { MouseEvent } from 'react';
 import { WIDGET_MAX, useWidgets, widgetFor } from './state.ts';
 
@@ -16,7 +17,7 @@ export function WidgetButton({ id, open, className, onDone }: { id: string; open
     onDone?.();
   };
   return (
-    <button type="button" tabIndex={-1} className={className} aria-label="Open as widget" title={full ? `Up to ${WIDGET_MAX} widgets` : 'Open as widget'} disabled={full} onClick={click}>
+    <button type="button" tabIndex={-1} className={className} aria-label={tr("Open as widget")} title={full ? `Up to ${WIDGET_MAX} widgets` : 'Open as widget'} disabled={full} onClick={click}>
       <WidgetIcon />
     </button>
   );

@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use super::*;
 use std::{
     collections::HashMap,
@@ -156,27 +157,27 @@ impl SettingsDialog {
             if let Some(source) = self.rebuild_section(app) {
                 return source;
             }
-            return panes::hint(app, concat!("Version ", env!("CARGO_PKG_VERSION")));
+            return panes::hint(app, trf("Version {version}", &[("version", &env!("CARGO_PKG_VERSION"))]));
         };
         let source = matches!(build.kind, BuildKind::Source);
         let (label, pending, feedback) = match status {
-            DesktopStatus::Idle if source => ("Rebuild from source".into(), false, None),
-            DesktopStatus::Idle => ("Check for updates".into(), false, None),
-            DesktopStatus::Checking => ("Checking…".into(), true, None),
+            DesktopStatus::Idle if source => (tr("Rebuild from source").into(), false, None),
+            DesktopStatus::Idle => (tr("Check for updates").into(), false, None),
+            DesktopStatus::Checking => (tr("Checking…").into(), true, None),
             DesktopStatus::Available { version } => (
-                "Update and restart".into(), false, Some(format!("Version {version} available")),
+                tr("Update and restart").into(), false, Some(trf("Version {version} available", &[("version", &version)])),
             ),
-            DesktopStatus::Latest => ("Check for updates".into(), false, Some("Up to date".into())),
-            DesktopStatus::Building => ("Rebuilding…".into(), true, None),
+            DesktopStatus::Latest => (tr("Check for updates").into(), false, Some(tr("Up to date").into())),
+            DesktopStatus::Building => (tr("Rebuilding…").into(), true, None),
             DesktopStatus::Downloading { progress } => (
-                progress.map_or_else(|| "Downloading…".into(), |p| format!("Downloading… {p}%")),
+                progress.map_or_else(|| tr("Downloading…").into(), |p| trf("Downloading… {n}%", &[("n", &p)])),
                 true, None,
             ),
-            DesktopStatus::Installing => ("Installing…".into(), true, None),
-            DesktopStatus::Restarting => ("Restarting…".into(), true, None),
+            DesktopStatus::Installing => (tr("Installing…").into(), true, None),
+            DesktopStatus::Restarting => (tr("Restarting…").into(), true, None),
             DesktopStatus::Failed { message } => (
-                "Try again".into(), false, Some(message.clone().unwrap_or_else(|| {
-                    if source { "Rebuild failed" } else { "Update failed" }.into()
+                tr("Try again").into(), false, Some(message.clone().unwrap_or_else(|| {
+                    if source { tr("Rebuild failed") } else { tr("Update failed") }.into()
                 })),
             ),
         };
@@ -188,9 +189,9 @@ impl SettingsDialog {
             "desktop-shell-check-update"
         };
         let disconnected = updates.disconnected && !matches!(status, DesktopStatus::Restarting);
-        let feedback = if disconnected { Some("Disconnected".into()) } else { feedback };
+        let feedback = if disconnected { Some(tr("Disconnected").into()) } else { feedback };
         let view = cx.weak_entity();
-        let version = if build.version.is_empty() { "Desktop app".into() } else { format!("Version {}", build.version) };
+        let version = if build.version.is_empty() { tr("Desktop app").into() } else { trf("Version {version}", &[("version", &build.version)]) };
         panes::card(app)
             .child(panes::hint(app, version))
             .when(!source || build.can_rebuild, |card| {
@@ -242,17 +243,17 @@ impl DesktopBuild {
             .flex_col()
             .gap(px(7.))
             .when(mismatch, |list| {
-                list.child(panes::hint(app, "Versions differ").text_color(app.palette.red))
+                list.child(panes::hint(app, tr("Versions differ")).text_color(app.palette.red))
             })
-            .child(row("Component", "Commit".into(), "Built (UTC)".into()))
+            .child(row(tr("Component"), tr("Commit").into(), tr("Built (UTC)").into()))
             .children([
-                ("server", "Server"),
-                ("web", "Web"),
+                ("server", tr("Server")),
+                ("web", tr("Web")),
                 ("tauri", "Tauri"),
-                ("native", "Native"),
+                ("native", tr("Native")),
             ].into_iter().map(|(key, name)| {
                 let Some(part) = self.parts.get(key) else {
-                    return row(name, "Unknown".into(), String::new());
+                    return row(name, tr("Unknown").into(), String::new());
                 };
                 let mut commit: String = part.commit.chars().take(12).collect();
                 if part.dirty {
@@ -342,7 +343,7 @@ impl Desktop {
                 if matches!(rebuild.phase, Phase::Idle)
                     && let Some(status) = status.filter(|status| status["phase"] == "failed")
                 {
-                    rebuild.phase = Phase::Failed(status["message"].as_str().unwrap_or("Rebuild failed").into());
+                    rebuild.phase = Phase::Failed(status["message"].as_str().unwrap_or(tr("Rebuild failed")).into());
                     rebuild.log = status["logPath"].as_str().map(PathBuf::from);
                 }
                 cx.notify();
@@ -356,7 +357,7 @@ impl Desktop {
         if rebuild.checkout.is_none() || rebuild.phase.pending() {
             return;
         }
-        rebuild.phase = Phase::Building("Starting build…".into());
+        rebuild.phase = Phase::Building(tr("Starting build…").into());
         rebuild.log = None;
         cx.notify();
 
@@ -391,7 +392,7 @@ impl Desktop {
 impl Rebuild {
     fn run(send: &async_channel::Sender<Update>) -> io::Result<()> {
         let path = env::var_os("TARCSWEB_LAUNCH_SOCKET")
-            .ok_or_else(|| io::Error::other("Launch tarcsweb from the source launcher to rebuild"))?;
+            .ok_or_else(|| io::Error::other(tr("Launch tarcsweb from the source launcher to rebuild")))?;
         let mut socket = UnixStream::connect(path)?;
         socket.write_all(b"rebuild\n")?;
         for line in BufReader::new(socket).lines() {
@@ -402,17 +403,17 @@ impl Rebuild {
             let message = status["message"].as_str();
             match status["phase"].as_str() {
                 Some("building") => {
-                    let _ = send.try_send(Update::Phase(Phase::Building(message.unwrap_or("Building…").into())));
+                    let _ = send.try_send(Update::Phase(Phase::Building(message.unwrap_or(tr("Building…")).into())));
                 }
                 Some("restarting") => {
                     let _ = send.try_send(Update::Phase(Phase::Restarting));
                     return Ok(());
                 }
-                Some("failed") => return Err(io::Error::other(message.unwrap_or("Rebuild failed"))),
+                Some("failed") => return Err(io::Error::other(message.unwrap_or(tr("Rebuild failed")))),
                 _ => {}
             }
         }
-        Err(io::Error::other("Launcher closed the rebuild request"))
+        Err(io::Error::other(tr("Launcher closed the rebuild request")))
     }
 }
 
@@ -421,28 +422,28 @@ impl SettingsDialog {
     pub(super) fn rebuild_section(&self, app: &Desktop) -> Option<gpui::Div> {
         let rebuild = &app.panel_ui.rebuild;
         let checkout = rebuild.checkout.as_ref()?;
-        let commit = checkout.commit.as_deref().unwrap_or("Commit unavailable");
+        let commit = checkout.commit.as_deref().unwrap_or(tr("Commit unavailable"));
         let dirty = if checkout.dirty {
-            " with uncommitted changes"
+            tr(" with uncommitted changes")
         } else {
             ""
         };
         let pending = rebuild.phase.pending();
         let (label, status) = match &rebuild.phase {
-            Phase::Idle => ("Rebuild from source", None),
-            Phase::Building(line) => ("Rebuilding…", Some(line.as_str())),
+            Phase::Idle => (tr("Rebuild from source"), None),
+            Phase::Building(line) => (tr("Rebuilding…"), Some(line.as_str())),
             Phase::Restarting => (
-                "Restarting…",
-                Some("The desktop app is restarting with the new build."),
+                tr("Restarting…"),
+                Some(tr("The desktop app is restarting with the new build.")),
             ),
-            Phase::Failed(error) => ("Try again", Some(error.as_str())),
+            Phase::Failed(error) => (tr("Try again"), Some(error.as_str())),
         };
         let desktop = self.desktop.downgrade();
         Some(
             panes::card(app)
                 .child(panes::hint(
                     app,
-                    concat!("Version ", env!("CARGO_PKG_VERSION")),
+                    trf("Version {version}", &[("version", &env!("CARGO_PKG_VERSION"))]),
                 ))
                 .child(
                     div()
@@ -476,7 +477,7 @@ impl SettingsDialog {
                     rebuild
                         .log
                         .as_ref()
-                        .map(|path| panes::hint(app, format!("Log: {}", path.display()))),
+                        .map(|path| panes::hint(app, trf("Log: {path}", &[("path", &path.display())]))),
                 ),
         )
     }

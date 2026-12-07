@@ -1,9 +1,10 @@
+import { tr, locale } from '../i18n.ts';
 import { useState } from 'react';
 import type { BrowserRecording } from '../../../server/protocol.ts';
 import { TrashIcon, XIcon, useEscape } from '../bits.tsx';
 import { clock } from './Video.tsx';
 
-const when = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const when = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
 const size = (b: number | undefined) => (!b ? '' : b < 1 << 20 ? `${Math.max(1, Math.round(b / 1024))} KB` : `${(b / (1 << 20)).toFixed(b < 100 << 20 ? 1 : 0)} MB`);
 
@@ -34,37 +35,35 @@ export function Library({ list, deleting, clearing, onPlay, onDelete, onClear, o
   useEscape(asking, () => setConfirm(false));
 
   return (
-    <div className="brw-lib" role="dialog" aria-label="Recordings">
+    <div className="brw-lib" role="dialog" aria-label={tr("Recordings")}>
       <div className="brw-play-bar">
-        <b>Recordings</b>
+        <b>{tr("Recordings")}</b>
         {asking ? (
-          <span className="brw-lib-ask" role="group" aria-label="Confirm delete all">
-            <span>Delete {n} recording{n === 1 ? '' : 's'}?</span>
+          <span className="brw-lib-ask" role="group" aria-label={tr("Confirm delete all")}>
+            <span>{tr(n === 1 ? "Delete {n} recording?" : "Delete {n} recordings?", { n })}</span>
             <button
               type="button" className="brw-lib-btn danger"
               onClick={() => {
                 setConfirm(false);
                 onClear();
               }}
-            >
-              Delete
-            </button>
+            >{tr("Delete")}</button>
             {/* Focus lands on the safe choice, so a stray Enter cancels. */}
-            <button type="button" className="brw-lib-btn" autoFocus onClick={() => setConfirm(false)}>Cancel</button>
+            <button type="button" className="brw-lib-btn" autoFocus onClick={() => setConfirm(false)}>{tr("Cancel")}</button>
           </span>
         ) : n > 0 && (
-          <button type="button" className="brw-lib-btn" disabled={clearing} onClick={() => setConfirm(true)}>{clearing ? 'Deleting…' : 'Delete all'}</button>
+          <button type="button" className="brw-lib-btn" disabled={clearing} onClick={() => setConfirm(true)}>{tr(clearing ? "Deleting…" : "Delete all")}</button>
         )}
-        <button type="button" className="brw-x" aria-label="Close recordings" title="Close (esc)" onClick={onClose}><XIcon /></button>
+        <button type="button" className="brw-x" aria-label={tr("Close recordings")} title={tr("Close (esc)")} onClick={onClose}><XIcon /></button>
       </div>
       {!list ? (
-        <p className="brw-lib-empty">Loading…</p>
+        <p className="brw-lib-empty">{tr("Loading…")}</p>
       ) : !n ? (
-        <p className="brw-lib-empty">No recordings yet</p>
+        <p className="brw-lib-empty">{tr("No recordings yet")}</p>
       ) : (
         <ul className="brw-lib-list">
           {list.map((r) => {
-            const title = r.title || 'Recording';
+            const title = r.title || tr("Recording");
             const gone = clearing || deleting.has(r.path);
             return (
               <li key={r.path} className={gone ? 'gone' : undefined} aria-busy={gone}>
@@ -78,7 +77,7 @@ export function Library({ list, deleting, clearing, onPlay, onDelete, onClear, o
                     <small>{[when.format(r.at), size(r.bytes)].filter(Boolean).join(' · ')}</small>
                   </span>
                 </button>
-                <button type="button" className="brw-x" aria-label={`Delete ${title}`} title="Delete from disk" disabled={gone} onClick={() => onDelete(r)}><TrashIcon /></button>
+                <button type="button" className="brw-x" aria-label={tr("Delete {name}", { name: title })} title={tr("Delete from disk")} disabled={gone} onClick={() => onDelete(r)}><TrashIcon /></button>
               </li>
             );
           })}

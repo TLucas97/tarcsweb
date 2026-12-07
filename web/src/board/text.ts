@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { newId } from './pencil.ts';
 import { colorOf } from './render.ts';
 import { fitLabel, FONT, FONT_MAX, hitTest, labelWidth, LINE_HEIGHT, makeText, measureText, shape, TEXT_MAX } from './shapes.ts';
@@ -73,7 +74,7 @@ export class TextEditor {
     ta.spellcheck = false;
     ta.wrap = this.box ? 'soft' : 'off';
     ta.maxLength = TEXT_MAX;
-    ta.setAttribute('aria-label', this.box ? 'Shape text' : 'Text');
+    ta.setAttribute('aria-label', tr(this.box ? "Shape text" : "Text"));
     ta.value = value;
     ta.addEventListener('input', this.fit);
     ta.addEventListener('blur', this.onBlur);

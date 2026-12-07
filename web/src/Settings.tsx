@@ -16,6 +16,8 @@ import { send } from './socket.ts';
 import { CodexAccount, ExternalIcon, OpencodeAccount, SignInFlow, SignedIn } from './Account.tsx';
 import { checkUpdates, doneRun, failedRun, isActive, startUpdate, useUpdate } from './releases.ts';
 import { UpdateSteps, busyText, notesUrl, useBusySessions } from './Update.tsx';
+import { ClaudeAccounts } from './Accounts.tsx';
+import { accountWanted, loadAccounts } from './setup.ts';
 import { ESSENTIALS, READY, type Chapter } from './tour/chapters.ts';
 import { playTour } from './tour/state.ts';
 import { TourIcon } from './tour/Entry.tsx';
@@ -23,6 +25,7 @@ import { dropPreview, loadHooks, previewHooks, setHooks, useTerminal } from './t
 import { loadFolderMenu, setFolderMenu, useFolderMenu } from './folderOpen.ts';
 import { DesktopInstallSection } from './DesktopInstall.tsx';
 import { LinkRelayField } from './LinkRelayField.tsx';
+import { tr, trx } from './i18n.ts';
 
 type Save = { saving: boolean; saved: boolean; error: string | null };
 
@@ -86,21 +89,21 @@ function PaneHead({ id, desc, side }: { id: PaneId; desc: string; side?: ReactNo
     <header className="set-ph">
       <span className="set-pi"><p.Icon /></span>
       <div className="set-pt">
-        <h2>{p.label}</h2>
-        <p>{desc}</p>
+        <h2>{tr(p.label)}</h2>
+        <p>{tr(desc)}</p>
       </div>
       {side && <div className="set-side">{side}</div>}
     </header>
   );
 }
 
-const SaveNote = ({ st }: { st: Save }) => <span className="set-ok" role="status">{st.saving ? 'Saving…' : st.saved ? 'Saved' : ''}</span>;
+const SaveNote = ({ st }: { st: Save }) => <span className="set-ok" role="status">{st.saving ? tr('Saving…') : st.saved ? tr('Saved') : ''}</span>;
 
 function Field({ label, hint, children }: { label: string; hint?: string; children: (labelId: string) => ReactNode }) {
   const id = useId();
   return (
     <div className="set-f">
-      <div className="set-l"><span id={id}>{label}</span>{hint && <small>{hint}</small>}</div>
+      <div className="set-l"><span id={id}>{tr(label)}</span>{hint && <small>{tr(hint)}</small>}</div>
       {children(id)}
     </div>
   );
@@ -129,7 +132,7 @@ function Tiles<T extends string | boolean>({ labelledBy, value, options, disable
           tabIndex={o.v === value ? 0 : -1} disabled={disabled} onClick={() => o.v !== value && onPick(o.v)}
         >
           <span className="set-pv" aria-hidden="true">{o.preview}</span>
-          <span className="set-tn">{o.name}<span className="set-ck"><Check /></span></span>
+          <span className="set-tn">{tr(o.name)}<span className="set-ck"><Check /></span></span>
         </button>
       ))}
     </div>
@@ -162,8 +165,8 @@ function OpenTiles({ labelledBy, value, options, disabled, onPick }: { labelledB
           aria-describedby={`${id}-${i}`}
           tabIndex={o.v === (value ?? options.find((x) => !x.off)?.v) ? 0 : -1} disabled={disabled || o.off} onClick={() => o.v !== value && onPick(o.v)}
         >
-          <span className="set-tn">{o.name}<span className="set-ck"><Check /></span></span>
-          <span className="tauri-open-desc" id={`${id}-${i}`}>{o.desc}</span>
+          <span className="set-tn">{tr(o.name)}<span className="set-ck"><Check /></span></span>
+          <span className="tauri-open-desc" id={`${id}-${i}`}>{tr(o.desc)}</span>
         </button>
       ))}
     </div>
@@ -179,8 +182,8 @@ function Switch({ label, hint, on, disabled, busy, onFlip }: { label: string; hi
   return (
     <div className="set-swrow">
       <div className="set-l">
-        <label htmlFor={id}>{label}</label>
-        {hint && <small id={`${id}-h`}>{hint}</small>}
+        <label htmlFor={id}>{tr(label)}</label>
+        {hint && <small id={`${id}-h`}>{tr(hint)}</small>}
       </div>
       <button
         id={id} type="button" role="switch" className="set-sw" aria-checked={on} aria-busy={busy} disabled={disabled}
@@ -253,7 +256,7 @@ function MenuPick<T extends string>({ labelledBy, value, options, disabled, unav
   return (
     <>
       <button ref={btn} type="button" className="set-fp" popoverTarget={id} aria-haspopup="menu" aria-expanded={open} aria-labelledby={`${labelledBy} ${id}-v`} disabled={disabled}>
-        <span id={`${id}-v`} style={{ fontFamily: face }}>{name}</span><Chev />
+        <span id={`${id}-v`} style={{ fontFamily: face }}>{tr(name)}</span><Chev />
       </button>
       <div className="pop mpop ctx set-fpop" id={id} popover="auto" ref={pop} role="menu" aria-labelledby={labelledBy} onKeyDown={roveMenu}>
         {options.map(([v, n, f]) => {
@@ -265,7 +268,7 @@ function MenuPick<T extends string>({ labelledBy, value, options, disabled, unav
                 if (v !== value) onPick(v);
               }}
             >
-              <span className="nm2" style={{ fontFamily: f }}>{n}</span>
+              <span className="nm2" style={{ fontFamily: f }}>{tr(n)}</span>
               <span className="side"><span className="ck"><Check /></span></span>
             </button>
           );
@@ -382,20 +385,20 @@ function useRestylePending() {
 function openTiles(sh: ShellInfo, engines: EngineInfo[], tray: boolean): OpenTile[] {
   const app = sh.kind === 'tauri';
   const mac = sh.os === 'mac';
-  const keys = `Ctrl+Tab and ${mac ? 'Cmd' : 'Ctrl'}+1–9`;
+  const keys = tr('Ctrl+Tab and {key}+1–9', { key: mac ? 'Cmd' : 'Ctrl' });
   const noChrome = 'Chrome or Chromium was not found, so it opens in your default browser.';
-  const join = (...l: (string | false)[]) => l.filter(Boolean).join(' ');
+  const join = (...l: (string | false)[]) => l.filter((part): part is string => !!part).map((part) => tr(part)).join(' ');
   const desc: Record<OpenMode, string> = {
     desktop: !app ? 'Opens in the tarcsweb desktop app.' : join(
       'A window of its own, outside the browser.',
-      !canCall() && `Voice calls need ${sh.chrome ? 'Chrome' : 'a browser'}.`,
+      !canCall() && tr(sh.chrome ? 'Voice calls need Chrome.' : 'Voice calls need a browser.'),
       mac && 'Its look follows the Safari version of your macOS.',
     ),
     'chrome-app': !sh.chrome ? noChrome : join(
       'A Chrome window with no tabs or address bar.',
-      !app ? 'Closing it keeps tarcsweb running.' : tray && `Closing it keeps tarcsweb running in the ${mac ? 'menu bar' : 'tray'}.`,
+      !app ? 'Closing it keeps tarcsweb running.' : tray && (mac ? 'Closing it keeps tarcsweb running in the menu bar.' : 'Closing it keeps tarcsweb running in the tray.'),
     ),
-    'chrome-tab': join(sh.chrome ? `A tab in Chrome, which keeps ${keys} for itself.` : noChrome, 'Closing the tab does not stop tarcsweb.'),
+    'chrome-tab': join(sh.chrome ? tr('A tab in Chrome, which keeps {keys} for itself.', { keys }) : noChrome, 'Closing the tab does not stop tarcsweb.'),
     native: 'A window drawn by the Rust client, without a browser engine.',
   };
   return engines.map((e) => ({ v: e.mode, name: OPEN_MODE_LABEL[e.mode], desc: e.available ? desc[e.mode] : e.reason ?? desc[e.mode], off: !e.available }));
@@ -428,11 +431,11 @@ function GeneralPane({ s }: { s: SettingsView | null }) {
     setOpening({ busy: true, note: '', error: null });
     const r = await switchEngine(next, herePath());
     if (r.error) optimistic({ openMode: prev });
-    const note = r.error ? '' : r.later ? 'Saved. It opens the next time you start the desktop app.' : `Opened in ${OPEN_MODE_LABEL[next]}`;
+    const note = r.error ? '' : r.later ? tr('Saved. It opens the next time you start the desktop app.') : tr('Opened in {engine}', { engine: tr(OPEN_MODE_LABEL[next]) });
     setOpening({ busy: false, note, error: r.error });
     if (note && !r.later) timer.current = window.setTimeout(() => setOpening((o) => ({ ...o, note: '' })), 1600);
   };
-  const note = opening.note || (mode && mode === here ? 'Already open here' : '');
+  const note = opening.note || (mode && mode === here ? tr('Already open here') : '');
   return (
     <>
       <PaneHead id="general" desc="How tarcsweb opens and behaves on this computer." side={<SaveNote st={st} />} />
@@ -452,7 +455,7 @@ function GeneralPane({ s }: { s: SettingsView | null }) {
             <div className="set-row set-mid">
               <button type="button" className="set-btn" disabled={!mode || st.saving || opening.busy || mode === here} aria-busy={opening.busy} onClick={() => mode && void open(mode)}>
                 {opening.busy && <span className="g spin"></span>}
-                {opening.busy ? 'Opening…' : 'Open now'}
+                {tr(opening.busy ? 'Opening…' : 'Open now')}
               </button>
               <span className="set-note" role="status">{note}</span>
             </div>
@@ -511,8 +514,8 @@ function AppearancePane() {
       <Field label="Font" hint="Messages covers replies, your messages and the composer. Code stays monospace.">
         {(id) => (
           <div className="set-fonts">
-            <div className="set-fl"><span id={`${id}-app`}>App</span><MenuPick labelledBy={`${id}-app`} value={font} onPick={(v) => setPref('font', v)} options={FONTS} /></div>
-            <div className="set-fl"><span id={`${id}-msg`}>Messages</span><MenuPick labelledBy={`${id}-msg`} value={msgFont} onPick={(v) => setPref('msgFont', v)} options={MSG_FONTS} /></div>
+            <div className="set-fl"><span id={`${id}-app`}>{tr('App')}</span><MenuPick labelledBy={`${id}-app`} value={font} onPick={(v) => setPref('font', v)} options={FONTS} /></div>
+            <div className="set-fl"><span id={`${id}-msg`}>{tr('Messages')}</span><MenuPick labelledBy={`${id}-msg`} value={msgFont} onPick={(v) => setPref('msgFont', v)} options={MSG_FONTS} /></div>
           </div>
         )}
       </Field>
@@ -526,7 +529,7 @@ function AppearancePane() {
         {(id) => (
           <div className="set-row set-mid">
             <Seg<PrefValue<'replyStyle'>> labelledBy={id} value={reply} options={[['stretch', 'Stretch'], ['summary', 'Summary']]} onPick={pickReplyStyle} />
-            <span className="set-note" role="status">{replyLater ? 'Applies after the current reply' : ''}</span>
+            <span className="set-note" role="status">{replyLater ? tr('Applies after the current reply') : ''}</span>
           </div>
         )}
       </Field>
@@ -554,26 +557,28 @@ function AccountPane() {
   useEffect(() => {
     if (connected && !useSetup.getState().codex) checkCodex();
     if (connected && !useSetup.getState().opencode) checkOpencode();
+    if (connected) loadAccounts();
   }, [connected]);
+  const accounts = useSetup((x) => x.accounts);
   return (
     <>
       <PaneHead id="account" desc="The Claude, Codex and OpenCode accounts used on this computer." />
       <section className="set-grp" aria-labelledby="set-acct-claude">
         <h3 id="set-acct-claude">Claude</h3>
-        <div className="set-card">
+        {accounts ? <ClaudeAccounts accounts={accounts} /> : <div className="set-card">
           {!status ? (
             <div className="set-skrow tall"><Sk w="46%" /><Sk w={64} h={24} /></div>
           ) : status.loggedIn ? <SignedIn status={status} /> : (
             <>
               <div className="set-acct">
-                <span className="set-state">Not signed in</span>
-                <button type="button" className="set-clear" onClick={checkAgain} disabled={checking} aria-busy={checking}>{checking ? 'Checking…' : 'Check again'}</button>
+                <span className="set-state">{tr('Not signed in')}</span>
+                <button type="button" className="set-clear" onClick={checkAgain} disabled={checking} aria-busy={checking}>{tr(checking ? 'Checking…' : 'Check again')}</button>
               </div>
               <SignInFlow />
-              {status.error && <p className="set-err" role="status">Couldn't check: {status.error}</p>}
+              {status.error && <p className="set-err" role="status">{tr("Couldn't check: {error}", { error: status.error })}</p>}
             </>
           )}
-        </div>
+        </div>}
       </section>
       <section className="set-grp" aria-labelledby="set-acct-codex">
         <h3 id="set-acct-codex">Codex</h3>
@@ -632,7 +637,7 @@ function LanguagePane({ s }: { s: SettingsView | null }) {
     if (!trial || preview?.id !== trial.id || preview.state === 'preparing' || started.current === preview.id) return;
     started.current = preview.id;
     if (preview.state === 'failed') {
-      useStore.setState({ notice: preview.error || 'The voice preview failed', noticeInfo: false });
+      useStore.setState({ notice: preview.error || tr('The voice preview failed'), noticeInfo: false });
       setTrial(null); return;
     }
     if (!preview.url) return;
@@ -640,10 +645,10 @@ function LanguagePane({ s }: { s: SettingsView | null }) {
     sample.current = a;
     const done = () => { if (sample.current === a) { sample.current = null; setTrial(null); } };
     a.onended = done;
-    a.onerror = () => { if (sample.current === a) useStore.setState({ notice: 'The voice preview did not load', noticeInfo: false }); done(); };
+    a.onerror = () => { if (sample.current === a) useStore.setState({ notice: tr('The voice preview did not load'), noticeInfo: false }); done(); };
     void a.play().catch((err: unknown) => {
       if (sample.current !== a || (err as Error).name === 'AbortError') return;
-      useStore.setState({ notice: 'The voice preview could not play', noticeInfo: false });
+      useStore.setState({ notice: tr('The voice preview could not play'), noticeInfo: false });
       done();
     });
   }, [preview, trial]);
@@ -651,7 +656,7 @@ function LanguagePane({ s }: { s: SettingsView | null }) {
     const active = trial?.voice === voice;
     const pending = active && (preview?.id !== trial.id || preview.state === 'preparing');
     const reason = lite ? 'Voice previews are off in Lite' : !usable ? 'Codex voice needs a supported browser and a signed-in Codex account' : undefined;
-    return <button type="button" className="mi-play" disabled={!!reason} title={reason ?? (active ? 'Stop preview' : 'Play preview')} aria-label={`${active ? 'Stop' : 'Play'} ${voice} preview`} aria-pressed={active} aria-busy={pending} onClick={() => {
+    return <button type="button" className="mi-play" disabled={!!reason} title={tr(reason ?? (active ? 'Stop preview' : 'Play preview'))} aria-label={tr(active ? 'Stop {voice} preview' : 'Play {voice} preview', { voice })} aria-pressed={active} aria-busy={pending} onClick={() => {
       stopPreview();
       if (active) return;
       closeTrack();
@@ -674,8 +679,8 @@ function LanguagePane({ s }: { s: SettingsView | null }) {
   };
   return (
     <>
-      <PaneHead id="language" desc="Generated text, recaps read aloud, voice input, and the voice of calls." side={<SaveNote st={st} />} />
-      <Field label="Generated text" hint="Summaries, recaps and notifications. The interface stays in English.">
+      <PaneHead id="language" desc="The app's language, recaps read aloud, voice input, and the voice of calls." side={<SaveNote st={st} />} />
+      <Field label="Language">
         {(id) => s
           ? <Seg<ConfigLanguage> labelledBy={id} value={s.language} options={[['en', 'English'], ['pt-BR', 'Português (Brasil)']]} onPick={pick} />
           : <Sk w={250} h={36} />}
@@ -703,7 +708,7 @@ function LanguagePane({ s }: { s: SettingsView | null }) {
           label="Listen button on replies" hint={voice === null ? undefined : lite ? 'Off in Lite' : 'Reads a summary of the reply.'}
           on={voice === true} disabled={voice === null || lite} onFlip={() => voice !== null && !lite && setVoiceOn(!voice)}
         />
-        {voiceAvailable === false && <p className="set-hint">{s?.recapRenderer === 'codex' ? 'Codex voice is unavailable in this window or account. Local voice is used when installed.' : 'Local voice is not installed. Run ./install.sh again and answer yes to voice.'} Your Listen preference is saved.</p>}
+        {voiceAvailable === false && <p className="set-hint">{tr(s?.recapRenderer === 'codex' ? 'Codex voice is unavailable in this window or account. Local voice is used when installed.' : 'Local voice is not installed. Run ./install.sh again and answer yes to voice.')} {tr('Your Listen preference is saved.')}</p>}
       </div>
       <div className="set-card">
         <Switch
@@ -716,7 +721,7 @@ function LanguagePane({ s }: { s: SettingsView | null }) {
   );
 }
 
-const BROWSER_OPTIONS: [BrowserDefault, string][] = [['ask', 'Ask'], ['background', 'Always background'], ['chrome', 'Always my Chrome']];
+const BROWSER_OPTIONS: [BrowserDefault, string][] = [['ask', 'Ask##browser'], ['background', 'Always background'], ['chrome', 'Always my Chrome']];
 const BROWSER_HINT: Record<BrowserDefault, string> = {
   ask: 'The first browser task asks',
   background: 'The Browser panel, with no window',
@@ -789,7 +794,7 @@ function NewSessionsPane({ s }: { s: SettingsView | null }) {
     <>
       <PaneHead id="sessions" desc="What a new session starts with. Each tab can still change its own." side={<SaveNote st={st} />} />
       <Field label="Provider">{(id) => <Seg<Provider> labelledBy={id} value={provider} options={[['claude', 'Claude'], ['codex', 'Codex'], ['opencode', 'OpenCode']]} onPick={setProvider} />}</Field>
-      {s && !d ? <p className="set-hint">Restart tarcsweb to edit these here.</p> : (
+      {s && !d ? <p className="set-hint">{tr('Restart tarcsweb to edit these here.')}</p> : (
         <>
           <Field label="Permission mode" hint={d?.mode === 'bypassPermissions' ? 'Every new session runs all tools without asking. Each tab can still switch to another mode.' : mode?.[2]}>
             {(id) => d ? <Seg<Mode> labelledBy={id} value={d.mode} options={PM.map(([m, n]): [Mode, string] => [m, n])} onPick={(v) => pick({ mode: v })} /> : <Sk w={320} h={36} />}
@@ -865,8 +870,8 @@ function ClaimCheckersEditor({ rows, busy, onChange }: { rows: ClaimChecker[] | 
     opencode: [],
   };
   const providers: Face<Provider>[] = PROVIDERS.map((provider) => [
-    provider, provider === 'opencode' ? 'OpenCode · not supported yet'
-      : `${PROVIDER_LABEL[provider]}${(provider === 'claude' ? claudeReady : codexReady) ? '' : ' · signed out'}`,
+    provider, provider === 'opencode' ? tr('OpenCode · not supported yet')
+      : (provider === 'claude' ? claudeReady : codexReady) ? tr(PROVIDER_LABEL[provider]) : tr('{provider} · signed out', { provider: tr(PROVIDER_LABEL[provider]) }),
   ]);
   const available = (provider: Provider, skip = -1) => catalog[provider].filter((m) =>
     !rows?.some((r, i) => i !== skip && r.provider === provider && r.model === m.id));
@@ -876,8 +881,8 @@ function ClaimCheckersEditor({ rows, busy, onChange }: { rows: ClaimChecker[] | 
   };
   const add = first('claude') ?? first('codex');
   return (
-    <section className="set-card" aria-label="Claim checkers">
-      <div className="set-l"><span>Claim checkers</span><small>Choose up to four models to check Claude replies.</small></div>
+    <section className="set-card" aria-label={tr('Claim checkers')}>
+      <div className="set-l"><span>{tr('Claim checkers')}</span><small>{tr('Choose up to four models to check Claude replies.')}</small></div>
       {rows?.map((row, i) => {
         const models: Face<string>[] = available(row.provider, i).map((m) => [m.id, m.name]);
         const missing = !models.some(([id]) => id === row.model);
@@ -885,24 +890,24 @@ function ClaimCheckersEditor({ rows, busy, onChange }: { rows: ClaimChecker[] | 
         const replace = (next: ClaimChecker) => onChange(rows.map((r, j) => i === j ? next : r));
         return (
           <div key={claimAgent(row)} className="set-card">
-            <Field label={`Checker ${i + 1} provider`}>
+            <Field label={tr('Checker {n} provider', { n: i + 1 })}>
               {(id) => <MenuPick labelledBy={id} value={row.provider} options={providers} disabled={busy}
                 unavailable={PROVIDERS.filter((p) => !first(p, i))} onPick={(provider) => {
                   const model = first(provider, i);
                   if (model) replace({ provider, model: model.id });
                 }} />}
             </Field>
-            <Field label={`Checker ${i + 1} model`}>
+            <Field label={tr('Checker {n} model', { n: i + 1 })}>
               {(id) => <MenuPick labelledBy={id} value={row.model} options={models} disabled={busy || models.length < 2}
                 unavailable={missing ? [row.model] : undefined} onPick={(model) => replace({ ...row, model })} />}
             </Field>
-            <div><button type="button" className="set-btn" aria-label={`Remove checker ${i + 1}`} disabled={busy || rows.length <= 1}
-              onClick={() => onChange(rows.filter((_, j) => i !== j))}>Remove</button></div>
+            <div><button type="button" className="set-btn" aria-label={tr('Remove checker {n}', { n: i + 1 })} disabled={busy || rows.length <= 1}
+              onClick={() => onChange(rows.filter((_, j) => i !== j))}>{tr('Remove')}</button></div>
           </div>
         );
       })}
       {rows && rows.length < CLAIM_CHECKERS_MAX && <div><button type="button" className="set-btn" disabled={busy || !add}
-        onClick={() => add && onChange([...rows, { provider: add.provider, model: add.id }])}>Add checker</button></div>}
+        onClick={() => add && onChange([...rows, { provider: add.provider, model: add.id }])}>{tr('Add checker')}</button></div>}
       {!rows && <Sk w={240} h={36} />}
       {claudeError && <p className="set-err" role="alert">{claudeError}</p>}
       {codexError && <p className="set-err" role="alert">{codexError}</p>}
@@ -921,7 +926,7 @@ function ContextPane({ s }: { s: SettingsView | null }) {
   };
   const hint = at === null
     ? "No handoff. Claude Code's own auto-compact runs when the context is nearly full."
-    : `When a turn ends past ${tokens(at)} tokens, Claude writes a handoff note and the session compacts with it. Models with a smaller context window use their own auto-compact.`;
+    : tr('When a turn ends past {count} tokens, Claude writes a handoff note and the session compacts with it. Models with a smaller context window use their own auto-compact.', { count: tokens(at) });
   const notes = s?.youShouldKnow ?? true;
   const flipNotes = () => {
     if (st.saving) return;
@@ -1084,7 +1089,7 @@ function DesktopNotices() {
         label="Desktop notifications" hint="While this window is in the background: a session finishes or needs you, an agent fails, or all of a session's agents end."
         on={on} busy={asking} disabled={asking || !perm || perm === 'unsupported' || perm === 'denied'} onFlip={() => void flip()}
       />
-      <p className="set-hint" role="status">{perm ? (app ? APP_PERM_TEXT : PERM_TEXT)[perm] : ' '}</p>
+      <p className="set-hint" role="status">{perm ? tr((app ? APP_PERM_TEXT : PERM_TEXT)[perm]) : ' '}</p>
     </div>
   );
 }
@@ -1144,7 +1149,7 @@ function VolumeRow({ label, hint, pref: key, sample, on, onPlay }: { label: stri
             onChange={(e) => setPref(key, Number(e.currentTarget.value))}
           />
           <output aria-hidden="true">{v}%</output>
-          <button type="button" className="mi-play" aria-pressed={on} aria-label={`${on ? 'Stop' : 'Play'} ${sample}`} title={on ? 'Stop' : 'Listen'} onClick={onPlay}>
+          <button type="button" className="mi-play" aria-pressed={on} aria-label={tr(on ? 'Stop {sample}' : 'Play {sample}', { sample: tr(sample) })} title={tr(on ? 'Stop' : 'Listen')} onClick={onPlay}>
             {on ? <StopGlyph /> : <PlayGlyph />}
           </button>
         </div>
@@ -1163,7 +1168,7 @@ function WorkSoundPick({ lite, playing, listen }: { lite: boolean; playing: Tria
     const name = WORK_SOUNDS.find((o) => o[0] === v)![1];
     return (
       <button
-        type="button" className="mi-play" tabIndex={-1} aria-pressed={on} aria-label={`${on ? 'Stop' : 'Play'} ${name}`} title={on ? 'Stop' : 'Listen'}
+        type="button" className="mi-play" tabIndex={-1} aria-pressed={on} aria-label={tr(on ? 'Stop {sample}' : 'Play {sample}', { sample: tr(name) })} title={tr(on ? 'Stop' : 'Listen')}
         onClick={() => listen(on ? null : v)}
       >
         {on ? <StopGlyph /> : <PlayGlyph />}
@@ -1181,7 +1186,7 @@ function WorkSoundPick({ lite, playing, listen }: { lite: boolean; playing: Tria
           <MenuPick labelledBy={id} value={work} options={WORK_SOUNDS} disabled={lite} onPick={pick} extra={trial} onOpen={(on) => !on && live && listen(null)} />
           {!lite && isSoundscape(work) && (
             <button type="button" className="set-clear" aria-pressed={playing === work} onClick={() => listen(playing === work ? null : work)}>
-              {playing === work ? 'Stop' : 'Preview'}
+              {tr(playing === work ? 'Stop' : 'Preview')}
             </button>
           )}
         </div>
@@ -1241,12 +1246,12 @@ function NotificationsPane({ s }: { s: SettingsView | null }) {
             <Switch label="Push to my phone" hint="When a session waits for you, or a long turn ends." on={on} busy={st.saving} onFlip={flip} />
             {ntfy && on && (
               <div className="set-ntfy">
-                <p className="set-hint">Install the ntfy app on your phone and subscribe to this topic:</p>
+                <p className="set-hint">{tr('Install the ntfy app on your phone and subscribe to this topic:')}</p>
                 <div className="set-topic">
                   <code className="mono">{ntfy.topic}</code>
                   <CopyBtn text={ntfy.topic} what="topic" />
                 </div>
-                <a className="si-link" href={`${ntfy.server}/${ntfy.topic}`} target="_blank" rel="noreferrer">Open on your phone<ExternalIcon /></a>
+                <a className="si-link" href={`${ntfy.server}/${ntfy.topic}`} target="_blank" rel="noreferrer">{tr('Open on your phone')}<ExternalIcon /></a>
               </div>
             )}
           </>
@@ -1350,7 +1355,7 @@ function TerminalPane() {
     if (st.saving || want !== null) return;
     setSt({ saving: false, error: null, backup: null });
     if (previewHooks(!on)) setWant(!on);
-    else setSt({ saving: false, error: 'Not connected to the server', backup: null });
+    else setSt({ saving: false, error: tr('Not connected to the server'), backup: null });
   };
   const cancel = () => {
     setWant(null);
@@ -1374,13 +1379,13 @@ function TerminalPane() {
             onFlip={flip}
           />
         ) : <div className="set-skrow"><Sk w="52%" /><Sk w={34} h={20} /></div>}
-        {hooks?.partial && want === null && <p className="set-hint">Some of the hooks are missing. Turn this off and on again to restore them.</p>}
+        {hooks?.partial && want === null && <p className="set-hint">{tr('Some of the hooks are missing. Turn this off and on again to restore them.')}</p>}
         {hooks?.error && <p className="set-err" role="alert">{hooks.error}</p>}
         {shown && (
-          <div className="tm-confirm" role="group" aria-label="Review the change">
+          <div className="tm-confirm" role="group" aria-label={tr('Review the change')}>
             {shown.error ? <p className="set-err" role="alert">{shown.error}</p> : shown.diff ? (
               <>
-                <p className="set-hint">{want ? 'This adds' : 'This removes'} these lines in <span className="mono">{shown.diff.path}</span>. A backup is saved next to it first.</p>
+                <p className="set-hint">{trx(want ? 'This adds these lines in {path}. A backup is saved next to it first.' : 'This removes these lines in {path}. A backup is saved next to it first.', { path: <span className="mono">{shown.diff.path}</span> })}</p>
                 <div className="frame dframe tm-diff">
                   <div className="fh">
                     <span className="mono add">+{shown.diff.add}</span>
@@ -1390,22 +1395,22 @@ function TerminalPane() {
                     {shown.diff.lines.map(([k, t], i) => (
                       <div key={i} className={k === '-' ? 'm' : k === '+' ? 'p' : 'c'}>{k === ' ' ? '  ' : `${k} `}{t}</div>
                     ))}
-                    {shown.diff.more > 0 && <div className="c">  … {shown.diff.more} more lines</div>}
+                    {shown.diff.more > 0 && <div className="c">{'  … '}{tr(shown.diff.more === 1 ? '{n} more lines##singular' : '{n} more lines', { n: shown.diff.more })}</div>}
                   </div>
                 </div>
               </>
-            ) : <p className="set-hint">settings.json already matches. Nothing to write.</p>}
+            ) : <p className="set-hint">{tr('settings.json already matches. Nothing to write.')}</p>}
             <div className="set-row">
               {!shown.error && (
                 <button type="button" className="set-btn" disabled={st.saving} aria-busy={st.saving} onClick={() => void apply()}>
-                  {shown.diff ? (want ? 'Add hooks' : 'Remove hooks') : 'Done'}
+                  {tr(shown.diff ? (want ? 'Add hooks' : 'Remove hooks') : 'Done')}
                 </button>
               )}
-              <button type="button" className="set-clear" disabled={st.saving} onClick={cancel}>Cancel</button>
+              <button type="button" className="set-clear" disabled={st.saving} onClick={cancel}>{tr('Cancel')}</button>
             </div>
           </div>
         )}
-        {st.backup && <p className="set-hint">Backup saved: <span className="mono">{st.backup}</span></p>}
+        {st.backup && <p className="set-hint">{trx('Backup saved: {path}', { path: <span className="mono">{st.backup}</span> })}</p>}
       </div>
       {st.error && <p className="set-err" role="alert">{st.error}</p>}
     </>
@@ -1443,17 +1448,17 @@ function FolderMenuPane() {
           <Switch
             label="Add to the folder menu" on={want ?? on} busy={st.saving} disabled={!menu.platform || !!menu.error || st.saving}
             hint={menu.platform
-              ? `Adds “New tarcsweb session here” and “Continue last tarcsweb session here” to ${menu.where}.`
+              ? tr('Adds “New tarcsweb session here” and “Continue last tarcsweb session here” to {where}.', { where: tr(menu.where) })
               : 'Not available on this desktop. It works in Dolphin, GNOME Files, Windows Explorer (with tarcsweb in WSL) and Finder.'}
             onFlip={flip}
           />
         ) : <div className="set-skrow"><Sk w="52%" /><Sk w={34} h={20} /></div>}
         {menu?.note && <p className="set-hint">{menu.note}</p>}
-        {menu?.partial && want === null && <p className="set-hint">Some items are missing or out of date. Turn this off and on again to restore them.</p>}
+        {menu?.partial && want === null && <p className="set-hint">{tr('Some items are missing or out of date. Turn this off and on again to restore them.')}</p>}
         {menu?.error && <p className="set-err" role="alert">{menu.error}</p>}
         {want !== null && menu && (
-          <div className="tm-confirm" role="group" aria-label="Review the change">
-            <p className="set-hint">{want ? 'This creates:' : 'This removes, where tarcsweb made them:'}</p>
+          <div className="tm-confirm" role="group" aria-label={tr('Review the change')}>
+            <p className="set-hint">{tr(want ? 'This creates:' : 'This removes, where tarcsweb made them:')}</p>
             <div className="frame dframe tm-diff">
               <div className="diff mono">
                 {menu.entries.map((e) => <div key={e} className={want ? 'p' : 'm'}>{want ? '+ ' : '− '}{tilde(e, home)}</div>)}
@@ -1461,9 +1466,9 @@ function FolderMenuPane() {
             </div>
             <div className="set-row">
               <button type="button" className="set-btn" disabled={st.saving} aria-busy={st.saving} onClick={() => void apply()}>
-                {want ? 'Add items' : 'Remove items'}
+                {tr(want ? 'Add items' : 'Remove items')}
               </button>
-              <button type="button" className="set-clear" disabled={st.saving} onClick={() => setWant(null)}>Cancel</button>
+              <button type="button" className="set-clear" disabled={st.saving} onClick={() => setWant(null)}>{tr('Cancel')}</button>
             </div>
           </div>
         )}
@@ -1477,12 +1482,12 @@ function TourGroup({ label, list }: { label: string; list: Chapter[] }) {
   if (!list.length) return null;
   return (
     <div className="set-f">
-      <div className="set-l"><span>{label}</span></div>
+      <div className="set-l"><span>{tr(label)}</span></div>
       <div className="set-card tour-list">
         {list.map((c, i) => (
           <button key={c.id} type="button" className="tour-row" onClick={() => playTour(list, i)}>
             <span className="tour-ri"><TourIcon /></span>
-            <span className="tour-rt"><b>{c.title}</b><span>{c.blurb}</span></span>
+            <span className="tour-rt"><b>{tr(c.title)}</b><span>{tr(c.blurb)}</span></span>
           </button>
         ))}
       </div>
@@ -1493,7 +1498,7 @@ function TourGroup({ label, list }: { label: string; list: Chapter[] }) {
 function TourPane() {
   return (
     <>
-      <PaneHead id="tour" desc="Short clips that show what you can do here." side={<button type="button" className="set-btn" onClick={() => playTour()}>Start tour</button>} />
+      <PaneHead id="tour" desc="Short clips that show what you can do here." side={<button type="button" className="set-btn" onClick={() => playTour()}>{tr('Start tour')}</button>} />
       <TourGroup label="The essentials" list={ESSENTIALS} />
       <TourGroup label="More" list={READY.filter((c) => !c.essential)} />
     </>
@@ -1555,7 +1560,7 @@ export default function Settings({ origin, onClose }: { origin: RefObject<HTMLEl
   const home = useStore((x) => x.home);
   const repo = useUpdate((x) => x.status?.repo ?? null);
   const hooks = useTerminal((x) => x.hooks);
-  const [pane, setPaneState] = useState<PaneId>(lastPane);
+  const [pane, setPaneState] = useState<PaneId>(() => (accountWanted() ? lastPane = 'account' : lastPane));
   // The pane slides in only on a switch; on open it arrives with the dialog.
   const [switched, setSwitched] = useState(false);
   const anims = useRef<Animation[]>([]);
@@ -1608,18 +1613,18 @@ export default function Settings({ origin, onClose }: { origin: RefObject<HTMLEl
   };
 
   const foot = pane === 'appearance'
-    ? <span>Saved in this browser only</span>
+    ? <span>{tr('Saved in this browser only')}</span>
     : pane === 'updates'
       ? repo ? <span>Releases from <a className="si-link" href={`https://github.com/${repo}/releases`} target="_blank" rel="noreferrer">github.com/{repo}</a></span> : <Sk w={240} h={12} />
     : pane === 'tour'
-      ? <span>Arrow keys move between clips</span>
+      ? <span>{tr('Arrow keys move between clips')}</span>
     : pane === 'terminal'
-      ? hooks ? <span>Hooks live in <MidCut text={tilde(hooks.path, home)} className="mono" /></span> : <Sk w={260} h={12} />
+      ? hooks ? <span>{trx('Hooks live in {path}', { path: <MidCut text={tilde(hooks.path, home)} className="mono" /> })}</span> : <Sk w={260} h={12} />
     : pane === 'folders'
-      ? <span>Needs tarcsweb running when you click</span>
+      ? <span>{tr('Needs tarcsweb running when you click')}</span>
     : pane === 'account'
-      ? !status ? <Sk w={220} h={12} /> : <span>Shared with the claude CLI{status.cli?.version && <> · <span className="mono">claude {status.cli.version}</span></>}</span>
-      : settings ? <span>Saved to <MidCut text={tilde(settings.path, home)} className="mono" /></span> : <Sk w={260} h={12} />;
+      ? !status ? <Sk w={220} h={12} /> : <span>{tr('Shared with the claude CLI')}{status.cli?.version && <> · <span className="mono">claude {status.cli.version}</span></>}</span>
+      : settings ? <span>{trx('Saved to {path}', { path: <MidCut text={tilde(settings.path, home)} className="mono" /> })}</span> : <Sk w={260} h={12} />;
 
   return (
     // A popover's ::backdrop lets clicks through, so this layer is the backdrop and its ::before the scrim.
@@ -1635,8 +1640,8 @@ export default function Settings({ origin, onClose }: { origin: RefObject<HTMLEl
       {/* A click on plain text focuses the dialog, so keys never fall through to the page's global handlers. */}
       <div className="set" ref={ref} role="dialog" aria-modal="true" aria-labelledby="set-title" tabIndex={-1}>
         <div className="set-wrap">
-          <nav className="set-nav" aria-label="Settings sections">
-            <h1 id="set-title">Settings</h1>
+          <nav className="set-nav" aria-label={tr('Settings sections')}>
+            <h1 id="set-title">{tr('Settings')}</h1>
             <div className="set-tabs" role="tablist" aria-orientation="vertical" ref={tabsRef} onKeyDown={onTabKey}>
               <span className="hl" aria-hidden="true"></span>
               {PANES.map(({ id, label, Icon }) => (
@@ -1645,7 +1650,7 @@ export default function Settings({ origin, onClose }: { origin: RefObject<HTMLEl
                   tabIndex={id === pane ? 0 : -1} onClick={() => setPane(id)}
                 >
                   <Icon />
-                  <span>{label}</span>
+                  <span>{tr(label)}</span>
                 </button>
               ))}
             </div>
@@ -1667,7 +1672,7 @@ export default function Settings({ origin, onClose }: { origin: RefObject<HTMLEl
             </div>
             <div className="set-foot">{foot}</div>
           </div>
-          <button type="button" className="set-x" aria-label="Close" title="Close (esc)" onClick={requestClose}><XIcon /></button>
+          <button type="button" className="set-x" aria-label={tr('Close')} title={tr('Close (esc)')} onClick={requestClose}><XIcon /></button>
         </div>
       </div>
     </div>

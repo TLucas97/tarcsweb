@@ -1,3 +1,4 @@
+import { tr, locale } from './i18n.ts';
 import { memo, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import type { AgentRow, AgentText, FileTouch, WatchEntry } from '../../server/protocol.ts';
 import { cardsOf, currentSummary, useStore } from './store.ts';
@@ -9,12 +10,12 @@ import { useAutosize } from './autosize.ts';
 import { Led, activityOf as patternOf } from './led.tsx';
 import { openFile } from './FileTree.tsx';
 import { Check, tickText, tilde } from './bits.tsx';
-import { activityOf, askActivity, cleanLog, dur, useActivity } from './agentActivity.ts';
+import { activityOf, askActivity, cleanLog, dur, toolLabel, useActivity } from './agentActivity.ts';
 import { inTauri } from './tauri.ts';
 
 // One agent run read as a chat: the prompt it got, what it said, its tool calls, the report, and a follow-up box.
 const live = (s: string) => s === 'running' || s === 'waiting';
-const hhmm = (t: number) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const hhmm = (t: number) => new Date(t).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
 // Texts compare without their whitespace, which differs between a message, its report and a forwarded copy.
 const squash = (s: string) => s.replace(/\s+/g, '');
 const FILE_VERBS = new Set(['read', 'edit', 'write']);
@@ -107,8 +108,8 @@ const Say = memo(function Say({ text, faint, capped, streaming, report, name, an
   text: string; faint: boolean; capped: boolean; streaming?: boolean; report?: boolean; name: string; anchor?: RefObject<HTMLDivElement | null>;
 }) {
   return (
-    <div ref={anchor} className={`ac-say${faint ? ' faint' : ''}${report ? ' ac-rep' : ''}`} role={report ? 'region' : undefined} aria-label={report ? 'Report' : undefined}>
-      {report ? <h4>Report<SendTextBtn text={() => `Report from the agent "${name}":\n\n${text}`} what="the agent's report" /></h4> : null}
+    <div ref={anchor} className={`ac-say${faint ? ' faint' : ''}${report ? ' ac-rep' : ''}`} role={report ? 'region' : undefined} aria-label={report ? tr("Report") : undefined}>
+      {report ? <h4>{tr("Report")}<SendTextBtn text={() => `Report from the agent "${name}":\n\n${text}`} what={tr("the agent's report")} /></h4> : null}
       <Markdown text={capped ? `${text}…` : text} live={streaming} />
     </div>
   );
@@ -119,9 +120,9 @@ function Prompt({ text, who, name }: { text: string; who: string; name: string }
   const [all, setAll] = useState(false);
   return (
     <div className="ac-me">
-      <div className="ac-who">{who}<SendTextBtn text={() => `Task given to the agent "${name}":\n\n${text}`} what="the agent's prompt" /></div>
+      <div className="ac-who">{who}<SendTextBtn text={() => `Task given to the agent "${name}":\n\n${text}`} what={tr("the agent's prompt")} /></div>
       <div className={`ac-mb${long && !all ? ' clamp' : ''}`}><Markdown text={text} /></div>
-      {long && <button type="button" className="btnx ac-all" aria-expanded={all} onClick={() => setAll(!all)}>{all ? 'Show less' : 'Show all'}</button>}
+      {long && <button type="button" className="btnx ac-all" aria-expanded={all} onClick={() => setAll(!all)}>{tr(all ? "Show less" : "Show all")}</button>}
     </div>
   );
 }
@@ -129,7 +130,7 @@ function Prompt({ text, who, name }: { text: string; who: string; name: string }
 function FollowUp({ f, note }: { f: Follow; note?: string }) {
   return (
     <div className={`ac-me fu${note ? ' pend' : ''}`}>
-      <div className="ac-who">{note ?? 'Follow-up'}<time dateTime={new Date(f.at).toISOString()}>{hhmm(f.at)}</time></div>
+      <div className="ac-who">{note ?? tr("Follow-up")}<time dateTime={new Date(f.at).toISOString()}>{hhmm(f.at)}</time></div>
       <div className="ac-mb plain">{f.text}</div>
     </div>
   );
@@ -139,7 +140,7 @@ function FollowUp({ f, note }: { f: Follow; note?: string }) {
 const Step = memo(function Step({ e, running }: { e: WatchEntry; running: boolean }) {
   const [open, setOpen] = useState(false);
   if (e.k === 'note') {
-    return <li className="ac-step note"><div className="ac-row"><span className="ac-v">step</span><span className="ac-s">{e.n ? `${e.d ?? 0}/${e.n} · ` : ''}{e.s}</span></div></li>;
+    return <li className="ac-step note"><div className="ac-row"><span className="ac-v">{tr("step")}</span><span className="ac-s">{e.n ? `${e.d ?? 0}/${e.n} · ` : ''}{e.s}</span></div></li>;
   }
   const s = e.s ?? '';
   // Paths outside the session folder (~/…) are not in the file tree.
@@ -152,11 +153,11 @@ const Step = memo(function Step({ e, running }: { e: WatchEntry; running: boolea
   const more = wide || !!e.why || !!e.out || file;
   const line = (
     <>
-      <span className="ac-v">{e.k === 'error' ? 'error' : e.verb ?? e.k}</span>
+      <span className="ac-v">{toolLabel(e.k === 'error' ? 'error' : e.verb ?? e.k)}</span>
       <span className={`ac-s${e.verb === 'run' && !e.desc ? ' mono' : ''}`}>{e.desc || s}</span>
       {e.add !== undefined && <span className="ac-n"><span className="add">+{e.add}</span> <span className="rm">−{e.rm ?? 0}</span></span>}
-      {busy && <span className="ac-st">running</span>}
-      {exit !== null ? <span className="ac-st bad">exit {exit}</span> : e.err && <span className="ac-st bad">failed</span>}
+      {busy && <span className="ac-st">{tr("running")}</span>}
+      {exit !== null ? <span className="ac-st bad">{tr("exit {code}", { code: exit })}</span> : e.err && <span className="ac-st bad">{tr("failed")}</span>}
       {more && <ChevSmall />}
     </>
   );
@@ -170,8 +171,8 @@ const Step = memo(function Step({ e, running }: { e: WatchEntry; running: boolea
           {e.out && <pre className="ac-out mono">{outTail(e.out)}</pre>}
           {(took !== null || file) && (
             <div className="ac-dm">
-              {took !== null && <span>{took < 1000 ? 'took under 1s' : `took ${dur(took)}`}</span>}
-              {file && <button type="button" className="btnx" onClick={(ev) => openFile(s, undefined, ev.currentTarget)}>Open file</button>}
+              {took !== null && <span>{took < 1000 ? tr("took under 1s") : tr("took {duration}", { duration: dur(took) })}</span>}
+              {file && <button type="button" className="btnx" onClick={(ev) => openFile(s, undefined, ev.currentTarget)}>{tr("Open file")}</button>}
             </div>
           )}
         </div>
@@ -184,8 +185,8 @@ function Steps({ list, running, fold }: { list: WatchEntry[]; running: boolean; 
   const [all, setAll] = useState(false);
   const hide = fold && !all && list.length > FOLD ? list.length - SHOW : 0;
   return (
-    <ul className="ac-steps" aria-label={`${list.length} tool call${list.length > 1 ? 's' : ''}`}>
-      {hide > 0 && <li><button type="button" className="btnx ac-more" onClick={() => setAll(true)}>{hide} earlier tool calls</button></li>}
+    <ul className="ac-steps" aria-label={tr(list.length > 1 ? "{n} tool calls" : "{n} tool call", { n: list.length })}>
+      {hide > 0 && <li><button type="button" className="btnx ac-more" onClick={() => setAll(true)}>{tr("{n} earlier tool calls", { n: hide })}</button></li>}
       {(hide ? list.slice(hide) : list).map((e) => <Step key={e.id} e={e} running={running} />)}
     </ul>
   );
@@ -219,12 +220,12 @@ function AgentFiles({ files, more }: { files: FileTouch[]; more: number }) {
             <span className="wk-p">{cut > 0 && <span className="wk-dir">{p.slice(0, cut)}</span>}<b>{p.slice(cut)}</b></span>
             {f.mode === 'edited'
               ? <span className="wk-n"><span className="add">+{f.add}</span> <span className="rm">−{f.rm}</span></span>
-              : <span className="ad-fm">read</span>}
+              : <span className="ad-fm">{tr("read")}</span>}
             <span className="ad-fa" ref={tickText((now) => roughAgo(now - f.at), true)}></span>
           </li>
         );
       })}
-      {more > 0 && <li className="ad-f"><span>+{more} more</span></li>}
+      {more > 0 && <li className="ad-f"><span>+{tr("{n} more", { n: more })}</span></li>}
     </ul>
   );
 }
@@ -241,9 +242,9 @@ function Touched({ a, sessionId }: { a: AgentRow; sessionId: string }) {
   return (
     <div className="ac-files">
       <button type="button" className="ac-row ac-fsum" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <span className="ac-v">files</span>
+        <span className="ac-v">{tr("files")}</span>
         <span className="ac-s">
-          {n} file{n > 1 ? 's' : ''} · {edited.length ? `edited ${names}${edited.length > 3 ? ` and ${edited.length - 3} more` : ''}` : 'read only'}
+          {tr(n > 1 ? "{n} files" : "{n} file", { n })} · {edited.length > 3 ? tr("edited {names} and {n} more", { names, n: edited.length - 3 }) : edited.length ? tr("edited {names}", { names }) : tr("read only")}
         </span>
         <ChevSmall />
       </button>
@@ -257,12 +258,12 @@ function Touched({ a, sessionId }: { a: AgentRow; sessionId: string }) {
   );
 }
 
-const STATE_SAID: Record<AgentRow['state'], string> = { running: 'Working', waiting: 'Needs you', done: 'Finished', failed: 'Failed', stopped: 'Stopped' };
+const STATE_SAID: Record<AgentRow['state'], string> = { running: tr("Working"), waiting: tr("Needs you"), done: tr("Finished##agent"), failed: tr("Failed"), stopped: tr("Stopped") };
 
 // Where the run stands, at the end of the chat. Only a working run animates, and only this LED.
 function Tail({ a }: { a: AgentRow }) {
   const ran = a.durationMs ?? (a.endedAt !== null ? a.endedAt - a.startedAt : null);
-  const calls = a.toolUses ? ` · ${a.toolUses} tool call${a.toolUses > 1 ? 's' : ''}` : '';
+  const calls = a.toolUses ? tr(a.toolUses > 1 ? " · {n} tool calls" : " · {n} tool call", { n: a.toolUses }) : '';
   const s = a.steps;
   return (
     <div className={`ac-tail ${a.state}`}>
@@ -270,23 +271,23 @@ function Tail({ a }: { a: AgentRow }) {
       {a.state === 'running' ? (
         <>
           <Led size="sm" pattern={patternOf(a.now)} />
-          <span className="ac-tl">{a.now || 'Working'}</span>
+          <span className="ac-tl">{a.now || tr("Working")}</span>
           {s && <span className="ac-tn">{s.done}/{s.total}</span>}
           {a.summary && <small className="ac-ts">{a.summary}</small>}
         </>
       ) : a.state === 'waiting' ? (
-        <><span className="ac-dot" aria-hidden="true"></span><span className="ac-tl">Needs you: its request is waiting in the chat</span></>
+        <><span className="ac-dot" aria-hidden="true"></span><span className="ac-tl">{tr("Needs you: its request is waiting in the chat")}</span></>
       ) : a.state === 'done' ? (
-        <><Check /><span className="ac-tl">Finished{ran !== null ? ` in ${dur(ran)}` : ''}{calls}</span></>
+        <><Check /><span className="ac-tl">{tr("Finished##agent")}{ran !== null ? tr(" in {duration}", { duration: dur(ran) }) : ''}{calls}</span></>
       ) : a.state === 'failed' ? (
         <>
           <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3l6 6M9 3 3 9" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
-          <span className="ac-tl">Failed{ran !== null ? ` after ${dur(ran)}` : ''}{a.error ? `: ${a.error}` : ''}</span>
+          <span className="ac-tl">{tr("Failed")}{ran !== null ? tr(" after {duration}", { duration: dur(ran) }) : ''}{a.error ? `: ${a.error}` : ''}</span>
         </>
       ) : (
         <>
           <svg width="9" height="9" viewBox="0 0 9 9" aria-hidden="true"><rect x=".5" y=".5" width="8" height="8" rx="1.5" fill="currentColor" /></svg>
-          <span className="ac-tl">Stopped{ran !== null ? ` after ${dur(ran)}` : ''}</span>
+          <span className="ac-tl">{tr("Stopped")}{ran !== null ? tr(" after {duration}", { duration: dur(ran) }) : ''}</span>
         </>
       )}
     </div>
@@ -295,10 +296,10 @@ function Tail({ a }: { a: AgentRow }) {
 
 // What happens to a message depends on who runs the agent; the note says so before sending.
 function routeNote(a: AgentRow, running: boolean) {
-  if (a.relay) return 'Goes to the main agent, which is asked to pass it on with SendMessage.';
-  if (a.kind === 'codex') return running ? 'Codex reads it during its current turn.' : 'Codex starts a new turn with it.';
-  if (a.kind === 'opencode') return running ? 'OpenCode reads it during its current turn.' : 'OpenCode starts a new turn with it.';
-  return running ? 'Claude reads it after its current step.' : 'Claude starts a new turn with it.';
+  if (a.relay) return tr("Goes to the main agent, which is asked to pass it on with SendMessage.");
+  if (a.kind === 'codex') return tr(running ? "Codex reads it during its current turn." : "Codex starts a new turn with it.");
+  if (a.kind === 'opencode') return tr(running ? "OpenCode reads it during its current turn." : "OpenCode starts a new turn with it.");
+  return tr(running ? "Claude reads it after its current step." : "Claude starts a new turn with it.");
 }
 
 function Composer({ a, sessionId, onSent }: { a: AgentRow; sessionId: string; onSent: (text: string) => void }) {
@@ -309,7 +310,7 @@ function Composer({ a, sessionId, onSent }: { a: AgentRow; sessionId: string; on
   const submit = () => {
     const t = text.trim();
     if (!t) return;
-    if (!send({ type: 'agent-message', sessionId, agentId: a.id, text: t })) return setErr('Not connected. Your message is still here; try again.');
+    if (!send({ type: 'agent-message', sessionId, agentId: a.id, text: t })) return setErr(tr("Not connected. Your message is still here; try again."));
     setText('');
     setErr('');
     onSent(t);
@@ -317,7 +318,7 @@ function Composer({ a, sessionId, onSent }: { a: AgentRow; sessionId: string; on
   return (
     <form className="ac-in" onSubmit={(e) => (e.preventDefault(), submit())}>
       <textarea
-        ref={area} rows={1} value={text} placeholder={`Message ${a.name}`} aria-label={`Message ${a.name}`} aria-describedby="ac-route"
+        ref={area} rows={1} value={text} placeholder={tr("Message {name}", { name: a.name })} aria-label={tr("Message {name}", { name: a.name })} aria-describedby="ac-route"
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
           if (inTauri() && (e.nativeEvent.keyCode === 229 || e.key === 'Process')) return;
@@ -325,7 +326,7 @@ function Composer({ a, sessionId, onSent }: { a: AgentRow; sessionId: string; on
           if (e.key === 'Escape') (e.stopPropagation(), e.currentTarget.blur());
         }}
       />
-      <button type="submit" className="btnx" disabled={!text.trim()}>Send</button>
+      <button type="submit" className="btnx" disabled={!text.trim()}>{tr("Send")}</button>
       <small id="ac-route" className={err ? 'ac-err' : undefined}>{err || routeNote(a, live(a.state))}</small>
     </form>
   );
@@ -395,10 +396,10 @@ export default function AgentChat({ a, sessionId, t }: { a: AgentRow; sessionId:
     setSends((s) => ({ pending: s.pending.filter((p) => !acked.has(p)), used: [...s.used, ...acked.values()].slice(-USED_MAX) }));
   }, [acked.size, follows]);
   for (const p of sends.pending) {
-    if (!acked.has(p)) items.push({ k: 'follow', key: `p:${p.at}`, f: p, note: a.relay ? 'Sent to the main agent to pass on' : 'Sent' });
+    if (!acked.has(p)) items.push({ k: 'follow', key: `p:${p.at}`, f: p, note: tr(a.relay ? "Sent to the main agent to pass on" : "Sent") });
   }
   const lastSteps = items.findLast((x) => x.k === 'steps');
-  const who = a.parent || a.kind === 'workflow' ? 'Prompt' : 'Prompt from the main agent';
+  const who = a.parent || a.kind === 'workflow' ? tr("Prompt") : tr("Prompt from the main agent");
 
   // Opens on the report when there is one, else at the newest line.
   useEffect(() => {
@@ -466,7 +467,7 @@ export default function AgentChat({ a, sessionId, t }: { a: AgentRow; sessionId:
       >
         <div className="ac-col" ref={col}>
           {t?.task && <Prompt text={t.task} who={who} name={a.name} />}
-          {!!act?.more && <p className="ac-gap">{act.more} earlier steps are not kept here</p>}
+          {!!act?.more && <p className="ac-gap">{tr(act.more === 1 ? "{n} earlier steps are not kept here##singular" : "{n} earlier steps are not kept here", { n: act.more })}</p>}
           {items.map((x) =>
             x.k === 'say' ? (
               <Say
@@ -476,9 +477,9 @@ export default function AgentChat({ a, sessionId, t }: { a: AgentRow; sessionId:
             ) : x.k === 'follow' ? <FollowUp key={x.key} f={x.f} note={x.note} />
               : <Steps key={x.key} list={x.list} running={running} fold={!(running && x === lastSteps)} />,
           )}
-          {loaded && !running && !items.length && <p className="ac-empty">Nothing recorded for this run.</p>}
+          {loaded && !running && !items.length && <p className="ac-empty">{tr("Nothing recorded for this run.")}</p>}
           {loaded && running && !items.length && (
-            <p className="ac-empty">{a.now ? 'Steps show here as the agent records them.' : "Waiting for the agent's first step."}</p>
+            <p className="ac-empty">{tr(a.now ? "Steps show here as the agent records them." : "Waiting for the agent's first step.")}</p>
           )}
           <Touched a={a} sessionId={sessionId} />
           <Tail a={a} />
@@ -487,15 +488,13 @@ export default function AgentChat({ a, sessionId, t }: { a: AgentRow; sessionId:
       {running && away && (
         <div className="ac-latest-at">
           <button type="button" className="tolatest" onClick={toLatest}>
-            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 2v8M2.5 6.5 6 10l3.5-3.5" /></svg>
-            Jump to live
-          </button>
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 2v8M2.5 6.5 6 10l3.5-3.5" /></svg>{tr("Jump to live")}</button>
         </div>
       )}
       {a.canMessage ? (
         <Composer a={a} sessionId={sessionId} onSent={sent} />
       ) : (
-        <p className="ac-in ac-off">{a.parent || a.kind === 'workflow' ? 'Workflow agents do not take messages.' : 'Messages cannot reach this agent now.'}</p>
+        <p className="ac-in ac-off">{tr(a.parent || a.kind === 'workflow' ? "Workflow agents do not take messages." : "Messages cannot reach this agent now.")}</p>
       )}
     </div>
   );

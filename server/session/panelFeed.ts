@@ -1,4 +1,5 @@
 import type { Panel } from '../protocol.ts';
+import { tr } from '../i18n.ts';
 import type { AgentTracker } from '../agents.ts';
 import { tuning } from '../profile.ts';
 import { guard } from './util.ts';
@@ -168,7 +169,7 @@ export class PanelFeed {
     const key = top.map((a) => `${a.id}:${a.endedAt}`).join('|');
     if (key === this.failedKey) return;
     this.failedKey = key;
-    this.failedAgents = top.map((a) => ({ id: a.id, name: a.name, error: a.summary || a.now || a.said || 'See the agent for details', endedAt: a.endedAt ?? 0 }));
+    this.failedAgents = top.map((a) => ({ id: a.id, name: a.name, error: a.summary || a.now || a.said || tr('See the agent for details'), endedAt: a.endedAt ?? 0 }));
     this.host.mapChanged();
   }
 }

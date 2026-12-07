@@ -1,4 +1,5 @@
 import type { GhCheck, GhCurrentPr, GhIssueItem, GhPrItem } from '../protocol.ts';
+import { tr } from '../i18n.ts';
 import { failText, gh, NETWORK_MS } from './exec.ts';
 
 // GitHub facts through the user's own gh login; one GraphQL call per state or list.
@@ -26,13 +27,13 @@ async function graphql<T>(cwd: string, query: string, vars: Record<string, strin
   for (const [k, v] of Object.entries(vars)) args.push('-f', `${k}=${v}`);
   for (const [k, v] of Object.entries(bools)) args.push('-F', `${k}=${v}`);
   const r = await gh(cwd, args);
-  if (!r.ok) return { ok: false, error: failText(r, 'Loading from GitHub') };
+  if (!r.ok) return { ok: false, error: failText(r, tr('Loading from GitHub')) };
   try {
     const body = JSON.parse(r.out) as { data?: T; errors?: { message: string }[] };
     if (!body.data) return { ok: false, error: body.errors?.[0]?.message ?? 'GitHub sent an empty answer.' };
     return { ok: true, value: body.data };
   } catch {
-    return { ok: false, error: 'GitHub sent an answer that could not be read.' };
+    return { ok: false, error: tr('GitHub sent an answer that could not be read.') };
   }
 }
 
@@ -92,7 +93,7 @@ export async function repoRemote(cwd: string, owner: string, name: string, head:
   const r = await graphql<Data>(cwd, STATE_QUERY, { owner, name, branch: head?.branch ?? '' }, { hasBranch: !!head });
   if (!r.ok) return r;
   const repo = r.value.repository;
-  if (!repo) return { ok: false, error: `GitHub has no repo ${owner}/${name} you can see.` };
+  if (!repo) return { ok: false, error: tr('GitHub has no repo {owner}/{name} you can see.', { owner, name }) };
   return {
     ok: true,
     value: {

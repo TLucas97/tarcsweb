@@ -1,3 +1,4 @@
+import { tr, trx } from './i18n.ts';
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { DiffDetail } from '../../server/protocol.ts';
 import { groupThoughts, groupTools, innerCalls, lastRow, useStore, type ThinkingItem, type ToolItem } from './store.ts';
@@ -32,14 +33,14 @@ export function DiffFrame({ d, state }: { d: DiffDetail; state: 'applied' | 'fai
         <span className="mono add">+{d.add}</span>
         <span className="mono rm">−{d.rm}</span>
         {state && <span className={`tag${state === 'failed' ? ' bad' : ''}`}>{state}</span>}
-        <SendTextBtn text={() => diffText(d)} what="the diff" />
+        <SendTextBtn text={() => diffText(d)} what={tr('the diff')} />
         <FxBtn label={d.path} />
       </div>
       <div className="diff mono">
         {d.lines.map(([k, t], i) => (
           <div key={i} className={k === '-' ? 'm' : k === '+' ? 'p' : 'c'}>{k === ' ' ? '  ' : `${k} `}{t}</div>
         ))}
-        {d.more > 0 && <div className="c">  … {d.more} more lines</div>}
+        {d.more > 0 && <div className="c">{tr('  … {n} more lines', { n: d.more })}</div>}
       </div>
     </div>
   );
@@ -48,7 +49,7 @@ export function DiffFrame({ d, state }: { d: DiffDetail; state: 'applied' | 'fai
 type Cat = 'read' | 'edit' | 'run' | 'search' | 'other';
 const catOf = (verb: string): Cat => (verb === 'read' ? 'read' : verb === 'edit' || verb === 'write' ? 'edit' : verb === 'run' || verb === 'background' ? 'run' : verb === 'search' ? 'search' : 'other');
 // The folded summary only breathes: open rows carry the marker, and the Working line below plays the activity.
-export const LiveLed = ({ label = 'Running' }: { label?: string }) => (
+export const LiveLed = ({ label = tr('Running') }: { label?: string }) => (
   <span className="tled" role="img" aria-label={label}><Led size="sm" pattern="calm" /></span>
 );
 
@@ -107,13 +108,13 @@ function scrambleIn(el: HTMLElement): (() => void) | undefined {
 function liveOf(t: ToolItem, more: number, inner?: ToolItem): ReactNode {
   if (inner && !t.result) {
     const n = t.calls?.length ?? 0;
-    return <span className="live">Running {t.verb} · {n} {n === 1 ? 'call' : 'calls'} · <span className="mono t1">{inner.summary}</span></span>;
+    return <span className="live">{tr('Running {tool}', { tool: t.verb })} · {tr(n === 1 ? '{n} call' : '{n} calls', { n })} · <span className="mono t1">{inner.summary}</span></span>;
   }
   const cat = catOf(t.verb);
   const lead = t.result
-    ? cat === 'run' ? 'Ran' : cat === 'read' ? 'Read' : cat === 'edit' ? (t.verb === 'write' ? 'Wrote' : 'Edited') : cat === 'search' ? 'Searched' : 'Used'
-    : cat === 'run' ? 'Running' : cat === 'read' ? 'Reading' : cat === 'edit' ? (t.verb === 'write' ? 'Writing' : 'Editing') : cat === 'search' ? 'Searching' : 'Using';
-  return <span className="live">{lead} <span className="mono t1">{cat === 'other' ? t.verb : t.summary}</span>{more > 0 && ` and ${more} more`}</span>;
+    ? tr(cat === 'run' ? 'Ran' : cat === 'read' ? 'Read##past' : cat === 'edit' ? (t.verb === 'write' ? 'Wrote' : 'Edited') : cat === 'search' ? 'Searched' : 'Used')
+    : tr(cat === 'run' ? 'Running##verb' : cat === 'read' ? 'Reading##verb' : cat === 'edit' ? (t.verb === 'write' ? 'Writing' : 'Editing') : cat === 'search' ? 'Searching' : 'Using');
+  return <span className="live">{lead} <span className="mono t1">{cat === 'other' ? t.verb : t.summary}</span>{more > 0 && tr(' and {n} more', { n: more })}</span>;
 }
 
 // "Read 6 files · Edited 2 · Ran pnpm lint", in the order the calls happened.
@@ -133,21 +134,21 @@ function summaryOf(tools: ToolItem[], tail?: ToolItem, thought?: number, inner?:
     const t = list[0];
     // Files count once however many calls touched them.
     const files = new Set(list.map((x) => x.summary)).size;
-    if (cat === 'read') parts.push(files === 1 ? one('Read', t) : `Read ${files} files`);
+    if (cat === 'read') parts.push(files === 1 ? one(tr('Read##past'), t) : tr('Read {n} files', { n: files }));
     else if (cat === 'edit') {
       const add = list.reduce((k, x) => k + (x.diff?.add ?? 0), 0);
       const rm = list.reduce((k, x) => k + (x.diff?.rm ?? 0), 0);
-      const lead = list.every((x) => x.verb === 'write') ? 'Wrote' : 'Edited';
-      parts.push(files === 1 ? <>{one(lead, t)} <span className="mono add">+{add}</span> <span className="mono rm">−{rm}</span></> : `Edited ${files}`);
-    } else if (cat === 'run') parts.push(n === 1 ? one('Ran', t) : `Ran ${n} commands`);
-    else if (cat === 'search') parts.push(n === 1 ? one('Searched', t) : `Searched ${n} times`);
-    else parts.push(n === 1 ? <>Used <span className="mono t1">{t.verb}</span></> : `Used ${n} tools`);
+      const lead = list.every((x) => x.verb === 'write') ? tr('Wrote') : tr('Edited');
+      parts.push(files === 1 ? <>{one(lead, t)} <span className="mono add">+{add}</span> <span className="mono rm">−{rm}</span></> : tr('Edited {n}', { n: files }));
+    } else if (cat === 'run') parts.push(n === 1 ? one(tr('Ran'), t) : tr('Ran {n} commands', { n }));
+    else if (cat === 'search') parts.push(n === 1 ? one(tr('Searched'), t) : tr('Searched {n} times', { n }));
+    else parts.push(n === 1 ? trx('Used {tool}', { tool: <span className="mono t1">{t.verb}</span> }) : tr('Used {n} tools', { n }));
   }
-  if (failed) parts.push(<span className="rm">{failed} failed</span>);
+  if (failed) parts.push(<span className="rm">{tr('{n} failed', { n: failed })}</span>);
   // Idle with calls still open: the turn ended (stop, crash) before they answered.
   const stopped = tail ? 0 : tools.filter((t) => !t.result).length;
-  if (stopped) parts.push(<span className="tst">{stopped} stopped</span>);
-  if (thought !== undefined) parts.push(<span className="tthought">Thought{thought > 0 && <> <span className="mono">{thought}s</span></>}</span>);
+  if (stopped) parts.push(<span className="tst">{tr('{n} stopped', { n: stopped })}</span>);
+  if (thought !== undefined) parts.push(<span className="tthought">{tr('Thought')}{thought > 0 && <> <span className="mono">{thought}s</span></>}</span>);
   if (tail) parts.push(liveOf(tail, pending.filter((t) => t !== tail).length, inner));
   return parts.flatMap((p, i) => (i ? [<span key={`s${i}`} className="sep2"> · </span>, <span key={i}>{p}</span>] : [<span key={i}>{p}</span>]));
 }
@@ -157,12 +158,12 @@ function summaryOf(tools: ToolItem[], tail?: ToolItem, thought?: number, inner?:
 function RunState({ t, live }: { t: ToolItem; live: boolean }) {
   const job = useStore((s) => (t.verb === 'background' && s.current ? s.panelIdx[s.current]?.procs[t.id] : undefined));
   if (live) return null;
-  if (!t.result) return <span className="tst">stopped</span>;
-  if (t.result.error || job === 'failed') return <span className="tst bad">failed</span>;
-  if (job === 'stopped') return <span className="tst">stopped</span>;
-  if (t.verb === 'background' && job !== 'done') return <span className="tst">{job === 'running' ? 'running · see Processes' : 'see Processes'}</span>;
+  if (!t.result) return <span className="tst">{tr('stopped')}</span>;
+  if (t.result.error || job === 'failed') return <span className="tst bad">{tr('failed')}</span>;
+  if (job === 'stopped') return <span className="tst">{tr('stopped')}</span>;
+  if (t.verb === 'background' && job !== 'done') return <span className="tst">{tr(job === 'running' ? 'running · see Processes' : 'see Processes')}</span>;
   return (
-    <span className="tst ok" aria-label="Done" title="Done">
+    <span className="tst ok" aria-label={tr('Done')} title={tr('Done')}>
       <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true"><path d="m2.5 6.5 2.3 2.3 4.7-5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
     </span>
   );
@@ -180,15 +181,15 @@ function FailedOutput({ id, command }: { id: string; command: string }) {
     if (!sid || !connected || (had && had !== 'loading')) return;
     if (send({ type: 'tool-output-load', sessionId: sid, id })) markOutputLoading(key);
   }, [key, connected]);
-  if (!out || out === 'loading') return <div className="tout-note">Loading output…</div>;
-  if (!out.lines) return <div className="tout-note">The full output is no longer kept.</div>;
+  if (!out || out === 'loading') return <div className="tout-note">{tr('Loading output…')}</div>;
+  if (!out.lines) return <div className="tout-note">{tr('The full output is no longer kept.')}</div>;
   const lines = out.lines;
   const text = () => `Failed command:\n${fenced(`$ ${command}`, 'sh')}\n${out.more ? `Last ${lines.length} lines of output` : 'Output'}:\n${fenced(lines.join('\n'))}`;
   return (
     <>
       <div className="tout-note">
-        {out.more ? `Last ${lines.length} lines` : 'Output'}
-        <SendTextBtn text={text} what="the command and its output" className="btnx stc-txt tout-btn" />
+        {out.more ? tr('Last {n} lines', { n: lines.length }) : tr('Output')}
+        <SendTextBtn text={text} what={tr('the command and its output')} className="btnx stc-txt tout-btn" />
       </div>
       <pre className="tout">{lines.join('\n')}</pre>
     </>
@@ -228,12 +229,12 @@ function ToolRow({ t, live, fresh }: { t: ToolItem; live: boolean; fresh: boolea
   return (
     <li ref={li} className={err ? 'bad' : live ? 'live' : undefined} aria-current={live ? 'step' : undefined} data-id={t.id}>
       {d ? (
-        <button className="trow" aria-expanded={open} onClick={(e) => toggle(e.currentTarget)} title={open ? 'Hide the diff' : 'Show the diff'}>
+        <button className="trow" aria-expanded={open} onClick={(e) => toggle(e.currentTarget)} title={tr(open ? 'Hide the diff' : 'Show the diff')}>
           <span className="v">{t.verb}</span>{file ? <MidCut text={t.summary} className="s" title={false} /> : <span className="s">{t.summary}</span>}
           <span className="add">+{d.add}</span><span className="rm">−{d.rm}</span><ChevSmall />
         </button>
       ) : t.calls?.length ? (
-        <button className="trow" aria-expanded={open} onClick={(e) => toggle(e.currentTarget)} title={open ? 'Hide the calls' : 'Show the calls the program made'}>
+        <button className="trow" aria-expanded={open} onClick={(e) => toggle(e.currentTarget)} title={tr(open ? 'Hide the calls' : 'Show the calls the program made')}>
           <span className="v">{t.verb}</span><span className="s">{t.summary}</span>
           <CallCount t={t} /><ChevSmall />
         </button>
@@ -247,7 +248,7 @@ function ToolRow({ t, live, fresh }: { t: ToolItem; live: boolean; fresh: boolea
         <div className="terr" title={brief ? err : undefined}>
           {brief || err}
           {run && brief !== undefined && (
-            <button type="button" className="btnx tout-btn" aria-expanded={showOut} onClick={() => setShowOut(!showOut)}>{showOut ? 'Hide output' : 'Show output'}</button>
+            <button type="button" className="btnx tout-btn" aria-expanded={showOut} onClick={() => setShowOut(!showOut)}>{tr(showOut ? 'Hide output' : 'Show output')}</button>
           )}
         </div>
       )}
@@ -271,7 +272,7 @@ function CallCount({ t }: { t: ToolItem }) {
   const n = t.calls?.length ?? 0;
   return (
     <span className="tcount">
-      {n} {n === 1 ? 'call' : 'calls'}{failed > 0 && <> · <span className="bad">{failed} failed</span></>}
+      {tr(n === 1 ? '{n} call' : '{n} calls', { n })}{failed > 0 && <> · <span className="bad">{tr('{n} failed', { n: failed })}</span></>}
     </span>
   );
 }

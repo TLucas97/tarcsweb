@@ -1,5 +1,6 @@
+import { tr } from './i18n.ts';
 import { useEffect, useRef, useState, type Ref, type RefObject } from 'react';
-import { lastRow, useStore } from './store.ts';
+import { currentLimits, lastRow, useStore } from './store.ts';
 import { send } from './socket.ts';
 import { reduceMotion, useTicker } from './bits.tsx';
 import { handoffLive } from './handoff.ts';
@@ -48,19 +49,19 @@ function Line({ mode, end, bot, ref }: { mode: Mode; end: End | null; bot: boole
   const sid = useStore((s) => s.current);
   const step = useStore((s) => (s.current ? s.maps[s.current]?.now : undefined));
   const main = useStore((s) => (s.current ? s.panels[s.current]?.agents.find((a) => a.main) : undefined));
-  const resetsAt = useStore((s) => s.limits?.resetsAt ?? null);
+  const resetsAt = useStore((s) => currentLimits(s)?.resetsAt ?? null);
   // Offline, nothing on screen can still be true, so the clock stops and the line says so.
   const offline = useStore((s) => !s.connected);
   const now = useTicker(!end && !offline, 1000);
   const text =
-    end ? (end === 'done' ? 'Done' : 'Stopped on an error')
-    : offline ? 'Reconnecting…'
+    end ? tr(end === 'done' ? 'Done' : 'Stopped on an error')
+    : offline ? tr('Reconnecting…')
     : mode === 'limited'
-      ? `Rate limited${resetsAt ? ` · resets in ${dur(resetsAt - now)}` : ''}`
+      ? tr('Rate limited') + (resetsAt ? tr(' · resets in {time}', { time: dur(resetsAt - now) }) : '')
       // The line only shows with nothing left to answer, so a "Waiting for" step is from before the click.
-      : mode === 'compact' ? 'Compacting the conversation' : step && !/^(Idle|Waiting for)/.test(step) ? step : 'Thinking';
+      : mode === 'compact' ? tr('Compacting the conversation') : step && !/^(Idle|Waiting for)/.test(step) ? (step === 'Writing a reply' ? tr('Writing a reply') : step === 'Writing a visual' ? tr('Writing a visual') : step === 'Writing a prototype' ? tr('Writing a prototype') : step) : tr('Thinking');
   const running = main?.state === 'running';
-  const label = end || offline ? text : mode === 'compact' ? 'Compacting the conversation' : mode === 'limited' ? text : 'Working';
+  const label = end || offline ? text : mode === 'compact' ? tr('Compacting the conversation') : mode === 'limited' ? text : tr('Working');
   // Compacting folds the robot into its wheel; the LED keeps the calm it had before.
   const robot: RobotState = end === 'stopped' ? 'idle' : end ?? (offline ? 'calm' : mode === 'work' ? activityOf(step) : mode === 'compact' ? 'handoff' : 'calm');
   return (
@@ -68,16 +69,16 @@ function Line({ mode, end, bot, ref }: { mode: Mode; end: End | null; bot: boole
       {bot && <Robot size={SIZE} state={robot} led={!end && mode === 'compact' ? 'calm' : undefined} lead working />}
       <span className="step mono" title={text} aria-hidden="true">
         {/* The countdown changes every second, so only the leading words flip. */}
-        <Flap text={!end && !offline && mode === 'limited' ? 'Rate limited' : text} hold={HOLD} />
-        {!end && !offline && mode === 'limited' && resetsAt && <span className="rest">{text.slice('Rate limited'.length)}</span>}
+        <Flap text={!end && !offline && mode === 'limited' ? tr('Rate limited') : text} hold={HOLD} />
+        {!end && !offline && mode === 'limited' && resetsAt && <span className="rest">{text.slice(tr('Rate limited').length)}</span>}
       </span>
       <span className="sr" role="status">{label}</span>
       {!end && running && mode !== 'limited' && (
         <span className="st mono"><Flap tiles text={clock(now - main.startedAt)} hops={TIMER_HOPS} /></span>
       )}
       {!end && !offline && (
-        <button type="button" className="k" title="Stop (Esc)" aria-label="Stop" data-robot-react="tense" onClick={() => sid && send({ type: 'interrupt', sessionId: sid })}>
-          <kbd>esc</kbd>stop
+        <button type="button" className="k" title={tr('Stop (Esc)')} aria-label={tr('Stop')} data-robot-react="tense" onClick={() => sid && send({ type: 'interrupt', sessionId: sid })}>
+          <kbd>esc</kbd>{tr('stop')}
         </button>
       )}
     </div>
@@ -128,7 +129,7 @@ function useEnding(on: boolean, hush: boolean, stopReacts: boolean, box: RefObje
 
 function useTurnFacts() {
   const compacting = useStore((s) => !!(s.current && s.maps[s.current]?.usage.compacting));
-  const limited = useStore((s) => s.limits?.status === 'rejected');
+  const limited = useStore((s) => currentLimits(s)?.status === 'rejected');
   const working = useStore((s) => s.status === 'working');
   const asks = useStore((s) => s.asks > 0);
   // The handoff card shows its own live step.

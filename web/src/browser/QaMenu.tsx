@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { currentSummary, useStore } from '../store.ts';
 import { putCommand } from '../SendToChat.tsx';
@@ -28,7 +29,7 @@ export function QaMenu({ onPick }: { onPick: () => void }) {
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
-  const why = useStore((s) => (!s.current ? 'Open a Claude conversation first' : currentSummary(s)?.caps?.slash === false ? "Codex tabs don't load these skills" : null));
+  const why = useStore((s) => (!s.current ? tr("Open a Claude conversation first") : currentSummary(s)?.caps?.slash === false ? tr("Codex tabs don't load these skills") : null));
 
   useEffect(() => {
     const pop = popRef.current!;
@@ -48,7 +49,7 @@ export function QaMenu({ onPick }: { onPick: () => void }) {
   const pick = (cmd: string) => {
     popRef.current!.hidePopover();
     onPick();
-    if (!putCommand(cmd)) useStore.setState({ notice: 'No composer is open to put the command in', noticeInfo: false });
+    if (!putCommand(cmd)) useStore.setState({ notice: tr("No composer is open to put the command in"), noticeInfo: false });
   };
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
@@ -62,12 +63,12 @@ export function QaMenu({ onPick }: { onPick: () => void }) {
     <>
       <button
         type="button" ref={btnRef} className={`brw-nav brw-qa${open ? ' open' : ''}`} popoverTarget={POP}
-        aria-haspopup="menu" aria-expanded={open} aria-label="Test this app with Claude" title="Test this app with Claude"
+        aria-haspopup="menu" aria-expanded={open} aria-label={tr("Test this app with Claude")} title={tr("Test this app with Claude")}
       >
         <QaIcon />
       </button>
-      <div className="pop ctx brw-qa-pop" id={POP} popover="auto" ref={popRef} role="menu" aria-label="Test this app" onKeyDown={onKeyDown}>
-        <div className="pg"><span>Fills in the composer</span></div>
+      <div className="pop ctx brw-qa-pop" id={POP} popover="auto" ref={popRef} role="menu" aria-label={tr("Test this app")} onKeyDown={onKeyDown}>
+        <div className="pg"><span>{tr("Fills in the composer")}</span></div>
         {ITEMS.map(({ cmd, name, desc, Icon }) => (
           <button key={cmd} type="button" className="mi" role="menuitem" disabled={!!why} title={why ?? `/${cmd}`} onClick={() => pick(cmd)}>
             <span className="nm2"><Icon />{name}</span><small>{why ?? desc}</small>

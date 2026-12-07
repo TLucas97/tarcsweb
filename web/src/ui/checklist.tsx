@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { tr, trx } from '../i18n.ts';
 import { InlineText } from '../InlineText.tsx';
 import { Card } from './card.tsx';
 import { schema, type Data } from './checklist.schema.ts';
@@ -13,7 +14,7 @@ function markOf(it: Data['items'][number]): Mark {
   return d === true || d === 1 || (typeof d === 'string' && /^(true|yes|done|x|1)$/i.test(d.trim())) ? 'done' : 'todo';
 }
 
-const SAY: Record<Mark, string> = { done: 'Done: ', todo: 'Not done: ', blocked: 'Blocked: ' };
+const SAY: Record<Mark, string> = { done: tr('Done: '), todo: tr('Not done: '), blocked: tr('Blocked: ') };
 const ICON: Record<Mark, ReactNode> = {
   done: (
     <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -51,17 +52,16 @@ function Checklist({ b }: { b: Data }) {
   const blocked = marks.filter((m) => m === 'blocked').length;
   const n = b.items.length;
   return (
-    <Card title={b.title} label="Checklist" stage={enter} className="ub-cl">
+    <Card title={b.title} label={tr('Checklist')} stage={enter} className="ub-cl">
       <div className="ub-cl-p">
         <span className="ub-cl-tally">
           {/* The hidden copy reserves the final width, so counting never moves the line. */}
-          <b className="ub-cl-num">
+          {trx('{done} of {n} done', { n, done: <b className="ub-cl-num">
             <span className="ub-sr">{done}</span>
             <span className="ub-ghost" aria-hidden="true">{done}</span>
             <span className="ub-cl-cnt" aria-hidden="true">{done}</span>
-          </b>{' '}
-          of {n} done
-          {blocked > 0 && <span className="ub-cl-bk"> · {blocked} blocked</span>}
+          </b> })}
+          {blocked > 0 && <span className="ub-cl-bk">{tr(' · {n} blocked', { n: blocked })}</span>}
         </span>
         <span className="ub-cl-bar" aria-hidden="true">
           <i className="ub-cl-f" style={{ width: `${(done / n) * 100}%` }}></i>
@@ -85,4 +85,4 @@ function Checklist({ b }: { b: Data }) {
   );
 }
 
-export const checklist = defineUi({ schema, Component: Checklist, label: 'Building checklist…' });
+export const checklist = defineUi({ schema, Component: Checklist, label: tr('Building checklist…') });

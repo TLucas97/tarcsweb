@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { currentSummary, useStore } from '../store.ts';
 import { Chev, baseName } from '../bits.tsx';
@@ -49,7 +50,7 @@ export function RunBar() {
     <>
       <button
         ref={pillEl} type="button" className="rb-pill" popoverTarget="rbCard" aria-expanded={open} aria-controls="rbCard"
-        aria-label={`Project commands for ${name}${text ? `: ${text}` : ''}`} title={text ? `${name} · ${text}` : name} onPointerEnter={() => void loadCard()}
+        aria-label={text ? tr("Project commands for {name}: {status}", { name, status: text }) : tr("Project commands for {name}", { name })} title={text ? `${name} · ${text}` : name} onPointerEnter={() => void loadCard()}
       >
         <RunDot tone={tone} />
         <span className="rb-lbl">
@@ -58,7 +59,7 @@ export function RunBar() {
         </span>
         <Chev />
       </button>
-      <div className="pop rb-card" id="rbCard" popover="auto" ref={popEl} aria-label={`Project commands for ${name}`}>
+      <div className="pop rb-card" id="rbCard" popover="auto" ref={popEl} aria-label={tr("Project commands for {name}", { name })}>
         {ever && <ChunkGuard><Suspense fallback={null}><RunCard open={open} /></Suspense></ChunkGuard>}
       </div>
     </>

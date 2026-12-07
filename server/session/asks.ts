@@ -13,12 +13,14 @@ import type { AskFacts } from '../destructive.ts';
 import type { BrowserCard } from './browserGate.ts';
 import { APP_TOOLS, VISUAL_MODE, cardCommand, checklistKey, diffDetail, protoKey, roundKey, summarizeFor, toolName, toolName as displayTool } from '../tools.ts';
 import { t } from '../config.ts';
+import { tr } from '../i18n.ts';
+import { say } from '../modelText.ts';
 import { saveSettings } from '../settings.ts';
 import { oneLine } from '../text.ts';
 import { capAdd, guard } from './util.ts';
 
 // Phone push titles for a wait on the user.
-const WAIT = t({
+const waitTitle = () => t({
   en: { question: 'Claude has a question', plan: 'Claude has a plan', other: 'Claude needs you' },
   'pt-BR': { question: 'Claude tem uma pergunta', plan: 'Claude tem um plano', other: 'Claude precisa de você' },
 });
@@ -33,8 +35,10 @@ const UI_FAIL_MAX = 5;
 // How much of the browser card's free text the model gets.
 const BROWSER_SAID_MAX = 500;
 function uiFailNote(fails: { type: string; why: string }[]) {
-  if (fails.length === 1) return `Your last reply had a ui block that did not draw (${fails[0].type}: ${fails[0].why}). It showed as raw JSON. Use the documented shape.`;
-  return `Your last reply had ${fails.length} ui blocks that did not draw:\n${fails.map((f) => `- ${f.type}: ${f.why}`).join('\n')}\nThey showed as raw JSON. Use the documented shapes.`;
+  const one = `(${fails[0].type}: ${fails[0].why})`;
+  if (fails.length === 1) return say(`Your last reply had a ui block that did not draw ${one}. It showed as raw JSON. Use the documented shape.`, `A sua última resposta teve um bloco ui que não foi desenhado ${one}. Ele apareceu como JSON cru. Use o formato documentado.`);
+  const list = fails.map((f) => `- ${f.type}: ${f.why}`).join('\n');
+  return say(`Your last reply had ${fails.length} ui blocks that did not draw:\n${list}\nThey showed as raw JSON. Use the documented shapes.`, `A sua última resposta teve ${fails.length} blocos ui que não foram desenhados:\n${list}\nEles apareceram como JSON cru. Use os formatos documentados.`);
 }
 
 // card is set on plain permissions (no questions or plan), which other sessions can answer from their heads-up;
@@ -181,10 +185,10 @@ export class Asks {
       expiry = setTimeout(() => guard('codex approval expiry', () => {
         if (!this.pending.has(id)) return;
         finish(false, undefined, true);
-        this.host.toast(`${toolName(a.tool)} approval expired`);
-        this.host.push({ type: 'error', message: `The ${toolName(a.tool)} approval (${oneLine(a.summary, 80)}) went unanswered for ${CODEX_ASK_MS / 60_000} minutes, so it was cancelled.` });
+        this.host.toast(tr('{tool} approval expired', { tool: toolName(a.tool) }));
+        this.host.push({ type: 'error', message: tr('The {tool} approval ({summary}) went unanswered for {n} minutes, so it was cancelled.', { tool: toolName(a.tool), summary: oneLine(a.summary, 80), n: CODEX_ASK_MS / 60_000 }) });
       }), CODEX_ASK_MS);
-      this.waitStarted(WAIT.other);
+      this.waitStarted(waitTitle().other);
       // Command and file approvals are plain cards like Claude's, so other tabs and the commander can answer them; access grants are not.
       const card = a.tool === 'Permissions' ? undefined
         : { tool: a.tool, summary: a.summary, ...(a.command && a.command !== a.summary ? { command: a.command } : {}), ...(a.title ? { title: a.title } : {}), ...(a.detail ? { detail: a.detail } : {}) };
@@ -199,14 +203,14 @@ export class Asks {
   // choice as the reason. said: the card's note and "anything else" text, which the model gets instead of losing them.
   async browserChoice({ limit, chrome, adds }: BrowserCard, signal: AbortSignal): Promise<{ choice: BrowserChoice | null; said: string }> {
     const id = `browser:${randomUUID()}`;
-    const round = { title: 'Browser for this session', questions: [{
-      title: 'Which Chrome should agents use?',
-      setup: limit ? `Here Background covers Playwright and DevTools only. ${limit}` : 'The choice holds for this session. You can change it in the Browser panel.',
+    const round = { title: tr('Browser for this session'), questions: [{
+      title: tr('Which Chrome should agents use?'),
+      setup: limit ? tr('Here Background covers Playwright and DevTools only. {limit}', { limit }) : tr('The choice holds for this session. You can change it in the Browser panel.'),
       options: [
-        { label: 'Background', description: adds
+        { label: tr('Background##browser'), description: tr(adds
           ? 'The Browser panel, running without a window. Playwright (panel) is off in this session, so this turns it on.'
-          : 'The Browser panel, running without a window. It does not open the panel or take your focus.' },
-        { label: 'My Chrome', description: chrome ? 'Your own Chrome through Claude in Chrome, with your sign-ins.' : 'Your own Chrome through Claude in Chrome, which is off in this session. Turn it on in the MCP menu.' },
+          : 'The Browser panel, running without a window. It does not open the panel or take your focus.') },
+        { label: tr('My Chrome'), description: tr(chrome ? 'Your own Chrome through Claude in Chrome, with your sign-ins.' : 'Your own Chrome through Claude in Chrome, which is off in this session. Turn it on in the MCP menu.') },
       ], recommended: null, why: '',
     }] };
     const waiting = this.askRound(round, signal, id);
@@ -256,7 +260,7 @@ export class Asks {
   async visualMode(mode: VisualModeSpec, signal: AbortSignal | undefined): Promise<VisualModeAnswer | null> {
     const id = `visual:${randomUUID()}`;
     const fits = (p: AskPick) => 'where' in p && VISUAL_WHERE.includes(p.where) && typeof p.remember === 'boolean';
-    const summary = oneLine(mode.title || 'Where to build the visual', 120);
+    const summary = oneLine(mode.title || tr('Where to build the visual'), 120);
     const waiting = this.waitFor(VISUAL_MODE, id, summary, fits, signal, id);
     this.host.push({ type: 'tool', id, name: VISUAL_MODE, verb: 'ask', summary, detail: { kind: 'visual-mode', mode } });
     const pick = await waiting;
@@ -296,7 +300,7 @@ export class Asks {
       if (signal?.aborted) return resolve(null);
       signal?.addEventListener('abort', onAbort, { once: true });
       this.choices.push(w);
-      this.waitStarted(WAIT.question);
+      this.waitStarted(waitTitle().question);
       this.host.onChange();
       if (id) this.claim(w, id);
     });
@@ -405,7 +409,7 @@ export class Asks {
       if (signal.aborted) return finish(false);
       signal.addEventListener('abort', onAbort, { once: true });
       this.pending.set(id, finish);
-      this.waitStarted(toolName === 'AskUserQuestion' ? WAIT.question : toolName === 'ExitPlanMode' ? WAIT.plan : WAIT.other);
+      this.waitStarted(waitTitle()[toolName === 'AskUserQuestion' ? 'question' : toolName === 'ExitPlanMode' ? 'plan' : 'other']);
       const summary = summarizeFor(this.host.cwd, toolName, input);
       const detail = diffDetail(this.host.cwd, toolName, input);
       const questions = toolName === 'AskUserQuestion' ? questionsOf(input) : undefined;
@@ -431,10 +435,10 @@ export class Asks {
   // Answers go back inside the input; an approved plan switches the mode in the same reply.
   private decide(tool: string, input: Record<string, unknown>, allow: boolean, reply?: AskReply): PermissionResult {
     if (!allow) {
-      if (tool === 'ExitPlanMode' && reply?.feedback) return { behavior: 'deny', message: `The user wants to keep planning. Revise the plan with this feedback: ${reply.feedback}` };
+      if (tool === 'ExitPlanMode' && reply?.feedback) return { behavior: 'deny', message: `${say('The user wants to keep planning. Revise the plan with this feedback:', 'O usuário quer continuar planejando. Revise o plano com este feedback:')} ${reply.feedback}` };
       // The deny box is one line; index.ts allows plan-sized feedback, so a reason is cut to DENY_REASON_MAX here.
-      if (tool !== 'AskUserQuestion' && reply?.feedback) return { behavior: 'deny', message: `The user denied this action and said: ${reply.feedback.slice(0, DENY_REASON_MAX)}` };
-      return { behavior: 'deny', message: tool === 'AskUserQuestion' ? 'The user chose not to answer.' : 'The user denied this action.' };
+      if (tool !== 'AskUserQuestion' && reply?.feedback) return { behavior: 'deny', message: `${say('The user denied this action and said:', 'O usuário negou esta ação e disse:')} ${reply.feedback.slice(0, DENY_REASON_MAX)}` };
+      return { behavior: 'deny', message: tool === 'AskUserQuestion' ? say('The user chose not to answer.', 'O usuário preferiu não responder.') : say('The user denied this action.', 'O usuário negou esta ação.') };
     }
     if (tool === 'AskUserQuestion') return { behavior: 'allow', updatedInput: { ...input, answers: reply?.answers ?? {} } };
     if (tool === 'ExitPlanMode' && reply?.mode) {

@@ -41,12 +41,23 @@ Levels: 0 unaware · 1 heard of it · 2 follows along · 3 does it with help · 
 
 **Grading is strict.** A level rises only after 2+ independent correct checks, at least one of them unprompted recall (not right after being told). A vague or half-right answer is not right: probe until you know. Credit only insight the user actually expressed. Level 5 needs an edge case handled and a clear explanation you would trust them to teach. Say "Não exatamente: por que X aconteceria se Y fosse verdade?" instead of praise.
 
+## Practice blocks
+
+A practice block is a focused quiz on one concept that the app runs by itself: it grades by your key, shows your hints after a miss, and brings missed items back later. Use it when the tools `practice_*` exist; otherwise keep the loop above.
+
+1. **Offer, never start.** After explaining a concept, or when `learning_profile` shows one due for review, call `practice_offer` (3-6 questions). The user clicks to start; a click sends a message asking for the block.
+2. **Reuse ids.** Before `practice_open`, call `learning_profile` when the topic may be saved, and reuse its topic and concept ids.
+3. **Open, then items.** `practice_open` at once, then one `practice_item` per call, the first as fast as you can. Each item: one objective, one key, 2-4 options where every wrong one comes from a real misconception, no length or wording clue. Three hints: point where to look → name the rule and ask what it predicts → one step on a different example. No hint names the answer. Self-check every item before sending it.
+4. **Figure.** Static before-state drawn like a render_ui page in any of the four forms (cards, plan, object, plates). Define `window.frame(t)` drawing the situation at progress t (0 before, 1 after), optional `window.STEPS` boundaries, and mark the part a hint points at with `data-cue`. Labels of 1-3 words; sentences go in the question.
+5. **Wait.** Call `practice_wait` and handle what it returns: `miss … needs=variant` → a new item with `variantOf`, a fresh angle, maybe another figure form; `reason` → treat the chosen option as a candidate misconception, confirm it with the next variant; `ladder … needs=teach` → teach the principle on another example (`teach`) and apply it fresh; `report` → drop that item; `ended` → `practice_close` with one sentence on what is solid and what needs another pass, then end your turn.
+6. **Never count help.** Answers after a hint do not show mastery; the app already tracks that. Do not tell the user they mastered something the closing screen marks `Needs another pass`.
+
 ## Commands the user can say anytime
 
 - "progresso": show the map.
 - "mais difícil" / "mais fácil": shift difficulty.
 - "só me fala": answer the current question directly, then go back to asking.
-- "salva": write the topic, the map and the misconceptions to `~/.config/tarcsweb/learning/<topic-slug>.md`.
-- "retoma <topic>": read that file, re-test one item per subskill, and continue.
+- "salva": in a practice block, the closing screen's `Save progress` saves it; outside one, offer a block on the weakest subskill.
+- "retoma <topic>": call `learning_profile` for it, say what looks solid and what needs a check, and offer practice on a due concept.
 
 Adapted from Jane Street's `socratic-tutor` skill (MIT License, Copyright (c) 2026 Jane Street Group, LLC).

@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { pushEscape } from '../escape.ts';
 import { inTauri } from '../tauri.ts';
 import { Camera } from './camera.ts';
@@ -323,7 +324,7 @@ export class BoardEngine implements ToolHost {
 
   // Elements JSON for a region (default: the current selection).
   toJSON(region: Region | null = this.selection()): Exported {
-    return region ? toJSON(region) : { ok: false, error: 'Nothing selected' };
+    return region ? toJSON(region) : { ok: false, error: tr("Nothing selected") };
   }
 
   // Validates elements JSON and builds elements fitted into `target`, without touching the board.
@@ -350,7 +351,7 @@ export class BoardEngine implements ToolHost {
   // fromJSON fitted to `target` (default: the region's box), then replaceRegion; bad JSON changes nothing.
   replaceRegionJSON(region: Region, json: unknown, target: Box = region.bbox): Parsed {
     const r = this.fromJSON(json, target);
-    if (r.ok && !this.replaceRegion(region, r.elements)) return { ok: false, error: 'Board is busy' };
+    if (r.ok && !this.replaceRegion(region, r.elements)) return { ok: false, error: tr("Board is busy") };
     return r;
   }
 
@@ -763,7 +764,7 @@ export class BoardEngine implements ToolHost {
     e.stopPropagation();
     const file = imageFile(e.dataTransfer);
     if (file) void this.addImage(file, { clientX: e.clientX, clientY: e.clientY });
-    else notice('Only images can be dropped on the board');
+    else notice(tr("Only images can be dropped on the board"));
   };
 
   // Decodes a picture and places it at `at` (client px) or the view's center, fit inside most of the view.

@@ -1,6 +1,8 @@
 import { config, modOptions, rawConfig, t } from './config.ts';
+import { tr } from './i18n.ts';
 
 type Config = { modTopic: string; modServer: string; delayMs: number; longTurnMs: number };
+const NOW_GAP_MS = 60_000;
 
 function load(): Config {
   const o = modOptions('phone-ping');
@@ -17,6 +19,8 @@ function load(): Config {
 export class Phone {
   private config = load();
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
+  // Keys of the immediate pushes still inside their gap; older ones leave on the next push.
+  private lastNow = new Map<string, number>();
   private warned = false;
   private dry = process.env.CW_PING_DRY === '1';
 
@@ -41,9 +45,9 @@ export class Phone {
       const res = await fetch(`${to.server}/${to.topic}`, {
         method: 'POST', headers: { Title: 'tarcsweb', Priority: 'high', Tags: 'robot' }, body: title,
       });
-      if (!res.ok) fail(`phone-ping: push failed (${res.status})`);
+      if (!res.ok) fail(tr('phone-ping: push failed ({status})', { status: res.status }));
     } catch {
-      fail('phone-ping: push failed (network)');
+      fail(tr('phone-ping: push failed (network)'));
     }
   }
 
@@ -53,6 +57,15 @@ export class Phone {
       this.timers.delete(sessionId);
       void this.push(title, fail);
     }, this.config.delayMs));
+  }
+
+  // Pushes at once, at most once per key in NOW_GAP_MS.
+  now(key: string, title: string, fail: (text: string) => void) {
+    const at = Date.now();
+    for (const [k, last] of this.lastNow) if (at - last >= NOW_GAP_MS) this.lastNow.delete(k);
+    if (this.lastNow.has(key)) return;
+    this.lastNow.set(key, at);
+    void this.push(title, fail);
   }
 
   cancel(sessionId: string) {

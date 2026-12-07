@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useLayoutEffect, useRef } from 'react';
 import { create } from 'zustand';
 import { onSent, useStore } from './store.ts';
@@ -49,8 +50,8 @@ export function InlineRead({ id, text, live }: { id: string; text: string; live:
   if (live || !text.trim()) return null;
   if (on) return <InlineBar id={id} text={text} />;
   return (
-    <button type="button" className="ird ird-go" data-id={id} aria-label="Guided reading here" title="Guided reading here (or right-click a word)" onClick={() => useInline.setState({ id, at: null })}>
-      {PLAY}Read
+    <button type="button" className="ird ird-go" data-id={id} aria-label={tr('Guided reading here')} title={tr('Guided reading here (or right-click a word)')} onClick={() => useInline.setState({ id, at: null })}>
+      {PLAY}{tr('Read##verb')}
     </button>
   );
 }
@@ -174,21 +175,21 @@ function InlineBar({ id, text }: { id: string; text: string }) {
     return () => document.removeEventListener('keydown', onKey);
   }, []);
 
-  const playTitle = r.playing ? 'Pause' : r.atEnd ? 'Read again' : 'Play';
+  const playTitle = tr(r.playing ? 'Pause' : r.atEnd ? 'Read again' : 'Play');
   return (
-    <div className="ird ird-bar" data-id={id} ref={box} role="toolbar" aria-label="Guided reading" aria-orientation="vertical">
-      <button type="button" ref={playBtn} className="ird-play" onClick={r.toggle} aria-label={playTitle} title={`${playTitle} (Space)`}>
+    <div className="ird ird-bar" data-id={id} ref={box} role="toolbar" aria-label={tr('Guided reading')} aria-orientation="vertical">
+      <button type="button" ref={playBtn} className="ird-play" onClick={r.toggle} aria-label={playTitle} title={tr('{action} (Space)', { action: playTitle })}>
         {r.playing ? PAUSE : PLAY}
       </button>
-      <button type="button" onClick={() => r.speed(20)} aria-label="Faster" title="Faster">+</button>
-      <span className="ird-wpm" title={`${r.wpm} words per minute`}>
+      <button type="button" onClick={() => r.speed(20)} aria-label={tr('Faster')} title={tr('Faster')}>+</button>
+      <span className="ird-wpm" title={tr('{n} words per minute', { n: r.wpm })}>
         {r.wpm}
-        <small>wpm</small>
+        <small>{tr('wpm')}</small>
       </span>
-      <button type="button" onClick={() => r.speed(-20)} aria-label="Slower" title="Slower">−</button>
+      <button type="button" onClick={() => r.speed(-20)} aria-label={tr('Slower')} title={tr('Slower')}>−</button>
       <span className="ird-sep" aria-hidden="true"></span>
-      <button type="button" onClick={full} aria-label="Continue full screen" title="Continue full screen">{EXPAND}</button>
-      <button type="button" onClick={close} aria-label="Stop reading" title="Stop reading (Esc)">{X}</button>
+      <button type="button" onClick={full} aria-label={tr('Continue full screen')} title={tr('Continue full screen')}>{EXPAND}</button>
+      <button type="button" onClick={close} aria-label={tr('Stop reading')} title={tr('Stop reading (Esc)')}>{X}</button>
     </div>
   );
 }

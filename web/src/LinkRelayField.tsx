@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useId, useState } from 'react';
 import { saveSettings, useSetup } from './setup.ts';
 
@@ -24,7 +25,7 @@ export function LinkRelayField({ onSaved }: { onSaved?: () => void }) {
         onSaved?.();
       }
     }}>
-      <div className="set-l"><label htmlFor={id}>Link relay</label></div>
+      <div className="set-l"><label htmlFor={id}>{tr("Link relay")}</label></div>
       <div className="set-row">
         <input
           id={id} data-first="" className="set-in mono" inputMode="url" value={draft ?? relay}
@@ -32,7 +33,7 @@ export function LinkRelayField({ onSaved }: { onSaved?: () => void }) {
           onChange={(e) => { setDraft(e.target.value); setError(null); }}
         />
         <button type="submit" className="set-btn" disabled={disabled || value === relay}>
-          {saving ? 'Saving…' : 'Save'}
+          {tr(saving ? 'Saving…' : 'Save')}
         </button>
       </div>
       {error && <p className="set-err" role="alert">{error}</p>}

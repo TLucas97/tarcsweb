@@ -37,6 +37,18 @@ const TOOL = 'mcp__visual__render_ui'
 const INDENT = 6
 const FALLBACK_COLUMNS = 120
 
+// tarcsweb's language setting picks the text: pt-BR, or English for anything else.
+let isPt = false
+async function loadLanguage($: EngineInterface) {
+  try {
+    const home = (await $.env.get('HOME')) ?? ''
+    isPt = JSON.parse(await $.fs.read(`${home}/.config/tarcsweb/config.json`)).language === 'pt-BR'
+  } catch {
+    isPt = false
+  }
+}
+const tr = (en: string, pt: string) => (isPt ? pt : en)
+
 const DESCRIPTION = `Render HTML as a picture inline in the transcript (the person's terminal shows real pixels).
 
 Use it when a visual explains better than text: connected cards or flow diagrams, component or screen prototypes, side-by-side variants (e.g. three button versions; show states like normal/hover/pressed next to each other; only tarcsweb with \`interactive: true\` takes input), UI rebuilt from a local reference image, charts, and animations. Do not use it for short or yes/no answers, or when plain text, a table or a code block is enough.
@@ -51,36 +63,50 @@ With duration_ms > 0 the picture shows the page at that moment and gets a play b
 
 The result lists console errors, page errors, failed requests and \`layout:\` lines for content past the canvas edge. It also gives the picture's id and PNG path, which you can Read to check the picture yourself. To fix a picture, call again with \`replace\` set to its id: in tarcsweb the new frame takes the old one's place, so the person never sees two.`
 
-const INPUT_SCHEMA = {
+const DESCRIPTION_PT = `Renderiza HTML como uma imagem dentro da transcrição (o terminal da pessoa mostra pixels de verdade).
+
+Use quando um visual explica melhor que texto: cards conectados ou diagramas de fluxo, protótipos de componente ou tela, variantes lado a lado (ex.: três versões de um botão; mostre estados como normal/hover/pressionado um ao lado do outro; só o tarcsweb com \`interactive: true\` recebe interação), UI refeita a partir de uma imagem de referência local, gráficos e animações. Não use para respostas curtas ou de sim/não, nem quando texto simples, uma tabela ou um bloco de código basta.
+
+Antes do primeiro visual explicativo de uma sessão, carregue a skill \`visual-explainer\` e siga o estilo dela (limpo, linhas finas, tokens de cor, regras de movimento). Protótipos de componente seguem o design que a pessoa der.
+
+O esforço segue a intenção: um componente ou tela que o usuário quer ver como imagina é um trabalho de fidelidade, então chegue bem perto e leve o tempo que precisar; uma explicação é um trabalho de foco, então cubra tudo sem enfeites. Nunca simplifique um pedido só para terminar antes. Faça a quantidade pedida de páginas, variantes, estados e rows; nunca acrescente o que não pediram. Escreva o HTML uma vez e corrija com edições pequenas. Desenhe uma figura (diagrama SVG, figura isométrica, animação) só quando a ideia é espacial, muda no tempo, ou é uma estrutura que texto mais um trecho curto de código não consegue mostrar; aí desenhe: uma figura que faz o mecanismo fazer sentido vale o tempo. Nunca decoração, e no máximo uma figura por imagem. Movimento só mostra ordem ou mudança, no máximo uma sequência animada. Carregue só as skills que esta ferramenta ou o pedido cita. Corrija só o que um leitor notaria; em uma explicação, no máximo 2 rodadas de checagem.
+
+Canvas: \`width\` px (ajuste ao conteúdo; é desenhado alinhado à esquerda, nunca esticado) por rows x 19 px (20 rows = 380 px); nada rola. Um estilo base claro (fundo branco, texto escuro, 16px de padding no body, Atkinson Hyperlegible de 18px) vem primeiro e o seu CSS o sobrescreve. Ele também define as cores da página como variáveis CSS (\`--bg\`, \`--ink\`, \`--muted\`, \`--faint\`, \`--line\`, \`--tint\`, \`--accent\`, \`--bad\`); pinte com elas em vez de cores fixas. A imagem fica ao lado de texto de terminal de ~15px: mantenha todo texto em 16px ou mais, e escolha a biblioteca que cabe no conteúdo (a skill tem a tabela). <style>/<script> inline, scripts e estilos de CDN (GSAP, Motion, Tailwind, Chart.js...), <canvas> e arquivos locais por URL file:// absoluta (ex.: imagens geradas) funcionam.
+
+Com duration_ms > 0 a imagem mostra a página naquele momento e ganha um botão de play que repete a animação uma vez em tempo real: comece a animação no carregamento e termine até duration_ms.
+
+O resultado lista erros de console, erros de página, requisições que falharam e linhas \`layout:\` para conteúdo além da borda do canvas. Também dá o id da imagem e o caminho do PNG, que você pode abrir com Read para conferir a imagem. Para corrigir uma imagem, chame de novo com \`replace\` igual ao id dela: no tarcsweb o novo frame toma o lugar do antigo, então a pessoa nunca vê dois.`
+
+const inputSchema = () => ({
   type: 'object',
   properties: {
-    html: { type: 'string', description: 'A full document or a fragment: free HTML, CSS and JS.' },
+    html: { type: 'string', description: tr('A full document or a fragment: free HTML, CSS and JS.', 'Um documento completo ou um fragmento: HTML, CSS e JS livres.') },
     width: {
       type: 'integer',
       minimum: 320,
       maximum: 1800,
       default: 960,
-      description: 'Canvas width in px, fit to the content; capped at the terminal width.',
+      description: tr('Canvas width in px, fit to the content; capped at the terminal width.', 'Largura do canvas em px, ajustada ao conteúdo; limitada à largura do terminal.'),
     },
-    rows: { type: 'integer', minimum: 4, maximum: 30, default: 20, description: 'Height in terminal rows (19 px each).' },
+    rows: { type: 'integer', minimum: 4, maximum: 30, default: 20, description: tr('Height in terminal rows (19 px each).', 'Altura em linhas do terminal (19 px cada).') },
     duration_ms: {
       type: 'integer',
       minimum: 0,
       maximum: 20000,
       default: 0,
-      description: 'Animation length; 0 for a static picture.',
+      description: tr('Animation length; 0 for a static picture.', 'Duração da animação; 0 para uma imagem estática.'),
     },
-    title: { type: 'string', description: 'Short caption shown beside the buttons.' },
+    title: { type: 'string', description: tr('Short caption shown beside the buttons.', 'Legenda curta mostrada ao lado dos botões.') },
     interactive: {
       type: 'boolean',
       default: false,
-      description: 'tarcsweb only: the live frame takes mouse and touch (drag, click, sliders), for prototypes the person should try. The chat does not scroll over it.',
+      description: tr('tarcsweb only: the live frame takes mouse and touch (drag, click, sliders), for prototypes the person should try. The chat does not scroll over it.', 'Só no tarcsweb: o frame ao vivo recebe mouse e toque (arrastar, clicar, sliders), para protótipos que a pessoa deve experimentar. O chat não rola sobre ele.'),
     },
-    replace: { type: 'string', description: 'The id of an earlier render this call fixes; in tarcsweb the new frame takes its place.' },
+    replace: { type: 'string', description: tr('The id of an earlier render this call fixes; in tarcsweb the new frame takes its place.', 'O id de uma renderização anterior que esta chamada corrige; no tarcsweb o novo frame toma o lugar dela.') },
   },
   required: ['html'],
   additionalProperties: false,
-}
+})
 
 // tarcsweb frames scale to the chat and open full screen, so a phone screen at real size (844 px) fits; the terminal keeps 30.
 const WEB_ROWS_MAX = 60
@@ -103,24 +129,43 @@ The result lists console errors, page errors, failed requests and \`layout:\` li
 
 Check before you show. Every call without \`check\` puts a frame in front of the person at once, so a draft you fix afterwards flashes on their screen and gets swapped. First call with \`check: true\`: it renders in the background, returns the PNG, the problems and a \`check_id\`, and shows nothing. Read the PNG, fix, and check again: at most 2 rounds for an explanation, as many as it takes for a mockup; stop as soon as one is clean. Then call once without \`check\` and without \`html\`, passing \`from_check\` set to that \`check_id\`: the page is not written twice, and the other params default to the checked call's values. Use \`replace\` only for a change the person asks for after seeing the picture: the new frame takes the old one's place.`
 
+const WEB_DESCRIPTION_PT = `Renderiza HTML como uma imagem dentro da conversa; nesta UI web ela roda ao vivo na página.
+
+É o jeito padrão de pensar em imagens com o usuário, e nunca bloqueia a conversa, então use sempre que uma ideia for mais fácil de julgar vista do que descrita. Uma imagem é de um de dois tipos:
+- Um **mockup**: um componente em seus estados, uma tela, uma faixa de telas de um fluxo lado a lado, 2-3 direções de design uma ao lado da outra, um fluxo clicável (\`interactive: true\`), UI refeita a partir de uma imagem de referência. Mostre um, pergunte se é isso e faça o próximo a partir da resposta; recorra a \`mcp__app__ask_prototype\` só quando precisar de valores de volta (sliders, uma escolha, comentários fixados).
+- Uma **explicação**: cards conectados ou um diagrama de fluxo, um gráfico, uma ilustração própria, uma figura ou uma animação que faz um mecanismo fazer sentido. Antes da primeira explicação de uma sessão, carregue a skill \`visual-explainer\` e siga o estilo dela.
+Não use para respostas curtas ou de sim/não, nem quando texto simples, uma tabela ou um bloco de código basta.
+
+O esforço segue a intenção. Um mockup é um trabalho de fidelidade: conteúdo e densidade reais, tamanhos de fonte reais, o tamanho real da tela, a peça entre suas vizinhas, tantas telas, estados e movimentos quanto o design precisar, e tantas rodadas de checagem quanto for preciso. Quando a sessão tem uma busca de técnicas ou skills de design, procure o padrão que o mockup mostra e construa com o que couber. Uma explicação é um trabalho de foco: cubra tudo sem enfeites, desenhe uma figura só quando a ideia é espacial, muda no tempo, ou é uma estrutura que texto não consegue mostrar, no máximo uma figura e uma sequência animada por imagem, e no máximo 2 rodadas de checagem. Nunca simplifique um pedido só para terminar antes. Faça a quantidade pedida de páginas, variantes, estados e rows; nunca acrescente o que não pediram. Escreva o HTML uma vez e corrija com edições pequenas. Carregue só as skills que esta ferramenta ou o pedido cita. Corrija o que um leitor notaria.
+
+Canvas: \`width\` px (ajuste ao conteúdo) por rows x 19 px (20 rows = 380 px, 60 rows cabem um celular 390x844 em tamanho real); nada rola. Um estilo base vem primeiro e o seu CSS o sobrescreve: 16px de padding no body, Atkinson Hyperlegible de 18px e as cores da página como variáveis CSS que seguem o tema do app (claro, escuro ou carbon): \`--bg\` (fundo), \`--ink\` (texto, traços principais), \`--muted\`, \`--faint\`, \`--line\`, \`--tint\`, \`--accent\` e \`--bad\`. Uma explicação, e um mockup sem visual próprio, pinta tudo com elas e nunca as redefine nem fixa uma cor (hex, rgb, white, black): texto, bordas, fills e strokes de SVG (\`fill: var(--ink)\`), opções de gráfico e desenho em \`<canvas>\` (leia-as com getComputedStyle, de novo no evento \`themechange\` da window, e redesenhe). Texto sobre um fill \`--ink\` ou \`--accent\` usa \`--bg\`. Um mockup de um produto com visual próprio veste esse visual: linke o CSS compilado dele por URL file:// ou escreva as cores, fontes e raios dele, e pinte a própria superfície para ele aparecer igual em todo tema. Uma imagem raster mantém as próprias cores, então emoldure-a com uma borda \`--line\` de 1px em vez de pô-la em um painel branco. Uma explicação mantém todo texto em 16px ou mais e escolhe a biblioteca que cabe (a skill tem a tabela); um mockup usa os tamanhos reais do design dele. <style>/<script> inline, scripts e estilos de CDN (GSAP, Motion, Tailwind, Chart.js...), <canvas> e arquivos locais por URL file:// absoluta (ex.: imagens geradas) funcionam.
+
+Com duration_ms > 0 a imagem é uma animação: comece no carregamento e termine até duration_ms.
+
+O resultado lista erros de console, erros de página, requisições que falharam e linhas \`layout:\` para conteúdo além da borda do canvas, o id da imagem e o caminho do PNG de uma renderização headless, desenhada no tema que o app mostra agora.
+
+Confira antes de mostrar. Toda chamada sem \`check\` põe um frame na frente da pessoa na hora, então um rascunho que você corrige depois pisca na tela dela e é trocado. Primeiro chame com \`check: true\`: ele renderiza em segundo plano, devolve o PNG, os problemas e um \`check_id\`, e não mostra nada. Abra o PNG com Read, corrija e confira de novo: no máximo 2 rodadas para uma explicação, quantas forem precisas para um mockup; pare assim que uma sair limpa. Depois chame uma vez sem \`check\` e sem \`html\`, passando \`from_check\` igual a esse \`check_id\`: a página não é escrita duas vezes, e os outros parâmetros assumem os valores da chamada conferida. Use \`replace\` só para uma mudança que a pessoa pede depois de ver a imagem: o novo frame toma o lugar do antigo.`
+
 // No required list: html or from_check, and the tool call checks that one of them is there.
-const { required: _required, ...OPEN_SCHEMA } = INPUT_SCHEMA
-const WEB_INPUT_SCHEMA = {
-  ...OPEN_SCHEMA,
-  properties: {
-    ...INPUT_SCHEMA.properties,
-    html: { type: 'string', description: 'A full document or a fragment: free HTML, CSS and JS. Leave it out with from_check.' },
-    from_check: { type: 'string', description: 'The check_id of an earlier check: true call: shows that page without sending its HTML again. Params given here override the checked ones.' },
-    width: { ...INPUT_SCHEMA.properties.width, description: 'Canvas width in px, fit to the content.' },
-    rows: { ...INPUT_SCHEMA.properties.rows, maximum: WEB_ROWS_MAX, description: `Height in rows (19 px each), up to ${WEB_ROWS_MAX}.` },
-    title: { type: 'string', description: 'Short caption shown with the picture.' },
-    interactive: {
-      ...INPUT_SCHEMA.properties.interactive,
-      description: 'The live frame takes mouse and touch (drag, click, sliders), for prototypes the person should try. The chat does not scroll over it.',
+const webInputSchema = () => {
+  const { required: _required, ...open } = inputSchema()
+  return {
+    ...open,
+    properties: {
+      ...open.properties,
+      html: { type: 'string', description: tr('A full document or a fragment: free HTML, CSS and JS. Leave it out with from_check.', 'Um documento completo ou um fragmento: HTML, CSS e JS livres. Deixe de fora com from_check.') },
+      from_check: { type: 'string', description: tr('The check_id of an earlier check: true call: shows that page without sending its HTML again. Params given here override the checked ones.', 'O check_id de uma chamada anterior com check: true: mostra aquela página sem enviar o HTML de novo. Os parâmetros dados aqui valem no lugar dos conferidos.') },
+      width: { ...open.properties.width, description: tr('Canvas width in px, fit to the content.', 'Largura do canvas em px, ajustada ao conteúdo.') },
+      rows: { ...open.properties.rows, maximum: WEB_ROWS_MAX, description: tr(`Height in rows (19 px each), up to ${WEB_ROWS_MAX}.`, `Altura em linhas (19 px cada), até ${WEB_ROWS_MAX}.`) },
+      title: { type: 'string', description: tr('Short caption shown with the picture.', 'Legenda curta mostrada com a imagem.') },
+      interactive: {
+        ...open.properties.interactive,
+        description: tr('The live frame takes mouse and touch (drag, click, sliders), for prototypes the person should try. The chat does not scroll over it.', 'O frame ao vivo recebe mouse e toque (arrastar, clicar, sliders), para protótipos que a pessoa deve experimentar. O chat não rola sobre ele.'),
+      },
+      replace: { type: 'string', description: tr('The id of an earlier shown render this call changes, after the person saw it; the new frame takes its place.', 'O id de uma renderização já mostrada que esta chamada muda, depois que a pessoa a viu; o novo frame toma o lugar dela.') },
+      check: { type: 'boolean', default: false, description: tr('Render in the background and report the PNG, problems and a check_id without showing anything. Check first, then call once without it, passing from_check, to show the final version.', 'Renderiza em segundo plano e relata o PNG, os problemas e um check_id sem mostrar nada. Confira primeiro, depois chame uma vez sem ele, passando from_check, para mostrar a versão final.') },
     },
-    replace: { type: 'string', description: 'The id of an earlier shown render this call changes, after the person saw it; the new frame takes its place.' },
-    check: { type: 'boolean', default: false, description: 'Render in the background and report the PNG, problems and a check_id without showing anything. Check first, then call once without it, passing from_check, to show the final version.' },
-  },
+  }
 }
 
 const shots = new Map<string, Shot>()
@@ -162,7 +207,7 @@ async function pump($: EngineInterface, options: Options, resolve: (socket: stri
         end = pending.indexOf('\n')
       }
     }
-    reject(new Error('the visual helper exited before it was ready'))
+    reject(new Error(tr('the visual helper exited before it was ready', 'o helper visual saiu antes de ficar pronto')))
   } catch (error) {
     reject(error instanceof Error ? error : new Error(String(error)))
   } finally {
@@ -222,7 +267,7 @@ async function play($: EngineInterface, options: Options, tag: string) {
   } catch (error) {
     phase.delete(tag)
     $.ui.invalidate('ui.render')
-    $.ui.toast(`visual: could not play (${String(error)})`)
+    $.ui.toast(tr(`visual: could not play (${String(error)})`, `visual: não deu para tocar (${String(error)})`))
   }
 }
 
@@ -233,7 +278,7 @@ async function open($: EngineInterface, html: string) {
   const result = await $.process
     .run(['sh', '-c', OPEN_CMD, 'sh', html], { timeoutMs: 5000 })
     .catch(() => undefined)
-  if (result?.exitCode !== 0) $.ui.toast(`visual: could not open ${html}`)
+  if (result?.exitCode !== 0) $.ui.toast(tr(`visual: could not open ${html}`, `visual: não abriu ${html}`))
 }
 
 // After a reload or resume the map is empty; the result text carries what we need.
@@ -263,23 +308,26 @@ function recover(tag: string, output: unknown): Shot | undefined {
 function report(shot: Shot, problems: string[], ms: number, check: boolean, reused = false) {
   const lines = [
     check
-      ? `Checked in ${ms} ms; nothing was shown to the person. Read the PNG, fix and check again, or show it with one call without check and without html, passing from_check: "${shot.id}".`
+      ? tr(
+          `Checked in ${ms} ms; nothing was shown to the person. Read the PNG, fix and check again, or show it with one call without check and without html, passing from_check: "${shot.id}".`,
+          `Conferido em ${ms} ms; nada foi mostrado à pessoa. Abra o PNG com Read, corrija e confira de novo, ou mostre com uma chamada sem check e sem html, passando from_check: "${shot.id}".`,
+        )
       : reused
-        ? 'Shown to the person under this call, from the checked render.'
-        : `Rendered in ${ms} ms and shown to the person under this call.`,
+        ? tr('Shown to the person under this call, from the checked render.', 'Mostrado à pessoa nesta chamada, a partir da renderização conferida.')
+        : tr(`Rendered in ${ms} ms and shown to the person under this call.`, `Renderizado em ${ms} ms e mostrado à pessoa nesta chamada.`),
     // A check has no frame to replace; check_id, not id, keeps recover() from drawing it in the terminal.
     check ? `check_id: ${shot.id}` : `id: ${shot.id}`,
     `cells: ${shot.columns}x${shot.rows}`,
     `px: ${shot.width}x${shot.height}`,
     `duration_ms: ${shot.durationMs}`,
     // tarcsweb reads this line back (server/tools.ts THEME_LINE), only right after duration_ms and before the page's own title.
-    ...(shot.themed ? [`theme: auto (follows the app's theme; this PNG shows ${shot.shown ?? 'dark'})`] : []),
+    ...(shot.themed ? [`theme: auto ${tr(`(follows the app's theme; this PNG shows ${shot.shown ?? 'dark'})`, `(segue o tema do app; este PNG mostra ${shot.shown ?? 'dark'})`)}`] : []),
     ...(shot.title ? [`title: ${shot.title}`] : []),
     `png: ${shot.png}`,
     `html: ${shot.html}`,
   ]
-  if (problems.length === 0) lines.push('No console errors, page errors or failed requests.')
-  else lines.push(`Problems (${problems.length}):`, ...problems.slice(0, 20).map(problem => `- ${problem.slice(0, 300)}`))
+  if (problems.length === 0) lines.push(tr('No console errors, page errors or failed requests.', 'Sem erros de console, erros de página ou requisições com falha.'))
+  else lines.push(`${tr('Problems', 'Problemas')} (${problems.length}):`, ...problems.slice(0, 20).map(problem => `- ${problem.slice(0, 300)}`))
   return lines.join('\n')
 }
 
@@ -289,7 +337,8 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     const web = (await $.env.get('TARCSWEB')) === '1'
-    await $.tool.register({ name: 'render_ui', description: web ? WEB_DESCRIPTION : DESCRIPTION, inputSchema: web ? WEB_INPUT_SCHEMA : INPUT_SCHEMA, isDeferred: false })
+    await loadLanguage($)
+    await $.tool.register({ name: 'render_ui', description: web ? tr(WEB_DESCRIPTION, WEB_DESCRIPTION_PT) : tr(DESCRIPTION, DESCRIPTION_PT), inputSchema: web ? webInputSchema() : inputSchema(), isDeferred: false })
     // Drop renders older than 7 days; a resumed old session loses those pictures.
     const prune = $.process.spawn({ argv: ['sh', '-c', 'find "$HOME/.cache/visual" -maxdepth 1 -type f -mtime +7 -delete'] })
     void (async () => { for await (const _ of prune) {} })().catch(() => {})
@@ -309,10 +358,10 @@ export const register: Register = (on, options) => {
     const web = (await $.env.get('TARCSWEB')) === '1'
     const fromId = web && typeof input.from_check === 'string' ? input.from_check : undefined
     const from = fromId === undefined ? undefined : checks.get(fromId)
-    if (fromId !== undefined && !from) return { deny: `No check with check_id ${fromId} in this session; call again with html.` }
+    if (fromId !== undefined && !from) return { deny: tr(`No check with check_id ${fromId} in this session; call again with html.`, `Não há checagem com check_id ${fromId} nesta sessão; chame de novo com html.`) }
     // The checked call's params, overridden by the ones this call gives; check never carries over.
     if (from) input = { ...from.input, ...input, check: input.check }
-    if (typeof input.html !== 'string' || input.html.trim() === '') return { deny: `render_ui needs a non-empty \`html\` string${web ? ', or from_check' : ''}.` }
+    if (typeof input.html !== 'string' || input.html.trim() === '') return { deny: tr(`render_ui needs a non-empty \`html\` string${web ? ', or from_check' : ''}.`, `render_ui precisa de uma string \`html\` não vazia${web ? ', ou de from_check' : ''}.`) }
     // tarcsweb scales the frame to fit the chat, so the PNG keeps the asked width just like the frame.
     const room = web ? 255 : clamp((viewColumns ?? FALLBACK_COLUMNS) - INDENT, 20, 255, FALLBACK_COLUMNS)
     const columns = Math.min(room, Math.ceil(clamp(input.width, 320, 1800, 960) / cellWidth))
@@ -349,9 +398,9 @@ export const register: Register = (on, options) => {
       }
       return { result: report(shot, problems, Number(done.ms), check) }
     } catch (error) {
-      return { deny: `render_ui failed: ${String(error)}` }
+      return { deny: tr(`render_ui failed: ${String(error)}`, `render_ui falhou: ${String(error)}`) }
     }
-  }).catch(() => ({ deny: 'render_ui failed inside the visual mod; see the debug log.' }))
+  }).catch(() => ({ deny: tr('render_ui failed inside the visual mod; see the debug log.', 'render_ui falhou dentro do mod visual; veja o log de debug.') }))
 
   // The tool call has no viewport; remember the width the prompt row last drew at.
   on('ui.render', { component: 'PromptHint' }, ($, e, next) => {
@@ -363,7 +412,7 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'ToolUse', props: { tool: TOOL } }, ($, e, next) => {
     const input = e.props.input as Record<string, unknown> | undefined
     if (!input || typeof input.html !== 'string') return next(e)
-    const short = typeof input.title === 'string' && input.title !== '' ? { title: input.title } : { html: `${input.html.length} chars` }
+    const short = typeof input.title === 'string' && input.title !== '' ? { title: input.title } : { html: tr(`${input.html.length} chars`, `${input.html.length} caracteres`) }
     return next({ ...e, props: { ...e.props, input: short } })
   })
 
@@ -391,11 +440,11 @@ export const register: Register = (on, options) => {
           {shot.durationMs > 0 && (
             <Button
               key="play"
-              label={state === 'playing' ? 'playing…' : state === 'played' ? '↻ replay' : '▶ play'}
+              label={state === 'playing' ? tr('playing…', 'tocando…') : state === 'played' ? tr('↻ replay', '↻ repetir') : tr('▶ play', '▶ tocar')}
               onPress={() => void play($, options, tag)}
             />
           )}
-          <Button key="open" label="open" onPress={() => void open($, shot.html)} />
+          <Button key="open" label={tr('open', 'abrir')} onPress={() => void open($, shot.html)} />
           {shot.title !== undefined && <Text dimColor>{shot.title}</Text>}
         </Box>
       </Box>

@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { DockState } from '../../server/protocol.ts';
 import { Glyph, pref } from './bits.tsx';
@@ -122,12 +123,12 @@ export function Swatches({ id, onDone }: { id: string; onDone: () => void }) {
     }, 100);
   };
   return (
-    <div className="swatches" role="group" aria-label="Robot colour">
-      <span className="sw-t">Robot colour</span>
+    <div className="swatches" role="group" aria-label={tr("Robot colour")}>
+      <span className="sw-t">{tr("Robot colour")}</span>
       {PALETTE.map((p, i) => (
         <button
           key={p.hex} type="button" className={`swc${blink === i ? ' blink' : ''}`} style={{ '--c': p.hex } as React.CSSProperties}
-          role="menuitemradio" aria-checked={i === cur} aria-label={p.name} title={p.name} onClick={() => pick(i)}
+          role="menuitemradio" aria-checked={i === cur} aria-label={tr(p.name)} title={tr(p.name)} onClick={() => pick(i)}
         />
       ))}
     </div>

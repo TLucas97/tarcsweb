@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { hello, openSession, send } from './socket.ts';
 import { commanderRow, dropOpen, patchPast, removePast, renameLocal, setDefaults, useStore } from './store.ts';
 import { fillComposer } from './PluginBand.tsx';
@@ -21,7 +22,7 @@ let openTimer = 0;
 function guardedOpen(key: string, msg: ClientMessage) {
   if (useStore.getState().pendingOpen) return false;
   if (!send(msg)) {
-    useStore.setState({ notice: 'Not connected', noticeInfo: false });
+    useStore.setState({ notice: tr('Not connected'), noticeInfo: false });
     return false;
   }
   clearTimeout(openTimer);
@@ -45,7 +46,7 @@ export function openCommander() {
       title: 'Turn on the Commander?', action: 'Turn on',
       body: 'The Commander oversees your other sessions and gets reports from the work it hands out while it is on.',
       run: () => {
-        if (!send({ type: 'commander-power', on: true })) return void useStore.setState({ notice: 'Not connected', noticeInfo: false });
+        if (!send({ type: 'commander-power', on: true })) return void useStore.setState({ notice: tr('Not connected'), noticeInfo: false });
         useStore.setState({ commanderOn: true });
         startCommander();
       },
@@ -65,7 +66,7 @@ export function turnOffCommander() {
     title: 'Turn off the Commander?', action: 'Turn off', danger: true,
     body: 'This stops its current work and closes it. While it is off, reports from other sessions are ignored. Its conversation stays saved for when you turn it on again.',
     run: () => {
-      if (!send({ type: 'commander-power', on: false })) return void useStore.setState({ notice: 'Not connected', noticeInfo: false });
+      if (!send({ type: 'commander-power', on: false })) return void useStore.setState({ notice: tr('Not connected'), noticeInfo: false });
       useStore.setState({ commanderOn: false });
       // The server closes its tab; this window moves off it now, like a close from the dock.
       const open = commanderRow(useStore.getState());
@@ -77,7 +78,7 @@ export function turnOffCommander() {
 // The new tab opens when the server answers; a worktree checkout can take a few seconds.
 export function branchFrom(sessionId: string, item: string, worktree: boolean) {
   if (!guardedOpen(`branch:${item}`, { type: 'branch', sessionId, item, ...(worktree ? { worktree: true as const } : {}) })) return;
-  useStore.setState({ notice: worktree ? 'Creating the worktree and the branch…' : 'Making the branch…', noticeInfo: true });
+  useStore.setState({ notice: tr(worktree ? 'Creating the worktree and the branch…' : 'Making the branch…'), noticeInfo: true });
 }
 
 export function togglePin(id: string) {
@@ -98,7 +99,7 @@ let keyArm: { id: string; at: number } | null = null;
 export function confirmBusy(id: string, again: string) {
   if (isBusy(id) && !(keyArm?.id === id && Date.now() - keyArm.at < KEY_ARM_MS)) {
     keyArm = { id, at: Date.now() };
-    useStore.setState({ notice: again, noticeInfo: true });
+    useStore.setState({ notice: tr(again), noticeInfo: true });
     return false;
   }
   keyArm = null;

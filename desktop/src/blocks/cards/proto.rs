@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 // ask_prototype: live pages the user tunes, comments on and picks from, then sends (web Prototype.tsx).
 use super::*;
 use crate::live_frame::{self, Fit, LivePage, Mode as SurfaceMode, PageEvent, PageSpec, Staged};
@@ -136,9 +137,9 @@ pub(super) struct ProtoCard {
 impl ProtoCard {
     fn new(args: ProtoArgs, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let saved = draft(&args.id, cx);
-        let note = cx.new(|cx| InputState::new(window, cx).placeholder("Note (optional)"));
+        let note = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Note (optional)")));
         note.update(cx, |input, cx| input.set_value(saved.note.clone(), window, cx));
-        let comment = cx.new(|cx| InputState::new(window, cx).placeholder("What should change here?"));
+        let comment = cx.new(|cx| InputState::new(window, cx).placeholder(tr("What should change here?")));
         let id = args.id.clone();
         let subs = vec![cx.subscribe(&note, move |_, input, event: &gpui_component::input::InputEvent, cx| {
             if matches!(event, gpui_component::input::InputEvent::Change) {
@@ -542,7 +543,7 @@ impl ProtoCard {
         div()
             .id("proto-widths")
             .role(Role::Group)
-            .aria_label("Page width")
+            .aria_label(tr("Page width"))
             .flex()
             .flex_none()
             .items_center()
@@ -566,8 +567,8 @@ impl ProtoCard {
                     .when(selected, |button| button.bg(p.surface))
                     .cursor_pointer()
                     .toggled(selected)
-                    .label(label)
-                    .tooltip(title)
+                    .label(tr(label))
+                    .tooltip(tr(title))
                     .on_click(cx.listener(move |card, _, _, cx| {
                         card.focus_width = width;
                         cx.notify();
@@ -615,13 +616,13 @@ impl ProtoCard {
                         .flex_wrap()
                         .gap(px(2.))
                         .role(Role::TabList)
-                        .aria_label("Variants")
+                        .aria_label(tr("Variants"))
                         .children(self.args.pages.iter().enumerate().map(|(i, (label, _))| {
                             let picked = shown_variant.as_ref() == Some(label);
                             div()
                                 .id(("proto-tab", i))
                                 .role(Role::Tab)
-                                .aria_label(if picked { format!("{label}, picked") } else { label.clone() })
+                                .aria_label(if picked { trf("{label}, picked", &[("label", &label)]) } else { label.clone() })
                                 .relative()
                                 .flex()
                                 .items_center()
@@ -669,8 +670,8 @@ impl ProtoCard {
                             .when(!picked_shown, |button| button.outline())
                             .when(picked_shown, |button| button.ghost().bg(color(p, "--coralT", p.soft)).text_color(p.accent_text))
                             .when(picked_shown, |button| button.icon(gpui_kit_assets::IconName::Check))
-                            .label(if picked_shown { "Picked" } else { "Pick" })
-                            .accessibility_label(format!("Pick {label}"))
+                            .label(if picked_shown { tr("Picked") } else { "Pick" })
+                            .accessibility_label(trf("Pick {label}", &[("label", &label)]))
                             .on_click(cx.listener(move |card, _, _, cx| card.pick_variant(label.clone(), cx))),
                     )
                 })
@@ -718,7 +719,7 @@ impl ProtoCard {
                 div()
                     .flex_1()
                     .min_w(px(140.))
-                    .child(Input::new(&self.note).appearance(false).aria_label("Note").w_full()),
+                    .child(Input::new(&self.note).appearance(false).aria_label(tr("Note")).w_full()),
             )
             .child(
                 div()
@@ -731,7 +732,7 @@ impl ProtoCard {
                             .small()
                             .ghost()
                             .cursor_pointer()
-                            .label("Reply in chat")
+                            .label(tr("Reply in chat"))
                             .disabled(busy)
                             .on_click(cx.listener(|card, _, _, cx| card.submit(true, cx))),
                     )
@@ -739,7 +740,7 @@ impl ProtoCard {
                         Button::new("proto-send")
                             .small()
                             .cursor_pointer()
-                            .label("Send")
+                            .label(tr("Send"))
                             .disabled(busy || !live)
                             .custom(
                                 gpui_component::button::ButtonCustomVariant::new(cx)
@@ -812,7 +813,7 @@ impl ProtoCard {
                             .ghost()
                             .cursor_pointer()
                             .label("×")
-                            .accessibility_label(format!("Remove comment {}", i + 1))
+                            .accessibility_label(trf("Remove comment {n}", &[("n", &(i + 1))]))
                             .on_click(cx.listener(move |card, _, _, cx| {
                                 let mut pins = card.pins.clone();
                                 if i < pins.len() {
@@ -834,7 +835,7 @@ impl ProtoCard {
             return body.child(
                 div()
                     .text_color(if cancelled { p.muted } else { p.red })
-                    .child(if cancelled { "Prototype cancelled".to_owned() } else { error.clone() }),
+                    .child(if cancelled { tr("Prototype cancelled").to_owned() } else { error.clone() }),
             );
         }
         let answer = self.answer().cloned();
@@ -843,7 +844,7 @@ impl ProtoCard {
             a.values.is_empty() && a.note.is_empty() && a.variant.is_none() && pins.is_empty()
         });
         if empty {
-            return body.child(div().text_color(p.muted).child("Closed to reply in chat"));
+            return body.child(div().text_color(p.muted).child(tr("Closed to reply in chat")));
         }
         let answer = answer.unwrap_or_else(|| ProtoAnswer {
             values: BTreeMap::new(),
@@ -860,7 +861,7 @@ impl ProtoCard {
                     .flex()
                     .gap(px(4.))
                     .text_color(p.muted)
-                    .child("Picked")
+                    .child(tr("Picked"))
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child(variant))
             }))
             .children(answer.values.iter().map(|(key, value)| {
@@ -878,7 +879,7 @@ impl ProtoCard {
                     .child(div().min_w_0().font_family(CODE_FONT).font_weight(FontWeight::SEMIBOLD).child(value))
             }))
             .children(answer.dropped.clone().filter(|d| !d.is_empty()).map(|dropped| {
-                div().text_color(p.muted).child(format!("Too large to send: {}", dropped.join(", ")))
+                div().text_color(p.muted).child(trf("Too large to send: {files}", &[("files", &dropped.join(", "))]))
             }))
             .when(!pins.is_empty(), |el| el.child(self.comment_list(&pins, false, cx)))
             .when(!answer.note.is_empty(), |el| el.child(div().pt(px(4.)).child(answer.note.clone())))
@@ -887,6 +888,8 @@ impl ProtoCard {
 
 impl Render for ProtoCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::conversation::refresh_placeholder(&self.note, tr("Note (optional)"), window, cx);
+        crate::conversation::refresh_placeholder(&self.comment, tr("What should change here?"), window, cx);
         let p = self.args.p;
         let frozen = self.frozen();
         let cur = self.tab.min(self.args.pages.len().saturating_sub(1));
@@ -939,9 +942,9 @@ impl Render for ProtoCard {
                             .text_color(p.accent_text)
                             .text_size(px(12.))
                             .cursor_pointer()
-                            .child("Draft")
+                            .child(tr("Draft"))
                             .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(format!("Not final. {text}")).build(window, cx)
+                                gpui_component::tooltip::Tooltip::new(trf("Not final. {text}", &[("text", &text)])).build(window, cx)
                             })
                     }))
                     .children(tabs),
@@ -962,8 +965,8 @@ impl Render for ProtoCard {
                                 .icon(crate::dock::path_icon(16, "M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z").size(px(13.)))
                                 .selected(self.picking)
                                 .disabled(!self.picking && self.pins.len() >= COMMENTS_MAX)
-                                .tooltip("Comment on a part of the prototype")
-                                .accessibility_label("Comment on a part of the prototype")
+                                .tooltip(tr("Comment on a part of the prototype"))
+                                .accessibility_label(tr("Comment on a part of the prototype"))
                                 .on_click(cx.listener(|card, _, _, cx| {
                                     let on = !card.picking;
                                     card.set_picking(on, cx);
@@ -978,8 +981,8 @@ impl Render for ProtoCard {
                                 .ghost()
                                 .cursor_pointer()
                                 .icon(crate::dock::path_icon(16, "M13 8a5 5 0 1 1-1.5-3.5M13 2.5v3h-3").size(px(13.)))
-                                .tooltip(if many { "Replay this variant, keeping the values set" } else { "Reload, keeping the values set" })
-                                .accessibility_label(if many { "Replay this variant" } else { "Reload the prototype" })
+                                .tooltip(if many { tr("Replay this variant, keeping the values set") } else { tr("Reload, keeping the values set") })
+                                .accessibility_label(if many { tr("Replay this variant") } else { tr("Reload the prototype") })
                                 .on_click(cx.listener(move |card, _, _, cx| {
                                     if let Some(page) = card.pages[cur].clone() {
                                         page.update(cx, |page, cx| page.reload(cx));
@@ -992,8 +995,8 @@ impl Render for ProtoCard {
                                 .ghost()
                                 .cursor_pointer()
                                 .icon(gpui_kit_assets::IconName::Maximize)
-                                .tooltip("Full screen")
-                                .accessibility_label(format!("Open {} full screen", self.args.title))
+                                .tooltip(tr("Full screen"))
+                                .accessibility_label(trf("Open {title} full screen", &[("title", &self.args.title)]))
                                 .on_click(cx.listener(|card, _, window, cx| card.open_full(window, cx))),
                         )
                     }),
@@ -1011,14 +1014,14 @@ impl Render for ProtoCard {
                 .h(px(height))
                 .child(img(still).size_full().object_fit(ObjectFit::Contain))
                 .into_any_element(),
-            (None, None) => message(p, "Loading…", false).into_any_element(),
+            (None, None) => message(p, tr("Loading…"), false).into_any_element(),
         };
         let pins = self.pins.clone();
         let inline_height = self.inline_height.clone();
         div()
             .id("proto-frame")
             .role(Role::Group)
-            .aria_label(format!("prototype · {}", self.args.title))
+            .aria_label(trf("prototype · {title}", &[("title", &self.args.title)]))
             .w(px((width + 2.).max(440.)))
             .max_w_full()
             .min_w_0()
@@ -1048,13 +1051,13 @@ impl Render for ProtoCard {
                         .py(px(6.))
                         .text_size(px(13.))
                         .text_color(p.muted)
-                        .child("Click a part of the prototype to comment on it.")
+                        .child(tr("Click a part of the prototype to comment on it."))
                         .child(
                             Button::new("proto-cancel-pick")
                                 .small()
                                 .ghost()
                                 .cursor_pointer()
-                                .label("Cancel")
+                                .label(tr("Cancel"))
                                 .on_click(cx.listener(|card, _, _, cx| card.set_picking(false, cx))),
                         ),
                 )
@@ -1089,17 +1092,17 @@ impl Render for ProtoCard {
                             .flex()
                             .gap(px(4.))
                             .text_color(p.muted)
-                            .child("Comment on")
+                            .child(tr("Comment on"))
                             .when(many, |el| el.child(tag(p, label, "neutral")))
                             .child(div().font_family(CODE_FONT).child(on)),
                     )
-                    .child(div().flex_1().min_w(px(140.)).child(Input::new(&self.comment).appearance(false).aria_label("Comment").w_full()))
+                    .child(div().flex_1().min_w(px(140.)).child(Input::new(&self.comment).appearance(false).aria_label(tr("Comment")).w_full()))
                     .child(
                         Button::new("proto-comment-cancel")
                             .small()
                             .ghost()
                             .cursor_pointer()
-                            .label("Cancel")
+                            .label(tr("Cancel"))
                             .on_click(cx.listener(|card, _, _, cx| {
                                 card.pending = None;
                                 cx.notify();
@@ -1110,7 +1113,7 @@ impl Render for ProtoCard {
                             .small()
                             .primary()
                             .cursor_pointer()
-                            .label("Add")
+                            .label(tr("Add"))
                             .on_click(cx.listener(|card, _, window, cx| card.add_pending(window, cx))),
                     )
             }))

@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useState } from 'react';
 import type { RichDetail } from '../../server/protocol.ts';
 import { useStore, type RichItem } from './store.ts';
@@ -45,7 +46,7 @@ export function ImageGen({ item }: { item: RichItem }) {
     <div className="frame ig" data-id={item.id}>
       <div className="fh">
         <span className="tool mono">generate_image</span>
-        <span className="n" title={d.prompt}>{d.prompt || 'Image'}</span>
+        <span className="n" title={d.prompt}>{d.prompt || tr("Image")}</span>
         {r ? r.ms !== undefined && <span className="end ig-t">{clock(r.ms)}</span> : !stale && elapsed !== null && <span className="end ig-t">{clock(elapsed)}</span>}
       </div>
       {r?.error ? (
@@ -54,22 +55,22 @@ export function ImageGen({ item }: { item: RichItem }) {
         <div className={`ig-grid${images.length > 1 ? ' many' : ''}`}>
           {images.map((img) => (
             <figure key={img.path}>
-              <ToolImage src={img.src} alt={img.path.split('/').pop() || 'Image'} />
+              <ToolImage src={img.src} alt={img.path.split('/').pop() || tr("Image")} />
               <figcaption className="mono" title={img.path}><MidCut text={tilde(img.path, home)} title={false} /></figcaption>
             </figure>
           ))}
-          {!images.length && <div className="vmsg">No image came back.</div>}
+          {!images.length && <div className="vmsg">{tr("No image came back.")}</div>}
         </div>
       ) : stale ? (
-        <div className="vmsg">This generation did not finish.</div>
+        <div className="vmsg">{tr("This generation did not finish.")}</div>
       ) : (
         <div className="ig-wait">
           <div className={`ig-grid${many ? ' many' : ''}`}>
             {Array.from({ length: d.count }, (_, i) => <div key={i} className="ig-ph" />)}
           </div>
           <div className="ig-run">
-            <Pending text={`Generating ${many ? `${d.count} images` : 'the image'} with Codex…`} />
-            {sessionId && <button type="button" className="opt" onClick={() => send({ type: 'image-stop', sessionId, id: item.id })}>Stop</button>}
+            <Pending text={many ? tr("Generating {n} images with Codex…", { n: d.count }) : tr("Generating the image with Codex…")} />
+            {sessionId && <button type="button" className="opt" onClick={() => send({ type: 'image-stop', sessionId, id: item.id })}>{tr("Stop")}</button>}
           </div>
         </div>
       )}

@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { anchorOf } from '../Menus.tsx';
@@ -44,18 +45,18 @@ export function ClipMenu({ sessionId, onUpload, onPick }: { sessionId: string | 
     <>
       <button
         type="button" ref={btnRef} className="mi" role="menuitem" popoverTarget="clipPop" aria-haspopup="menu" aria-expanded={open}
-        title="Upload a file or reference one by path"
+        title={tr('Upload a file or reference one by path')}
       >
-        <span className="nm2"><ClipIcon />Attach file</span>
+        <span className="nm2"><ClipIcon />{tr('Attach file')}</span>
       </button>
       {createPortal(
-        <div className="pop mpop ctx clip-pop" id="clipPop" popover="auto" ref={popRef} role="menu" aria-label="Attach">
+        <div className="pop mpop ctx clip-pop" id="clipPop" popover="auto" ref={popRef} role="menu" aria-label={tr('Attach')}>
           <button type="button" className="mi" role="menuitem" onClick={act(onUpload)}>
-            <span className="nm2"><UploadIcon />Upload file</span><small>Images, PDFs and text files go to the model</small>
+            <span className="nm2"><UploadIcon />{tr('Upload file')}</span><small>{tr('Images, PDFs and text files go to the model')}</small>
           </button>
           <button type="button" className="mi" role="menuitem" disabled={!sessionId} onClick={act(() => setPicking(true))}>
-            <span className="nm2"><FolderIcon />Reference file or folder</span>
-            <small>{sessionId ? 'Any file or folder; the agent gets its path' : 'Open a session first'}</small>
+            <span className="nm2"><FolderIcon />{tr('Reference file or folder')}</span>
+            <small>{tr(sessionId ? 'Any file or folder; the agent gets its path' : 'Open a session first')}</small>
           </button>
         </div>,
         document.body,

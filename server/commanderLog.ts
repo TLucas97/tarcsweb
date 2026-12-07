@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { CACHE_DIR } from './config.ts';
 import { LIVE_SERVER, tmpName } from './workspace.ts';
 import { capReply } from './commander.ts';
+import { say } from './modelText.ts';
 import { oneLine } from './text.ts';
 
 // Keep pointers small; closed entries expire after 30 days and leave before open follow-ups under either cap.
@@ -29,7 +30,7 @@ export class CommanderLog {
     }
   }
   append(by: Entry['by'], text: string, session?: { id: string; name: string }, open = false) {
-    if (!text.trim() || text.trim().length > TEXT_MAX) throw new Error(`Log text must be 1–${TEXT_MAX} characters.`);
+    if (!text.trim() || text.trim().length > TEXT_MAX) throw new Error(say(`Log text must be 1–${TEXT_MAX} characters.`, `O texto do registro precisa ter de 1 a ${TEXT_MAX} caracteres.`));
     const at = Date.now();
     const row: Entry = { id: randomUUID(), at, by, text: oneLine(text.trim(), TEXT_MAX), open, ...(!open && { closedAt: at }), ...(session && { sessionId: session.id, sessionName: session.name }) };
     this.entries.push(row);
@@ -47,11 +48,14 @@ export class CommanderLog {
     if (args.action === 'read') {
       const query = args.query?.toLowerCase();
       const rows = this.entries.filter((e) => (!query || `${e.text} ${e.sessionName ?? ''}`.toLowerCase().includes(query)) && (!args.session_id || e.sessionId === args.session_id) && (!args.open_only || e.open)).slice().reverse().slice(0, args.limit ?? 30);
-      return capReply(rows.map((e) => `${new Date(e.at).toISOString()} ${e.open ? '[open] ' : ''}${e.by}${e.sessionId ? ` · ${oneLine(e.sessionName ?? '', 80)} (${e.sessionId})` : ''}: ${e.text} [${e.id}]`).join('\n') || 'The commander log has no matching entries.');
+      return capReply(rows.map((e) => `${new Date(e.at).toISOString()} ${e.open ? say('[open] ', '[aberta] ') : ''}${e.by}${e.sessionId ? ` · ${oneLine(e.sessionName ?? '', 80)} (${e.sessionId})` : ''}: ${e.text} [${e.id}]`).join('\n') || say('The commander log has no matching entries.', 'O Registro do Comandante não tem entradas correspondentes.'));
     }
-    if (args.action === 'append') return `Added log entry ${this.append('commander', args.text ?? '', session, args.open)}.`;
+    if (args.action === 'append') {
+      const id = this.append('commander', args.text ?? '', session, args.open);
+      return say(`Added log entry ${id}.`, `Entrada ${id} acrescentada ao registro.`);
+    }
     const row = this.entries.find((e) => e.id === args.id);
-    if (!row) throw new Error('No log entry with that id. Read commander_log for entry ids.');
+    if (!row) throw new Error(say('No log entry with that id. Read commander_log for entry ids.', 'Nenhuma entrada do registro com esse id. Leia commander_log para ver os ids.'));
     if (args.action === 'remove') this.entries = this.entries.filter((e) => e !== row);
     else {
       row.open = args.action === 'reopen';
@@ -60,7 +64,7 @@ export class CommanderLog {
     }
     this.prune();
     this.save();
-    return `Log entry ${args.id} ${args.action === 'remove' ? 'removed' : row.open ? 'reopened' : 'closed'}.`;
+    return say(`Log entry ${args.id} ${args.action === 'remove' ? 'removed' : row.open ? 'reopened' : 'closed'}.`, `Entrada ${args.id} do registro ${args.action === 'remove' ? 'removida' : row.open ? 'reaberta' : 'fechada'}.`);
   }
   private prune() {
     const before = this.entries.length;

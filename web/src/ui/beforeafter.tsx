@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { tr } from '../i18n.ts';
 import { cached, highlight, langOf, type Token } from '../highlight.ts';
 import { schema, type Data } from './beforeafter.schema.ts';
 import { Card } from './card.tsx';
@@ -94,14 +95,14 @@ function BeforeAfter({ b }: { b: Data }) {
   const after = trim(b.after.code);
   const [del, add] = changes(before.split('\n'), after.split('\n'));
   return (
-    <Card title={b.title} label="Before and after" stage={enter} className="ub-ba">
+    <Card title={b.title} label={tr('Before and after')} stage={enter} className="ub-ba">
       <div className="ub-ba-grid">
-        <Pane kind="before" label={b.before.label || 'Before'} code={before} lang={b.before.lang ?? b.lang} marks={del} />
-        <Pane kind="after" label={b.after.label || 'After'} code={after} lang={b.after.lang ?? b.lang} marks={add} />
+        <Pane kind="before" label={b.before.label || tr('Before')} code={before} lang={b.before.lang ?? b.lang} marks={del} />
+        <Pane kind="after" label={b.after.label || tr('After')} code={after} lang={b.after.lang ?? b.lang} marks={add} />
       </div>
       {b.note && <p className="ub-ba-note"><InlineText>{b.note}</InlineText></p>}
     </Card>
   );
 }
 
-export const beforeafter = defineUi({ schema, Component: BeforeAfter, label: 'Building before and after…' });
+export const beforeafter = defineUi({ schema, Component: BeforeAfter, label: tr('Building before and after…') });

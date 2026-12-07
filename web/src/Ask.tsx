@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useState, type KeyboardEvent } from 'react';
 import type { AskReply, Mode } from '../../server/protocol.ts';
 import { useSession, type Item } from './store.ts';
@@ -28,10 +29,10 @@ export function QuestionCard({ item }: { item: Perm }) {
     const got = item.reply?.answers;
     return (
       <div className="say old aqd" data-id={item.id}>
-        {item.elsewhere ? <span className="pick-none">You answered on your phone.</span>
-          : !item.answer ? <span className="pick-none">You skipped the question.</span>
+        {item.elsewhere ? <span className="pick-none">{tr('You answered on your phone.')}</span>
+          : !item.answer ? <span className="pick-none">{tr('You skipped the question.')}</span>
           : got ? qs.map((q, i) => <div key={i}>{q.header || q.question} <b className="pick">{got[q.question] ?? '—'}</b></div>)
-          : 'You answered.'}
+          : tr('You answered.')}
       </div>
     );
   }
@@ -61,15 +62,15 @@ export function QuestionCard({ item }: { item: Perm }) {
             ))}
             <label className="co">
               <input type={q.multiSelect ? 'checkbox' : 'radio'} name={`aq-${item.id}-${i}`} checked={picks[i].includes(OTHER)} onChange={() => pick(i, OTHER, q.multiSelect)} />
-              <input className="aqo" placeholder="Other: type your answer" value={other[i]} onChange={(e) => typeOther(i, e.target.value)} />
+              <input className="aqo" placeholder={tr('Other: type your answer')} value={other[i]} onChange={(e) => typeOther(i, e.target.value)} />
             </label>
             {shown && <pre className="aqp mono">{shown.preview}</pre>}
           </fieldset>
         );
       })}
       <div className="cf">
-        <button type="button" className="opt" onClick={() => answer(false)}>Skip</button>
-        <button className="go2" type="submit" disabled={!ready} data-robot-react="happy">Send<kbd aria-hidden="true">↵</kbd></button>
+        <button type="button" className="opt" onClick={() => answer(false)}>{tr('Skip')}</button>
+        <button className="go2" type="submit" disabled={!ready} data-robot-react="happy">{tr('Send')}<kbd aria-hidden="true">↵</kbd></button>
       </div>
     </form>
   );
@@ -87,28 +88,28 @@ export function PlanCard({ item }: { item: Perm }) {
 
   return (
     <div className={`frame plc${done ? ' done' : ''}`} data-id={item.id} onKeyDown={fence}>
-      <div className="fh"><span className="n">Plan</span>{done && <span className="end">{item.elsewhere ? 'Answered on your phone' : item.answer ?`Approved${ran ? ` · ${ran}` : ''}` : item.reply?.feedback ? 'Sent back with notes' : 'Not approved'}</span>}</div>
-      <div className="plcb">{item.plan ? <Markdown text={item.plan} /> : <span className="pick-none">The plan text did not come through.</span>}</div>
+      <div className="fh"><span className="n">{tr('Plan')}</span>{done && <span className="end">{item.elsewhere ? tr('Answered on your phone') : item.answer ? (ran ? tr('Approved · {mode}', { mode: ran }) : tr('Approved')) : tr(item.reply?.feedback ? 'Sent back with notes' : 'Not approved')}</span>}</div>
+      <div className="plcb">{item.plan ? <Markdown text={item.plan} /> : <span className="pick-none">{tr('The plan text did not come through.')}</span>}</div>
       {!done && notes === null && (
         <div className="cf">
-          <button className="opt" onClick={() => setNotes('')}>Keep planning</button>
+          <button className="opt" onClick={() => setNotes('')}>{tr('Keep planning')}</button>
           <span className="plct">
-            <label>Then
+            <label>{tr('Then')}
               <select value={mode} onChange={(e) => setMode(e.target.value as Mode)}>
                 {THEN.map(([m, label]) => <option key={m} value={m}>{label}</option>)}
               </select>
             </label>
-            <button className="go2" data-robot-react="happy" onClick={() => answer(true, { mode })}>Approve</button>
+            <button className="go2" data-robot-react="happy" onClick={() => answer(true, { mode })}>{tr('Approve')}</button>
           </span>
         </div>
       )}
       {!done && notes !== null && (
         <form className="plcn" onSubmit={(e) => (e.preventDefault(), answer(false, notes.trim() ? { feedback: notes.trim() } : undefined))}>
-          <textarea autoFocus rows={3} placeholder="What should change in the plan?" value={notes} onChange={(e) => setNotes(e.target.value)}
+          <textarea autoFocus rows={3} placeholder={tr('What should change in the plan?')} value={notes} onChange={(e) => setNotes(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && (e.metaKey || e.ctrlKey) && e.currentTarget.form?.requestSubmit()} />
           <div className="cf">
-            <button type="button" className="opt" onClick={() => setNotes(null)}>Cancel</button>
-            <button className="go2" type="submit">Send back<kbd aria-hidden="true">Ctrl ↵</kbd></button>
+            <button type="button" className="opt" onClick={() => setNotes(null)}>{tr('Cancel')}</button>
+            <button className="go2" type="submit">{tr('Send back')}<kbd aria-hidden="true">Ctrl ↵</kbd></button>
           </div>
         </form>
       )}

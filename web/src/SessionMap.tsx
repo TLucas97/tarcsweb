@@ -1,3 +1,4 @@
+import { tr, locale } from './i18n.ts';
 import { Suspense, lazy, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { AgentRow, AgentState, ChangeIndexFile, PlanSpec, StepStatus } from '../../server/protocol.ts';
 import { currentSummary, currentViewRoot, useStore, type CardRef } from './store.ts';
@@ -27,9 +28,9 @@ const NO_OPEN: Record<string, boolean> = {};
 
 // Short chip for an agent: "Main", "codex", its model family when known, else "agent".
 function chipOf(a: AgentRow | undefined) {
-  if (a?.main) return 'Main';
+  if (a?.main) return tr("Main");
   if (a?.kind === 'codex' || a?.kind === 'opencode') return a.kind;
-  return (a && /opus|sonnet|haiku|fable/.exec(a.model)?.[0]) || 'agent';
+  return (a && /opus|sonnet|haiku|fable/.exec(a.model)?.[0]) || tr("agent");
 }
 
 // Deepest folder holding every listed file; the session cwd wins when it sits deeper.
@@ -56,7 +57,7 @@ type Step = { text: string; status: StepStatus };
 // end: how a finished group ended; folding is always the reader's choice.
 // t0 and t1: an agent's run times, shown in full screen; the plan has none.
 type Group = { id: string; main: boolean; chip: string; name: string; title: string; steps: Step[]; more: number; done: number; total: number; live: boolean; end: AgentState | null; t0?: number; t1?: number | null };
-const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
+
 
 // An agent's reported steps: the ones before the last are done, the last is current while it runs.
 function logGroup(a: AgentRow, live: boolean): Group | null {
@@ -69,9 +70,9 @@ function logGroup(a: AgentRow, live: boolean): Group | null {
   const total = Math.max(s?.total ?? 0, log.length);
   const steps: Step[] = log.map((text, i) => ({ text, status: i < log.length - 1 || ok ? 'done' : live ? 'doing' : 'todo' }));
   const done = Math.min(total, ok ? Math.max(s?.done ?? 0, log.length) : s?.done ?? 0);
-  const name = a.main ? 'Main' : a.name;
+  const name = a.main ? tr("Main") : a.name;
   return {
-    id: a.id, main: a.main, chip: chipOf(a), name, title: s?.task || (a.main ? 'Progress' : a.name), steps, more: live ? total - log.length : 0, done, total, live, end,
+    id: a.id, main: a.main, chip: chipOf(a), name, title: s?.task || (a.main ? tr("Progress") : a.name), steps, more: live ? total - log.length : 0, done, total, live, end,
     ...(a.main ? {} : { t0: a.startedAt, t1: a.endedAt }),
   };
 }
@@ -83,7 +84,7 @@ function workGroups(plan: PlanSpec | null, agents: AgentRow[], working: boolean)
   if (plan) {
     const done = plan.steps.filter((s) => s.status === 'done').length;
     const end = !working && done === plan.steps.length ? 'done' : null;
-    out.push({ id: 'main', main: true, chip: 'Main', name: 'Main', title: plan.title || 'Plan', steps: plan.steps, more: 0, done, total: plan.steps.length, live: working, end });
+    out.push({ id: 'main', main: true, chip: tr("Main"), name: tr("Main"), title: plan.title || tr("Plan"), steps: plan.steps, more: 0, done, total: plan.steps.length, live: working, end });
   } else if (main) {
     const g = logGroup(main, working);
     if (g) out.push(g);
@@ -108,7 +109,7 @@ function changedFiles(cardsOf: Record<string, CardRef[]>, order: string[], agent
       const r = rows.get(f.path) ?? { path: f.path, add: 0, rm: 0, owners: [], item, card: c.id, label: c.name };
       r.add += f.add;
       r.rm += f.rm;
-      const chip = c.kind ?? (c.main ? 'Main' : chips.get(c.owner) ?? 'agent');
+      const chip = c.kind ?? (c.main ? tr("Main") : chips.get(c.owner) ?? tr("agent"));
       if (!r.owners.some((o) => o.id === c.owner)) r.owners.push({ id: c.owner, chip, name: c.name });
       Object.assign(r, { item, card: c.id, label: c.name });
       rows.delete(f.path);
@@ -177,8 +178,8 @@ export function SessionMap({ tab, full, groups, head, others }: { tab: SideTab; 
   const total = groups.reduce((n, g) => n + g.total, 0);
   const add = files.reduce((n, f) => n + f.add, 0);
   const rm = files.reduce((n, f) => n + f.rm, 0);
-  const fileCount = plural(files.length, 'file');
-  const count = total ? `${done} of ${total}` : '';
+  const fileCount = tr(files.length === 1 ? "{n} file" : "{n} files", { n: files.length });
+  const count = total ? tr("{current} of {total}", { current: done, total }) : '';
   useEffect(() => useSide.setState({ files: files.length }), [files.length]);
   const cwd = summary?.cwd?.replace(/\/+$/, '') ?? '';
   const root = useMemo(() => viewRoot ?? fileRoot(files.map((f) => f.path), cwd), [files, cwd, viewRoot]);
@@ -249,10 +250,10 @@ export function SessionMap({ tab, full, groups, head, others }: { tab: SideTab; 
     <>
     <section className={`smap${full ? ' full' : ''}`} id="sc-tasks" role="tabpanel" aria-labelledby="sc-t-tasks" hidden={!on}>
         <div className="sm-top">
-          <span className="now">{head ?? <Flap text={count ? `${count} steps` : 'No tasks yet'} />}</span>
+          <span className="now">{head ?? <Flap text={count ? tr(total === 1 ? "{current} of {total} steps##singular" : "{current} of {total} steps", { current: done, total }) : tr("No tasks yet")} />}</span>
           {watchable && (
-            <button type="button" className="wt-open" title="Watch the session" onClick={(e) => setWatch(true, e.currentTarget)}>
-              <WatchIcon /><span className="wt-l">Watch</span>
+            <button type="button" className="wt-open" title={tr("Watch the session")} onClick={(e) => setWatch(true, e.currentTarget)}>
+              <WatchIcon /><span className="wt-l">{tr("Watch")}</span>
             </button>
           )}
         </div>
@@ -260,10 +261,10 @@ export function SessionMap({ tab, full, groups, head, others }: { tab: SideTab; 
         <div className="wk-body">
             <div ref={tasksRef} className="wk-scroll wk-tasks" onScroll={(e) => fitScroll(e.currentTarget)}>
               <div className="wk-in">
-                {head !== undefined && <div className="pr-h"><span>This session</span>{count && <span>{count}</span>}</div>}
+                {head !== undefined && <div className="pr-h"><span>{tr("This session")}</span>{count && <span>{count}</span>}</div>}
                 {groups.length
                   ? groups.map((g) => <WorkGroup key={g.id} g={g} open={opened[g.id] ?? true} oldOpen={opened[`${g.id}:old`] ?? true} toggle={toggle} full={full} />)
-                  : <p className="wk-empty">No task list. One shows up on longer jobs.</p>}
+                  : <p className="wk-empty">{tr("No task list. One shows up on longer jobs.")}</p>}
                 {others}
               </div>
             </div>
@@ -272,8 +273,8 @@ export function SessionMap({ tab, full, groups, head, others }: { tab: SideTab; 
     </section>
     <section className={`smap${full ? ' full' : ''}`} id="sc-files" role="tabpanel" aria-labelledby="sc-t-files" hidden={tab !== 'files'}>
         <div className="sm-top">
-          <span className="now" title={tilde(root, home)}>{root ? rootLabel(root, home) : 'Changed this session'}</span>
-          {viewRoot && <button type="button" className="wt-open" title="Browse files" aria-label="Browse files" onClick={(e) => openFiles(e.currentTarget)}><FolderIcon /></button>}
+          <span className="now" title={tilde(root, home)}>{root ? rootLabel(root, home) : tr("Changed this session")}</span>
+          {viewRoot && <button type="button" className="wt-open" title={tr("Browse files")} aria-label={tr("Browse files")} onClick={(e) => openFiles(e.currentTarget)}><FolderIcon /></button>}
           <span className="wk-tot">{fileCount} <span className="add">+{add}</span> <span className="del">−{rm}</span></span>
         </div>
         <div className="sm-body"><div>
@@ -282,7 +283,7 @@ export function SessionMap({ tab, full, groups, head, others }: { tab: SideTab; 
               <div ref={filesRef} className="wk-scroll" onScroll={(e) => fitScroll(e.currentTarget)}>
                 <div className="wk-in">
                   {files.length ? (
-                    <div className="wk-files" role={split ? 'listbox' : undefined} aria-label={split ? 'Changed files' : undefined} onKeyDown={split ? onFileKey : undefined}>
+                    <div className="wk-files" role={split ? 'listbox' : undefined} aria-label={split ? tr("Changed files") : undefined} onKeyDown={split ? onFileKey : undefined}>
                       {files.map((f) => {
                         const p = rel(f.path);
                         const cut = p.lastIndexOf('/') + 1;
@@ -293,7 +294,7 @@ export function SessionMap({ tab, full, groups, head, others }: { tab: SideTab; 
                           <button
                             key={f.path} type="button" className="wk-f" disabled={!split && (!item || !card)}
                             role={split ? 'option' : undefined} aria-selected={split ? on : undefined} tabIndex={split && !on ? -1 : undefined} data-path={f.path}
-                            title={split ? tilde(f.path, home) : item ? `${tilde(f.path, home)} · open the diff` : `${tilde(f.path, home)} · no change card for it is loaded here, so there is no diff to open`}
+                            title={split ? tilde(f.path, home) : item ? tr("{path} · open the diff", { path: tilde(f.path, home) }) : tr("{path} · no change card for it is loaded here, so there is no diff to open", { path: tilde(f.path, home) })}
                             onClick={(e) => (split ? pickFile(f.path) : sessionId && item && card && openDiff({ sessionId, item, card }, f.label, e.currentTarget))}
                           >
                             <span className="wk-p">{cut > 0 && <span className="wk-dir">{p.slice(0, cut)}</span>}<b>{p.slice(cut)}</b></span>
@@ -303,7 +304,7 @@ export function SessionMap({ tab, full, groups, head, others }: { tab: SideTab; 
                         );
                       })}
                     </div>
-                  ) : <p className="wk-empty">Nothing changed yet.</p>}
+                  ) : <p className="wk-empty">{tr("Nothing changed yet.")}</p>}
                 </div>
               </div>
             </div>
@@ -316,7 +317,7 @@ export function SessionMap({ tab, full, groups, head, others }: { tab: SideTab; 
                     </Suspense>
                   </ChunkGuard>
                 ) : (
-                  <p className="wk-dv-note">No change card for this file is loaded here, so there is no diff to show. Older history and changes made before the app restarted have none.</p>
+                  <p className="wk-dv-note">{tr("No change card for this file is loaded here, so there is no diff to show. Older history and changes made before the app restarted have none.")}</p>
                 )}
               </div>
             )}
@@ -327,7 +328,7 @@ export function SessionMap({ tab, full, groups, head, others }: { tab: SideTab; 
   );
 }
 
-const END_LABEL: Partial<Record<AgentState, string>> = { done: 'Done', failed: 'Failed', stopped: 'Stopped' };
+const END_LABEL: Partial<Record<AgentState, string>> = { done: tr("Done##status"), failed: tr("Failed"), stopped: tr("Stopped") };
 
 function EndMark({ end }: { end: AgentState }) {
   return (
@@ -338,7 +339,7 @@ function EndMark({ end }: { end: AgentState }) {
 }
 
 // One agent's checklist. Folded content stays mounted when the reader hides it.
-const hhmm = (t: number) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const hhmm = (t: number) => new Date(t).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
 
 // Full screen has room for who ran a group and for how long; a running one ticks without re-rendering.
 function GroupMeta({ g }: { g: Group }) {
@@ -347,9 +348,9 @@ function GroupMeta({ g }: { g: Group }) {
   return (
     <p className="wk-gm">
       {g.name !== g.title && g.name !== g.chip && <span dir="auto">{g.name}</span>}
-      {t0 !== undefined && <span>started {hhmm(t0)}</span>}
-      {t0 !== undefined && <span ref={tickText((now) => `${g.live ? 'running' : 'ran'} ${dur((t1 ?? now) - t0)}`, g.live && t1 === null)}></span>}
-      <span>{plural(g.done, 'step')} done{g.total > g.done ? ` of ${g.total}` : ''}</span>
+      {t0 !== undefined && <span>{tr("started {time}", { time: hhmm(t0) })}</span>}
+      {t0 !== undefined && <span ref={tickText((now) => tr(g.live ? "running {duration}" : "ran {duration}", { duration: dur((t1 ?? now) - t0) }), g.live && t1 === null)}></span>}
+      <span>{g.total > g.done ? tr(g.done === 1 ? "{n} step done of {total}" : "{n} steps done of {total}", { n: g.done, total: g.total }) : tr(g.done === 1 ? "{n} step done" : "{n} steps done", { n: g.done })}</span>
     </p>
   );
 }
@@ -368,11 +369,11 @@ function WorkGroup({ g, open, oldOpen, toggle, full }: { g: Group; open: boolean
   );
   return (
     <div className={`wk-g${g.end ? ' fin' : ''}${g.live ? ' live' : ''}${open ? '' : ' shut'}`}>
-      <button type="button" className="wk-gh" aria-expanded={open} title={`${open ? 'Collapse' : 'Expand'} ${g.title}`} onClick={() => toggle(g.id, open)}>
+      <button type="button" className="wk-gh" aria-expanded={open} title={tr(open ? "Collapse {title}" : "Expand {title}", { title: g.title })} onClick={() => toggle(g.id, open)}>
         {g.end ? <EndMark end={g.end} /> : <i className={`wk-end${g.live ? ' live' : ''}`} aria-hidden="true"></i>}
         <b title={g.title}>{g.title}</b>
         <span className="wk-chip" title={g.name}>{g.chip}</span>
-        <span className="wk-gc">{g.end && !open ? plural(g.total, 'step') : `${at} of ${g.total}`}</span>
+        <span className="wk-gc">{g.end && !open ? tr(g.total === 1 ? "{n} step" : "{n} steps", { n: g.total }) : tr("{current} of {total}", { current: at, total: g.total })}</span>
         <span className="wk-disclosure" aria-hidden="true"><Chev /></span>
       </button>
       {full && <GroupMeta g={g} />}
@@ -380,10 +381,10 @@ function WorkGroup({ g, open, oldOpen, toggle, full }: { g: Group; open: boolean
         <ol className="wk-steps">
           {fold > 0 && (
             <li key="old" className="wk-old">
-              <button type="button" aria-expanded={oldOpen} title={`${oldOpen ? 'Collapse' : 'Expand'} completed steps`} onClick={() => toggle(`${g.id}:old`, oldOpen)}>
+              <button type="button" aria-expanded={oldOpen} title={tr(oldOpen ? "Collapse completed steps" : "Expand completed steps")} onClick={() => toggle(`${g.id}:old`, oldOpen)}>
                 <span className="wk-disclosure" aria-hidden="true"><Chev /></span>
-                <span>{fold} done</span>
-                <span className="wk-toggle">{oldOpen ? 'Collapse' : 'Expand'}</span>
+                <span>{tr("{n} done", { n: fold })}</span>
+                <span className="wk-toggle">{tr(oldOpen ? "Collapse" : "Expand")}</span>
               </button>
               <div className="wk-fold" inert={!oldOpen}>
                 <ol className="wk-steps">{g.steps.slice(0, fold).map(row)}</ol>
@@ -392,7 +393,7 @@ function WorkGroup({ g, open, oldOpen, toggle, full }: { g: Group; open: boolean
           )}
           {g.steps.slice(fold).map((st, j) => row(st, fold + j))}
         </ol>
-        {g.more > 0 && <p className="wk-more">{plural(g.more, 'more step')}</p>}
+        {g.more > 0 && <p className="wk-more">{tr(g.more === 1 ? "{n} more step" : "{n} more steps", { n: g.more })}</p>}
       </div>
     </div>
   );

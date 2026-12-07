@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useState, type ReactNode } from 'react';
 import type { HandoffPhase, Toast } from '../../server/protocol.ts';
 import { currentSummary, useStore } from './store.ts';
@@ -11,7 +12,7 @@ import type { LedPattern } from './led.tsx';
 import { Flap } from './flap.tsx';
 
 const tok = (n: number) => (n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
-const STEPS: [HandoffPhase, string][] = [['writing', 'Writing handoff'], ['compacting', 'Compacting'], ['handing', 'Handing over']];
+const STEPS: [HandoffPhase, string][] = [['writing', tr('Writing handoff')], ['compacting', tr('Compacting')], ['handing', tr('Handing over')]];
 // A finished card stays a moment so the result reads; a failed one a little longer.
 const LINGER = { done: 8000, failed: 20000 };
 const lingerOf = (h: { phase: HandoffPhase }) => LINGER[h.phase as 'done' | 'failed'];
@@ -72,11 +73,11 @@ export function HandoffCard() {
   };
   const failedAt = h.phase === 'failed' ? steps.reduce((k, [p], i) => (h.steps[p] !== undefined ? i : k), 0) : -1;
   const [bot, led] = BOT[h.phase];
-  const title = h.phase === 'done' ? 'Context handed off' : h.phase === 'failed' ? 'Handoff failed' : 'Context handoff';
+  const title = tr(h.phase === 'done' ? 'Context handed off' : h.phase === 'failed' ? 'Handoff failed' : 'Context handoff');
   // Stopping ends the run and sends what waited to this tab; once it ended, the button only hides the card.
-  const xLabel = live ? `Stop the handoff${h.held.length ? ' and send waiting messages here' : ''}` : 'Hide this card';
+  const xLabel = live ? tr(h.held.length ? 'Stop the handoff and send waiting messages here' : 'Stop the handoff') : tr('Hide this card');
   return (
-    <div className={`hof ${h.phase}`} role="status" aria-label={`Context handoff: ${h.phase}`}>
+    <div className={`hof ${h.phase}`} role="status" aria-label={tr('Context handoff: {phase}', { phase: tr(h.phase === 'writing' ? 'writing##handoff' : h.phase === 'compacting' ? 'compacting##handoff' : h.phase === 'handing' ? 'handing##handoff' : h.phase === 'done' ? 'done' : 'failed') })}>
       <Robot size={52} state={bot} led={led} lead />
       <div className="hof-body">
         <div className="hof-top">
@@ -113,7 +114,7 @@ export function HandoffCard() {
             );
           })}
         </ol>
-        {h.error && <p className="hof-err">{h.error}{h.path ? ` · the handoff is kept at ${h.path}` : ''}. It retries after the next reply.</p>}
+        {h.error && <p className="hof-err">{h.error}{h.path ? tr(' · the handoff is kept at {path}', { path: h.path }) : ''}{tr('. It retries after the next reply.')}</p>}
         {h.phase === 'failed' && sessionId && (
           <div className="hof-act">
             <button
@@ -123,16 +124,16 @@ export function HandoffCard() {
                 send({ type: 'handoff', sessionId });
               }}
             >
-              Try again
+              {tr('Try again')}
             </button>
-            {busy && <small>Available once it finishes</small>}
+            {busy && <small>{tr('Available once it finishes')}</small>}
           </div>
         )}
         {h.held.length > 0 && (
           <p className="hof-held">
             {live
-              ? `${h.held.length === 1 ? 'Your message waits' : `${h.held.length} messages wait`} and sends after the handoff`
-              : 'Sent your waiting message'}
+              ? tr(h.held.length === 1 ? 'Your message waits and sends after the handoff' : '{n} messages wait and sends after the handoff', { n: h.held.length })
+              : tr('Sent your waiting message')}
             <span className="mono"> · {h.held[h.held.length - 1]}</span>
           </p>
         )}
@@ -150,17 +151,17 @@ const DocIcon = () => (
 // The hand-over message (or a compaction summary) in the conversation, opening in the reader.
 // from: the session that sent it, inside the card so the row stays one element.
 export function NoteCard({ id, note, from }: { id: string; note: HandoffNote; from?: ReactNode }) {
-  const label = note.kind === 'handoff' ? 'Handoff' : note.kind === 'task' ? 'Task' : 'Compaction summary';
+  const label = tr(note.kind === 'handoff' ? 'Handoff' : note.kind === 'task' ? 'Task' : 'Compaction summary');
   return (
     <div className="hon" data-id={id}>
       <span className="hon-ic"><DocIcon /></span>
       <div className="hon-txt">
         {from}
-        <span className="hon-t"><b>{label}</b><span>{note.title}</span></span>
+        <span className="hon-t"><b>{label}</b><span>{note.kind === 'summary' ? tr('Earlier turns were summarized') : note.title}</span></span>
         {note.path && <small className="mono" title={note.path}>{note.path}</small>}
       </div>
       <button type="button" className="hon-open" onClick={(e) => openText({ paste: note.body, md: true, label }, e.currentTarget.closest('.hon') ?? e.currentTarget)}>
-        Read
+        {tr('Read##verb')}
       </button>
     </div>
   );
@@ -200,14 +201,14 @@ export function Toasts() {
   const hidden = all ? 0 : Math.max(0, shown.length - TOASTS_SHOWN);
   return (
     <div className="toasts" role="status">
-      {hidden > 0 && <button type="button" className="toast-more" onClick={() => setAll(true)}>+{hidden} more</button>}
+      {hidden > 0 && <button type="button" className="toast-more" onClick={() => setAll(true)}>{tr('+{n} more', { n: hidden })}</button>}
       {shown.slice(hidden).map((t) => (
         <div
           className={`toast${fading(t) || leaving.includes(t.id) ? ' out' : ''}`} key={t.id}
           onAnimationEnd={(e) => e.animationName === 'toast-out' && close(t.id)}
         >
           <span dir="auto" title={t.text}>{t.text}</span>
-          <button type="button" aria-label="Dismiss" title="Dismiss" onClick={() => (reduceMotion() ? close(t.id) : setLeaving((l) => [...l, t.id]))}><XIcon /></button>
+          <button type="button" aria-label={tr('Dismiss')} title={tr('Dismiss')} onClick={() => (reduceMotion() ? close(t.id) : setLeaving((l) => [...l, t.id]))}><XIcon /></button>
         </div>
       ))}
     </div>

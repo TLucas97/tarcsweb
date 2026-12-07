@@ -3,6 +3,7 @@ mod clips;
 use super::Desktop;
 use crate::{
     conversation::ReplyListen,
+    i18n::tr,
     protocol::{
         AgentRowKind, AgentState, ClientMessage, ClientMessageVoiceCancelKind, DockState, Panel,
         ProcState, ServerEvent, ServerMessage, SessionSummary, TerminalSession, ToolDetail, VoiceState,
@@ -95,7 +96,7 @@ impl WorkSound {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
+        tr(match self {
             Self::Off => "Off",
             Self::Random => "Random",
             Self::Classic => "Classic hum",
@@ -107,16 +108,16 @@ impl WorkSound {
             Self::BetaPulse120 => "Soft arpeggio",
             Self::AirportLoops => "Piano loops",
             Self::RobotWorkshop => "Robot workshop",
-        }
+        })
     }
 
     pub fn hint(self) -> &'static str {
-        match self {
+        tr(match self {
             Self::Off => "Nothing plays while agents work.",
             Self::Random => "A different soundscape each time a long turn starts.",
             Self::Classic => "A short hum every few seconds during long turns.",
             _ => "A quiet loop during long turns.",
-        }
+        })
     }
 
     pub fn is_soundscape(self) -> bool {
@@ -1018,7 +1019,7 @@ impl Desktop {
 
     fn fail_reply_recap(&mut self) {
         self.audio.clear_recap();
-        self.store.notice = Some("The voice recap failed.".into());
+        self.store.notice = Some(tr("The voice recap failed.").into());
     }
 
     pub(crate) fn call_preview_available(&self) -> bool {
@@ -1102,7 +1103,7 @@ impl Desktop {
             self.audio
                 .configure(self.audio_options(), true, Instant::now());
             if !self.audio.toggle_preview(bus, choice, Instant::now()) {
-                self.store.notice = Some("The audio preview could not play.".into());
+                self.store.notice = Some(tr("The audio preview could not play.").into());
             }
             self.sync_audio(cx);
             cx.notify();
@@ -1212,7 +1213,7 @@ impl Desktop {
                 match state {
                     State::Failed => {
                         self.audio.call_preview = None;
-                        self.store.notice = Some(error.as_deref().unwrap_or("The voice preview failed").to_owned().into());
+                        self.store.notice = Some(error.as_deref().unwrap_or(tr("The voice preview failed")).to_owned().into());
                     }
                     State::Ready => {
                         let (ConnectionState::Connected { web_port, .. }, Some(path)) =
@@ -1233,7 +1234,7 @@ impl Desktop {
                                     app.audio.player.preview = sink.map(|sink| (SoundBus::Voice, sink));
                                 } else {
                                     app.audio.call_preview = None;
-                                    app.store.notice = Some("The voice preview could not play".into());
+                                    app.store.notice = Some(tr("The voice preview could not play").into());
                                 }
                                 app.sync_audio(cx);
                                 cx.notify();

@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use super::{Row, toggle_disclosure, working::WorkingClock};
 use crate::{
     dock::led::{Led, LedPattern},
@@ -32,6 +33,13 @@ impl Desktop {
         };
         let live = *state == AdvisorState::Consulting;
         let failed = *state == AdvisorState::Unavailable;
+        let label = tr(match state {
+            AdvisorState::Consulting => "Consulting Fable",
+            AdvisorState::Reviewed => "Fable reviewed the work",
+            AdvisorState::Declined => "Fable declined to advise",
+            _ if error.as_deref() == Some("stopped") => "Fable consult stopped",
+            _ => "Fable unavailable",
+        });
         let key = "advisor-details";
         let open = !live && row.open.contains(key);
         let p = self.palette;
@@ -43,8 +51,8 @@ impl Desktop {
             }
         };
         let billing = billing.as_ref().and_then(|billing| match billing {
-            AdvisorBilling::Plan => Some(("plan", "Your plan")),
-            AdvisorBilling::Credits => Some(("credits", "Usage credits")),
+            AdvisorBilling::Plan => Some(("plan", tr("Your plan"))),
+            AdvisorBilling::Credits => Some(("credits", tr("Usage credits"))),
             _ => None,
         });
         let head = div()
@@ -69,7 +77,7 @@ impl Desktop {
                     .min_w_0()
                     .truncate()
                     .text_color(p.ink)
-                    .child(row.text.clone()),
+                    .child(label),
             )
             .when(live, |el| {
                 el.child(WorkingClock {
@@ -84,9 +92,9 @@ impl Desktop {
                     .font_family(CODE_FONT)
                     .text_color(p.muted)
                     .child(if tokens < 1000. {
-                        format!("{tokens:.0} tokens")
+                        trf("{n} tokens", &[("n", &format_args!("{tokens:.0}"))])
                     } else {
-                        format!("{:.1}k tokens", tokens / 1000.)
+                        trf("{n}k tokens", &[("n", &format_args!("{:.1}", tokens / 1000.))])
                     })
             }))
             .children(
@@ -138,13 +146,13 @@ impl Desktop {
         };
         let id = row.id.clone();
         let desktop = entity.downgrade();
-        div().id("advisor").role(Role::Group).aria_label(row.text.clone())
+        div().id("advisor").role(Role::Group).aria_label(label)
             .flex().flex_col().w_full().max_w(px(1000.)).overflow_hidden()
             .border_1().border_color(if live { p.accent.opacity(0.4) } else { p.line })
             .rounded(px(10.)).bg(p.surface).text_color(p.muted)
             .text_size(self.text_scale.reading_size(TypeRole::Ui))
             .child(if live { head.into_any_element() } else {
-                head.id(key).role(Role::Button).aria_label(row.text.clone()).aria_expanded(open)
+                head.id(key).role(Role::Button).aria_label(label).aria_expanded(open)
                     .focusable().tab_stop(true).cursor_pointer().hover(move |el| el.bg(p.hover))
                     .on_click(move |_, _, cx| {
                         let _ = desktop.update(cx, |app, cx| {
@@ -154,15 +162,15 @@ impl Desktop {
             })
             .when(open, |el| el.child(div().flex().flex_col().gap(px(5.))
                 .px(px(14.)).pt(px(10.)).pb(px(12.)).border_t_1().border_color(p.line)
-                .children(model.as_ref().map(|value| line("Model", crate::composer::label_model(value))))
+                .children(model.as_ref().map(|value| line(tr("Model"), crate::composer::label_model(value))))
                 .children(usage.as_ref().map(|u| div().flex().flex_col().gap(px(5.))
-                    .child(line("Read", format!("{:.0} tokens · the whole conversation", u.input)))
-                    .child(line("Wrote", format!("{:.0} tokens", u.output)))
-                    .children(u.cost_usd.map(|n| line("Cost", format!("{} · estimate", cost(n)))))))
-                .children(billing.map(|(_, label)| line("Billed to", label.to_owned())))
-                .children(error.as_ref().map(|err| line("Error", err.clone())))
+                    .child(line(tr("Read"), trf("{n} tokens · the whole conversation", &[("n", &format_args!("{:.0}", u.input))])))
+                    .child(line(tr("Wrote"), trf("{n} tokens", &[("n", &format_args!("{:.0}", u.output))])))
+                    .children(u.cost_usd.map(|n| line(tr("Cost"), trf("{cost} · estimate", &[("cost", &cost(n))]))))))
+                .children(billing.map(|(_, label)| line(tr("Billed to"), label.to_owned())))
+                .children(error.as_ref().map(|err| line(tr("Error"), err.clone())))
                 .when(!failed, |body| body
-                    .when(usage.is_none(), |body| body.child(line("Tokens", "Not reported".into())))
+                    .when(usage.is_none(), |body| body.child(line(tr("Tokens"), tr("Not reported").into())))
                     .children(text.as_ref().map(|advice| {
                         div().mt(px(5.)).px(px(10.)).py(px(8.)).rounded(px(8.))
                             .bg(p.soft).text_color(p.ink).child(advice.clone())

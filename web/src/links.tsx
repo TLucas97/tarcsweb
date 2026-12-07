@@ -1,3 +1,4 @@
+import { tr, trx } from './i18n.ts';
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { withMentions } from './mention/token.tsx';
@@ -299,15 +300,15 @@ export function LinkTools({ promptRef, mirrorRef, links, tray, paint, onLink, on
 
   if (bar) {
     return createPortal(
-      <div className="xbtn stc-pair lk-bar" role="toolbar" aria-label="Selected text" style={{ left: bar.left, top: bar.top }} ref={boxRef} onPointerDown={keep} onKeyDown={esc}>
+      <div className="xbtn stc-pair lk-bar" role="toolbar" aria-label={tr("Selected text")} style={{ left: bar.left, top: bar.top }} ref={boxRef} onPointerDown={keep} onKeyDown={esc}>
         {tray.length > 0 && (
           <>
-            <span className="lk-lbl" id="lk-lbl">Link to</span>
+            <span className="lk-lbl" id="lk-lbl">{tr("Link to")}</span>
             <span className="lk-picks" role="group" aria-labelledby="lk-lbl">
               {tray.map((it) => (
                 <button
-                  type="button" key={it.key} className="stc-act lk-pick" title={`Link the selection to attachment ${it.num}: ${it.name}`}
-                  aria-label={`Link to attachment ${it.num}, ${it.name}`}
+                  type="button" key={it.key} className="stc-act lk-pick" title={tr('Link the selection to attachment {n}: {name}', { n: it.num, name: it.name })}
+                  aria-label={tr('Link to attachment {n}, {name}', { n: it.num, name: it.name })}
                   onClick={() => {
                     onLink(bar.from, bar.to, it.key);
                     done(bar.to);
@@ -322,13 +323,13 @@ export function LinkTools({ promptRef, mirrorRef, links, tray, paint, onLink, on
           </>
         )}
         <button
-          type="button" className="stc-act" title="Take the selected text out of the message and attach it instead"
+          type="button" className="stc-act" title={tr("Take the selected text out of the message and attach it instead")}
           onClick={() => {
             onMove(bar.from, bar.to);
             done();
           }}
         >
-          Move to attachment
+          {tr('Move to attachment')}
         </button>
       </div>,
       document.body,
@@ -338,8 +339,8 @@ export function LinkTools({ promptRef, mirrorRef, links, tray, paint, onLink, on
     const it = tray.find((x) => x.key === shown.link.key);
     if (!it) return null;
     return createPortal(
-      <div className="xbtn stc-pair lk-pop" role="dialog" aria-label="Linked text" style={{ left: shown.left, top: shown.top }} ref={boxRef} onPointerDown={keep} onKeyDown={esc}>
-        <span className="lk-lbl">Linked to <NumBadge num={it.num} /> {short(it.name)}</span>
+      <div className="xbtn stc-pair lk-pop" role="dialog" aria-label={tr("Linked text")} style={{ left: shown.left, top: shown.top }} ref={boxRef} onPointerDown={keep} onKeyDown={esc}>
+        <span className="lk-lbl">{trx('Linked to {number} {name}', { number: <NumBadge num={it.num} />, name: short(it.name) })}</span>
         <i className="stc-sep" aria-hidden="true" />
         <button
           type="button" className="stc-act"
@@ -348,7 +349,7 @@ export function LinkTools({ promptRef, mirrorRef, links, tray, paint, onLink, on
             done();
           }}
         >
-          Remove link
+          {tr('Remove link')}
         </button>
       </div>,
       document.body,
@@ -366,7 +367,7 @@ export function LinkedSpans({ text, links }: { text: string; links: TextLink[] }
     if (l.start > at) out.push(<Fragment key={`t${at}`}>{withMentions(text.slice(at, l.start))}</Fragment>);
     const num = l.at + 1;
     out.push(
-      <mark key={l.start} className="lk-mark" data-lk={tintOf(num)} title={`Refers to attachment ${num}`}>
+      <mark key={l.start} className="lk-mark" data-lk={tintOf(num)} title={tr('Refers to attachment {n}', { n: num })}>
         {text.slice(l.start, l.end)}<sup className="lk-sup">{num}</sup>
       </mark>,
     );

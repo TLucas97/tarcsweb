@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { memo, useEffect, useRef, useState } from 'react';
 import { cached, highlight, keyOf, langOf, type Token } from './highlight.ts';
 import { FxBtn } from './Focus.tsx';
@@ -10,7 +11,7 @@ export function CopyBtn({ code }: { code: string }) {
   useEffect(() => () => clearTimeout(t.current), []);
   return (
     <button
-      type="button" className="btnx end" title="Copy the code"
+      type="button" className="btnx end" title={tr('Copy the code')}
       onClick={() => {
         void navigator.clipboard?.writeText(code).then(() => {
           setDone(true);
@@ -19,7 +20,7 @@ export function CopyBtn({ code }: { code: string }) {
         });
       }}
     >
-      {done ? 'Copied' : 'Copy'}
+      {tr(done ? 'Copied' : 'Copy')}
     </button>
   );
 }
@@ -86,9 +87,9 @@ export function CodeFrame({ code, lang, done, as }: { code: string; lang: string
     <div className="frame cframe" ref={frame}>
       <div className="fh">
         <span className="n mono">{lang || 'text'}</span>
-        {done && <SendTextBtn text={() => fenced(code, as ?? lang)} what="the code" />}
+        {done && <SendTextBtn text={() => fenced(code, as ?? lang)} what={tr('the code')} />}
         <CopyBtn code={code} />
-        <FxBtn label={lang ? `${lang} code` : 'Code'} />
+        <FxBtn label={lang ? tr('{language} code', { language: lang }) : tr('Code')} />
       </div>
       <div className={PROSE.has(lang.toLowerCase()) ? 'code mono wrap' : 'code mono'}>
         {lines.map((ln, i) => {
@@ -96,7 +97,7 @@ export function CodeFrame({ code, lang, done, as }: { code: string; lang: string
           return typeof ln === 'string' ? <Line key={i} text={ln} fold={fold} /> : <Line key={i} tokens={ln} fold={fold} />;
         })}
       </div>
-      {folded && <button type="button" className="cfold" onClick={() => setAll(true)}>Show all {lines.length} lines</button>}
+      {folded && <button type="button" className="cfold" onClick={() => setAll(true)}>{tr('Show all {n} lines', { n: lines.length })}</button>}
     </div>
   );
 }

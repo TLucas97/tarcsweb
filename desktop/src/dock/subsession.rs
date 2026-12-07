@@ -1,6 +1,7 @@
 use super::{basename, chrome_icon, folder_path};
 use crate::{
     composer::{PROVIDERS, label_model},
+    i18n::{tr, trf},
     protocol::{
         ClientMessage, DockState, Effort, GroupMember, Provider, SessionKind, SessionSummary,
     },
@@ -187,7 +188,7 @@ impl Desktop {
                                     .size(px(12.)).text_color(p.faint))
                             }),
                     )
-                    .accessibility_label(format!("{}, {} sessions", basename(folder), count))
+                    .accessibility_label(format!("{}, {}", basename(folder), trf("{n} sessions", &[("n", &count)])))
                     .tooltip(path.clone())
                     .on_click(cx.listener(move |app, _, _, cx| {
                         let list = &mut app.panel_ui.preferences.side_folders_collapsed;
@@ -205,7 +206,7 @@ impl Desktop {
                 let folder = folder.to_owned();
                 header.child(Button::new("new-folder-session").cursor_pointer().ghost().small().size(px(24.))
                     .icon(chrome_icon(IconName::Plus))
-                    .accessibility_label(format!("New session in {}", basename(&folder)))
+                    .accessibility_label(trf("New session in {folder}", &[("folder", &basename(&folder))]))
                     .opacity(0.).group_hover("folder-header", |button| button.opacity(1.))
                     .focus_visible(|button| button.opacity(1.))
                     .disabled(!self.can_write())
@@ -337,7 +338,7 @@ impl Desktop {
                                 .find(|session| session.id == link.main_id)
                                 .map(|session| session.name.as_str())
                         })
-                        .unwrap_or("main session");
+                        .unwrap_or(tr("main session"));
                     Some(shift(&link.id,
                         div()
                             .id((
@@ -351,7 +352,7 @@ impl Desktop {
                                     div()
                                         .id("subsessions")
                                         .role(Role::Group)
-                                        .aria_label(format!("Sub-sessions of {name}"))
+                                        .aria_label(trf("Sub-sessions of {name}", &[("name", &name)]))
                                         .ml(px(13.))
                                         .pl(px(6.))
                                         .border_l_1()
@@ -365,10 +366,10 @@ impl Desktop {
                             .when_some(group.filter(|group| sidebar.is_some() && group.cleanup_notice && group.cleanup_at.is_some()), |row, group| {
                                 let id = group.id.clone();
                                 row.child(div().flex().items_center().gap(px(4.)).ml(px(13.))
-                                    .text_size(px(12.)).text_color(p.faint).child("Group cleanup scheduled")
-                                    .child(Button::new("keep-sidebar-group").cursor_pointer().ghost().xsmall().label("Keep")
+                                    .text_size(px(12.)).text_color(p.faint).child(tr("Group cleanup scheduled"))
+                                    .child(Button::new("keep-sidebar-group").cursor_pointer().ghost().xsmall().label(tr("Keep"))
                                         .disabled(!self.can_write())
-                                        .accessibility_label("Keep group")
+                                        .accessibility_label(tr("Keep group"))
                                         .on_click(cx.listener(move |app, _, _, cx| {
                                             app.request(ClientMessage::GroupKeep { group_id: id.clone() });
                                             cx.notify();
@@ -398,8 +399,8 @@ impl Desktop {
             .xsmall()
             .size(px(24.))
             .child(super::path_icon(12, "M6 1.5v9M1.5 6h9").size(px(12.)).text_color(p.muted))
-            .tooltip("New sub-session")
-            .accessibility_label(format!("New sub-session of {}", session.name))
+            .tooltip(tr("New sub-session"))
+            .accessibility_label(trf("New sub-session of {session}", &[("session", &session.name)]))
             .disabled(!self.can_write())
             .on_click(cx.listener(move |app, _, window, cx| {
                 app.open_subsession(id.clone(), window, cx)
@@ -412,8 +413,8 @@ impl Desktop {
                 row: self.sidebar_session_row(session, brief, number, cx),
                 buttons: [add, Some(Button::new("close-sidebar-session").cursor_pointer().ghost().xsmall().size(px(24.))
                         .child(super::path_icon(14, "M4 4l6 6M10 4l-6 6").size(px(14.)).text_color(p.muted))
-                        .accessibility_label(format!("Close {}", session.name))
-                        .tooltip("Close session")
+                        .accessibility_label(trf("Close {session}", &[("session", &session.name)]))
+                        .tooltip(tr("Close session"))
                         .disabled(!self.can_write())
                         .on_click(cx.listener(move |app, _, window, cx| {
                             app.close_session(close_id.clone(), window, cx);
@@ -434,7 +435,7 @@ impl Desktop {
 
     fn closed_picker_row(&self, member: &GroupMember, cx: &Context<Self>) -> AnyElement {
         let id = member.saved_id.clone();
-        let status = if id.is_some() { "Closed" } else { "No history" };
+        let status = tr(if id.is_some() { "Closed##session" } else { "No history" });
         let button = Button::new((
             ElementId::from("closed-subsession"),
             SharedString::from(member.id.clone()),
@@ -486,13 +487,13 @@ impl Desktop {
             return;
         };
         let folder_query = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search folders or type a path")
+            InputState::new(window, cx).placeholder(tr("Search folders or type a path"))
         });
-        let model_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search models"));
+        let model_query = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search models")));
         let task = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
-                .placeholder("What should this sub-session do?")
+                .placeholder(tr("What should this sub-session do?"))
         });
         let desktop = cx.weak_entity();
         let view = cx.new(|cx: &mut Context<Subsession>| {
@@ -594,7 +595,7 @@ impl Subsession {
                 .h(px(38.)).px(px(12.)).rounded(px(10.)).bg(p.surface)
                 .border_color(if self.folder_open { p.accent } else { p.line })
                 .text_size(px(15.)).text_color(p.ink)
-                .accessibility_label(format!("Folder, {}", self.folder))
+                .accessibility_label(format!("{}, {}", tr("Folder"), self.folder))
                 .child(div().flex_1().min_w_0().flex().items_center().gap(px(8.))
                     .child(chrome_icon(IconName::Folder).text_color(p.muted))
                     .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(basename(&self.folder).to_owned()))
@@ -676,17 +677,17 @@ impl Subsession {
                 let scroll = dialog.folder_scroll.clone();
                 let mut previous = None;
                 div().w(width).flex().flex_col().gap(px(4.))
-                    .child(crate::theme::dialog::field(&dialog.folder_query, "Search folders or type a path", false, app.palette, window, cx))
+                    .child(crate::theme::dialog::field(&dialog.folder_query, tr("Search folders or type a path"), false, app.palette, window, cx))
                     .child(div().relative().child(div().id("subsession-folder-results").max_h(results_height)
                         .overflow_y_scroll().track_scroll(&scroll)
                         .children(rows.into_iter().enumerate().map(|(index, (section, path))| {
                             let heading = (previous != Some(section)).then(|| {
                                 previous = Some(section);
                                 div().h(heading_height).px(px(10.)).pt(px(8.)).text_size(px(12.))
-                                    .line_height(px(18.)).text_color(p.faint).child(section)
+                                    .line_height(px(18.)).text_color(p.faint).child(tr(section))
                             });
                             let selected = dialog.folder == path;
-                            let name = if section == "Typed path" { "Use this path" } else { basename(path) }.to_owned();
+                            let name = if section == "Typed path" { tr("Use this path") } else { basename(path) }.to_owned();
                             let short = Self::folder_path_label(path, &app.store.home);
                             let path = path.to_owned();
                             let pick = pick.clone();
@@ -704,11 +705,11 @@ impl Subsession {
                                 .on_click(move |_, window, cx| pick(path.clone(), window, cx)))
                         }))
                         .when(first.is_none(), |list| list.child(div().px(px(8.)).text_color(app.palette.muted)
-                            .child(if dialog.folder_search.is_some() && found.is_none() {
+                            .child(tr(if dialog.folder_search.is_some() && found.is_none() {
                                 "Searching…"
                             } else {
                                 "No folder matches"
-                            }))))
+                            })))))
                         .child(super::menu_bottom_fade(scroll, p.surface, 18.)))
                     .id("subsession-folder-content")
                     .capture_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
@@ -752,7 +753,7 @@ impl Subsession {
             .trigger(Button::new("subsession-model").cursor_pointer().ghost()
                 .h(px(36.)).px(px(10.)).rounded(px(8.)).border_1().border_color(p.line)
                 .text_size(px(14.)).text_color(p.muted)
-                .accessibility_label(format!("Model and effort, {model} · {effort}"))
+                .accessibility_label(trf("Model and effort, {model} · {effort}", &[("model", &model), ("effort", &effort)]))
                 .child(div().flex().items_center().gap(px(6.))
                     .child(div().text_color(p.ink).child(model.clone()))
                     .child("·")
@@ -772,7 +773,7 @@ impl Subsession {
                 let query_text = query.read(cx).value();
                 let (models, note) = app.model_catalog(&dialog.browsing, &query_text);
                 let mut models = models.peekable();
-                let note = note.or_else(|| models.peek().is_none().then(|| "No models found".into()));
+                let note = note.or_else(|| models.peek().is_none().then(|| tr("No models found").into()));
                 let effort_view = view.clone();
                 let provider_view = view.clone();
                 div().w(px(290.)).flex().flex_col().gap(px(4.))
@@ -785,7 +786,7 @@ impl Subsession {
                                 cx.notify();
                             });
                         }))
-                    .child(Input::new(&query).aria_label("Search models"))
+                    .child(Input::new(&query).aria_label(tr("Search models")))
                     .child(div().id("subsession-model-results").max_h(px(192.)).overflow_y_scroll()
                         .children(models.enumerate().map(|(index, model)| {
                             let selected = dialog.provider == dialog.browsing && model.matches(&dialog.model);
@@ -904,36 +905,36 @@ impl Render for Subsession {
                 .child(name)
                 .child(div().text_size(px(13.)).line_height(px(18.85)).text_color(p.muted).child(note))
         };
-        let row_name = |text: &'static str| div().text_size(px(15.)).line_height(px(22.5)).text_color(p.ink).child(text);
+        let row_name = |text: &'static str| div().text_size(px(15.)).line_height(px(22.5)).text_color(p.ink).child(tr(text));
         let hint = if self.source.fresh {
             "This session has no conversation yet, so it starts with your task and the group’s shared summary. The main session merges the results."
         } else {
             "It starts with a handoff written from this session’s conversation, your task and the group’s shared summary. The main session merges the results."
         };
-        kit::compact_body("New sub-session", Some(hint.into()), p).key_context("Subsession")
+        kit::compact_body(tr("New sub-session"), Some(tr(hint).into()), p).key_context("Subsession")
             .text_size(app.text_scale.size(crate::theme::TypeRole::Ui))
             .on_action(cx.listener(|view, _: &OpenSubsession, window, cx| view.submit(window, cx)))
-            .child(kit::labeled("Folder", self.folder_picker(p, &home, window, cx), p))
+            .child(kit::labeled(tr("Folder"), self.folder_picker(p, &home, window, cx), p))
             .child(div().flex().items_center().justify_between().gap(px(16.))
                 .child(row_label(row_name("Use a separate worktree").into_any_element(),
-                    sharer.as_ref().map_or_else(|| "Used anyway if an open session already works in this repository".to_owned(),
-                        |name| format!("Required while {name} is open in this repository"))))
+                    sharer.as_ref().map_or_else(|| tr("Used anyway if an open session already works in this repository").to_owned(),
+                        |name| trf("Required while {session} is open in this repository", &[("session", name)]))))
                 .child(Switch::new("subsession-worktree").color(p.accent).checked(self.worktree || sharer.is_some())
                     .disabled(sharer.is_some()).when(sharer.is_none(), |el| el.cursor_pointer()).on_click(cx.listener(|view, checked, _, cx| {
                         view.worktree = *checked;
                         cx.notify();
                     }))))
-            .child(kit::labeled("Task",
-                kit::text_area(&self.task, "Sub-session task", false, p, window, cx).min_h(px(76.)), p))
+            .child(kit::labeled(tr("Task"),
+                kit::text_area(&self.task, tr("Sub-session task"), false, p, window, cx).min_h(px(76.)), p))
             .child(div().flex().items_center().justify_between().gap(px(16.))
                 .child(row_label(row_name("Model").font_weight(FontWeight::MEDIUM).into_any_element(),
-                    "Defaults to this session’s model".to_owned()))
+                    tr("Defaults to this session’s model").to_owned()))
                 .child(self.model_picker(p, cx)))
-            .children(self.error.map(|error| div().id("subsession-error").role(Role::Alert).aria_label(error)
+            .children(self.error.map(tr).map(|error| div().id("subsession-error").role(Role::Alert).aria_label(error)
                 .text_size(px(13.)).text_color(p.red).child(error)))
             .child(kit::actions()
-                .child(kit::secondary_button("cancel-subsession", "Cancel", p).on_click(|_, window, cx| window.close_dialog(cx)))
-                .child(kit::primary_button("open-subsession", "Open sub-session", p, cx).kit_disabled(!ready)
+                .child(kit::secondary_button("cancel-subsession", tr("Cancel"), p).on_click(|_, window, cx| window.close_dialog(cx)))
+                .child(kit::primary_button("open-subsession", tr("Open sub-session"), p, cx).kit_disabled(!ready)
                     .on_click(cx.listener(|view, _, window, cx| view.submit(window, cx)))))
     }
 }

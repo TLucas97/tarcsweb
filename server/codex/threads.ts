@@ -1,4 +1,7 @@
+import { tr } from '../i18n.ts';
+import { pinThread, threadAccount } from '../threadAccounts.ts';
 import type { Mode } from '../protocol.ts';
+import { say } from '../modelText.ts';
 import { codex, CodexError, type CodexClient, type ServerRequest } from './client.ts';
 import { removeUploads } from './uploads.ts';
 import type {
@@ -62,6 +65,7 @@ export type ApprovalHandler = (a: CodexApproval) => Promise<ApprovalDecision>;
 
 // policy overrides the one mode maps to (image generation runs read-only with no approvals).
 export type ThreadOptions = {
+  accountId?: string;
   cwd: string; model?: string; effort?: ReasoningEffort; mode: Mode; developerInstructions?: string; ephemeral?: boolean; policy?: CodexPolicy;
   config?: Record<string, unknown>; baseInstructions?: string; serviceTier?: string;
 };
@@ -291,6 +295,7 @@ export async function startThread(o: ThreadOptions & { client?: CodexClient }): 
       ...(o.baseInstructions && { baseInstructions: o.baseInstructions }),
       ...(o.serviceTier && { serviceTier: o.serviceTier }),
     }, 120_000);
+    pinThread(r.thread.id, o.accountId);
     const t = new CodexThread(r.thread.id, r.cwd, r.model, o.effort ?? r.reasoningEffort, o.mode, release, client);
     register(t);
     return t;
@@ -302,6 +307,7 @@ export async function startThread(o: ThreadOptions & { client?: CodexClient }): 
 
 // Loads a saved thread again (after the app-server restarted), without sending its old turns back.
 export async function resumeThread(threadId: string, o: ThreadOptions): Promise<CodexThread> {
+  if (o.accountId && threadAccount(threadId) !== o.accountId) throw new Error(tr('The target session is unavailable in this Claude account.'));
   const release = codex.hold();
   try {
     const p = o.policy ?? codexPolicy(o.mode);
@@ -320,6 +326,8 @@ export async function resumeThread(threadId: string, o: ThreadOptions): Promise<
 
 // A copy of a saved thread's history as a new thread; the source is left as it is. ephemeral says whether Codex kept it off disk.
 export async function forkThread(threadId: string, o: ThreadOptions): Promise<{ thread: CodexThread; ephemeral: boolean }> {
+  const owner = threadAccount(threadId);
+  if (o.accountId && o.accountId !== owner) throw new Error(tr('The target session is unavailable in this Claude account.'));
   const release = codex.hold();
   try {
     const p = o.policy ?? codexPolicy(o.mode);
@@ -329,6 +337,7 @@ export async function forkThread(threadId: string, o: ThreadOptions): Promise<{ 
     }, 120_000);
     const t = new CodexThread(r.thread.id, r.cwd, r.model, o.effort ?? r.reasoningEffort, o.mode, release);
     register(t);
+    pinThread(r.thread.id, owner);
     return { thread: t, ephemeral: r.thread.ephemeral === true };
   } catch (e) {
     release();
@@ -354,7 +363,7 @@ const permissionsReply = (d: ApprovalDecision, asked: PermissionsApprovalParams[
   return d === 'accept' || d === 'acceptForSession' ? { permissions: granted, scope: d === 'accept' ? 'turn' : 'session' } : { permissions: {}, scope: 'turn' };
 };
 const legacyDecision = (d: ApprovalDecision): ReviewDecision =>
-  d === 'accept' ? 'approved' : d === 'acceptForSession' ? 'approved_for_session' : d === 'decline' ? { denied: { rejection: 'Declined by the user' } } : 'abort';
+  d === 'accept' ? 'approved' : d === 'acceptForSession' ? 'approved_for_session' : d === 'decline' ? { denied: { rejection: say('Declined by the user', 'Negado pelo usuário') } } : 'abort';
 
 async function decide(threadId: string, requestId: RequestId, a: Ask): Promise<ApprovalDecision> {
   const t = threads.get(threadId);
@@ -402,6 +411,10 @@ export function attachClient(client: CodexClient) {
   client.setRequestHandler(route);
   client.onNotification((method, params) => {
     const p = (params ?? {}) as Record<string, unknown>;
+    if (method === 'thread/started') {
+      const child = p.thread as { id?: string; parentThreadId?: string } | undefined;
+      if (child?.id && child.parentThreadId) pinThread(child.id, threadAccount(child.parentThreadId));
+    }
     const t = typeof p.threadId === 'string' ? threads.get(p.threadId) : undefined;
     if (t?.client === client) t.handle(method, p);
     else if (!t && method === MCP_STATUS && typeof p.threadId === 'string') {

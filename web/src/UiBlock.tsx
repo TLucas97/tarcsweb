@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { createContext, lazy, Suspense } from 'react';
 import { Pending } from './bits.tsx';
 import { CodeFrame } from './Code.tsx';
@@ -35,7 +36,7 @@ function Wait({ src }: { src: string }) {
   if (t === 'topic') return <h2 className="ub-topic" dir="auto" aria-busy="true">{partialTitle(src)}</h2>;
   return (
     <div className="frame ub-wait" aria-busy="true">
-      <div className="vmsg"><Pending text={(t && Object.hasOwn(labels, t) && labels[t]) || 'Building visual…'} /></div>
+      <div className="vmsg"><Pending text={(t && Object.hasOwn(labels, t) && labels[t]) || tr('Building visual…')} /></div>
     </div>
   );
 }

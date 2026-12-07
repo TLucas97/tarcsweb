@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { CACHE_DIR } from '../config.ts';
 import { browserOf } from '../mcp.ts';
+import { say } from '../modelText.ts';
 import { CODEX_MODEL, type CodexModel } from '../protocol.ts';
 import { codexAccount } from './account.ts';
 import { NATIVE_AGENTS_OFF, startThread, TurnAnswer, type CodexPolicy, type CodexThread } from './threads.ts';
@@ -17,7 +18,8 @@ const POLICY: CodexPolicy = { approvalPolicy: 'never', approvalsReviewer: 'user'
 // An empty folder as cwd, so no project config or AGENTS.md comes along.
 const SCRATCH = resolve(CACHE_DIR, 'codex-helper');
 // Replaces Codex's long agent prompt; the caller's system prompt goes in as developer instructions.
-const BASE = 'You are a small text helper inside a coding app. Answer the request in one reply, with text only. You have no tools.';
+const base = () => say('You are a small text helper inside a coding app. Answer the request in one reply, with text only. You have no tools.',
+  'Você é um pequeno ajudante de texto dentro de um app de código. Responda ao pedido em uma resposta só, apenas com texto. Você não tem ferramentas.');
 // Every tool and integration off, so the turn can only write text. Board jobs reuse it.
 export const TEXT_ONLY_CONFIG = {
   web_search: 'disabled',
@@ -121,7 +123,7 @@ function reply(thread: CodexThread, prompt: string, signal: AbortSignal, usage?:
 
 // null when Codex is missing or signed out; track gets a handle that cancels the call.
 export async function askCodex(
-  prompt: string, track: (a: Asking | null) => void, system: string, timeoutMs: number, usage?: (u: ThreadTokenUsage['total']) => void,
+  prompt: string, track: (a: Asking | null) => void, system: string, timeoutMs: number, usage?: (u: ThreadTokenUsage['total']) => void, accountId = 'main',
 ): Promise<string | null> {
   const status = codexAccount.status ?? (await codexAccount.check().catch(() => null));
   if (!status?.signedIn) return null;
@@ -134,7 +136,8 @@ export async function askCodex(
     await mkdir(SCRATCH, { recursive: true });
     if (ctl.signal.aborted) return null;
     thread = await startThread({
-      cwd: SCRATCH, mode: 'default', policy: POLICY, ephemeral: true, model: model ?? undefined, effort, baseInstructions: BASE, developerInstructions: system, config: { ...TEXT_ONLY_CONFIG, ...(await mcpOff()) },
+      accountId,
+      cwd: SCRATCH, mode: 'default', policy: POLICY, ephemeral: true, model: model ?? undefined, effort, baseInstructions: base(), developerInstructions: system, config: { ...TEXT_ONLY_CONFIG, ...(await mcpOff()) },
     });
     return await reply(thread, prompt, ctl.signal, usage);
   } finally {
@@ -144,10 +147,11 @@ export async function askCodex(
   }
 }
 
-const CHECKER_BASE = 'You check facts in a local project from the file contents and tool results given in the request. You have no tools.';
+const checkerBase = () => say('You check facts in a local project from the file contents and tool results given in the request. You have no tools.',
+  'Você verifica fatos de um projeto local pelo conteúdo dos arquivos e pelos resultados de ferramentas dados no pedido. Você não tem ferramentas.');
 
 // A chosen model with no tools; the caller puts every file it may see into the prompt.
-export async function answerWithoutTools(prompt: string, system: string, signal: AbortSignal, model: string): Promise<string | null> {
+export async function answerWithoutTools(prompt: string, system: string, signal: AbortSignal, model: string, accountId = 'main'): Promise<string | null> {
   const status = codexAccount.status ?? (await codexAccount.check().catch(() => null));
   if (!status?.signedIn) throw new Error('Codex is not signed in');
   let thread: CodexThread | null = null;
@@ -157,8 +161,9 @@ export async function answerWithoutTools(prompt: string, system: string, signal:
     await mkdir(SCRATCH, { recursive: true });
     signal.throwIfAborted();
     thread = await startThread({
+      accountId,
       cwd: SCRATCH, mode: 'default', policy: POLICY, ephemeral: true, model, effort: efforts.includes('medium') ? 'medium' : undefined,
-      baseInstructions: CHECKER_BASE, developerInstructions: system, config: { ...TEXT_ONLY_CONFIG, ...(await mcpOff()) },
+      baseInstructions: checkerBase(), developerInstructions: system, config: { ...TEXT_ONLY_CONFIG, ...(await mcpOff()) },
     });
     return await reply(thread, prompt, signal);
   } finally {

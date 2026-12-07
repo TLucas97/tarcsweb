@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { create } from 'zustand';
 import type { DiffDetail, PastSession, ServerMessage, TerminalHooksView, TerminalSession } from '../../server/protocol.ts';
 import { send } from './socket.ts';
@@ -45,11 +46,11 @@ export const dropPreview = () => useTerminal.setState({ preview: null });
 // Resolves with the server's error (null once written) and the backup it made.
 export function setHooks(on: boolean, base: string): Promise<SetReply> {
   const req = `t${++seq}`;
-  if (!send({ type: 'terminal-hooks-set', on, base, req })) return Promise.resolve({ error: 'Not connected to the server', backup: null });
+  if (!send({ type: 'terminal-hooks-set', on, base, req })) return Promise.resolve({ error: tr('Not connected to the server'), backup: null });
   return new Promise((done) => {
     const timer = setTimeout(() => {
       waiting.delete(req);
-      done({ error: 'The server did not answer', backup: null });
+      done({ error: tr('The server did not answer'), backup: null });
     }, 8000);
     waiting.set(req, (r) => {
       clearTimeout(timer);

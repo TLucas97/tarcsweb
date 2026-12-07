@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { create } from 'zustand';
 import type { FolderMenuView, ServerMessage } from '../../server/protocol.ts';
 import { onFolder, send } from './socket.ts';
@@ -67,11 +68,11 @@ export const loadFolderMenu = () => send({ type: 'folder-menu-load' });
 // Resolves with the server's error, null once done.
 export function setFolderMenu(on: boolean): Promise<string | null> {
   const req = `f${++seq}`;
-  if (!send({ type: 'folder-menu-set', on, req })) return Promise.resolve('Not connected to the server');
+  if (!send({ type: 'folder-menu-set', on, req })) return Promise.resolve(tr("Not connected to the server"));
   return new Promise((done) => {
     const timer = setTimeout(() => {
       waiting.delete(req);
-      done('The server did not answer');
+      done(tr("The server did not answer"));
     }, 15_000);
     waiting.set(req, (error) => {
       clearTimeout(timer);

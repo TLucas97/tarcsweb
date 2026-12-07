@@ -152,7 +152,7 @@ pub(crate) fn open_full(spec: PageSpec, palette: Palette, window: &mut Window, c
     let page = page_for(spec.clone(), cx);
     let (width, height) = page.read(cx).page_size();
     let title: SharedString = if spec.title.is_empty() {
-        "Visual".into()
+        tr("Visual").into()
     } else {
         spec.title.clone().into()
     };
@@ -267,7 +267,6 @@ impl Drop for Page {
 
 pub(crate) struct LivePage {
     spec: PageSpec,
-    title: SharedString,
     page: Option<Page>,
     // Frames can land before the page handle comes back, so the slot is kept from activation on.
     slot: Option<Arc<Slot>>,
@@ -325,10 +324,8 @@ impl LivePage {
         })
         .detach();
         let css = (spec.width, spec.height);
-        let title = page_title(&spec.title);
         Self {
             spec,
-            title,
             page: None,
             slot: None,
             frame: None,
@@ -421,7 +418,6 @@ impl LivePage {
         }
         // A thumbnail is a still picture; a new theme or page takes a new one.
         if self.snap && self.page.is_none() && self._open.is_none() {
-            self.title = page_title(&spec.title);
             self.spec = spec;
             self.activate(cx);
             return;
@@ -431,9 +427,6 @@ impl LivePage {
         {
             // The page's theme script listens for this, so a toggle never reloads it (web: fxTheme).
             self.eval(&format!("postMessage({{fxTheme:'{}'}},'*')", doc::theme_name(theme)));
-        }
-        if self.spec.title != spec.title {
-            self.title = page_title(&spec.title);
         }
         self.spec = spec;
         cx.notify();
@@ -792,8 +785,37 @@ fn css_cursor(css: &str) -> CursorStyle {
     }
 }
 
-fn page_title(title: &str) -> SharedString {
-    if title.is_empty() { "Visual".into() } else { SharedString::from(title.to_owned()) }
+pub(crate) fn failure_text(error: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if let Some(error) = error.strip_prefix("Chrome did not start: ") {
+        return Cow::Owned(trf("Chrome did not start: {error}", &[("error", &error)]));
+    }
+    if let Some(status) = error.strip_prefix("The page did not load (HTTP ").and_then(|text| text.strip_suffix(')')) {
+        return Cow::Owned(trf("The page did not load (HTTP {status})", &[("status", &status)]));
+    }
+    if let Some(method) = error.strip_suffix(" timed out") {
+        return Cow::Owned(trf("{method} timed out", &[("method", &method)]));
+    }
+    Cow::Borrowed(match error {
+        "The page did not paint" => tr("The page did not paint"),
+        "The page did not load" => tr("The page did not load"),
+        "The page is empty" => tr("The page is empty"),
+        "The page is too large" => tr("The page is too large"),
+        "The page did not load completely" => tr("The page did not load completely"),
+        "The page is unavailable" => tr("The page is unavailable"),
+        "The replay is unavailable." => tr("The replay is unavailable."),
+        "The local server did not answer." => tr("The local server did not answer."),
+        "Not connected." => tr("Not connected."),
+        "Chrome stopped" => tr("Chrome stopped"),
+        "Chrome is not reading" => tr("Chrome is not reading"),
+        "Chrome lock poisoned" => tr("Chrome lock poisoned"),
+        "no target id" => tr("no target id"),
+        "no session id" => tr("no session id"),
+        "Live cards need Linux or macOS." => tr("Live cards need Linux or macOS."),
+        "No Chrome or Chromium was found for live cards." => tr("No Chrome or Chromium was found for live cards."),
+        "No cache folder for live cards." => tr("No cache folder for live cards."),
+        _ => error,
+    })
 }
 
 // The screencast renders at the emulated device scale, so the frames arrive at the pixels the card or dialog draws.
@@ -1047,7 +1069,11 @@ impl Render for SurfaceView {
         };
         let still = (frame.is_none() && self.fit == Fit::Scale).then(|| page.spec.still.clone()).flatten();
         let interactive = page.spec.interactive;
-        let label = page.title.clone();
+        let label: SharedString = if page.spec.title.is_empty() {
+            tr("Visual").into()
+        } else {
+            page.spec.title.clone().into()
+        };
         let cursor = if active { page.cursor } else { CursorStyle::Arrow };
         let bounds = self.bounds.clone();
         let layout = self.layout.clone();
@@ -1184,3 +1210,4 @@ impl Render for SurfaceView {
         stage
     }
 }
+use crate::i18n::{tr, trf};

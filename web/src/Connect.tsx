@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { Check, CopyBtn } from './bits.tsx';
 import { CODEX_INSTALL, CodexSignIn, SignInFlow } from './Account.tsx';
 import { checkAgain, checkCodex, useSetup } from './setup.ts';
+import { tr } from './i18n.ts';
 
 const INSTALL = 'curl -fsSL https://claude.ai/install.sh | bash';
 
@@ -19,7 +20,7 @@ function Step({ n, done, title, children }: { n: number; done: boolean; title: s
     <li className="cn-step" data-done={done}>
       <span className="cn-n" aria-hidden="true">{done ? <Check /> : n}</span>
       <div className="cn-b">
-        <b>{title}</b>
+        <b>{tr(title)}</b>
         {children}
       </div>
     </li>
@@ -41,8 +42,8 @@ export default function Connect() {
     <main className="cn" aria-labelledby="cn-h">
       <div className="cn-col">
         <header>
-          <h1 id="cn-h">Connect an account</h1>
-          <p className="cn-sub">tarcsweb runs on Claude Code or Codex, with the account you sign in to there. Connect either one to start.</p>
+          <h1 id="cn-h">{tr('Connect an account')}</h1>
+          <p className="cn-sub">{tr('tarcsweb runs on Claude Code or Codex, with the account you sign in to there. Connect either one to start.')}</p>
         </header>
 
         <section className="cn-sec" aria-labelledby="cn-claude">
@@ -50,13 +51,13 @@ export default function Connect() {
           <ol className="cn-steps">
             <Step n={1} done={!!cli} title="Install the claude CLI">
               {cli
-                ? <small>Installed{cli.version ? ` · ${cli.version}` : ''}</small>
-                : <><small>Run this in a terminal, then check again.</small><Cmd text={INSTALL} /></>}
+                ? <small>{tr('Installed')}{cli.version ? ` · ${cli.version}` : ''}</small>
+                : <><small>{tr('Run this in a terminal, then check again.')}</small><Cmd text={INSTALL} /></>}
             </Step>
             <Step n={2} done={status.loggedIn} title="Sign in">
               {status.loggedIn
-                ? <small>Signed in</small>
-                : <><small>Opens your browser to sign in with your Claude account.</small><SignInFlow /></>}
+                ? <small>{tr('Signed in')}</small>
+                : <><small>{tr('Opens your browser to sign in with your Claude account.')}</small><SignInFlow /></>}
             </Step>
           </ol>
         </section>
@@ -66,17 +67,17 @@ export default function Connect() {
           <ol className="cn-steps">
             <Step n={1} done={!!codex?.installed} title="Install the codex CLI">
               {!codex
-                ? <small>Checking…</small>
+                ? <small>{tr('Checking…')}</small>
                 : codex.installed
-                  ? <small>Installed{codex.version ? ` · ${codex.version}` : ''}</small>
-                  : <><small>Run this in a terminal, then check again.</small><Cmd text={CODEX_INSTALL} /></>}
+                  ? <small>{tr('Installed')}{codex.version ? ` · ${codex.version}` : ''}</small>
+                  : <><small>{tr('Run this in a terminal, then check again.')}</small><Cmd text={CODEX_INSTALL} /></>}
             </Step>
             <Step n={2} done={!!codex?.signedIn} title="Sign in">
               {codex?.signedIn
-                ? <small>Signed in</small>
+                ? <small>{tr('Signed in')}</small>
                 : codex?.installed
-                  ? <><small>Opens your browser to sign in with your ChatGPT account.</small><CodexSignIn /></>
-                  : <small>Install the codex CLI first.</small>}
+                  ? <><small>{tr('Opens your browser to sign in with your ChatGPT account.')}</small><CodexSignIn /></>
+                  : <small>{tr('Install the codex CLI first.')}</small>}
             </Step>
           </ol>
         </section>
@@ -84,9 +85,9 @@ export default function Connect() {
         <div className="cn-acts">
           <button type="button" className="set-clear cn-check" onClick={recheck} disabled={checking} aria-busy={checking}>
             {checking && <span className="g spin"></span>}
-            {checking ? 'Checking…' : 'Check again'}
+            {tr(checking ? 'Checking…' : 'Check again')}
           </button>
-          {error && <span className="set-err" role="status">Couldn't check: {error}</span>}
+          {error && <span className="set-err" role="status">{tr("Couldn't check: {error}", { error })}</span>}
         </div>
       </div>
     </main>

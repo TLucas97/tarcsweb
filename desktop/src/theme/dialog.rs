@@ -84,7 +84,7 @@ pub(crate) fn titled_body(title: impl Into<SharedString>, p: Palette) -> Div {
                         .size(px(28.))
                         .rounded(px(8.))
                         .text_color(p.muted)
-                        .accessibility_label("Close")
+                        .accessibility_label(crate::i18n::tr("Close"))
                 }))),
         )
 }
@@ -143,7 +143,7 @@ pub(crate) fn confirm(
                 compact_body(title.clone(), hint.clone(), p).child(
                     actions()
                         .child(
-                            secondary_button("confirm-cancel", "Cancel", p)
+                            secondary_button("confirm-cancel", crate::i18n::tr("Cancel"), p)
                                 .track_focus(&cancel_focus)
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )

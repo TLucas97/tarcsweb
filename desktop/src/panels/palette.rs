@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::{protocol::ClientMessage, shell::Desktop, theme::dialog as kit};
 use gpui::{
     AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Role,
@@ -92,7 +93,7 @@ impl Desktop {
                 command.update(cx, |state, cx| state.focus(window, cx));
             }
             kit::compact_frame(dialog, 600., p, window)
-                .child(kit::titled_body("Find in conversation", p).child(view.clone()))
+                .child(kit::titled_body(tr("Find in conversation"), p).child(view.clone()))
         });
     }
 }
@@ -102,10 +103,10 @@ impl Render for PaletteView {
         let app = self.desktop.read(cx);
         let groups = self.history_rows(app);
         let mut command = Command::new(&self.command)
-            .placeholder("Find text…")
+            .placeholder(tr("Find text…"))
             .max_h(px(445.))
             .filterable(false)
-            .empty(|_, _, _| div().p(px(10.)).child("No results"));
+            .empty(|_, _, _| div().p(px(10.)).child(tr("No results")));
         for (title, rows) in &groups {
             command = command.group(
                 rows.iter()
@@ -119,7 +120,7 @@ impl Render for PaletteView {
         div()
             .id("palette-results")
             .role(Role::Group)
-            .aria_label("Search results")
+            .aria_label(tr("Search results"))
             .child(
                 command
                     .on_query(move |query, window, cx| {
@@ -153,7 +154,7 @@ impl Render for PaletteView {
                                             app.panel_ui.history_target = Some(id);
                                         } else {
                                             app.store.notice = Some(
-                                                "The search result could not be opened.".into(),
+                                                tr("The search result could not be opened.").into(),
                                             );
                                         }
                                     }
@@ -224,7 +225,7 @@ impl PaletteView {
                             .collect::<String>()
                     })
                     .filter(|text| !text.is_empty())
-                    .unwrap_or_else(|| format!("Match at event {}", hit.seq));
+                    .unwrap_or_else(|| trf("Match at event {seq}", &[("seq", &hit.seq)]));
                 PaletteRow::new(
                     summary,
                     IconName::Search,
@@ -232,6 +233,6 @@ impl PaletteView {
                 )
             })
             .collect();
-        vec![("Conversation matches".to_owned(), rows)]
+        vec![(tr("Conversation matches").to_owned(), rows)]
     }
 }

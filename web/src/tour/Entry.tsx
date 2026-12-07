@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { Suspense, lazy, useEffect, useState } from 'react';
 import { useStore } from '../store.ts';
 import { isReady, useSetup } from '../setup.ts';
@@ -43,15 +44,15 @@ function Invite() {
     <div className="tour-ask" ref={ref} role="dialog" aria-labelledby="tour-ask-t" aria-describedby="tour-ask-d">
       <span className="tour-ask-i"><TourIcon /></span>
       <div className="tour-ask-tx">
-        <b id="tour-ask-t">{fresh ? 'New in the tour' : 'Take a quick tour?'}</b>
+        <b id="tour-ask-t">{tr(fresh ? 'New in the tour' : 'Take a quick tour?')}</b>
         <p id="tour-ask-d">
           {fresh
-            ? fresh.map((c) => c.title).join(', ')
-            : `${ESSENTIALS.length} short clips on what you can do here. You can replay them any time in Settings > Tour.`}
+            ? fresh.map((c) => tr(c.title)).join(', ')
+            : tr('{n} short clips on what you can do here. You can replay them any time in Settings > Tour.', { n: ESSENTIALS.length })}
         </p>
         <div className="tour-ask-row">
-          <button type="button" className="set-btn" onClick={() => playTour(fresh ?? undefined)}>{fresh ? 'Watch' : 'Start tour'}</button>
-          <button type="button" className="tour-ghost" onClick={markSeen}>{fresh ? 'Dismiss' : 'Not now'}</button>
+          <button type="button" className="set-btn" onClick={() => playTour(fresh ?? undefined)}>{tr(fresh ? 'Watch' : 'Start tour')}</button>
+          <button type="button" className="tour-ghost" onClick={markSeen}>{tr(fresh ? 'Dismiss' : 'Not now')}</button>
         </div>
       </div>
     </div>

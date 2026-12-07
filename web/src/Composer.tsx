@@ -1,3 +1,4 @@
+import { tr, trx, locale } from './i18n.ts';
 import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { send } from './socket.ts';
@@ -25,6 +26,7 @@ import { getPref, usePref } from './prefs.ts';
 import { endHold, isHolding, recordDictationKey, setDictationSink, startHold, useDictation, warmStt } from './dictation.ts';
 import { markReported, seenSince } from './stretch/store.ts';
 import { useClaudeReady } from './setup.ts';
+import { AccountChip } from './AccountChip.tsx';
 import { SkillChip, splitSkills, withSkills, type SkillRef } from './skills/ref.tsx';
 import { SkillsButton } from './skills/Entry.tsx';
 import { ActiveSkills } from './skills/Active.tsx';
@@ -85,7 +87,7 @@ function morph(form: HTMLElement, first: BarSnapshot, place: () => void) {
   return stop;
 }
 
-const HOLD_TEXT = { writing: 'Writing the handoff', compacting: 'Compacting', handing: 'Handing over' } as const;
+const HOLD_TEXT = { writing: tr('Writing the handoff'), compacting: tr('Compacting'), handing: tr('Handing over') } as const;
 
 // "• item" and "1. item" lines; group 3 is the number of a numbered item.
 const LIST = /^(\s*)(• |(\d+)\. )/;
@@ -96,7 +98,7 @@ const MAX_FILES = 10;
 const lineCount = (t: string) => t.split('\n').length;
 
 // Each hint keeps its keys and words together when the popover wraps.
-const KEYS = <><span><kbd>⇧↵</kbd> new line</span> · <span><kbd>-</kbd> or <kbd>1.</kbd> list</span> · <span><kbd>ctrl ↵</kbd> always sends</span></>;
+const KEYS = <><span>{trx('{key} new line', { key: <kbd>⇧↵</kbd> })}</span> · <span>{trx('{bullet} or {number} list', { bullet: <kbd>-</kbd>, number: <kbd>1.</kbd> })}</span> · <span>{trx('{key} always sends', { key: <kbd>ctrl ↵</kbd> })}</span></>;
 
 // Typing hints, a row of the + menu.
 function KeyHints() {
@@ -117,7 +119,7 @@ function KeyHints() {
   return (
     <>
       <button type="button" ref={btnRef} className="mi" role="menuitem" popoverTarget="keyHints">
-        <span className="nm2"><KeysIcon />Typing shortcuts</span>
+        <span className="nm2"><KeysIcon />{tr('Typing shortcuts')}</span>
       </button>
       {createPortal(<div className="pop hint-pop" id="keyHints" popover="auto" ref={popRef} role="note">{KEYS}</div>, document.body)}
     </>
@@ -284,11 +286,11 @@ const sentPrompts = () => {
 export function PasteChip({ text, num, onRemove, onEdit, onInline }: {
   text: string; num?: number; onRemove?: () => void; onEdit?: (text: string) => void; onInline?: () => void;
 }) {
-  const open = (el: Element) => openText(onEdit ? { paste: text, label: 'Edit pasted text', edit: onEdit } : { paste: text }, el);
+  const open = (el: Element) => openText(onEdit ? { paste: text, label: tr('Edit pasted text'), edit: onEdit } : { paste: text }, el);
   return (
     <span
-      className="pchip" role="button" tabIndex={0} title={onEdit ? 'Edit the pasted text' : 'Open the pasted text'}
-      aria-label={num === undefined ? undefined : `Attachment ${num}: pasted text, ${lineCount(text)} lines`}
+      className="pchip" role="button" tabIndex={0} title={tr(onEdit ? 'Edit the pasted text' : 'Open the pasted text')}
+      aria-label={num === undefined ? undefined : tr('Attachment {n}: pasted text, {lines} lines', { n: num, lines: lineCount(text) })}
       onClick={(e) => open(e.currentTarget)}
       onKeyDown={(e) => {
         if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
@@ -298,18 +300,18 @@ export function PasteChip({ text, num, onRemove, onEdit, onInline }: {
       }}
     >
       {num !== undefined && <NumBadge num={num} />}
-      Pasted text<small>{lineCount(text)} lines · {text.length.toLocaleString('en-US')} chars</small>
+      {tr('Pasted text')}<small>{tr('{lines} lines · {chars} chars', { lines: lineCount(text), chars: text.length.toLocaleString(locale) })}</small>
       {onInline && (
-        <button type="button" className="pin" title="Put the text in the message, where you pasted it" onClick={(e) => { e.stopPropagation(); onInline(); }}>Put in message</button>
+        <button type="button" className="pin" title={tr('Put the text in the message, where you pasted it')} onClick={(e) => { e.stopPropagation(); onInline(); }}>{tr('Put in message')}</button>
       )}
       {onRemove && (
-        <button type="button" className="x" aria-label="Remove pasted text" title="Remove" onClick={(e) => { e.stopPropagation(); onRemove(); }}>×</button>
+        <button type="button" className="x" aria-label={tr('Remove pasted text')} title={tr('Remove')} onClick={(e) => { e.stopPropagation(); onRemove(); }}>×</button>
       )}
     </span>
   );
 }
 
-const KIND = { image: 'Image', pdf: 'PDF', text: 'Text' } as const;
+const KIND = { image: tr('Image'), pdf: 'PDF', text: tr('Text') } as const;
 
 // A tray picture opens whole in the viewer, not as its small thumb; built once per upload.
 const fullSrc = new WeakMap<Upload, string>();
@@ -330,13 +332,13 @@ export function FileChip({ file, num, onRemove, onDraw, largePreview }: { file: 
   // Resumed history has only the full picture; the chip shows the server's small copy of it.
   const shown = file.thumb ?? (file.src && thumbUrl(file.src));
   return (
-    <span className={`fchip${shown ? ` img${onRemove ? '' : ' stc-host'}` : ''}`} title={num === undefined ? file.name : `Attachment ${num}: ${file.name}`}>
+    <span className={`fchip${shown ? ` img${onRemove ? '' : ' stc-host'}` : ''}`} title={num === undefined ? file.name : tr('Attachment {n}: {name}', { n: num, name: file.name })}>
       {num !== undefined && <NumBadge num={num} />}
       {shown
         ? onDraw
           ? <img
               src={shown} alt={file.name} style={width && !largePreview ? { width } : undefined} loading="lazy" decoding="async" onLoad={() => keepImage(shown)} role="button" tabIndex={0}
-              aria-label={`Draw on ${file.name}`} title="Draw on this image" onClick={onDraw}
+              aria-label={tr('Draw on {name}', { name: file.name })} title={tr('Draw on this image')} onClick={onDraw}
               onKeyDown={(e) => {
                 if (e.key !== 'Enter' && e.key !== ' ') return;
                 e.preventDefault();
@@ -348,7 +350,7 @@ export function FileChip({ file, num, onRemove, onDraw, largePreview }: { file: 
         : <span className="fn"><MidCut text={file.name} title={false} /><small>{KIND[file.kind]}</small></span>}
       {!onRemove && (file.src || file.thumb) && <SendImageBtn src={(file.src ?? file.thumb)!} name={file.name} className="stc-float" />}
       {onRemove && (
-        <button type="button" className="x" aria-label={`Remove ${file.name}`} title="Remove" onClick={onRemove}>×</button>
+        <button type="button" className="x" aria-label={tr('Remove {name}', { name: file.name })} title={tr('Remove')} onClick={onRemove}>×</button>
       )}
     </span>
   );
@@ -366,11 +368,11 @@ const MicIcon = ({ size = 15 }: { size?: number }) => (
 function MicButton({ onStart, row }: { onStart: () => void; row?: boolean }) {
   const { phase, by, engine, reason } = useDictation();
   const live = by === 'pointer' && phase !== 'idle';
-  const title = engine === 'unavailable' && reason ? reason : live ? 'Click to stop and transcribe' : 'Voice: click to dictate, or hold Space while typing';
+  const title = engine === 'unavailable' && reason ? reason : tr(live ? 'Click to stop and transcribe' : 'Voice: click to dictate, or hold Space while typing');
   return (
     <button
       type="button" className={row ? 'mi dict-mic' : 'attach dict-mic'} role={row ? 'menuitem' : undefined} tabIndex={-1}
-      aria-label={row ? undefined : live ? 'Stop dictating' : 'Dictate'} title={title} aria-pressed={live}
+      aria-label={row ? undefined : tr(live ? 'Stop dictating' : 'Dictate')} title={title} aria-pressed={live}
       disabled={phase === 'transcribing' || (phase !== 'idle' && by === 'key')}
       // Keeps the caret in the box, where the text will land.
       onPointerDown={(e) => e.preventDefault()}
@@ -380,12 +382,12 @@ function MicButton({ onStart, row }: { onStart: () => void; row?: boolean }) {
         if (startHold('pointer')) onStart();
       }}
     >
-      {row ? <><span className="nm2"><MicIcon size={14} />{live ? 'Stop voice' : 'Voice'}</span><span className="side">hold <kbd>Space</kbd></span></> : <MicIcon />}
+      {row ? <><span className="nm2"><MicIcon size={14} />{tr(live ? 'Stop voice' : 'Voice')}</span><span className="side">{trx('hold {key}', { key: <kbd>Space</kbd> })}</span></> : <MicIcon />}
     </button>
   );
 }
 
-const DICT_TEXT = { waiting: 'Starting voice…', listening: 'Listening…', transcribing: 'Transcribing…' } as const;
+const DICT_TEXT = { waiting: tr('Starting voice…'), listening: tr('Listening…'), transcribing: tr('Transcribing…') } as const;
 const DICT_LED = { waiting: 'calm', listening: 'listen', transcribing: 'edit' } as const;
 
 // The live state of a take; the composer's ring and the mic button carry the rest.
@@ -396,7 +398,7 @@ function DictationTag() {
     <span className="dict-tag" role="status" data-phase={phase}>
       <Led size="sm" pattern={DICT_LED[phase]} />
       {DICT_TEXT[phase]}
-      {phase === 'listening' && <small>{by === 'key' ? 'release Space to stop' : 'click the mic to stop'}</small>}
+      {phase === 'listening' && <small>{tr(by === 'key' ? 'release Space to stop' : 'click the mic to stop')}</small>}
     </span>
   );
 }
@@ -537,7 +539,7 @@ export function Composer() {
   // Replaces the image in place and keeps its key, so the chip number and the text links to it stay.
   const saveDrawing = async (key: string, name: string, png: Blob) => {
     const { ok } = await readFiles([new File([png], name.replace(/\.[a-z0-9]{2,5}$/i, '.png'), { type: 'image/png' })]);
-    if (!ok[0]) return "Couldn't save the image";
+    if (!ok[0]) return tr("Couldn't save the image");
     setFiles((fs) => fs.map((f) => (f.key === key ? { ...ok[0], key } : f)));
     return null;
   };
@@ -618,7 +620,7 @@ export function Composer() {
   // Tray numbers: files first, then text attachments, as the server counts them.
   const tray: TrayItem[] = [
     ...files.map((f) => ({ key: f.key, name: f.upload.name, thumb: f.thumb })),
-    ...pastes.map((p) => ({ key: p.key, name: p.text.slice(0, 120).trim().split('\n')[0].replace(/^>\s?/, '') || 'Pasted text', thumb: null })),
+    ...pastes.map((p) => ({ key: p.key, name: p.text.slice(0, 120).trim().split('\n')[0].replace(/^>\s?/, '') || tr('Pasted text'), thumb: null })),
   ].map((it, i) => ({ ...it, num: i + 1 }));
 
   const putLinks = (next: DraftLink[]) => {
@@ -679,8 +681,8 @@ export function Composer() {
     if (added.length) setFiles((f) => [...f, ...added].slice(0, MAX_FILES));
     if (sel && added.length && useStore.getState().current === sid && t.value.slice(sel[0], sel[1]) === want) linkTo(sel[0], sel[1], added[0].key);
     const why = [
-      ...(skipped.length ? [`Can't attach ${skipped.join(', ')}: only images, PDFs and text files upload. The paperclip's Reference file or folder gives the agent its path instead`] : []),
-      ...(ok.length > added.length ? [`${MAX_FILES} files max, ${ok.length - added.length} not added`] : []),
+      ...(skipped.length ? [tr("Can't attach {files}: only images, PDFs and text files upload. The paperclip's Reference file or folder gives the agent its path instead", { files: skipped.join(', ') })] : []),
+      ...(ok.length > added.length ? [tr('{max} files max, {n} not added', { max: MAX_FILES, n: ok.length - added.length })] : []),
     ];
     if (why.length) setNote(why.join('. '));
     promptRef.current?.focus();
@@ -1158,7 +1160,7 @@ export function Composer() {
       e.preventDefault();
       const mode = nextMode(currentSummary(useStore.getState())?.mode ?? useStore.getState().defaults.mode);
       apply({ mode });
-      setModeNote(`Permission mode: ${PM.find((x) => x[0] === mode)![1]}`);
+      setModeNote(tr('Permission mode: {mode}', { mode: PM.find((x) => x[0] === mode)![1] }));
       return;
     }
     // ArrowUp on an empty box (or while recalling, on the first line) walks back through sent prompts; ArrowDown walks forward.
@@ -1240,7 +1242,7 @@ export function Composer() {
         const png = new Uint8Array(bytes);
         if (!png.byteLength || useStore.getState().current !== sid) return;
         return attach([new File([png], 'Pasted image.png', { type: 'image/png' })], sel);
-      }).catch((error: unknown) => setNote(errorText(error, 'Could not paste the clipboard image')));
+      }).catch((error: unknown) => setNote(errorText(error, tr('Could not paste the clipboard image'))));
     }
     if (t.length < PASTE_CHARS && lineCount(t) < PASTE_LINES) return void setTimeout(sync);
     e.preventDefault();
@@ -1290,7 +1292,7 @@ export function Composer() {
     <div className="cmp-scrim" data-open={expanded || undefined} aria-hidden="true" onClick={exitFocus} />
     <form
       className={`input rise${dragging ? ' drop' : ''}${hold ? ' held' : ''}`} ref={formEl} onSubmit={submit} data-dict={voiceInput && dictPhase !== 'idle' ? dictPhase : undefined}
-      role={expanded ? 'dialog' : undefined} aria-modal={expanded || undefined} aria-label={expanded ? 'Composer focus mode' : undefined}
+      role={expanded ? 'dialog' : undefined} aria-modal={expanded || undefined} aria-label={expanded ? tr('Composer focus mode') : undefined}
       onKeyDown={(e) => {
         if (expanded && e.key === 'Tab' && !e.defaultPrevented && e.currentTarget.contains(e.target as Node)) trapTab(e);
       }}
@@ -1304,7 +1306,7 @@ export function Composer() {
       {focusMode !== 'compact' && (
         <button
           type="button" className="min cmp-expand" aria-expanded={expanded}
-          aria-label={expanded ? 'Exit focus mode' : 'Expand composer'} title={expanded ? 'Exit focus mode (Esc)' : 'Expand composer'}
+          aria-label={tr(expanded ? 'Exit focus mode' : 'Expand composer')} title={tr(expanded ? 'Exit focus mode (Esc)' : 'Expand composer')}
           onClick={() => {
             if (expanded) exitFocus();
             else {
@@ -1340,7 +1342,7 @@ export function Composer() {
       {note && (
         <div className="cmp-note" role="status">
           <span>{note}</span>
-          <button type="button" className="x" aria-label="Dismiss" title="Dismiss" onClick={() => { setNote(null); promptRef.current?.focus(); }}>×</button>
+          <button type="button" className="x" aria-label={tr('Dismiss')} title={tr('Dismiss')} onClick={() => { setNote(null); promptRef.current?.focus(); }}>×</button>
         </div>
       )}
       {/* The + press keeps the prompt's selection, so an upload can link to it. */}
@@ -1358,7 +1360,7 @@ export function Composer() {
         <KeyHints />
       </PlusMenu>
       <div className="lk-mirror" ref={mirrorRef} aria-hidden="true" />
-      <textarea ref={promptRef} rows={1} placeholder={hold ? `${hold}… your message will send after` : working ? 'Queue a message…' : 'Ask anything'} autoComplete="off" aria-label="Message" autoFocus onInput={onInput} onKeyDown={onKeyDown} onPaste={onPaste} onPointerDown={voiceInput ? warmStt : undefined} />
+      <textarea ref={promptRef} rows={1} placeholder={hold ? tr('{phase}… your message will send after', { phase: hold }) : tr(working ? 'Queue a message…' : 'Ask anything')} autoComplete="off" aria-label={tr('Message')} autoFocus onInput={onInput} onKeyDown={onKeyDown} onPaste={onPaste} onPointerDown={voiceInput ? warmStt : undefined} />
       <LinkTools
         promptRef={promptRef} mirrorRef={mirrorRef} links={links} tray={tray} paint={paint} onLink={linkTo} onMove={moveOut}
         onUnlink={(l) => relink(linksRef.current.filter((x) => x.key !== l.key || x.start !== l.start))}
@@ -1375,20 +1377,21 @@ export function Composer() {
             pickSel.current = null;
           }}
         />
-        {hold && <span className="holdtag" role="status"><Led size="sm" pattern="calm" />{hold}… your message will send after</span>}
+        {hold && <span className="holdtag" role="status"><Led size="sm" pattern="calm" />{tr('{phase}… your message will send after', { phase: hold })}</span>}
         {voiceInput && <DictationTag />}
         <ActiveSkills onAttach={(r) => !skills.some((s) => s.path === r.path) && toggleSkill(r)} />
+        <AccountChip />
         <ModelMenu />
         <ModeChip />
         <Usage />
         {/* Right of the model, whose width differs per shape, so a take's pill-to-card morph leaves the mic under the pointer. */}
         {voiceInput && <MicButton onStart={beginTake} />}
         {stop ? (
-          <button type="button" ref={watchSend} className="send stop" aria-label="Stop" title="Stop (Esc)" data-robot-react="tense" onClick={() => current && send({ type: 'interrupt', sessionId: current })}>
+          <button type="button" ref={watchSend} className="send stop" aria-label={tr('Stop')} title={tr('Stop (Esc)')} data-robot-react="tense" onClick={() => current && send({ type: 'interrupt', sessionId: current })}>
             <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.6" fill="var(--on-fill,#fff)" /></svg>
           </button>
         ) : (
-          <button type="submit" ref={watchSend} className="send" disabled={dictPhase !== 'idle'} data-robot-react="happy" aria-label={hold ? 'Send after the handoff' : 'Send'} title={hold ? 'Sends after the handoff' : 'Send'}>
+          <button type="submit" ref={watchSend} className="send" disabled={dictPhase !== 'idle'} data-robot-react="happy" aria-label={tr(hold ? 'Send after the handoff' : 'Send')} title={tr(hold ? 'Sends after the handoff' : 'Send')}>
             <svg width="14" height="14" viewBox="0 0 14 14"><path d="M7 12V2M3 6l4-4 4 4" fill="none" stroke="var(--on-fill,#fff)" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>
           </button>
         )}

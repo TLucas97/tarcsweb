@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import type { FindHit } from '../../server/protocol.ts';
 import { onHistory, useStore } from './store.ts';
@@ -363,14 +364,14 @@ export function FindBar({ convRef, release }: { convRef: RefObject<HTMLElement |
   };
 
   if (!hasSession || !open) return null;
-  const label = !q ? '' : pos.n === 0 ? 'No results' : `${pos.i + 1} / ${pos.n}${pos.more ? '+' : ''}`;
+  const label = !q ? '' : pos.n === 0 ? tr('No results') : `${pos.i + 1} / ${pos.n}${pos.more ? '+' : ''}`;
   return (
     <div className="fnd" role="search">
-      <input ref={input} value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={onKey} placeholder="Find in conversation" aria-label="Find in conversation" spellCheck={false} autoFocus />
+      <input ref={input} value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={onKey} placeholder={tr('Find in conversation')} aria-label={tr('Find in conversation')} spellCheck={false} autoFocus />
       <span className={`fnd-n${q && !pos.n ? ' none' : ''}`} aria-live="polite">{label}</span>
-      <button onClick={() => step(-1)} disabled={!pos.n} title="Previous (Shift Enter)" aria-label="Previous match"><Svg d="M3 8.5 7 4.5l4 4" /></button>
-      <button onClick={() => step(1)} disabled={!pos.n} title="Next (Enter)" aria-label="Next match"><Svg d="M3 5.5l4 4 4-4" /></button>
-      <button onClick={close} title="Close (Esc)" aria-label="Close find"><Svg d="M4 4l6 6M10 4l-6 6" /></button>
+      <button onClick={() => step(-1)} disabled={!pos.n} title={tr('Previous (Shift Enter)')} aria-label={tr('Previous match')}><Svg d="M3 8.5 7 4.5l4 4" /></button>
+      <button onClick={() => step(1)} disabled={!pos.n} title={tr('Next (Enter)')} aria-label={tr('Next match')}><Svg d="M3 5.5l4 4 4-4" /></button>
+      <button onClick={close} title={tr('Close (Esc)')} aria-label={tr('Close find')}><Svg d="M4 4l6 6M10 4l-6 6" /></button>
     </div>
   );
 }

@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useState } from 'react';
 import { THUMB_SIDE } from '../../server/protocol.ts';
 import { openImage } from './openImage.ts';
@@ -142,11 +143,11 @@ export function LocalImage({ path, alt }: { path: string; alt?: string }) {
   // While signing, hold the missing-file line's space: it is the usual outcome in old sessions.
   if (src === undefined) return <span className="limg miss" style={{ visibility: 'hidden' }}>{alt || path}</span>;
   if (src === null) return <span className="limg miss">{alt || path}</span>;
-  const name = path.split('/').pop() || 'Image';
+  const name = path.split('/').pop();
   return (
     <span className="limg stc-host">
-      <Thumb src={src} alt={alt || name} onError={reload} />
-      <SendImageBtn src={src} name={name} className="stc-float" />
+      <Thumb src={src} alt={alt || name || tr('Image')} onError={reload} />
+      <SendImageBtn src={src} name={name || 'Image'} className="stc-float" />
     </span>
   );
 }
@@ -154,7 +155,7 @@ export function LocalImage({ path, alt }: { path: string; alt?: string }) {
 // A thumbnail for a picture a tool returned; its URL is already signed, so a failed load cannot be signed again.
 export function ToolImage({ src, alt }: { src: string; alt: string }) {
   const [bad, setBad] = useState(false);
-  if (bad) return <span className="limg miss">{alt || 'Image'}</span>;
+  if (bad) return <span className="limg miss">{alt || tr('Image')}</span>;
   return (
     <span className="limg stc-host">
       <Thumb src={src} alt={alt} onError={() => setBad(true)} />

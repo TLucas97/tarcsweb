@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import type { CSSProperties, ReactNode } from 'react';
 import type { ClientMessage, ServerMessage, UiElement, UiNode, UiPromptAnswer } from '../../server/protocol.ts';
 import { useStore } from './store.ts';
@@ -125,7 +126,7 @@ function Node({ n, path, sessionId, extra }: { n: UiNode; path: number[]; sessio
 export function PluginBand({ sessionId, tree, actions }: { sessionId: string; tree: UiNode; actions?: ReactNode }) {
   const extra = actions ? { slot: actionSlot(tree), node: actions } : undefined;
   return (
-    <div className="plb" role="region" aria-label="Plugin notice">
+    <div className="plb" role="region" aria-label={tr("Plugin notice")}>
       <Node n={tree} path={[]} sessionId={sessionId} extra={extra} />
     </div>
   );

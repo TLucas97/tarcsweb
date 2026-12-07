@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use super::*;
 use crate::theme::block_motion::duration::{DIAGRAM_ARROW, DIAGRAM_EDGE, DIAGRAM_LABEL, DIAGRAM_NODE};
 use gpui::{Bounds, FontWeight, PathBuilder, Pixels, Point, Size, canvas, point, size};
@@ -123,7 +124,7 @@ pub(super) fn diagram(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyEl
         });
     }
     if graph.is_empty() {
-        return Some(card(data, ctx, "Diagram", 360., div()));
+        return Some(card(data, ctx, tr("Diagram"), 360., div()));
     }
 
     Some(
@@ -280,7 +281,7 @@ impl RenderOnce for Diagram {
             .child(div().w_full().min_w_0().child(card(
                 &self.data,
                 &VisualContext { block: &context, stage: self.stage, motion: self.motion },
-                "Diagram",
+                tr("Diagram"),
                 f32::from(layout.size.width).max(220.) + 2.,
                 body,
             )))
@@ -878,14 +879,12 @@ fn drawing(graph: &[Node], links: &[Edge], layout: Rc<Layout>, p: Palette, scale
         .join(", ");
     let mut labels = Vec::new();
     for (i, (edge, placement)) in links.iter().zip(&layout.labels).enumerate() {
-        use std::fmt::Write;
-        let _ = write!(
-            summary,
-            "; {} to {}",
-            graph[edge.source].name, graph[edge.destination].name
-        );
+        summary.push_str(&trf(
+            "; {from} to {to}",
+            &[("from", &graph[edge.source].name), ("to", &graph[edge.destination].name)],
+        ));
         if let (Some(label), Some(placement)) = (&edge.label, placement) {
-            let _ = write!(summary, " via {label}");
+            summary.push_str(&trf(" via {label}", &[("label", label)]));
             let rect = placement.rect;
             let at = rect.origin + layout.offset;
             labels.push(MotionFade {

@@ -1,4 +1,5 @@
 import type { OpenMode, ShellInfo } from './protocol.ts';
+import { tr } from './i18n.ts';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { basename } from 'node:path';
@@ -70,15 +71,15 @@ export async function serveShell(req: IncomingMessage, res: ServerResponse): Pro
   let body = '';
   for await (const chunk of req) {
     body += chunk;
-    if (body.length > 8192) { reply({ error: 'Request too large' }, 413); return true; }
+    if (body.length > 8192) { reply({ error: tr('Request too large') }, 413); return true; }
   }
   let input: unknown;
-  try { input = JSON.parse(body); } catch { reply({ error: 'Invalid JSON' }, 400); return true; }
+  try { input = JSON.parse(body); } catch { reply({ error: tr('Invalid JSON') }, 400); return true; }
   if (path === '/api/shell/engine-failed') {
     const failure = input as { gen?: unknown; error?: unknown } | null;
     if (!failure || typeof failure.gen !== 'number' || !Number.isSafeInteger(failure.gen)
         || typeof failure.error !== 'string' || !failure.error || failure.error.length > 256) {
-      reply({ error: 'Invalid engine failure' }, 400);
+      reply({ error: tr('Invalid engine failure') }, 400);
       return true;
     }
     reply({ handled: engineFailed(failure.gen, failure.error) });
@@ -88,14 +89,14 @@ export async function serveShell(req: IncomingMessage, res: ServerResponse): Pro
   // The launcher's fallback chooser: the same switch as Settings, plus the remember box.
   if (path === '/api/shell/engine') {
     if (!m || typeof m.remember !== 'boolean' || !engines().some((e) => e.mode === m.mode && e.available)) {
-      reply({ error: 'Invalid view engine' }, 400);
+      reply({ error: tr('Invalid view engine') }, 400);
       return true;
     }
     reply({ error: (await switchEngine(m.mode as OpenMode, '/', { askEngine: !m.remember })).error });
     return true;
   }
   if (!m || (m.mode !== 'chrome-app' && m.mode !== 'chrome-tab') || (m.path !== undefined && (typeof m.path !== 'string' || m.path.length > 4096))) {
-    reply({ error: 'Invalid open mode or path' }, 400);
+    reply({ error: tr('Invalid open mode or path') }, 400);
     return true;
   }
   reply({ error: await openSurface(m.mode, m.path as string | undefined) });

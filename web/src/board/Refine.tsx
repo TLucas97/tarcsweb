@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { useEffect, useRef, useState, type FocusEvent, type FormEvent, type RefObject } from 'react';
 import { create } from 'zustand';
 import { BOARD_DEFAULT, FAST_TIER, PROMPT_MAX, PROVIDER_LABELS, type BoardModel } from '../../../server/board/api.ts';
@@ -120,7 +121,7 @@ function RefineField({ eng, root }: Props) {
     const en = eng.current;
     if (!en) return;
     if (!prompt.trim() && selectionEmpty(en)) {
-      notice('Describe what to draw in the empty selection');
+      notice(tr("Describe what to draw in the empty selection"));
       return input.current?.focus();
     }
     root.current?.focus({ preventScroll: true });
@@ -153,13 +154,13 @@ function RefineField({ eng, root }: Props) {
         className="bd-refine-in"
         value={prompt}
         maxLength={PROMPT_MAX}
-        placeholder="What to draw, or empty to clean up"
-        aria-label="Refine prompt"
+        placeholder={tr("What to draw, or empty to clean up")}
+        aria-label={tr("Refine prompt")}
         spellCheck={false}
         autoComplete="off"
         onChange={(e) => useBoard.setState({ prompt: e.target.value })}
       />
-      <select className="bd-refine-sel" value={pick.model} aria-label="Model" title={model?.description ?? 'Model'} onChange={(e) => pickModel(e.target.value)}>
+      <select className="bd-refine-sel" value={pick.model} aria-label={tr("Model")} title={model?.description ?? tr("Model")} onChange={(e) => pickModel(e.target.value)}>
         {model ? groups(models).map(([p, list]) => (
           <optgroup key={p} label={PROVIDER_LABELS[p] ?? p}>
             {list.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
@@ -167,7 +168,7 @@ function RefineField({ eng, root }: Props) {
         )) : <option value={pick.model}>{pick.model}</option>}
       </select>
       {efforts.length > 0 && (
-        <select className="bd-refine-sel" value={pick.effort} aria-label="Reasoning effort" title="Reasoning effort: higher is slower and more careful" onChange={(e) => pickEffort(e.target.value)}>
+        <select className="bd-refine-sel" value={pick.effort} aria-label={tr("Reasoning effort")} title={tr("Reasoning effort: higher is slower and more careful")} onChange={(e) => pickEffort(e.target.value)}>
           {efforts.map((x) => <option key={x} value={x}>{x}</option>)}
         </select>
       )}
@@ -176,17 +177,13 @@ function RefineField({ eng, root }: Props) {
           type="button"
           className="bd-refine-fast"
           aria-pressed={pick.fast}
-          title="Fast: quicker answers, but uses more of your Codex limit"
+          title={tr("Fast: quicker answers, but uses more of your Codex limit")}
           onMouseDown={keepFocus}
           onClick={() => choose({ ...pick, fast: !pick.fast })}
-        >
-          Fast
-        </button>
+        >{tr("Fast##mode")}</button>
       )}
       <SendButton eng={eng} scope="selection" />
-      <button type="submit" className="bd-refine-go" title="Refine the selection (Enter)" onMouseDown={keepFocus}>
-        Refine
-      </button>
+      <button type="submit" className="bd-refine-go" title={tr("Refine the selection (Enter)")} onMouseDown={keepFocus}>{tr("Refine")}</button>
     </form>
   );
 }
@@ -195,8 +192,8 @@ const SENT_MS = 1500;
 const SEND_ERROR_MS = 3000;
 
 const SEND_TEXT: Record<Scope, { label: string; what: string }> = {
-  selection: { label: 'Send to chat', what: 'the selection' },
-  board: { label: 'Send board', what: 'the whole board' },
+  selection: { label: tr("Send to chat"), what: tr("the selection") },
+  board: { label: tr("Send board"), what: tr("the whole board") },
 };
 
 // The selection or the whole board into the composer tray; the label reports the result.
@@ -209,20 +206,20 @@ export function SendButton({ eng, scope, className = 'bd-job-btn' }: { eng: Prop
     const en = eng.current;
     if (!en || state === 'busy') return;
     setState('busy');
-    const error = await (hasComposer ? sendPicture(en, scope) : downloadPicture(en, scope)).catch(() => "Couldn't draw the picture");
+    const error = await (hasComposer ? sendPicture(en, scope) : downloadPicture(en, scope)).catch(() => tr("Couldn't draw the picture"));
     setState(error ? { error } : 'done');
     clearTimeout(timer.current);
     timer.current = window.setTimeout(() => setState('idle'), error ? SEND_ERROR_MS : SENT_MS);
   };
   const { label: idle, what } = SEND_TEXT[scope];
-  const label = typeof state === 'object' ? state.error : state === 'done' ? (hasComposer ? 'Added to chat' : 'Downloaded') : hasComposer ? idle : 'Download PNG';
+  const label = typeof state === 'object' ? state.error : state === 'done' ? (tr(hasComposer ? "Added to chat" : "Downloaded")) : hasComposer ? idle : tr("Download PNG");
   return (
     <button
       type="button"
       className={className}
       data-state={typeof state === 'object' ? 'error' : state}
       aria-busy={state === 'busy'}
-      title={hasComposer ? `Attach ${what} to your message` : `Save ${what} as a PNG`}
+      title={tr(hasComposer ? "Attach {what} to your message" : "Save {what} as a PNG", { what })}
       onMouseDown={keepFocus}
       onClick={go}
     >
@@ -256,28 +253,18 @@ function JobChip({ eng }: { eng: Props['eng'] }) {
       <span className="bd-job-text">{job.text}</span>
       {job.phase === 'running' && <Elapsed />}
       {job.phase === 'running' && (
-        <button type="button" className="bd-job-btn" onClick={dismissJob}>
-          Cancel
-        </button>
+        <button type="button" className="bd-job-btn" onClick={dismissJob}>{tr("Cancel")}</button>
       )}
       {job.phase === 'stale' && (
         <>
-          <button type="button" className="bd-job-btn bd-job-main" onClick={applyAnyway}>
-            Apply anyway
-          </button>
-          <button type="button" className="bd-job-btn" onClick={dismissJob}>
-            Discard
-          </button>
+          <button type="button" className="bd-job-btn bd-job-main" onClick={applyAnyway}>{tr("Apply anyway")}</button>
+          <button type="button" className="bd-job-btn" onClick={dismissJob}>{tr("Discard")}</button>
         </>
       )}
       {job.phase === 'failed' && (
         <>
-          <button type="button" className="bd-job-btn bd-job-main" title="Send the same prompt with the same model again" onClick={retryJob}>
-            Retry
-          </button>
-          <button type="button" className="bd-job-btn" onClick={dismissJob}>
-            Dismiss
-          </button>
+          <button type="button" className="bd-job-btn bd-job-main" title={tr("Send the same prompt with the same model again")} onClick={retryJob}>{tr("Retry")}</button>
+          <button type="button" className="bd-job-btn" onClick={dismissJob}>{tr("Dismiss")}</button>
         </>
       )}
     </div>

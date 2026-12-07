@@ -23,6 +23,17 @@ type Body = Rc<dyn Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) -> AnyEl
 /// A full frame at least this often while the clock runs, so nothing can stay stale for longer.
 const FULL_EVERY: Duration = Duration::from_secs(1);
 
+/// Windows whose next frame an ambient loop asked for (the robot walk, the queued bead).
+#[derive(Default)]
+struct AmbientFrames(std::collections::HashSet<gpui::WindowId>);
+
+impl gpui::Global for AmbientFrames {}
+
+/// Lets the next frame replay parts when the frame before rendered them, for a loop at display rate.
+pub(crate) fn mark_ambient_frame(window: &Window, cx: &mut App) {
+    cx.default_global::<AmbientFrames>().0.insert(window.window_handle().window_id());
+}
+
 /// How a part takes its size and whether it can reuse layout and paint.
 #[derive(Clone)]
 pub(crate) enum Fit {
@@ -46,8 +57,23 @@ pub(crate) struct Part {
     slot: Rc<RefCell<Slot>>,
 }
 
+struct WorkingSlot(WeakEntity<Desktop>);
+
+impl Render for WorkingSlot {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.0.update(cx, |desktop, cx| desktop.render_working_slot(cx).into_any_element())
+            .unwrap_or_else(|_| gpui::Empty.into_any_element())
+    }
+}
+
 impl Render for Part {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::display_time::render(window, cx, |window, cx| self.render_content(window, cx))
+    }
+}
+
+impl Part {
+    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (body, fit, cached) = {
             let slot = self.slot.borrow();
             (slot.body.clone(), slot.fit.clone(), slot.cached)
@@ -75,6 +101,7 @@ pub(crate) struct Parts {
     reuse_fill: bool,
     /// Set when the shell or input notified every part.
     dirty: Rc<Cell<bool>>,
+    working: Entity<WorkingSlot>,
     views: Rc<RefCell<Vec<gpui::EntityId>>>,
     last_full: Instant,
     viewport: Size<Pixels>,
@@ -340,6 +367,7 @@ impl Parts {
         let views: Rc<RefCell<Vec<gpui::EntityId>>> = Rc::default();
         let (flag, notify) = (dirty.clone(), views.clone());
         let desktop = cx.weak_entity();
+        let working = cx.new(|_| WorkingSlot(desktop.clone()));
         let grid = cx.new(|_| Grid {
             desktop,
             palette: crate::theme::Palette::new(crate::theme::Appearance::Dark),
@@ -359,6 +387,7 @@ impl Parts {
             reuse: false,
             reuse_fill: false,
             dirty,
+            working,
             views,
             last_full: Instant::now(),
             viewport: Size::default(),
@@ -375,10 +404,12 @@ impl Parts {
     pub(crate) fn begin_frame(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
         let ticked = crate::dock::take_pulse_tick(window, cx);
         let dirty = self.dirty.replace(false);
+        let id = window.window_handle().window_id();
+        let ambient = cx.default_global::<AmbientFrames>().0.remove(&id);
         let viewport = window.viewport_size();
         // A frame with neither cause came from something unknown, so it renders everything.
         // gpui rebuilds the accessibility tree from painted nodes only, so replay is off while it is read.
-        let known = (ticked || dirty)
+        let known = (ticked || dirty || ambient)
             && !window.is_a11y_active()
             && viewport == self.viewport
             && self.last_full.elapsed() < FULL_EVERY;
@@ -399,7 +430,12 @@ impl Parts {
                 (view, slot)
             });
         }
-        *self.views.borrow_mut() = self.map.values().map(|(view, _)| view.entity_id()).collect();
+        *self.views.borrow_mut() = self.map.values().map(|(view, _)| view.entity_id())
+            .chain(std::iter::once(self.working.entity_id())).collect();
+    }
+
+    pub(crate) fn working_slot(&self) -> impl IntoElement + use<> {
+        self.working.clone()
     }
 
     pub(crate) fn mode(&self) -> &'static str {

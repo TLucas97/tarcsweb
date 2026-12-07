@@ -3,7 +3,9 @@ mod call;
 mod composer;
 mod conversation;
 mod dock;
+mod display_time;
 mod engine;
+mod i18n;
 mod live_frame;
 mod panels;
 mod protocol;
@@ -46,6 +48,10 @@ fn main() {
         }
     };
     let choose = std::env::args().any(|arg| arg == "--choose-engine");
+    // Behave and stress runs look texts up in English.
+    if stress.is_none() && behave.is_none() {
+        i18n::load();
+    }
     // Captures and stress runs keep their own instances.
     let single = if choose || stress.is_some() || behave.is_some() {
         None

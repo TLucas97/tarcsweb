@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import type { McpServerConfig } from '@anthropic-ai/claude-agent-sdk';
 import { browser } from './browser.ts';
 import { CACHE_DIR } from './config.ts';
+import { claudeAccount } from './claudeAccounts.ts';
 import type { BrowserTool, McpGroup } from './protocol.ts';
 
 // The optional server sets `cc <name>` loads, one JSON file each.
@@ -114,8 +115,21 @@ export function mcpPacks(): Pack[] {
 export const isPanelPack = (key: string) => key === PANEL_PACKS.playwright || key === PANEL_PACKS.devtools;
 
 // A pack's Playwright or DevTools server is swapped for the panel's, so it never opens a Chrome window of its own.
-export function serversFor(keys: string[]): Record<string, McpServerConfig> {
+export function serversFor(keys: string[], accountId = 'main'): Record<string, McpServerConfig> {
+  if (accountId !== 'main' && !claudeAccount(accountId).sharing.mcp) return {};
   const servers: Record<string, McpServerConfig> = Object.assign({}, ...mcpPacks().filter((p) => keys.includes(p.key)).map((p) => p.servers));
+  if (accountId !== 'main') {
+    const path = join(process.env.CLAUDE_CONFIG_DIR || homedir(), '.claude.json');
+    try {
+      const descriptors = JSON.parse(readFileSync(path, 'utf8')).mcpServers;
+      for (const [name, descriptor] of Object.entries(descriptors ?? {})) {
+        if (['app', 'agents-panel', '__proto__', 'constructor', 'prototype'].includes(name) || !descriptor || typeof descriptor !== 'object') continue;
+        if (!Object.hasOwn(servers, name)) servers[name] = descriptor as McpServerConfig;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
   const panel = Object.assign({}, ...panelPacks(browser.devtoolsPort).map((p) => p.servers));
   for (const [name, def] of Object.entries(servers)) {
     const tool = browserOf(def);

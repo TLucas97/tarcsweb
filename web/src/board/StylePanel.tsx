@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import type { BoardEngine } from './engine.ts';
 import { useBoard } from './store.ts';
 import { COLORS, DASHES, FILLS, FONTS, RADII, toolSummary, WIDTHS, type StylePatch, type Summary } from './style.ts';
@@ -32,8 +33,8 @@ const CORNER_ART = [0, 2.5, 4.5, 7];
 // A dashed frame marks a control whose value differs across the selection.
 function Group({ label, mixed, children }: { label: string; mixed: boolean; children: React.ReactNode }) {
   return (
-    <div className="bd-sg" role="group" aria-label={mixed ? `${label} (mixed)` : label} data-mixed={mixed ? '' : undefined}>
-      <div className="bd-sg-row" title={mixed ? `${label}: mixed` : undefined}>{children}</div>
+    <div className="bd-sg" role="group" aria-label={mixed ? tr("{label} (mixed)", { label }) : label} data-mixed={mixed ? '' : undefined}>
+      <div className="bd-sg-row" title={mixed ? tr("{label}: mixed", { label }) : undefined}>{children}</div>
     </div>
   );
 }
@@ -57,9 +58,9 @@ export function StylePanel({ eng }: { eng: Eng }) {
   if (!sum || !Object.keys(sum).length) return null;
   const set = (p: StylePatch) => eng.current?.applyStyle(p);
   return (
-    <div className="bd-style" role="toolbar" aria-label={selecting ? 'Selection style' : 'Style for new elements'} onMouseDown={keepFocus}>
+    <div className="bd-style" role="toolbar" aria-label={tr(selecting ? "Selection style" : "Style for new elements")} onMouseDown={keepFocus}>
       {sum.color !== undefined && (
-        <Group label="Color" mixed={sum.color === null}>
+        <Group label={tr("Color")} mixed={sum.color === null}>
           {COLORS.map(({ id, label }) => (
             <Opt key={id} on={sum.color === id} label={label} onPick={() => set({ color: id })}>
               <span className="bd-sw" data-c={id} />
@@ -68,7 +69,7 @@ export function StylePanel({ eng }: { eng: Eng }) {
         </Group>
       )}
       {sum.width !== undefined && (
-        <Group label="Width" mixed={sum.width === null}>
+        <Group label={tr("Width##stroke")} mixed={sum.width === null}>
           {WIDTHS.map(({ px, label }) => (
             <Opt key={px} on={sum.width === px} label={label} onPick={() => set({ width: px })}>
               <Line w={Math.max(1, px * 0.6)} />
@@ -77,7 +78,7 @@ export function StylePanel({ eng }: { eng: Eng }) {
         </Group>
       )}
       {sum.dash !== undefined && (
-        <Group label="Line" mixed={sum.dash === null}>
+        <Group label={tr("Line")} mixed={sum.dash === null}>
           {DASHES.map(({ id, label }) => (
             <Opt key={id} on={sum.dash === id} label={label} onPick={() => set({ dash: id })}>
               <Line w={1.8} dash={DASH_ART[id]} />
@@ -86,7 +87,7 @@ export function StylePanel({ eng }: { eng: Eng }) {
         </Group>
       )}
       {sum.fill !== undefined && (
-        <Group label="Fill" mixed={sum.fill === null}>
+        <Group label={tr("Fill")} mixed={sum.fill === null}>
           {FILLS.map(({ id, label }) => (
             <Opt key={id} on={sum.fill === id} label={label} onPick={() => set({ fill: id })}>
               <FillIcon alpha={FILL_ART[id]} />
@@ -95,7 +96,7 @@ export function StylePanel({ eng }: { eng: Eng }) {
         </Group>
       )}
       {sum.radius !== undefined && (
-        <Group label="Corners" mixed={sum.radius === null}>
+        <Group label={tr("Corners")} mixed={sum.radius === null}>
           {RADII.map(({ px, label }, i) => (
             <Opt key={px} on={sum.radius === px} label={label} onPick={() => set({ radius: px })}>
               <Corner r={CORNER_ART[i]} />
@@ -104,7 +105,7 @@ export function StylePanel({ eng }: { eng: Eng }) {
         </Group>
       )}
       {sum.font !== undefined && (
-        <Group label="Text size" mixed={sum.font === null}>
+        <Group label={tr("Text size")} mixed={sum.font === null}>
           {FONTS.map(({ px, label, short }) => (
             <Opt key={px} on={sum.font === px} label={label} onPick={() => set({ font: px })}>
               <span className="bd-sopt-text">{short}</span>

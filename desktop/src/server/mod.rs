@@ -1,11 +1,16 @@
 mod lifecycle;
+mod socket;
 
 use crate::protocol::{ClientMessage, ServerMessage};
 use async_channel::{Receiver, Sender};
+use socket::{QueueWake, Socket};
 use std::{
+    future::Future,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
-    sync::Arc,
+    pin::pin,
+    sync::{Arc, PoisonError},
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 use tungstenite::{
@@ -13,6 +18,9 @@ use tungstenite::{
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const PING_EVERY: Duration = Duration::from_secs(15);
+const PONG_LIMIT: Duration = Duration::from_secs(10);
+const PONG_TIMEOUT: &str = "The server did not answer the heartbeat";
 
 pub use lifecycle::ServerRuntime;
 
@@ -32,12 +40,17 @@ pub enum Incoming {
 pub fn start(runtime: Arc<ServerRuntime>) -> (Sender<ClientMessage>, Receiver<Incoming>) {
     let (send, outgoing) = async_channel::bounded(32);
     let (incoming, receive) = async_channel::bounded(128);
-    std::thread::spawn(move || {
-        if let Err(error) = run(&runtime, &outgoing, &incoming) {
-            eprintln!("Connection ended: {error}");
-        }
-        let _ = incoming.send_blocking(Incoming::Closed);
-    });
+    std::thread::Builder::new()
+        .name("ws-io".into())
+        .spawn(move || {
+            let result = run(&runtime, &outgoing, &incoming);
+            outgoing.close();
+            if let Err(error) = result {
+                eprintln!("Connection ended: {error}");
+            }
+            let _ = incoming.send_blocking(Incoming::Closed);
+        })
+        .expect("failed to spawn the server connection thread");
     (send, receive)
 }
 
@@ -45,40 +58,113 @@ fn run(
     runtime: &ServerRuntime,
     outgoing: &Receiver<ClientMessage>,
     incoming: &Sender<Incoming>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), ServerError> {
     let (endpoint, mut socket) = runtime.connect(outgoing)?;
+    let result = run_socket(runtime, &mut socket, outgoing, incoming, endpoint);
+    outgoing.close();
+    result
+}
+
+fn run_socket(
+    runtime: &ServerRuntime,
+    socket: &mut WebSocket<Socket>,
+    outgoing: &Receiver<ClientMessage>,
+    incoming: &Sender<Incoming>,
+    endpoint: Endpoint,
+) -> Result<(), ServerError> {
+    socket.get_ref().tcp.set_nonblocking(true)?;
+    let wake = QueueWake::new()?;
+    let waker = Waker::from(wake.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut closed = pin!(incoming.closed());
     incoming.send_blocking(Incoming::Connected(endpoint))?;
     let mut last_ping = Instant::now();
-    let mut pending_ping: Option<Instant> = None;
+    let mut first_request = None;
+    let mut flush_pong = false;
+    socket.get_mut().read_until = Some(last_ping + PING_EVERY);
     loop {
-        while let Ok(request) = outgoing.try_recv() {
+        while let Some(request) = first_request.take().or_else(|| outgoing.try_recv().ok()) {
             socket.send(Message::Text(serde_json::to_string(&request)?.into()))?;
         }
         if outgoing.is_closed() || incoming.is_closed() {
             return Ok(());
         }
-        if pending_ping.is_some_and(|sent| sent.elapsed() >= Duration::from_secs(10)) {
-            return Err("The server did not answer the heartbeat".into());
+        let pong_due = socket.get_ref().pong_due;
+        if pong_due.is_some_and(|due| Instant::now() >= due) {
+            return Err(PONG_TIMEOUT.into());
         }
-        if pending_ping.is_none() && last_ping.elapsed() >= Duration::from_secs(15) {
+        if pong_due.is_none() && last_ping.elapsed() >= PING_EVERY {
             socket.send(Message::Text(r#"{"type":"ping"}"#.into()))?;
             last_ping = Instant::now();
-            pending_ping = Some(last_ping);
+            socket.get_mut().pong_due = Some(last_ping + PONG_LIMIT);
         }
-        match socket.read() {
-            Ok(Message::Text(text)) => {
-                pending_ping = None;
-                match serde_json::from_str::<ServerMessage>(&text) {
-                    Ok(ServerMessage::Pong) => {}
-                    Ok(message) => incoming.send_blocking(Incoming::Message(Box::new(message)))?,
-                    Err(_) => eprintln!("Skipped invalid server JSON"),
+        if flush_pong {
+            socket.flush()?;
+            flush_pong = false;
+        }
+        let deadline = socket.get_ref().pong_due.unwrap_or(last_ping + PING_EVERY);
+        socket.get_mut().read_until = Some(deadline);
+        socket.get_mut().read_once = false;
+        let message = {
+            // Keep UI requests out between checking the queue and accepting a peer Close.
+            let _admission = runtime
+                .admission
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !outgoing.is_empty() {
+                continue;
+            }
+            match socket.read() {
+                Ok(Message::Close(_)) => {
+                    outgoing.close();
+                    return Ok(());
+                }
+                Ok(message) => Some(message),
+                Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => None,
+                Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(error) => {
+                    outgoing.close();
+                    return Err(error.into());
                 }
             }
-            Ok(Message::Close(_)) => return Ok(()),
-            Ok(_) => {}
-            Err(tungstenite::Error::Io(error))
-                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(error) => return Err(error.into()),
+        };
+        if let Some(message) = message {
+            match message {
+                Message::Text(text) => {
+                    if socket
+                        .get_ref()
+                        .pong_due
+                        .is_some_and(|due| Instant::now() >= due)
+                    {
+                        return Err(PONG_TIMEOUT.into());
+                    }
+                    socket.get_mut().pong_due = None;
+                    match serde_json::from_str::<ServerMessage>(&text) {
+                        Ok(ServerMessage::Pong) => {}
+                        Ok(message) => {
+                            incoming.send_blocking(Incoming::Message(Box::new(message)))?
+                        }
+                        Err(_) => eprintln!("Skipped invalid server JSON"),
+                    }
+                }
+                Message::Ping(_) => flush_pong = true,
+                _ => {}
+            }
+            continue;
+        }
+        if socket.get_ref().read_once {
+            continue;
+        }
+
+        // Arm both channels before sleeping so a request or receiver drop also wakes poll.
+        while wake.0.recv(&mut [0]).is_ok() {}
+        let mut recv = pin!(outgoing.recv());
+        if let Poll::Ready(request) = recv.as_mut().poll(&mut cx) {
+            first_request = request.ok();
+        } else if closed.as_mut().poll(&mut cx).is_pending() {
+            socket::wait(&socket.get_ref().tcp, Some(&wake.0), false, deadline)?;
         }
     }
 }
@@ -180,15 +266,22 @@ fn serves_web(port: u16) -> bool {
     .unwrap_or(false)
 }
 
-fn websocket(port: u16, origin_port: u16) -> Result<WebSocket<TcpStream>, ServerError> {
+fn websocket(port: u16, origin_port: u16) -> Result<WebSocket<Socket>, ServerError> {
     open_websocket(port, origin_port, "/ws")
+}
+
+// tarcsweb can send a single frame larger than tungstenite's 16 MiB default.
+fn socket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_frame_size(Some(40 << 20))
+        .max_message_size(Some(40 << 20))
 }
 
 fn open_websocket(
     port: u16,
     origin_port: u16,
     path: &str,
-) -> Result<WebSocket<TcpStream>, ServerError> {
+) -> Result<WebSocket<Socket>, ServerError> {
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let tcp = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
     tcp.set_read_timeout(Some(CONNECT_TIMEOUT))?;
@@ -203,13 +296,12 @@ fn open_websocket(
             .headers_mut()
             .insert("x-tarcsweb-client", "gpui".parse()?);
     }
-    // tarcsweb can send a single frame larger than tungstenite's 16 MiB default.
-    let config = WebSocketConfig::default()
-        .max_frame_size(Some(40 << 20))
-        .max_message_size(Some(40 << 20));
-    let (socket, _) = tungstenite::client::client_with_config(request, tcp, Some(config))?;
-    socket
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_millis(25)))?;
+    let tcp = Socket {
+        tcp,
+        read_until: None,
+        read_once: false,
+        pong_due: None,
+    };
+    let (socket, _) = tungstenite::client::client_with_config(request, tcp, Some(socket_config()))?;
     Ok(socket)
 }

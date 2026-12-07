@@ -16,6 +16,7 @@ use image::{Frame, Rgba, RgbaImage};
 use super::NativeCall;
 use crate::{
     dock::led::{Led, LedPattern},
+    i18n::tr,
     panels::PanelId,
     protocol::{CallLine, CallLineRole, CallReport, CallState, ServerMessage},
     shell::Desktop,
@@ -239,7 +240,7 @@ impl Desktop {
                     .child(self.call_title(call)),
             )
             .child(
-                dialog::secondary_button("call-minimize", "Minimize", p)
+                dialog::secondary_button("call-minimize", tr("Minimize"), p)
                     .icon(IconName::Minimize)
                     .h(px(30.))
                     .rounded(px(8.))
@@ -264,7 +265,7 @@ impl Desktop {
             Dialog::new(cx)
                 .layer(16, true)
                 .focus_handle(focus)
-                .accessibility_label("Voice call with Codex")
+                .accessibility_label(tr("Voice call with Codex"))
                 .close_on_backdrop_press(false)
                 .on_ok(|_, _, _| false)
                 .on_cancel(move |event, window, cx| {
@@ -297,7 +298,7 @@ impl Desktop {
         div()
             .id("call-tab")
             .role(gpui::Role::TabPanel)
-            .aria_label("Call")
+            .aria_label(tr("Call"))
             .flex()
             .flex_col()
             .flex_1()
@@ -331,7 +332,7 @@ impl Desktop {
                             ),
                     )
                     .child(
-                        dialog::secondary_button("call-full", "Full screen", p)
+                        dialog::secondary_button("call-full", tr("Full screen"), p)
                             .icon(IconName::Maximize)
                             .h(px(28.))
                             .px(px(10.))
@@ -406,7 +407,7 @@ impl Desktop {
                     } else {
                         TypeRole::Ui
                     }))
-                    .child(status),
+                    .child(tr(status)),
             )
             .children(
                 (call.state == CallState::Live && (full || !self.call_full_open(cx))).then(|| {
@@ -462,7 +463,7 @@ impl Desktop {
                             .text_size(meta)
                             .text_color(if user { p.accent_text } else { p.muted })
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(if user { "You" } else { "Codex" }),
+                            .child(if user { tr("You") } else { "Codex" }),
                     )
                     .child(
                         div()
@@ -500,18 +501,18 @@ impl Desktop {
                     .text_size(meta)
                     .text_color(p.muted)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(if compact {
+                    .child(tr(if compact {
                         "Latest activity"
                     } else {
                         "What Codex is doing"
-                    }),
+                    })),
             )
             .when(call.lines.is_empty(), |feed| {
                 feed.child(
                     div()
                         .text_size(meta)
                         .text_color(p.faint)
-                        .child("Nothing yet."),
+                        .child(tr("Nothing yet.")),
                 )
             })
             .child(list)
@@ -546,11 +547,11 @@ impl Desktop {
             );
         let file = match report {
             Some(CallReport::Working) => {
-                outcome = outcome.child("Writing the report from the conversation…");
+                outcome = outcome.child(tr("Writing the report from the conversation…"));
                 None
             }
             Some(CallReport::Ready { file, .. }) => {
-                outcome = outcome.child("Report saved.");
+                outcome = outcome.child(tr("Report saved."));
                 Some(file)
             }
             Some(CallReport::Failed { error }) => {
@@ -559,7 +560,7 @@ impl Desktop {
             }
             _ => {
                 if call.file.is_some() {
-                    outcome = outcome.child("Conversation saved.");
+                    outcome = outcome.child(tr("Conversation saved."));
                 }
                 call.file.as_ref()
             }
@@ -595,8 +596,8 @@ impl Desktop {
                         .cursor_pointer()
                         .size(px(24.))
                         .icon(IconName::Copy)
-                        .tooltip("Copy path")
-                        .accessibility_label("Copy path")
+                        .tooltip(tr("Copy path"))
+                        .accessibility_label(tr("Copy path"))
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
                         }),
@@ -631,7 +632,7 @@ impl Desktop {
             };
             return actions
                 .child(
-                    style(dialog::secondary_button("call-close", "Close", p)).on_click(
+                    style(dialog::secondary_button("call-close", tr("Close"), p)).on_click(
                         cx.listener(|app, _, window, cx| {
                             app.dismiss_call(cx);
                             if app.panel == PanelId::Call {
@@ -644,7 +645,7 @@ impl Desktop {
                     ),
                 )
                 .children((call.file.is_some() && !ready).then(|| {
-                    style(dialog::primary_button("call-report", label, p, cx))
+                    style(dialog::primary_button("call-report", tr(label), p, cx))
                         .min_w(px(128.))
                         .loading(
                             working
@@ -658,7 +659,7 @@ impl Desktop {
         }
         let mut mute = style(dialog::secondary_button(
             "call-mute",
-            if call.muted { "Unmute" } else { "Mute" },
+            tr(if call.muted { "Unmute" } else { "Mute" }),
             p,
         ));
         if call.muted {
@@ -670,7 +671,7 @@ impl Desktop {
                     .on_click(cx.listener(|app, _, _, cx| app.toggle_call_mute(cx))),
             )
             .child(
-                style(dialog::danger_button("call-end", "End", p, cx))
+                style(dialog::danger_button("call-end", tr("End"), p, cx))
                     .on_click(cx.listener(|app, _, _, cx| app.stop_call(cx))),
             )
     }
@@ -748,12 +749,14 @@ struct CallClock {
 
 impl RenderOnce for CallClock {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        if window.is_visible() && self.fixture_elapsed.is_none() {
-            crate::dock::pulse_step(window, cx, if self.calm { 30_000 } else { 1_000 });
-        }
         let elapsed = self
             .fixture_elapsed
             .unwrap_or_else(|| self.started.elapsed().as_secs());
+        if window.is_visible() && self.fixture_elapsed.is_none() {
+            let step = if self.calm { 60 } else { 1 };
+            let next = self.started + std::time::Duration::from_secs((elapsed / step + 1) * step);
+            crate::dock::redraw_at(window, cx, next);
+        }
         let label = if self.calm {
             format!("{} min", elapsed / 60)
         } else {

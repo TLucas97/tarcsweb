@@ -1,4 +1,5 @@
 import { opencode, type Location } from './client.ts';
+import { tr } from '../i18n.ts';
 import { checkBinary } from './server.ts';
 import { OPENCODE_PREFIX, type OpencodeModel, type OpencodeStatus } from './types.ts';
 
@@ -44,7 +45,7 @@ class OpencodeAccount {
     const status: OpencodeStatus = { installed: !!binary.path, version: binary.version, versionOk: binary.versionOk, connected: false, integrations: [], models: 0, error: null, checkedAt: Date.now() };
     this.catalog = [];
     if (!binary.path) return status;
-    if (!binary.versionOk) return { ...status, error: 'OpenCode 2.x is required' };
+    if (!binary.versionOk) return { ...status, error: tr('OpenCode 2.x is required') };
     try {
       const [integrations, models, providers] = await Promise.all([opencode.integrations(location), opencode.models(location), opencode.providers(location)]);
       status.integrations = integrations.data.map((i) => ({ id: i.id, name: i.name, connected: i.connections.some((c) => !c.status), needsAuth: i.connections.find((c) => c.status?.status === 'needs_auth')?.status?.message ?? null }));

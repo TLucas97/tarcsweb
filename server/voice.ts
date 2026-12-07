@@ -1,4 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { tr } from './i18n.ts';
+import { say } from './modelText.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, open, readdir, rename, rm, stat, utimes } from 'node:fs/promises';
@@ -73,7 +75,7 @@ Devolva só o texto a ser lido, sem markdown, até 110 palavras:
 - Símbolos viram palavras. Nome técnico em inglês que soaria estranho, escreva como um brasileiro pronuncia, como "rúk" para hook e "deplói" para deploy.
 - Ignore a linha "I can go deeper on" e ofertas de aprofundar.`;
 
-const RECAP_INPUT = t({ en: { prompt: 'User request', answer: "Agent's final answer" }, 'pt-BR': { prompt: 'Pedido do usuário', answer: 'Resposta final do agente' } });
+const recapInput = () => t({ en: { prompt: 'User request', answer: "Agent's final answer" }, 'pt-BR': { prompt: 'Pedido do usuário', answer: 'Resposta final do agente' } });
 
 const NARRATE_EN = `You are a patient teacher. The listener just opened a replay: a short series of visual pages that explains something. You will record one spoken summary of the whole replay for them, in English.
 
@@ -109,7 +111,7 @@ Devolva só o texto a ser lido em voz alta, entre 180 e 300 palavras:
 - Pontue para a voz pausar: vírgula para pausa curta, ponto para pausa longa.
 - Não leia número nem título de página como rótulo. Não acrescente fatos que as páginas não mostram.`;
 
-const NARRATE_INPUT = t({ en: { title: 'Replay title', page: 'Page' }, 'pt-BR': { title: 'Título do replay', page: 'Página' } });
+const narrateInput = () => t({ en: { title: 'Replay title', page: 'Page' }, 'pt-BR': { title: 'Título do replay', page: 'Página' } });
 // Explanation quality matters more than speed here, so the script comes from Sonnet.
 const NARRATE_MODEL = 'claude-sonnet-5-5';
 const NARRATE_MS = 120_000;
@@ -122,10 +124,10 @@ type Narration = { sessionId: string; replay: string; id: string; path: string; 
 // A narration failure whose message is fit to show in the viewer.
 class Spoken extends Error {}
 type VoiceEvent = VoiceClip | ReplayVoice | { type: 'voice-on'; on: boolean; available: boolean } | { type: 'notice'; message: string };
-const LITE_ERROR = 'Voice recaps are disabled in Lite mode. Switch to Standard to listen.';
-const UNAVAILABLE_ERROR = 'Voice is not installed. Run ./install.sh and enable voice to listen.';
+const LITE_ERROR = () => tr('Voice recaps are disabled in Lite mode. Switch to Standard to listen.');
+const UNAVAILABLE_ERROR = () => tr('Voice is not installed. Run ./install.sh and enable voice to listen.');
 const voiceAsk: typeof ask = (...args) => {
-  if (!tuning().voiceRecaps) throw new Spoken(LITE_ERROR);
+  if (!tuning().voiceRecaps) throw new Spoken(LITE_ERROR());
   return ask(...args);
 };
 
@@ -135,7 +137,7 @@ export const proseWords = (text: string) => countWords(text.replace(/```[\s\S]*?
 
 type Clip = { sessionId: string; reply: string; path: string; script: string; identity: string; renderer: 'kokoro' | 'codex' };
 type RenderChoice = { renderer: 'kokoro' | 'codex'; voice: string | null; language: 'en' | 'pt-BR' };
-type Job = { owner?: WebSocket; abort: AbortController };
+type Job = { owner?: WebSocket; accountId?: string; abort: AbortController };
 
 // Record a spoken summary into one WAV per reply, served by an unguessable id.
 export class Voice {
@@ -194,10 +196,10 @@ export class Voice {
   }
 
   // The Listen button on one reply; never awaited. A reply already being made is ignored, a finished one gets a fresh id on the same file.
-  request(sessionId: string, reply: string, prompt: string, raw: string, provider: Provider, owner?: WebSocket) {
-    if (!tuning().voiceRecaps) return this.emit({ type: 'notice', message: LITE_ERROR });
+  request(sessionId: string, reply: string, prompt: string, raw: string, provider: Provider, owner?: WebSocket, accountId = 'main') {
+    if (!tuning().voiceRecaps) return this.emit({ type: 'notice', message: LITE_ERROR() });
     if (!this.on || this.latest.get(sessionId)?.reply === reply) return;
-    if (!this.available && config.recapRenderer !== 'codex') return this.emit({ type: 'notice', message: UNAVAILABLE_ERROR });
+    if (!this.available && config.recapRenderer !== 'codex') return this.emit({ type: 'notice', message: UNAVAILABLE_ERROR() });
     const id = randomUUID();
     const choice: RenderChoice = { renderer: config.recapRenderer, voice: config.recapRenderer === 'codex' ? config.recapVoice : config.voice.name, language: config.language };
     const identity = JSON.stringify([choice, createHash('sha256').update(`${prompt}\n${raw}`).digest('hex')]);
@@ -210,12 +212,12 @@ export class Voice {
     }
     const previous = this.latest.get(sessionId);
     if (previous) this.drop(sessionId, previous.id, previous.reply);
-    const job = { id, reply, owner, abort: new AbortController() };
+    const job = { id, reply, owner, accountId, abort: new AbortController() };
     this.latest.set(sessionId, job);
     this.emit({ type: 'voice', sessionId, id, reply, state: 'preparing', url: null, text: '', words: 0 });
     void this.make(sessionId, id, reply, prompt, fullText(raw), provider, choice, identity, job).catch((err) => {
       console.error(`voice recap failed: ${err instanceof Error ? err.message : String(err)}`);
-      if (!job.abort.signal.aborted) this.emit({ type: 'notice', message: err instanceof Spoken ? err.message : 'The voice recap failed.' });
+      if (!job.abort.signal.aborted) this.emit({ type: 'notice', message: err instanceof Spoken ? err.message : tr('The voice recap failed.') });
       this.drop(sessionId, id, reply);
     });
   }
@@ -224,7 +226,7 @@ export class Voice {
     const started = Date.now();
     let q: Asking | null = null;
     job.abort.signal.addEventListener('abort', () => q?.close(), { once: true });
-    const source = `${RECAP_INPUT.prompt}:\n${prompt.slice(-1500)}\n\n${RECAP_INPUT.answer}:\n${answer.slice(0, 6000)}`;
+    const source = `${recapInput().prompt}:\n${prompt.slice(-1500)}\n\n${recapInput().answer}:\n${answer.slice(0, 6000)}`;
     const instructions = choice.language === 'pt-BR' ? RECAP_PT : RECAP_EN;
     const once = () => voiceAsk(
       source,
@@ -235,13 +237,13 @@ export class Voice {
         if (job.abort.signal.aborted) q?.close();
       },
       instructions,
-      { effort: 'low', maxTokens: 1000, provider },
+      { effort: 'low', maxTokens: 1000, provider, accountId: job.accountId },
     );
     const summarize = async () => {
       // A failed call gets one retry.
       const said = (await once()) ?? (this.current(sessionId, id) ? await once() : null);
       const script = (said ?? '').replace(/\s+/g, ' ').trim();
-      if (!script && this.current(sessionId, id)) throw new Spoken('The summary could not be written.');
+      if (!script && this.current(sessionId, id)) throw new Spoken(tr('The summary could not be written.'));
       return script;
     };
     const path = join(DIR, sessionId, `${id}.wav`);
@@ -264,8 +266,8 @@ export class Voice {
     const send = (state: 'preparing' | 'ready' | 'failed', extra: { url?: string; error?: string } = {}) => {
       if (owner.readyState === 1) owner.send(JSON.stringify({ type: 'voice-preview', id, state, ...extra }));
     };
-    if (!tuning().voiceRecaps) return send('failed', { error: LITE_ERROR });
-    if (!codexVoice.usable(owner)) return send('failed', { error: 'Codex voice is unavailable in this window.' });
+    if (!tuning().voiceRecaps) return send('failed', { error: LITE_ERROR() });
+    if (!codexVoice.usable(owner)) return send('failed', { error: tr('Codex voice is unavailable in this window.') });
     const language = config.language;
     const key = JSON.stringify([voice, language]);
     const cached = this.previews.get(key);
@@ -284,8 +286,8 @@ export class Voice {
     send('preparing');
     const run = this.chain.then(async () => {
       if (!alive()) return;
-      if (!tuning().voiceRecaps) throw new Spoken(LITE_ERROR);
-      await codexVoice.render(script, clip.path, owner, job.abort.signal, voice, 'Say the source sentence exactly once, then stop.');
+      if (!tuning().voiceRecaps) throw new Spoken(LITE_ERROR());
+      await codexVoice.render(script, clip.path, owner, job.abort.signal, voice, say('Say the source sentence exactly once, then stop.', 'Fale a frase da fonte exatamente uma vez e pare.'));
       if (!alive()) return;
       const old = this.previews.get(key);
       if (old) void rm(old.path, { force: true });
@@ -297,7 +299,7 @@ export class Voice {
     });
     this.chain = run.then(() => undefined, () => undefined);
     void run.catch((error: unknown) => {
-      if (alive()) send('failed', { error: error instanceof Error ? error.message : 'The voice preview failed.' });
+      if (alive()) send('failed', { error: error instanceof Error ? error.message : tr('The voice preview failed.') });
     }).finally(() => {
       if (this.previewJobs.get(owner) === job) this.previewJobs.delete(owner);
       if (this.previews.get(key) !== clip) void rm(clip.path, { force: true });
@@ -311,15 +313,15 @@ export class Voice {
   }
 
   // The replay viewer's Listen button: one summary per replay, made once; a click while it is being made only re-sends its state.
-  narrate(sessionId: string, replay: string, load: () => Promise<ReplayText | null>, provider: Provider, owner?: WebSocket) {
+  narrate(sessionId: string, replay: string, load: () => Promise<ReplayText | null>, provider: Provider, owner?: WebSocket, accountId = 'main') {
     const choice: RenderChoice = { renderer: config.recapRenderer, voice: config.recapRenderer === 'codex' ? config.recapVoice : config.voice.name, language: config.language };
     const key = `${sessionId}:${replay}:${JSON.stringify(choice)}`;
     const base = { type: 'replay-voice', sessionId, id: replay, step: null, url: null, text: '', words: 0, error: null } as const;
-    if (!tuning().voiceRecaps) return this.emit({ ...base, state: 'failed', error: LITE_ERROR });
-    if (!this.available && choice.renderer !== 'codex') return this.emit({ ...base, state: 'failed', error: UNAVAILABLE_ERROR });
+    if (!tuning().voiceRecaps) return this.emit({ ...base, state: 'failed', error: LITE_ERROR() });
+    if (!this.available && choice.renderer !== 'codex') return this.emit({ ...base, state: 'failed', error: UNAVAILABLE_ERROR() });
     const busy = this.narrating.get(key);
     if (busy) return this.emit(busy);
-    const job: Job = { owner, abort: new AbortController() };
+    const job: Job = { owner, accountId, abort: new AbortController() };
     this.narrationJobs.set(key, job);
     const mine = [...this.narrationJobs.keys()].filter((k) => k.startsWith(`${sessionId}:`));
     for (const old of mine.slice(0, Math.max(0, mine.length - MAX_NARRATIONS))) {
@@ -343,7 +345,7 @@ export class Voice {
         if (this.narrationJobs.get(key) !== job) return;
         this.narrationJobs.delete(key);
         console.error(`replay summary failed: ${err instanceof Error ? err.message : String(err)}`);
-        if (this.narrating.delete(key)) this.emit({ ...base, state: 'failed', error: err instanceof Spoken ? err.message : 'The summary failed' });
+        if (this.narrating.delete(key)) this.emit({ ...base, state: 'failed', error: err instanceof Spoken ? err.message : tr('The summary failed') });
       },
     );
   }
@@ -354,17 +356,17 @@ export class Voice {
     const alive = () => this.narrationJobs.get(key) === job && !job.abort.signal.aborted;
     const input = await load();
     if (!alive()) return null;
-    if (!input?.pages.some((p) => p.text)) throw new Spoken('The replay pages have no text to summarise');
+    if (!input?.pages.some((p) => p.text)) throw new Spoken(tr('The replay pages have no text to summarise'));
     const cacheKey = `${key}:${createHash('sha256').update(JSON.stringify(input)).digest('hex')}`;
     const cached = this.narrations.get(cacheKey);
     if (cached?.renderer === choice.renderer && cached.choice === JSON.stringify(choice)) {
       this.narrating.delete(key); this.narrationJobs.delete(key);
       return cached;
     }
-    const body = input.pages.map((p, i) => `${NARRATE_INPUT.page} ${i + 1}/${input.pages.length}: ${p.title}\n${p.text}`).join('\n\n');
+    const body = input.pages.map((p, i) => `${narrateInput().page} ${i + 1}/${input.pages.length}: ${p.title}\n${p.text}`).join('\n\n');
     let q: Asking | null = null;
     job.abort.signal.addEventListener('abort', () => q?.close(), { once: true });
-    const source = `${NARRATE_INPUT.title}: ${input.title}\n\n${body}`;
+    const source = `${narrateInput().title}:${input.title}\n\n${body}`;
     const instructions = choice.language === 'pt-BR' ? NARRATE_PT : NARRATE_EN;
     const once = () => voiceAsk(
       source,
@@ -375,12 +377,12 @@ export class Voice {
         if (job.abort.signal.aborted) q?.close();
       },
       instructions,
-      { model: NARRATE_MODEL, maxTokens: 2000, timeoutMs: NARRATE_MS, provider },
+      { model: NARRATE_MODEL, maxTokens: 2000, timeoutMs: NARRATE_MS, provider, accountId: job.accountId },
     );
     const summarize = async () => {
       const said = (await once()) ?? (alive() ? await once() : null);
       const script = (said ?? '').replace(/\s+/g, ' ').trim();
-      if (!script && alive()) throw new Spoken('The summary could not be written');
+      if (!script && alive()) throw new Spoken(tr('The summary could not be written'));
       if (alive()) step('audio');
       return script;
     };
@@ -390,7 +392,7 @@ export class Voice {
     if (!rendered || !alive()) {
       await rm(path, { force: true });
       if (!alive()) return null;
-      throw new Spoken('The voice could not be recorded');
+      throw new Spoken(tr('The voice could not be recorded'));
     }
     const { script, renderer } = rendered;
     this.narrating.delete(key);
@@ -442,23 +444,23 @@ export class Voice {
     let script = choice.renderer === 'kokoro' ? await summarize() : '';
     const run = this.chain.then(async (): Promise<{ renderer: 'kokoro' | 'codex'; script: string } | false> => {
       if (!alive()) return false;
-      if (!tuning().voiceRecaps) throw new Spoken(LITE_ERROR);
+      if (!tuning().voiceRecaps) throw new Spoken(LITE_ERROR());
       if (choice.renderer === 'codex') {
         try {
-          const transcript = await codexVoice.render(source, path, job.owner, job.abort.signal, choice.voice, instructions);
+          const transcript = await codexVoice.render(source, path, job.owner, job.abort.signal, choice.voice, instructions, job.accountId);
           return { renderer: 'codex', script: transcript };
         } catch (e) {
           console.warn(`[voice] codex reading failed (voice ${choice.voice ?? 'default'}, ${alive() ? 'falling back to Kokoro' : 'no longer wanted'}): ${e instanceof Error ? e.message : String(e)}`);
           if (!alive()) return false;
-          if (!this.available) throw new Spoken('Codex voice failed and no local voice is installed.');
-          this.emit({ type: 'notice', message: 'Codex voice could not finish the reading. Using the local voice.' });
+          if (!this.available) throw new Spoken(tr('Codex voice failed and no local voice is installed.'));
+          this.emit({ type: 'notice', message: tr('Codex voice could not finish the reading. Using the local voice.') });
           script = await summarize();
         }
       }
-      if (!this.available) throw new Spoken(UNAVAILABLE_ERROR);
+      if (!this.available) throw new Spoken(UNAVAILABLE_ERROR());
       const ok = await this.renderReading(script, path, alive, (text, target) => this.render(text, target, undefined, choice.language, job.abort.signal));
       if (!alive()) return false;
-      if (!ok) throw new Spoken('The voice could not be recorded.');
+      if (!ok) throw new Spoken(tr('The voice could not be recorded.'));
       return { renderer: 'kokoro', script };
     });
     this.chain = run.then(() => undefined, () => undefined);
@@ -540,7 +542,7 @@ export class Voice {
   }
 
   private render(text: string, path: string, robot?: RobotMode, language = config.language, signal?: AbortSignal) {
-    if (!tuning().voiceRecaps) throw new Spoken(LITE_ERROR);
+    if (!tuning().voiceRecaps) throw new Spoken(LITE_ERROR());
     if (signal?.aborted) return Promise.resolve(false);
     mkdirSync(join(path, '..'), { recursive: true });
     const args = robot ? [ROBOT.voice, ROBOT.speed, ROBOT.lang, robot] : [config.voice.name, String(SPEED), language === 'pt-BR' ? 'pt-br' : 'en-us'];

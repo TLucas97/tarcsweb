@@ -1,3 +1,4 @@
+import { tr, trx } from '../i18n.ts';
 import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import type { RunCommand, RunFolder, RunState, RunSuggestion } from '../../../server/runbar/types.ts';
 import { currentSummary, useStore } from '../store.ts';
@@ -20,7 +21,7 @@ const PinIcon = svg(14, <path d="M6 2.5h4M7 2.5v4L4.5 9h7L9 6.5v-4M8 9v4.5" />);
 
 // Shortcuts the app stores; commands found in project files can only be hidden.
 const STORED = new Set(['agent', 'repeat', 'finder']);
-const KIND: Record<RunCommand['kind'], string> = { service: 'Service', prod: 'Production', action: 'Action' };
+const KIND: Record<RunCommand['kind'], string> = { service: tr("Service"), prod: tr("Production"), action: tr("Action") };
 
 function span(ms: number) {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -41,48 +42,48 @@ function useNow(on: boolean) {
   return now;
 }
 
-const title = (c: RunCommand) => `${c.build ? `${c.build} && ` : ''}${c.command}${c.cwd ? `  (in ${c.cwd})` : ''}`;
+const title = (c: RunCommand) => `${c.build ? `${c.build} && ` : ''}${c.command}${c.cwd ? tr("  (in {path})", { path: c.cwd }) : ''}`;
 const pinnedFirst = (cs: RunCommand[]) => [...cs].sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned));
 const toneOf = (r: RunState | undefined) => (r?.phase === 'running' ? 'on' : r?.phase === 'starting' ? 'busy' : r?.phase === 'failed' || r?.phase === 'blocked' ? 'bad' : 'idle');
 const closeCard = () => document.getElementById('rbCard')?.hidePopover();
 
 function sub(c: RunCommand, r: RunState | undefined, now: number) {
-  if (!r || r.phase === 'stopped') return c.kind === 'prod' ? 'Builds, then starts' : 'Stopped';
-  if (r.phase === 'blocked') return `Port :${r.holder?.port} is busy`;
+  if (!r || r.phase === 'stopped') return tr(c.kind === 'prod' ? "Builds, then starts" : "Stopped");
+  if (r.phase === 'blocked') return tr("Port :{port} is busy", { port: String(r.holder?.port) });
   if (r.phase === 'starting') {
-    if (r.step && r.step[0] < r.step[1]) return `Building… step ${r.step[0]} of ${r.step[1]}`;
-    return c.port ? `Starting… waiting for :${c.port}` : 'Starting…';
+    if (r.step && r.step[0] < r.step[1]) return tr("Building… step {current} of {total}", { current: r.step[0], total: r.step[1] });
+    return c.port ? tr("Starting… waiting for :{port}", { port: c.port }) : tr("Starting…");
   }
-  if (r.phase === 'running') return [r.ports.map((p) => `:${p}`).join(' '), c.kind === 'prod' ? 'production' : span(now - r.startedAt), r.mb ? `${r.mb} MB` : ''].filter(Boolean).join(' · ');
-  const ago = r.endedAt ? ` · ${span(now - r.endedAt)} ago` : '';
-  if (r.phase === 'failed') return `${c.kind === 'prod' ? (r.step?.[0] === 2 ? 'Start failed' : 'Build failed') : 'Failed'} · exit ${r.exit ?? '?'}${ago}`;
-  return `Exited${ago}`;
+  if (r.phase === 'running') return [r.ports.map((p) => `:${p}`).join(' '), c.kind === 'prod' ? tr("production") : span(now - r.startedAt), r.mb ? `${r.mb} MB` : ''].filter(Boolean).join(' · ');
+  const ago = r.endedAt ? tr(" · {duration} ago", { duration: span(now - r.endedAt) }) : '';
+  if (r.phase === 'failed') return tr("{status} · exit {code}", { status: tr(c.kind === 'prod' ? (r.step?.[0] === 2 ? "Start failed" : "Build failed") : "Failed"), code: r.exit ?? '?' }) + ago;
+  return tr("Exited") + ago;
 }
 
 function Log() {
   const text = useRun((s) => s.log?.text ?? '');
   // column-reverse keeps the newest line in view without reading scroll sizes.
-  return <div className="rb-log mono"><pre>{text || 'Waiting for output…'}</pre></div>;
+  return <div className="rb-log mono"><pre>{text || tr("Waiting for output…")}</pre></div>;
 }
 
 function LogBtn({ c }: { c: RunCommand }) {
   const open = useRun((s) => s.log?.id === c.id);
   return (
-    <button type="button" className="rb-ib" aria-pressed={open} aria-label={`${open ? 'Hide' : 'Show'} the ${c.label} log`} title="Log" onClick={() => toggleLog(c.id)}>
+    <button type="button" className="rb-ib" aria-pressed={open} aria-label={tr(open ? "Hide the {name} log" : "Show the {name} log", { name: c.label })} title={tr("Log")} onClick={() => toggleLog(c.id)}>
       <LogIcon />
     </button>
   );
 }
 
 const StopBtn = ({ c }: { c: RunCommand }) => (
-  <button type="button" className="rb-ib stop" aria-label={`Stop ${c.label}`} title="Stop" onClick={() => runSend({ type: 'run-stop', id: c.id })}><StopIcon /></button>
+  <button type="button" className="rb-ib stop" aria-label={tr("Stop {name}", { name: c.label })} title={tr("Stop")} onClick={() => runSend({ type: 'run-stop', id: c.id })}><StopIcon /></button>
 );
 
 function OpenBtn({ c, r }: { c: RunCommand; r: RunState | undefined }) {
   const port = r?.phase === 'running' && c.web ? r.ports[0] : undefined;
   if (!port) return null;
   const url = `http://localhost:${port}/`;
-  return <button type="button" className="rb-ib" aria-label={`Open ${c.label} in Chrome`} title={`Open ${url} in Chrome`} onClick={() => send({ type: 'run-open', url })}><OpenIcon /></button>;
+  return <button type="button" className="rb-ib" aria-label={tr("Open {name} in Chrome", { name: c.label })} title={tr("Open {name} in Chrome", { name: url })} onClick={() => send({ type: 'run-open', url })}><OpenIcon /></button>;
 }
 
 // Who holds the port a run needs, with a way out.
@@ -90,9 +91,9 @@ function Holder({ c, r }: { c: RunCommand; r: RunState }) {
   const h = r.holder!;
   return (
     <div className="rb-warn">
-      <span>Port :{h.port} is used by <b className="mono">{h.name}</b>{h.pid ? ` (pid ${h.pid})` : ''}.{r.errors && r.phase === 'blocked' ? ` ${r.errors}` : ''}</span>
-      {r.phase === 'blocked' && <button type="button" className="hu-act" onClick={() => runSend({ type: 'run-stop', id: c.id })}>Cancel</button>}
-      {h.stoppable && <button type="button" className="hu-act rb-danger" onClick={() => runSend({ type: 'run-free-port', id: c.id, pid: h.pid })}>Stop it and start</button>}
+      <span>{trx("Port :{port} is used by {name}{pid}.", { port: h.port, name: <b className="mono">{h.name}</b>, pid: h.pid ? ` (pid ${h.pid})` : '' })}{r.errors && r.phase === 'blocked' ? ` ${r.errors}` : ''}</span>
+      {r.phase === 'blocked' && <button type="button" className="hu-act" onClick={() => runSend({ type: 'run-stop', id: c.id })}>{tr("Cancel")}</button>}
+      {h.stoppable && <button type="button" className="hu-act rb-danger" onClick={() => runSend({ type: 'run-free-port', id: c.id, pid: h.pid })}>{tr("Stop it and start")}</button>}
     </div>
   );
 }
@@ -104,21 +105,21 @@ function Failure({ c, r }: { c: RunCommand; r: RunState }) {
   const attach = () => {
     const step = c.kind === 'prod' && r.step?.[0] !== 2 ? c.build : c.command;
     if (attachText(`${c.label} failed in ${baseName(folder)} (exit ${r.exit ?? '?'}).\n\n$ ${step}\n${fenced(text)}`)) closeCard();
-    else useStore.setState({ notice: 'Open a session to attach the log', noticeInfo: true });
+    else useStore.setState({ notice: tr("Open a session to attach the log"), noticeInfo: true });
   };
   const full = async (e: MouseEvent<HTMLButtonElement>) => {
     const from = document.querySelector('.rb-pill') ?? e.currentTarget;
     const paste = await loadFullLog(c.id);
     closeCard();
-    openText({ paste, label: `${c.label} log` }, from);
+    openText({ paste, label: tr("{name} log", { name: c.label }) }, from);
   };
   return (
     <>
       {text && <div className="rb-log err mono"><pre>{text}</pre></div>}
       <div className="rb-bar">
-        <button type="button" className="hu-act allow" onClick={attach}>Attach to chat</button>
-        <button type="button" className="hu-act" onClick={full}>Full log</button>
-        {text && <CopyBtn text={text} what="error lines" label={false} />}
+        <button type="button" className="hu-act allow" onClick={attach}>{tr("Attach to chat")}</button>
+        <button type="button" className="hu-act" onClick={full}>{tr("Full log")}</button>
+        {text && <CopyBtn text={text} what={tr("error lines")} label={false} />}
       </div>
     </>
   );
@@ -134,7 +135,7 @@ function ServiceRow({ c, r, now }: { c: RunCommand; r: RunState | undefined; now
         <span className="rb-nm" title={title(c)}><span>{c.label}</span><small className={r?.phase === 'failed' ? 'err' : undefined}>{sub(c, r, now)}</small></span>
         <OpenBtn c={c} r={r} />
         {r && r.phase !== 'blocked' && <LogBtn c={c} />}
-        {alive ? <StopBtn c={c} /> : <button type="button" className="rb-ib go" aria-label={`Start ${c.label}`} title={title(c)} onClick={() => runSend({ type: 'run-start', id: c.id })}><PlayIcon /></button>}
+        {alive ? <StopBtn c={c} /> : <button type="button" className="rb-ib go" aria-label={tr("Start {name}", { name: c.label })} title={title(c)} onClick={() => runSend({ type: 'run-start', id: c.id })}><PlayIcon /></button>}
       </div>
       {r?.holder && <Holder c={c} r={r} />}
       {logOpen ? <Log /> : r?.phase === 'failed' && <Failure c={c} r={r} />}
@@ -159,13 +160,13 @@ function ProdRow({ c, r, now, devUp }: { c: RunCommand; r: RunState | undefined;
         <span className="rb-nm" title={title(c)}><span>{c.label}</span><small className={r?.phase === 'failed' ? 'err' : undefined}>{sub(c, r, now)}</small></span>
         <OpenBtn c={c} r={r} />
         {r && r.phase !== 'blocked' && <LogBtn c={c} />}
-        {alive ? <StopBtn c={c} /> : <button type="button" className="hu-act" title={title(c)} onClick={() => go(false)}>{r?.phase === 'failed' ? 'Retry' : 'Build & start'}</button>}
+        {alive ? <StopBtn c={c} /> : <button type="button" className="hu-act" title={title(c)} onClick={() => go(false)}>{tr(r?.phase === 'failed' ? "Retry" : "Build & start")}</button>}
       </div>
       {warn && !alive && (
         <div className="rb-warn">
-          <span>{devUp === 1 ? 'A dev server is running.' : `${devUp} dev servers are running.`} Build anyway?</span>
-          <button type="button" className="hu-act" onClick={() => setWarn(false)}>Cancel</button>
-          <button type="button" className="hu-act allow" onClick={() => go(true)}>Build</button>
+          <span>{devUp === 1 ? tr("A dev server is running.") : tr("{n} dev servers are running.", { n: devUp })}{" "}{tr("Build anyway?")}</span>
+          <button type="button" className="hu-act" onClick={() => setWarn(false)}>{tr("Cancel")}</button>
+          <button type="button" className="hu-act allow" onClick={() => go(true)}>{tr("Build")}</button>
         </div>
       )}
       {r?.holder && <Holder c={c} r={r} />}
@@ -186,9 +187,9 @@ function ActionRow({ c, r, now }: { c: RunCommand; r: RunState | undefined; now:
   if (confirm) {
     return (
       <div className="rb-row one rb-confirm">
-        <span>Run “{c.label}”? It can delete data.</span>
-        <button type="button" className="hu-act" onClick={() => setConfirm(false)}>Cancel</button>
-        <button type="button" className="hu-act rb-danger" onClick={run}>Run</button>
+        <span>{tr("Run “{name}”? It can delete data.", { name: c.label })}</span>
+        <button type="button" className="hu-act" onClick={() => setConfirm(false)}>{tr("Cancel")}</button>
+        <button type="button" className="hu-act rb-danger" onClick={run}>{tr("Run")}</button>
       </div>
     );
   }
@@ -198,11 +199,11 @@ function ActionRow({ c, r, now }: { c: RunCommand; r: RunState | undefined; now:
     <>
       <div className="rb-row one">
         {alive && <RunDot tone="busy" />}
-        <span className="rb-nm" title={title(c)}><span>{c.label}{c.destructive && <em className="rb-tag">deletes data</em>}</span></span>
-        <span className={`rb-cmd mono${failed ? ' err' : ''}`} title={title(c)}>{alive ? 'Running…' : failed ? `Failed · exit ${r!.exit ?? '?'}` : recent ? 'Done' : c.command}</span>
+        <span className="rb-nm" title={title(c)}><span>{c.label}{c.destructive && <em className="rb-tag">{tr("deletes data")}</em>}</span></span>
+        <span className={`rb-cmd mono${failed ? ' err' : ''}`} title={title(c)}>{alive ? tr("Running…") : failed ? tr("Failed · exit {code}", { code: r!.exit ?? '?' }) : recent ? tr("Done##status") : c.command}</span>
         {r && <LogBtn c={c} />}
         {alive ? <StopBtn c={c} /> : (
-          <button type="button" className="rb-ib go" aria-label={`Run ${c.label}`} title={title(c)} onClick={() => (c.destructive ? setConfirm(true) : run())}>
+          <button type="button" className="rb-ib go" aria-label={tr("Run {name}", { name: c.label })} title={title(c)} onClick={() => (c.destructive ? setConfirm(true) : run())}>
             {recent ? <Check /> : <PlayIcon />}
           </button>
         )}
@@ -223,12 +224,12 @@ function Suggestion({ s }: { s: RunSuggestion }) {
   return (
     <div className="rb-sug" title={title(s)}>
       <span className="rb-nm">
-        <span>{s.label}{s.destructive && <em className="rb-tag">deletes data</em>}</span>
+        <span>{s.label}{s.destructive && <em className="rb-tag">{tr("deletes data")}</em>}</span>
         <Why s={s} />
         <code className="mono rb-sug-cmd">{title(s)}</code>
       </span>
-      <button type="button" className="hu-act" onClick={() => runSend({ type: 'run-suggestion', id: s.id, accept: true, command: s.command, cwd: s.cwd })}>Add</button>
-      <button type="button" className="rb-ib" aria-label={`Dismiss ${s.label}`} title="Dismiss" onClick={() => runSend({ type: 'run-suggestion', id: s.id, accept: false })}><XIcon /></button>
+      <button type="button" className="hu-act" onClick={() => runSend({ type: 'run-suggestion', id: s.id, accept: true, command: s.command, cwd: s.cwd })}>{tr("Add")}</button>
+      <button type="button" className="rb-ib" aria-label={tr("Dismiss {name}", { name: s.label })} title={tr("Dismiss")} onClick={() => runSend({ type: 'run-suggestion', id: s.id, accept: false })}><XIcon /></button>
     </div>
   );
 }
@@ -277,16 +278,16 @@ function EditMenu({ f, runs }: { f: RunFolder; runs: Map<string, RunState> }) {
     return (
       <div role="option" aria-selected={selected} data-i={i} className="sl-row rb-ed" onClick={() => renaming !== c.id && edit(c, { hidden: !c.hidden })}>
         <span className="rb-ed-nm">
-          <span className="rb-ck" aria-label={c.hidden ? 'Hidden' : 'Shown'}>{!c.hidden && <Check />}</span>
+          <span className="rb-ck" aria-label={tr(c.hidden ? "Hidden" : "Shown")}>{!c.hidden && <Check />}</span>
           {renaming === c.id
             ? <RenameInput value={c.label} onDone={(n) => { if (n) edit(c, { label: n }); setRenaming(null); }} />
             : <span className="rb-ed-lbl">{c.label}</span>}
         </span>
         <span className="rb-ed-acts">
-          <button type="button" className="rb-ib" aria-pressed={!!c.pinned} aria-label={`${c.pinned ? 'Unpin' : 'Pin'} ${c.label}`} title={c.pinned ? 'Unpin' : 'Pin to the top'} onClick={own(() => edit(c, { pinned: !c.pinned }))}><PinIcon /></button>
-          <button type="button" className="rb-ib" aria-label={`Rename ${c.label}`} title="Rename" onClick={own(() => setRenaming(c.id))}><PencilIcon /></button>
+          <button type="button" className="rb-ib" aria-pressed={!!c.pinned} aria-label={tr(c.pinned ? "Unpin {name}" : "Pin {name}", { name: c.label })} title={tr(c.pinned ? "Unpin" : "Pin to the top")} onClick={own(() => edit(c, { pinned: !c.pinned }))}><PinIcon /></button>
+          <button type="button" className="rb-ib" aria-label={tr("Rename {name}", { name: c.label })} title={tr("Rename")} onClick={own(() => setRenaming(c.id))}><PencilIcon /></button>
           {STORED.has(c.source) && (
-            <button type="button" className="rb-ib" aria-label={`Remove ${c.label}`} title={isAlive(runs.get(c.id)) ? 'Stop it first' : 'Remove'} disabled={isAlive(runs.get(c.id))} onClick={own(() => runSend({ type: 'run-remove', id: c.id }))}><TrashIcon /></button>
+            <button type="button" className="rb-ib" aria-label={tr("Remove {name}", { name: c.label })} title={tr(isAlive(runs.get(c.id)) ? "Stop it first" : "Remove")} disabled={isAlive(runs.get(c.id))} onClick={own(() => runSend({ type: 'run-remove', id: c.id }))}><TrashIcon /></button>
           )}
         </span>
         <small>{KIND[c.kind]} · {c.source}{c.hidden ? ' · hidden' : ''}</small>
@@ -296,12 +297,12 @@ function EditMenu({ f, runs }: { f: RunFolder; runs: Map<string, RunState> }) {
 
   return (
     <>
-      <button ref={btn} type="button" className="hu-act" popoverTarget="rbEdit" aria-haspopup="listbox" title={`Found in ${f.sources.join(', ') || 'no project files'}. Edit, pin or hide commands`}>Edit</button>
-      <div className="pop rb-edit" id="rbEdit" popover="auto" ref={pop} aria-label="Edit commands" onKeyDown={onKey} tabIndex={-1}>
+      <button ref={btn} type="button" className="hu-act" popoverTarget="rbEdit" aria-haspopup="listbox" title={tr("Found in {sources}. Edit, pin or hide commands", { sources: f.sources.join(', ') || tr("no project files") })}>{tr("Edit")}</button>
+      <div className="pop rb-edit" id="rbEdit" popover="auto" ref={pop} aria-label={tr("Edit commands")} onKeyDown={onKey} tabIndex={-1}>
         {all.length > 0 && <MenuList count={all.length} reset={f.folder} api={api} keyOf={(i) => all[i]!.id} render={render} />}
         <button type="button" className="mi rb-find" disabled={f.finding} onClick={() => runSend({ type: 'run-find' })}>
-          <span className="nm2">{f.finding ? 'Looking for commands…' : 'Find commands'}</span>
-          <small>A small model reads the project files and suggests what was missed</small>
+          <span className="nm2">{tr(f.finding ? "Looking for commands…" : "Find commands")}</span>
+          <small>{tr("A small model reads the project files and suggests what was missed")}</small>
         </button>
       </div>
     </>
@@ -312,7 +313,7 @@ export function RunCard({ open }: { open: boolean }) {
   const f = useRun((s) => s.folder);
   const summary = useStore(currentSummary);
   const now = useNow(open);
-  if (!f || !summary || f.folder !== summary.cwd) return <p className="rb-empty">Reading the project files…</p>;
+  if (!f || !summary || f.folder !== summary.cwd) return <p className="rb-empty">{tr("Reading the project files…")}</p>;
   const runs = new Map(f.runs.map((r) => [r.id, r]));
   const visible = pinnedFirst(f.commands.filter((c) => !c.hidden));
   const services = visible.filter((c) => c.kind === 'service');
@@ -328,31 +329,31 @@ export function RunCard({ open }: { open: boolean }) {
         <span className="rb-sp" />
         <EditMenu f={f} runs={runs} />
         {services.length > 0 && (
-          <button type="button" className="hu-act" disabled={services.every((c) => isAlive(runs.get(c.id)))} onClick={() => runSend({ type: 'run-start-all' })}>Start all</button>
+          <button type="button" className="hu-act" disabled={services.every((c) => isAlive(runs.get(c.id)))} onClick={() => runSend({ type: 'run-start-all' })}>{tr("Start all")}</button>
         )}
       </div>
       {services.length > 0 && (
-        <section aria-label="Services">
-          <h3 className="rb-sec">Services</h3>
+        <section aria-label={tr("Services")}>
+          <h3 className="rb-sec">{tr("Services")}</h3>
           {services.map((c) => <ServiceRow key={c.id} c={c} r={runs.get(c.id)} now={now} />)}
         </section>
       )}
       {prod.length > 0 && (
-        <section aria-label="Production, local">
-          <h3 className="rb-sec">Production, local</h3>
+        <section aria-label={tr("Production, local")}>
+          <h3 className="rb-sec">{tr("Production, local")}</h3>
           {prod.map((c) => <ProdRow key={c.id} c={c} r={runs.get(c.id)} now={now} devUp={devUp} />)}
         </section>
       )}
       {actions.length > 0 && (
-        <section aria-label="Actions">
-          <h3 className="rb-sec">Actions</h3>
+        <section aria-label={tr("Actions")}>
+          <h3 className="rb-sec">{tr("Actions")}</h3>
           {actions.map((c) => <ActionRow key={c.id} c={c} r={runs.get(c.id)} now={now} />)}
         </section>
       )}
       {!visible.length && (
         <div className="rb-empty">
-          <p>{f.finding ? 'Looking for commands…' : f.commands.length ? 'Every command is hidden. Show them from Edit.' : 'No commands found in this folder.'}</p>
-          {!f.finding && !f.commands.length && <button type="button" className="hu-act allow" onClick={() => runSend({ type: 'run-find' })}>Find commands</button>}
+          <p>{tr(f.finding ? "Looking for commands…" : f.commands.length ? "Every command is hidden. Show them from Edit." : "No commands found in this folder.")}</p>
+          {!f.finding && !f.commands.length && <button type="button" className="hu-act allow" onClick={() => runSend({ type: 'run-find' })}>{tr("Find commands")}</button>}
         </div>
       )}
       {f.suggestions.map((s) => <Suggestion key={s.id} s={s} />)}

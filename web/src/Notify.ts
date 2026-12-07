@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect } from 'react';
 import type { AgentRow, AgentState, SessionSummary } from '../../server/protocol.ts';
 import { openSession } from './socket.ts';
@@ -47,7 +48,7 @@ function agentsChanged(r: SessionSummary | undefined, rows: AgentRow[], show: bo
     if (a.main) continue;
     const was = w.states.get(a.id);
     if (active(a.state) || was === undefined) w.spell.add(a.id);
-    if (show && a.state === 'failed' && was !== 'failed') notify(r, `Agent failed: ${a.name}`, `${sid}:agent:${a.id}`);
+    if (show && a.state === 'failed' && was !== 'failed') notify(r, tr('Agent failed: {name}', { name: a.name }), `${sid}:agent:${a.id}`);
   }
   w.states = states;
   if (!w.spell.size || [...states.values()].some(active)) return;
@@ -55,8 +56,8 @@ function agentsChanged(r: SessionSummary | undefined, rows: AgentRow[], show: bo
   w.spell.clear();
   if (!show || !ended.length) return;
   const failed = ended.filter((a) => a.state === 'failed').length;
-  const done = `${ended.length} ${ended.length === 1 ? 'agent' : 'agents'} finished`;
-  notify(r, failed ? `${done} · ${failed} failed` : done, `${sid}:agents`);
+  const done = tr(ended.length === 1 ? '{n} agent finished' : '{n} agents finished', { n: ended.length });
+  notify(r, failed ? tr('{done} · {n} failed', { done, n: failed }) : done, `${sid}:agents`);
 }
 
 // Desktop notifications when a session finishes, needs you, or its agents end while the window is in the background.
@@ -88,15 +89,15 @@ export function useDesktopNotices() {
           if (!show || link?.phase !== 'linked') continue;
           // A secret's text is its value: the notice names it and never shows it.
           const peer = link.peer.name;
-          notify(r, note?.kind === 'secret' ? `${peer} sent ${note.name || 'a secret'}` : `${peer}: ${note ? note.text.slice(0, 140) : 'new note'}`, `${r.id}:link`);
+          notify(r, note?.kind === 'secret' ? tr('{peer} sent {secret}', { peer, secret: note.name || tr('a secret') }) : `${peer}: ${note ? note.text.slice(0, 140) : tr('new note')}`, `${r.id}:link`);
         }
         if (show) {
           for (const r of s.roster) {
             const was = prev.get(r.id);
             if (!was) continue;
-            if (r.needsYou && !was.needsYou) notify(r, 'Waiting for your answer');
+            if (r.needsYou && !was.needsYou) notify(r, tr('Waiting for your answer'));
             // The session on screen ends as idle, the others as done.
-            else if (was.state === 'working' && (r.state === 'done' || r.state === 'idle')) notify(r, 'Finished');
+            else if (was.state === 'working' && (r.state === 'done' || r.state === 'idle')) notify(r, tr('Finished'));
           }
         }
         prev = now;

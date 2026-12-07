@@ -305,5 +305,5 @@ pub(crate) fn pending(
             )
             .in_slot(8.),
         )
-        .child(label)
+        .child(crate::i18n::tr(label))
 }

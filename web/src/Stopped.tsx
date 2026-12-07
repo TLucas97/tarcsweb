@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useStore } from './store.ts';
 import { PowerIcon } from './bits.tsx';
 import { closeWindow, inTauri } from './tauri.ts';
+import { tr } from './i18n.ts';
 
 // Imported statically: once the server is gone, a lazy chunk could not load. A modal so it covers any open dialog.
 export function Stopped() {
@@ -17,14 +18,14 @@ export function Stopped() {
       <PowerIcon />
       {quit === 'stopping' ? (
         <>
-          <h1 id="stopped-t">Quitting tarcsweb…</h1>
-          <p role="status">Stopping sessions and project commands.</p>
+          <h1 id="stopped-t">{tr('Quitting tarcsweb…')}</h1>
+          <p role="status">{tr('Stopping sessions and project commands.')}</p>
         </>
       ) : (
         <>
-          <h1 id="stopped-t">tarcsweb is closed</h1>
-          <p>To use it again, open tarcsweb from your app launcher.</p>
-          {tab ? <p className="stopped-tab">You can close this {inTauri() ? 'window' : 'tab'} now.</p> : (
+          <h1 id="stopped-t">{tr('tarcsweb is closed')}</h1>
+          <p>{tr('To use it again, open tarcsweb from your app launcher.')}</p>
+          {tab ? <p className="stopped-tab">{tr(inTauri() ? 'You can close this window now.' : 'You can close this tab now.')}</p> : (
             <button
               type="button" className="set-btn" onClick={() => {
                 if (inTauri()) {
@@ -36,7 +37,7 @@ export function Stopped() {
                 setTimeout(() => setTab(true), 300);
               }}
             >
-              Close window
+              {tr('Close window')}
             </button>
           )}
         </>

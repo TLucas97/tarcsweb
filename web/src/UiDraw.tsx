@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { Component, useContext, useEffect, type ReactNode } from 'react';
 import { CodeFrame } from './Code.tsx';
 import { UiKey, UiLive } from './ui/card.tsx';
@@ -52,10 +53,12 @@ function Fallback({ src, why }: { src: string; why: string }) {
   useEffect(() => {
     if (ctx) reportFail(ctx.sessionId, ctx.itemId, src, why);
   }, [ctx, src, why]);
+  const detail = why === 'Invalid JSON' ? tr('Invalid JSON') : why === 'Invalid block' ? tr('Invalid block') : why === 'Render error' ? tr('Render error')
+    : why.startsWith('Unknown type ') ? tr('Unknown type {type}', { type: why.slice('Unknown type '.length) }) : why;
   return (
     <div className="ub-bad">
       <CodeFrame code={src} lang="json" done as="ui" />
-      <p className="ub-note">This visual could not be drawn<span>{why}</span></p>
+      <p className="ub-note">{tr('This visual could not be drawn')}<span>{detail}</span></p>
     </div>
   );
 }

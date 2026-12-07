@@ -1,3 +1,4 @@
+import { tr, trx, locale } from './i18n.ts';
 import { lazy, Suspense, useEffect, useEffectEvent, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from 'react';
 import type { GhAction, GhBranchItem, GhChanges, GhCommit, GhCurrentPr, GhDiffSpec, GhFileChange, GhIssueItem, GhList, GhPrItem, GhState } from '../../server/protocol.ts';
 import { FileIcon, openFile } from './FileTree.tsx';
@@ -21,31 +22,33 @@ type Run = (src: string, action: GhAction, prBranch?: string) => void;
 // While a pull request has checks running or Changes is shown, the visible pane reloads at this pace; Lite waits longer.
 const POLL_MS = 30_000;
 const POLL_LITE_MS = 120_000;
-const LIST_NAMES: Record<Kind, string> = { changes: 'Changes', prs: 'Pull requests', issues: 'Issues', branches: 'Branches' };
+const LIST_NAMES: Record<Kind, string> = { changes: tr("Changes"), prs: tr("Pull requests"), issues: tr("Issues"), branches: tr("Branches") };
 // Narrow tabs use these so four of them fit one row.
-const SHORT_NAMES: Record<Kind, string> = { changes: 'Changes', prs: 'PRs', issues: 'Issues', branches: 'Branches' };
+const SHORT_NAMES: Record<Kind, string> = { changes: tr("Changes"), prs: tr("PRs"), issues: tr("Issues"), branches: tr("Branches") };
 // Rows a list draws at most; the server already caps changes at 300.
 const ROWS_MAX = 300;
 const RUNNING: Record<GhAction['kind'], string> = {
-  fetch: 'Fetching', pull: 'Pulling', push: 'Pushing', checkout: 'Switching', 'create-branch': 'Creating branch', 'checkout-pr': 'Checking out', 'create-pr': 'Creating pull request',
-  'open-branch': 'Opening', 'open-pr': 'Opening', 'delete-branch': 'Deleting',
+  fetch: tr("Fetching"), pull: tr("Pulling"), push: tr("Pushing"), checkout: tr("Switching"), 'create-branch': tr("Creating branch"), 'checkout-pr': tr("Checking out"), 'create-pr': tr("Creating pull request"),
+  'open-branch': tr("Opening"), 'open-pr': tr("Opening"), 'delete-branch': tr("Deleting"),
 };
 // Actions that leave this session's folder alone, so the agent working does not block them (the server agrees).
 const TREE_FREE: GhAction['kind'][] = ['open-branch', 'open-pr', 'delete-branch'];
-const BUSY_WHY = 'Available once the agent finishes';
+const BUSY_WHY = tr("Available once the agent finishes");
 // A diff answered faster than this keeps the previous one on screen, dimmed; slower ones get a skeleton.
 const DIFF_WAIT_MS = 300;
 const NO_GAPS: Gaps = [];
 const noAt = () => {};
 
-const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
-const num = (n: number) => n.toLocaleString('en-US');
+const commitsText = (n: number) => tr(n === 1 ? "{n} commit" : "{n} commits", { n });
+const changedFilesText = (n: number) => tr(n === 1 ? "{n} changed file" : "{n} changed files", { n });
+const filesText = (n: number) => tr(n === 1 ? "{n} file" : "{n} files", { n });
+const num = (n: number) => n.toLocaleString(locale);
 // The remote a push goes to: the upstream's, else the GitHub remote the server picked; null means there is none.
 // Remote names may contain '/', so the server sends the upstream's remote as its own field.
 const remoteOf = (s: GhState) => (s.upstream ? s.upstreamRemote : s.remote);
 const onDefault = (s: GhState) => !!s.branch && s.branch === s.defaultBranch;
 const canPr = (s: GhState) => s.gh === 'ok' && !!s.repo && !!s.branch && !onDefault(s) && !s.pr && !!remoteOf(s);
-const fromRemote = (s: GhState) => (remoteOf(s) ? `from ${remoteOf(s)}` : undefined);
+const fromRemote = (s: GhState) => (remoteOf(s) ? tr("from {remote}", { remote: remoteOf(s)! }) : undefined);
 
 // The composer gets the prompt as unsent text; narrow, the sheet folds so the box is in view.
 function draft(text: string, narrow: boolean) {
@@ -54,7 +57,7 @@ function draft(text: string, narrow: boolean) {
 
 // Mirrors the server's check (git check-ref-format runs there), so a name it would refuse never leaves the pane.
 function badBranch(name: string) {
-  if (!name || name.length > 250 || name.startsWith('-') || /\s/.test(name)) return 'Branch names cannot be empty, start with "-", contain spaces or be longer than 250 characters.';
+  if (!name || name.length > 250 || name.startsWith('-') || /\s/.test(name)) return tr("Branch names cannot be empty, start with \"-\", contain spaces or be longer than 250 characters.");
   return null;
 }
 
@@ -62,59 +65,59 @@ type Primary = { label: string; sub?: string; action: GhAction | null };
 // One next step from the state, in the order the spec gives: busy, pull, push or publish, open a PR, fetch.
 // Without a GitHub remote only Fetch is offered, and nothing when there is no remote at all.
 function primary(s: GhState): Primary | null {
-  if (!s.repo) return s.upstream ? { label: 'Fetch', sub: fromRemote(s), action: { kind: 'fetch' } } : null;
-  if (s.busy) return { label: 'An agent is working', sub: 'Available once it finishes', action: null };
-  if (s.behind > 0) return { label: `Pull ${plural(s.behind, 'commit')}`, sub: fromRemote(s), action: { kind: 'pull' } };
-  if (s.ahead > 0) return { label: `Push ${plural(s.ahead, 'commit')}`, sub: `to ${remoteOf(s)}`, action: { kind: 'push' } };
-  if (s.branch && !s.upstream && !onDefault(s) && s.remote) return { label: 'Publish branch', sub: `to ${s.remote}`, action: { kind: 'push' } };
-  if (canPr(s) && s.upstream) return { label: 'Create pull request', action: { kind: 'create-pr', draft: false } };
-  return { label: 'Fetch', sub: fromRemote(s), action: { kind: 'fetch' } };
+  if (!s.repo) return s.upstream ? { label: tr("Fetch##verb"), sub: fromRemote(s), action: { kind: 'fetch' } } : null;
+  if (s.busy) return { label: tr("An agent is working"), sub: tr("Available once it finishes"), action: null };
+  if (s.behind > 0) return { label: tr("Pull {commits}", { commits: commitsText(s.behind) }), sub: fromRemote(s), action: { kind: 'pull' } };
+  if (s.ahead > 0) return { label: tr("Push {commits}", { commits: commitsText(s.ahead) }), sub: tr("to {remote}", { remote: remoteOf(s) ?? 'null' }), action: { kind: 'push' } };
+  if (s.branch && !s.upstream && !onDefault(s) && s.remote) return { label: tr("Publish branch"), sub: tr("to {remote}", { remote: s.remote }), action: { kind: 'push' } };
+  if (canPr(s) && s.upstream) return { label: tr("Create pull request"), action: { kind: 'create-pr', draft: false } };
+  return { label: tr("Fetch##verb"), sub: fromRemote(s), action: { kind: 'fetch' } };
 }
 
 // What the confirm dialog says before an action that changes the repository; Fetch never asks.
 // null for anything else means it has no real target (no remote), so it is not sent at all.
 type Confirm = Omit<ConfirmAsk, 'run'>;
 function confirmFor(a: GhAction, s: GhState, prBranch?: string): Confirm | null {
-  const br = s.branch ?? 'the current commit';
+  const br = s.branch ?? tr("the current commit");
   const remote = remoteOf(s);
-  const refused = s.dirty ? ` ${plural(s.dirty, 'changed file')} ${s.dirty === 1 ? 'is' : 'are'} not committed, so it is refused until you commit or stash them.` : '';
+  const refused = s.dirty ? tr(s.dirty === 1 ? " {n} changed file is not committed, so it is refused until you commit or stash them." : " {n} changed files are not committed, so it is refused until you commit or stash them.", { n: s.dirty }) : '';
   switch (a.kind) {
     case 'fetch':
       return null;
     case 'pull':
       return s.upstream ? {
-        title: `Pull ${s.behind ? plural(s.behind, 'commit') : 'new commits'} into ${br}?`, action: 'Pull',
-        body: `Brings the commits from ${s.upstream} into the files in this session's folder.${s.dirty ? ` You have ${plural(s.dirty, 'changed file')}; git stops if the pull would overwrite one.` : ''}`,
+        title: s.behind ? tr("Pull {commits} into {branch}?", { commits: commitsText(s.behind), branch: br }) : tr("Pull new commits into {branch}?", { branch: br }), action: tr("Pull##verb"),
+        body: tr("Brings the commits from {upstream} into the files in this session's folder.", { upstream: s.upstream ?? 'null' }) + (s.dirty ? tr(s.dirty === 1 ? " You have {n} changed file; git stops if the pull would overwrite one." : " You have {n} changed files; git stops if the pull would overwrite one.", { n: s.dirty }) : ''),
       } : null;
     case 'push':
       if (!remote) return null;
       return s.upstream
-        ? { title: `Push ${plural(s.ahead, 'commit')} to ${s.upstream}?`, action: 'Push', danger: onDefault(s), body: `Sends ${plural(s.ahead, 'commit')} from ${br} to ${remote} on GitHub.${onDefault(s) ? ` ${br} is the default branch.` : ''}` }
-        : { title: `Publish ${br} to ${remote}?`, action: 'Publish', body: `Creates ${br} on ${remote} and sends its commits there, so they show on GitHub.` };
+        ? { title: tr("Push {commits} to {upstream}?", { commits: commitsText(s.ahead), upstream: s.upstream }), action: tr("Push##verb"), danger: onDefault(s), body: tr("Sends {commits} from {branch} to {remote} on GitHub.", { commits: commitsText(s.ahead), branch: br, remote }) + (onDefault(s) ? tr(" {branch} is the default branch.", { branch: br }) : '') }
+        : { title: tr("Publish {branch} to {remote}?", { branch: br, remote }), action: tr("Publish"), body: tr("Creates {branch} on {remote} and sends its commits there, so they show on GitHub.", { branch: br, remote }) };
     case 'checkout':
-      return { title: `Switch to ${a.branch}?`, action: 'Switch', body: `Replaces the files in this session's folder with the ones on ${a.branch}.${refused}` };
+      return { title: tr("Switch to {branch}?", { branch: a.branch }), action: tr("Switch"), body: tr("Replaces the files in this session's folder with the ones on {branch}.", { branch: a.branch }) + refused };
     case 'checkout-pr':
-      return { title: `Check out PR #${a.number}?`, action: 'Check out', body: `Switches this session's folder to ${prBranch ? `${prBranch}, ` : ''}the pull request's branch, and replaces its files with that branch's.${refused}` };
+      return { title: tr("Check out PR #{n}?", { n: a.number }), action: tr("Check out"), body: (prBranch ? tr("Switches this session's folder to {branch}, the pull request's branch, and replaces its files with that branch's.", { branch: prBranch }) : tr("Switches this session's folder to the pull request's branch, and replaces its files with that branch's.")) + refused };
     case 'create-branch':
-      return { title: `Create branch ${a.branch} from ${br}?`, action: 'Create branch', body: `Creates ${a.branch} at the current commit and switches this session's folder to it. Changed files stay as they are; nothing goes to GitHub.` };
+      return { title: tr("Create branch {branch} from {base}?", { branch: a.branch, base: br }), action: tr("Create branch"), body: tr("Creates {branch} at the current commit and switches this session's folder to it. Changed files stay as they are; nothing goes to GitHub.", { branch: a.branch }) };
     case 'create-pr': {
-      const what = a.draft ? 'draft pull request' : 'pull request';
+      const what = tr(a.draft ? "draft pull request" : "pull request");
       if (!remote) return null;
-      const pushFirst = !s.upstream || s.ahead > 0 ? ` It pushes ${br} to ${remote} first.` : '';
-      return { title: `Create ${what} from ${br} into ${s.defaultBranch ?? 'the default branch'}?`, action: `Create ${what}`, body: `Opens a ${what} on GitHub with the commits on ${br}.${pushFirst}` };
+      const pushFirst = !s.upstream || s.ahead > 0 ? tr(" It pushes {branch} to {remote} first.", { branch: br, remote }) : '';
+      return { title: tr("Create {what} from {branch} into {base}?", { what, branch: br, base: s.defaultBranch ?? tr("the default branch") }), action: tr("Create {what}", { what }), body: tr("Opens a {what} on GitHub with the commits on {branch}.", { what, branch: br }) + pushFirst };
     }
     case 'open-branch':
       return {
-        title: `Open ${a.branch} in a new session?`, action: 'Open',
-        body: `Creates a separate folder (a git worktree) on ${a.branch} and opens a new session there. This session's folder does not change. Deleting that session with its worktree removes the folder; the branch stays.`,
+        title: tr("Open {branch} in a new session?", { branch: a.branch }), action: tr("Open##verb"),
+        body: tr("Creates a separate folder (a git worktree) on {branch} and opens a new session there. This session's folder does not change. Deleting that session with its worktree removes the folder; the branch stays.", { branch: a.branch }),
       };
     case 'open-pr':
       return {
-        title: `Open PR #${a.number} in a new session?`, action: 'Open',
-        body: `Downloads the pull request into a local branch pr/${a.number} (or updates it), creates a separate folder on it and opens a new session there. This session's folder does not change.`,
+        title: tr("Open PR #{n} in a new session?", { n: a.number }), action: tr("Open##verb"),
+        body: tr("Downloads the pull request into a local branch {branch} (or updates it), creates a separate folder on it and opens a new session there. This session's folder does not change.", { branch: `pr/${a.number}` }),
       };
     case 'delete-branch':
-      return { title: `Delete branch ${a.branch}?`, action: 'Delete', danger: true, body: 'Deletes the local branch. Its copy on GitHub stays. A branch with commits that are not merged is not deleted.' };
+      return { title: tr("Delete branch {branch}?", { branch: a.branch }), action: tr("Delete"), danger: true, body: tr("Deletes the local branch. Its copy on GitHub stays. A branch with commits that are not merged is not deleted.") };
   }
 }
 
@@ -256,7 +259,7 @@ export default function GitHubPane({ on, live }: { on: boolean; live: boolean })
     const req = crypto.randomUUID();
     const bad = action.kind === 'checkout' || action.kind === 'create-branch' ? badBranch(action.branch) : null;
     const ok = !bad && send({ type: 'gh-action', sessionId, req, action });
-    putGh(sessionId, () => ({ act: ok ? { req, src, kind: action.kind, done: false } : { req, src, kind: action.kind, done: true, error: bad ?? 'Not connected to the server.' } }));
+    putGh(sessionId, () => ({ act: ok ? { req, src, kind: action.kind, done: false } : { req, src, kind: action.kind, done: true, error: bad ?? tr("Not connected to the server.") } }));
   };
   // Every action that changes the repository waits for the app's confirm dialog; Fetch runs at once.
   const ours = useRef<{ ask: ConfirmAsk; kind: GhAction['kind'] } | null>(null);
@@ -300,12 +303,12 @@ export default function GitHubPane({ on, live }: { on: boolean; live: boolean })
 
   let body: ReactNode;
   if (!state) {
-    body = <p className="ghp-wait ghp-pad-x"><Led size="sm" pattern="calm" />Reading the repository…</p>;
+    body = <p className="ghp-wait ghp-pad-x"><Led size="sm" pattern="calm" />{tr("Reading the repository…")}</p>;
   } else if (noGit(state)) {
     body = (
       <div className="ghp-empty">
-        <b>Not a git repository</b>
-        <p>This session&rsquo;s folder has no git repository, so there are no branches or pull requests to show.</p>
+        <b>{tr("Not a git repository")}</b>
+        <p>{tr("This session’s folder has no git repository, so there are no branches or pull requests to show.")}</p>
         {state.error && <p className="ghp-dim">{state.error}</p>}
       </div>
     );
@@ -315,17 +318,17 @@ export default function GitHubPane({ on, live }: { on: boolean; live: boolean })
     body = (
       <div className={`ghp-in${wide ? ' wide' : ''}${detail ? ' has-dv' : ''}`}>
         <div className="ghp-head">
-          {wide && <h2 className="ghp-colh">Repository</h2>}
+          {wide && <h2 className="ghp-colh">{tr("Repository")}</h2>}
           <Notice state={state} reload={() => sessionId && send({ type: 'gh-load', sessionId, fresh: true })} />
           <div className="ghp-repo">
             {state.repo
-              ? <a className="ghp-name" href={state.repo.url} target="_blank" rel="noreferrer" title={`${state.repo.owner}/${state.repo.name} · open on GitHub`}>{state.repo.owner}<span className="sl">/</span><b>{state.repo.name}</b></a>
-              : <span className="ghp-name"><b>Local repository</b></span>}
+              ? <a className="ghp-name" href={state.repo.url} target="_blank" rel="noreferrer" title={tr("{name} · open on GitHub", { name: `${state.repo.owner}/${state.repo.name}` })}>{state.repo.owner}<span className="sl">/</span><b>{state.repo.name}</b></a>
+              : <span className="ghp-name"><b>{tr("Local repository")}</b></span>}
             <Sync state={state} />
           </div>
           <div className="ghp-act">
             {readOnly
-              ? <span className="ghp-br"><GitBranchIcon /><span className="nm mono">{state.branch ?? 'Detached HEAD'}</span></span>
+              ? <span className="ghp-br"><GitBranchIcon /><span className="nm mono">{state.branch ?? tr("Detached HEAD")}</span></span>
               : <BranchPicker state={state} entry={view?.lists.branches} need={() => need('branches')} run={run} blocked={blocked} />}
             {/* No remote at all: nothing in the actions could run, so they stay out. */}
             {!readOnly && primary(state) && <Actions state={state} act={act} running={running} run={run} />}
@@ -334,7 +337,7 @@ export default function GitHubPane({ on, live }: { on: boolean; live: boolean })
           {remoteOk && state.branch && <PrBox key={state.pr?.number ?? 0} pr={state.pr} state={state} narrow={narrow} full={wide} />}
         </div>
         <div className="ghp-lists">
-          <div className="ghp-tabs" role="tablist" aria-label="Lists">
+          <div className="ghp-tabs" role="tablist" aria-label={tr("Lists")}>
             {kinds.map((k) => {
               const n = k === 'changes' ? changesCount(view?.lists.changes?.list, state) : state.counts[k];
               const up = k === 'changes' ? commitsAhead(view?.lists.changes?.list, state) : 0;
@@ -342,7 +345,7 @@ export default function GitHubPane({ on, live }: { on: boolean; live: boolean })
                 <button
                   key={k} id={`${uid}-t-${k}`} type="button" role="tab" aria-selected={shownKind === k} aria-controls={`${uid}-list`}
                   tabIndex={shownKind === k ? 0 : -1} onClick={() => setListKind(k)} onKeyDown={(e) => tabKeys(e, kinds, k, setListKind, uid)}
-                  aria-label={`${LIST_NAMES[k]}, ${n}${up ? `, ${plural(up, 'commit')} to push` : ''}`}
+                  aria-label={`${LIST_NAMES[k]}, ${n}${up ? tr(", {commits} to push", { commits: commitsText(up) }) : ''}`}
                 >
                   <span className="l">{LIST_NAMES[k]}</span><span className="s">{SHORT_NAMES[k]}</span><em>{num(n)}{up > 0 && <span className="up"> ↑{up}</span>}</em>
                 </button>
@@ -405,25 +408,25 @@ function Notice({ state, reload }: { state: GhState; reload: () => void }) {
   if (state.gh === 'missing') {
     return (
       <div className="ghp-note">
-        <b>GitHub CLI is not installed</b>
-        <p>Pull requests and issues come from the <code>gh</code> command. Install it from <a href="https://cli.github.com" target="_blank" rel="noreferrer">cli.github.com<ExtIcon /></a>, then reopen this panel.</p>
+        <b>{tr("GitHub CLI is not installed")}</b>
+        <p>{trx("Pull requests and issues come from the {command} command. Install it from {link}, then reopen this panel.", { command: <code>gh</code>, link: <a href="https://cli.github.com" target="_blank" rel="noreferrer">cli.github.com<ExtIcon /></a> })}</p>
       </div>
     );
   }
   if (state.gh === 'logged-out') {
     return (
       <div className="ghp-note">
-        <b>GitHub CLI is logged out</b>
-        <p>Run this in a terminal, then reopen this panel:</p>
-        <div className="ghp-cmd"><code>gh auth login</code><CopyBtn text="gh auth login" what="command" /></div>
+        <b>{tr("GitHub CLI is logged out")}</b>
+        <p>{tr("Run this in a terminal, then reopen this panel:")}</p>
+        <div className="ghp-cmd"><code>gh auth login</code><CopyBtn text="gh auth login" what={tr("command")} /></div>
       </div>
     );
   }
   if (!state.repo) {
     return (
       <div className="ghp-note">
-        <b>No GitHub remote</b>
-        <p>This repository has no remote on GitHub, so only local branches show here.</p>
+        <b>{tr("No GitHub remote")}</b>
+        <p>{tr("This repository has no remote on GitHub, so only local branches show here.")}</p>
       </div>
     );
   }
@@ -431,7 +434,7 @@ function Notice({ state, reload }: { state: GhState; reload: () => void }) {
     return (
       <div className="ghp-note bad">
         <p>{state.error}</p>
-        <button type="button" className="ghp-go" onClick={reload}>Try again</button>
+        <button type="button" className="ghp-go" onClick={reload}>{tr("Try again")}</button>
       </div>
     );
   }
@@ -440,8 +443,8 @@ function Notice({ state, reload }: { state: GhState; reload: () => void }) {
 
 function Sync({ state }: { state: GhState }) {
   const parts = [
-    state.upstream ? `${plural(state.ahead, 'commit')} to push, ${state.behind} to pull` : 'No upstream branch',
-    `${plural(state.dirty, 'changed file')}`,
+    state.upstream ? tr("{commits} to push, {n} to pull", { commits: commitsText(state.ahead), n: state.behind }) : tr("No upstream branch"),
+    changedFilesText(state.dirty),
   ];
   return (
     <span className="ghp-sync" role="img" aria-label={parts.join(' · ')} title={parts.join(' · ')}>
@@ -464,11 +467,11 @@ function Actions({ state, act, running, run }: { state: GhState; act: GhAct | nu
   };
   const ahead = state.ahead > 0;
   const remote = remoteOf(state);
-  const busyWhy = 'Available once the agent finishes';
+  const busyWhy = tr("Available once the agent finishes");
   const pushOff = state.busy || !state.repo || !state.branch || !remote || (!!state.upstream && !ahead);
   const prOff = state.busy || !canPr(state);
-  const prWhy = state.busy ? busyWhy : !state.branch ? 'No branch checked out' : state.pr ? `#${state.pr.number} is already open` : onDefault(state) ? 'You are on the default branch'
-    : state.gh !== 'ok' || !state.repo || !remote ? 'Needs the GitHub CLI and a GitHub remote' : state.upstream ? 'Opens it from this branch' : `Pushes the branch to ${remote} first`;
+  const prWhy = state.busy ? busyWhy : !state.branch ? tr("No branch checked out") : state.pr ? tr("#{n} is already open", { n: state.pr.number }) : onDefault(state) ? tr("You are on the default branch")
+    : state.gh !== 'ok' || !state.repo || !remote ? tr("Needs the GitHub CLI and a GitHub remote") : state.upstream ? tr("Opens it from this branch") : tr("Pushes the branch to {remote} first", { remote: remote! });
   return (
     <>
       <button
@@ -477,27 +480,27 @@ function Actions({ state, act, running, run }: { state: GhState; act: GhAct | nu
       >
         {running ? <><Led size="sm" pattern="calm" /><span className="lb">{RUNNING[act!.kind]}…</span></> : <><span className="lb">{p.label}</span>{p.sub && <small>{p.sub}</small>}</>}
       </button>
-      <button ref={btn} type="button" className="ghp-more" popoverTarget={id} aria-haspopup="menu" aria-label="More git actions" title="More git actions" disabled={running}>
+      <button ref={btn} type="button" className="ghp-more" popoverTarget={id} aria-haspopup="menu" aria-label={tr("More git actions")} title={tr("More git actions")} disabled={running}>
         <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2.5 3.8 5 6.3l2.5-2.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
       </button>
-      <div id={id} ref={pop} className="pop mpop ctx ghp-menu" popover="auto" role="menu" aria-label="Git actions" onKeyDown={menuKeys}>
+      <div id={id} ref={pop} className="pop mpop ctx ghp-menu" popover="auto" role="menu" aria-label={tr("Git actions")} onKeyDown={menuKeys}>
         <button type="button" className="mi" role="menuitem" onClick={() => go('more', { kind: 'fetch' })}>
-          <span className="nm2">Fetch</span><small>Downloads new commits {remote ? `from ${remote}` : 'from the remotes'}; your files stay as they are</small>
+          <span className="nm2">{tr("Fetch##verb")}</span><small>{remote ? tr("Downloads new commits from {remote}; your files stay as they are", { remote }) : tr("Downloads new commits from the remotes; your files stay as they are")}</small>
         </button>
         <button type="button" className="mi" role="menuitem" disabled={state.busy || !state.upstream} onClick={() => go('more', { kind: 'pull' })}>
-          <span className="nm2">Pull…</span>
-          <small>{state.busy ? busyWhy : !state.upstream ? 'No upstream branch' : state.behind ? `${plural(state.behind, 'commit')} from ${remote}` : 'Up to date as of the last fetch'}</small>
+          <span className="nm2">{tr("Pull…")}</span>
+          <small>{state.busy ? busyWhy : !state.upstream ? tr("No upstream branch") : state.behind ? tr("{commits} from {remote}", { commits: commitsText(state.behind), remote: remote ?? 'null' }) : tr("Up to date as of the last fetch")}</small>
         </button>
         <button type="button" className="mi" role="menuitem" disabled={pushOff} onClick={() => go('more', { kind: 'push' })}>
-          <span className="nm2">{state.upstream ? 'Push…' : 'Publish branch…'}</span>
-          <small>{state.busy ? busyWhy : !state.repo || !remote ? 'No GitHub remote' : !state.branch ? 'No branch checked out' : onDefault(state) ? `Pushes to the default branch, ${state.branch}` : state.upstream ? (ahead ? `${plural(state.ahead, 'commit')} to ${remote}` : 'Nothing to push') : `Pushes this branch to ${remote}`}</small>
+          <span className="nm2">{tr(state.upstream ? "Push…" : "Publish branch…")}</span>
+          <small>{state.busy ? busyWhy : !state.repo || !remote ? tr("No GitHub remote") : !state.branch ? tr("No branch checked out") : onDefault(state) ? tr("Pushes to the default branch, {branch}", { branch: state.branch }) : state.upstream ? (ahead ? tr("{commits} to {remote}", { commits: commitsText(state.ahead), remote }) : tr("Nothing to push")) : tr("Pushes this branch to {remote}", { remote })}</small>
         </button>
         <div className="sep" role="none"></div>
         <button type="button" className="mi" role="menuitem" disabled={prOff} onClick={() => go('more', { kind: 'create-pr', draft: false })}>
-          <span className="nm2">Create pull request…</span><small>{prWhy}</small>
+          <span className="nm2">{tr("Create pull request…")}</span><small>{prWhy}</small>
         </button>
         <button type="button" className="mi" role="menuitem" disabled={prOff} onClick={() => go('more', { kind: 'create-pr', draft: true })}>
-          <span className="nm2">Create draft pull request…</span><small>{prOff ? prWhy : 'Reviewers are not asked yet'}</small>
+          <span className="nm2">{tr("Create draft pull request…")}</span><small>{prOff ? prWhy : tr("Reviewers are not asked yet")}</small>
         </button>
       </div>
     </>
@@ -511,23 +514,22 @@ function ActResult({ act, srcs, dismiss }: { act: GhAct | null; srcs: string[]; 
     return (
       <p className="ghp-err" role="alert">
         <span>{act.error}</span>
-        <button type="button" className="ghp-x" aria-label="Dismiss" title="Dismiss" onClick={dismiss}><XIcon /></button>
+        <button type="button" className="ghp-x" aria-label={tr("Dismiss")} title={tr("Dismiss")} onClick={dismiss}><XIcon /></button>
       </p>
     );
   }
   if (act.kind === 'open-branch' || act.kind === 'open-pr') {
     return (
       <p className="ghp-ok" role="status">
-        <Check />Opened in a new session.
-        <button type="button" className="ghp-x" aria-label="Dismiss" title="Dismiss" onClick={dismiss}><XIcon /></button>
+        <Check />{tr("Opened in a new session.")}<button type="button" className="ghp-x" aria-label={tr("Dismiss")} title={tr("Dismiss")} onClick={dismiss}><XIcon /></button>
       </p>
     );
   }
   if (act.kind === 'create-pr' && act.url) {
     return (
       <p className="ghp-ok" role="status">
-        <Check />Pull request created. <a href={act.url} target="_blank" rel="noreferrer">Open on GitHub<ExtIcon /></a>
-        <button type="button" className="ghp-x" aria-label="Dismiss" title="Dismiss" onClick={dismiss}><XIcon /></button>
+        <Check />{tr("Pull request created.")}{" "}<a href={act.url} target="_blank" rel="noreferrer">{tr("Open on GitHub")}<ExtIcon /></a>
+        <button type="button" className="ghp-x" aria-label={tr("Dismiss")} title={tr("Dismiss")} onClick={dismiss}><XIcon /></button>
       </p>
     );
   }
@@ -578,37 +580,37 @@ function BranchPicker({ state, entry, need, run, blocked }: {
   };
   return (
     <>
-      <button ref={btn} type="button" className="ghp-br" popoverTarget={id} aria-haspopup="dialog" title={state.branch ? `On ${state.branch}. Switch or create a branch` : 'Detached HEAD. Switch or create a branch'}>
-        <GitBranchIcon /><span className="nm mono">{state.branch ?? 'Detached HEAD'}</span>
+      <button ref={btn} type="button" className="ghp-br" popoverTarget={id} aria-haspopup="dialog" title={state.branch ? tr("On {branch}. Switch or create a branch", { branch: state.branch }) : tr("Detached HEAD. Switch or create a branch")}>
+        <GitBranchIcon /><span className="nm mono">{state.branch ?? tr("Detached HEAD")}</span>
         <svg className="cv" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2.5 3.8 5 6.3l2.5-2.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
       </button>
-      <div id={id} ref={pop} className="pop mpop ctx ghp-menu ghp-bpick" popover="auto" role="dialog" aria-label="Switch branch" onKeyDown={menuKeys}>
+      <div id={id} ref={pop} className="pop mpop ctx ghp-menu ghp-bpick" popover="auto" role="dialog" aria-label={tr("Switch branch")} onKeyDown={menuKeys}>
         <input
-          ref={input} className="mcp-search" value={q} placeholder="Find or create a branch" aria-label="Find or create a branch"
+          ref={input} className="mcp-search" value={q} placeholder={tr("Find or create a branch")} aria-label={tr("Find or create a branch")}
           autoComplete="off" spellCheck={false} onChange={(e) => setQ(e.target.value)} onKeyDown={onEnter}
         />
-        {state.busy && <p className="ghp-dim ghp-pad">The agent is working. Switch branches once it finishes.</p>}
-        {state.dirty > 0 && !state.busy && <p className="ghp-dim ghp-pad">{plural(state.dirty, 'changed file')}. Commit or stash them before switching.</p>}
-        <div className="ghp-blist" role="menu" aria-label="Branches">
-          {!list ? <p className="ghp-wait ghp-pad"><Led size="sm" pattern="calm" />Loading branches…</p>
+        {state.busy && <p className="ghp-dim ghp-pad">{tr("The agent is working. Switch branches once it finishes.")}</p>}
+        {state.dirty > 0 && !state.busy && <p className="ghp-dim ghp-pad">{tr(state.dirty === 1 ? "{n} changed file. Commit or stash them before switching." : "{n} changed files. Commit or stash them before switching.", { n: state.dirty })}</p>}
+        <div className="ghp-blist" role="menu" aria-label={tr("Branches")}>
+          {!list ? <p className="ghp-wait ghp-pad"><Led size="sm" pattern="calm" />{tr("Loading branches…")}</p>
             : 'error' in list ? <p className="ghp-dim ghp-pad">{list.error}</p>
-            : shown.length === 0 && !query ? <p className="ghp-dim ghp-pad">No local branches.</p>
+            : shown.length === 0 && !query ? <p className="ghp-dim ghp-pad">{tr("No local branches.")}</p>
             : shown.map((b) => (
               <button
                 key={b.name} type="button" className="mi" role="menuitemradio" aria-checked={b.current} disabled={blocked || !!b.worktree}
-                title={b.worktree ? `Checked out in ${b.worktree}` : b.current ? 'The current branch' : `Switch to ${b.name}`} onClick={() => pick(b)}
+                title={b.worktree ? tr("Checked out in {path}", { path: b.worktree }) : b.current ? tr("The current branch") : tr("Switch to {branch}", { branch: b.name })} onClick={() => pick(b)}
               >
                 <span className="nm2"><span className="mono">{b.name}</span>
-                  {b.current && <span className="ghp-tag">current</span>}
-                  {b.isDefault && <span className="ghp-tag">default</span>}
+                  {b.current && <span className="ghp-tag">{tr("current")}</span>}
+                  {b.isDefault && <span className="ghp-tag">{tr("default")}</span>}
                   {b.worktree && <span className="ghp-tag">worktree</span>}
                 </span>
               </button>
             ))}
           {query && !exact && (
             <button type="button" className="mi" role="menuitem" disabled={blocked || !!invalid} onClick={create}>
-              <span className="nm2"><GitBranchIcon />Create branch <span className="mono">{query}</span></span>
-              <small>{invalid ?? `From ${state.branch ?? 'the current commit'}`}</small>
+              <span className="nm2"><GitBranchIcon />{trx("Create branch {name}", { name: <span className="mono">{query}</span> })}</span>
+              <small>{invalid ?? tr("From {branch}", { branch: state.branch ?? tr("the current commit") })}</small>
             </button>
           )}
         </div>
@@ -617,21 +619,21 @@ function BranchPicker({ state, entry, need, run, blocked }: {
   );
 }
 
-const PR_STATE = { open: 'Open', draft: 'Draft', merged: 'Merged', closed: 'Closed' } as const;
+const PR_STATE = { open: tr("Open##pr"), draft: tr("Draft"), merged: tr("Merged"), closed: tr("Closed##pr") } as const;
 
 // The one status the summary line shows: what most needs attention first.
 function prStatus(pr: GhCurrentPr): [string, '' | 'bad' | 'ok'] {
   const fail = pr.checks.filter((c) => c.state === 'fail').length;
   const wait = pr.checks.filter((c) => c.state === 'pending').length;
   if (pr.state === 'merged' || pr.state === 'closed') return [PR_STATE[pr.state], ''];
-  if (fail) return [`${plural(fail, 'check')} failing`, 'bad'];
-  if (pr.mergeable === 'conflict') return ['Conflicts', 'bad'];
-  if (pr.review === 'changes') return ['Changes requested', 'bad'];
-  if (wait) return [`${plural(wait, 'check')} running`, ''];
-  if (pr.review === 'approved') return ['Approved', 'ok'];
-  if (pr.state === 'draft') return ['Draft', ''];
-  if (pr.checks.length) return ['Checks passed', 'ok'];
-  return ['Open', ''];
+  if (fail) return [tr(fail === 1 ? "{n} check failing" : "{n} checks failing", { n: fail }), 'bad'];
+  if (pr.mergeable === 'conflict') return [tr("Conflicts"), 'bad'];
+  if (pr.review === 'changes') return [tr("Changes requested"), 'bad'];
+  if (wait) return [tr(wait === 1 ? "{n} check running" : "{n} checks running", { n: wait }), ''];
+  if (pr.review === 'approved') return [tr("Approved"), 'ok'];
+  if (pr.state === 'draft') return [PR_STATE.draft, ''];
+  if (pr.checks.length) return [tr("Checks passed"), 'ok'];
+  return [PR_STATE.open, ''];
 }
 
 // The branch's pull request: one summary line that opens in place to the full card, open on its own while checks fail.
@@ -647,7 +649,7 @@ function PrBox({ pr, state, narrow, full }: { pr: GhCurrentPr | null; state: GhS
     if (failing > seen) setOpen(null);
   }
   if (!pr) {
-    const text = onDefault(state) ? 'On the default branch. Pull requests start from another branch.' : 'No pull request for this branch';
+    const text = tr(onDefault(state) ? "On the default branch. Pull requests start from another branch." : "No pull request for this branch");
     return (
       <div className="ghp-prl none" title={text}>
         <PrIcon />
@@ -685,15 +687,15 @@ function PrDetails({ id, pr, narrow }: { id: string; pr: GhCurrentPr; narrow: bo
     <div className="ghp-prd" id={id}>
       <div className="ghp-chips">
         <span className="ghp-chip">{PR_STATE[pr.state]}</span>
-        {total > 0 && (fail.length ? <span className="ghp-chip bad">{fail.length} of {total} checks failing</span>
-          : wait.length ? <span className="ghp-chip">{wait.length} of {total} checks running</span>
-          : <span className="ghp-chip ok">All {plural(total, 'check')} passed</span>)}
-        {pr.review === 'approved' ? <span className="ghp-chip ok">Approved</span>
-          : pr.review === 'changes' ? <span className="ghp-chip bad">Changes requested</span>
-          : pr.reviewRequests > 0 ? <span className="ghp-chip">{plural(pr.reviewRequests, 'review')} requested</span>
-          : pr.review === 'required' ? <span className="ghp-chip">Review required</span> : null}
-        {pr.mergeable === 'conflict' ? <span className="ghp-chip bad">Conflicts</span> : pr.mergeable === 'yes' ? <span className="ghp-chip ok">No conflicts</span> : null}
-        <a className="ghp-ext" href={pr.url} target="_blank" rel="noreferrer" aria-label={`Open pull request #${pr.number} on GitHub`}>GitHub<ExtIcon /></a>
+        {total > 0 && (fail.length ? <span className="ghp-chip bad">{tr(total === 1 ? "{current} of {total} checks failing##singular" : "{current} of {total} checks failing", { current: fail.length, total })}</span>
+          : wait.length ? <span className="ghp-chip">{tr(total === 1 ? "{current} of {total} checks running##singular" : "{current} of {total} checks running", { current: wait.length, total })}</span>
+          : <span className="ghp-chip ok">{tr(total === 1 ? "All {n} check passed" : "All {n} checks passed", { n: total })}</span>)}
+        {pr.review === 'approved' ? <span className="ghp-chip ok">{tr("Approved")}</span>
+          : pr.review === 'changes' ? <span className="ghp-chip bad">{tr("Changes requested")}</span>
+          : pr.reviewRequests > 0 ? <span className="ghp-chip">{tr(pr.reviewRequests === 1 ? "{n} review requested" : "{n} reviews requested", { n: pr.reviewRequests })}</span>
+          : pr.review === 'required' ? <span className="ghp-chip">{tr("Review required")}</span> : null}
+        {pr.mergeable === 'conflict' ? <span className="ghp-chip bad">{tr("Conflicts")}</span> : pr.mergeable === 'yes' ? <span className="ghp-chip ok">{tr("No conflicts")}</span> : null}
+        <a className="ghp-ext" href={pr.url} target="_blank" rel="noreferrer" aria-label={tr("Open pull request #{n} on GitHub", { n: pr.number })}>GitHub<ExtIcon /></a>
       </div>
       {fail.length + wait.length > 0 && (
         <ul className="ghp-checks">
@@ -702,8 +704,8 @@ function PrDetails({ id, pr, narrow }: { id: string; pr: GhCurrentPr; narrow: bo
               <i className="dot" aria-hidden="true" />
               {c.url ? <a href={c.url} target="_blank" rel="noreferrer" className="nm" title={c.name}>{c.name}</a> : <span className="nm" title={c.name}>{c.name}</span>}
               {c.state === 'fail'
-                ? <button type="button" className="ghp-go" title="Puts a prompt about this check in the message box" onClick={() => draft(`CI check "${c.name}" failed on PR #${pr.number} (${pr.url}). Read its log and fix it.`, narrow)}>Send to agent</button>
-                : <span className="st">running</span>}
+                ? <button type="button" className="ghp-go" title={tr("Puts a prompt about this check in the message box")} onClick={() => draft(`CI check "${c.name}" failed on PR #${pr.number} (${pr.url}). Read its log and fix it.`, narrow)}>{tr("Send to agent")}</button>
+                : <span className="st">{tr("running")}</span>}
             </li>
           ))}
         </ul>
@@ -722,8 +724,8 @@ function commitsAhead(list: GhListView | undefined, s: GhState) {
 }
 
 const FILE_STATUS: Record<GhFileChange['status'], { letter: string; label: string }> = {
-  modified: { letter: 'M', label: 'Modified' }, added: { letter: 'A', label: 'Added' }, deleted: { letter: 'D', label: 'Deleted' },
-  renamed: { letter: 'R', label: 'Renamed' }, untracked: { letter: 'U', label: 'Untracked' }, conflict: { letter: '!', label: 'Conflict' },
+  modified: { letter: 'M', label: tr("Modified") }, added: { letter: 'A', label: tr("Added##attachment") }, deleted: { letter: 'D', label: tr("Deleted") },
+  renamed: { letter: 'R', label: tr("Renamed") }, untracked: { letter: 'U', label: tr("Untracked") }, conflict: { letter: '!', label: tr("Conflict") },
 };
 
 // The Changes view as one tree, like VS Code's Source Control: sections, then folders (tree mode) or files (list mode),
@@ -794,35 +796,36 @@ function changeNodes(ch: GhChanges, mode: Mode): TNode[] {
   const staged = files.filter((f) => f.staged);
   const work = files.filter((f) => !f.staged);
   const more = ch.moreFiles + Math.max(0, ch.files.length - ROWS_MAX);
-  const moreRow = (pre: string, n: number, what: string): TNode[] => (n > 0 ? [{ k: `${pre}more`, kind: 'more', label: `+${num(n)} more ${what}` }] : []);
+  const moreRow = (pre: string, n: number, label: string): TNode[] => (n > 0 ? [{ k: `${pre}more`, kind: 'more', label }] : []);
   const out: TNode[] = [];
   if (staged.length) {
-    out.push({ k: 's:', kind: 'sec', label: 'Staged', count: staged.length, kids: fileNodes('s:', staged, mode, (f) => ({ side: 'staged', path: f.path, ...(f.oldPath ? { oldPath: f.oldPath } : {}) }), 'Staged') });
+    out.push({ k: 's:', kind: 'sec', label: tr("Staged"), count: staged.length, kids: fileNodes('s:', staged, mode, (f) => ({ side: 'staged', path: f.path, ...(f.oldPath ? { oldPath: f.oldPath } : {}) }), tr("Staged")) });
   }
   if (work.length || !staged.length) {
     out.push({
-      k: 'w:', kind: 'sec', label: 'Changes', count: work.length, note: work.length || more ? undefined : 'Nothing to commit',
-      kids: fileNodes('w:', work, mode, (f) => ({ side: f.status === 'untracked' ? 'untracked' : 'work', path: f.path }), 'Not staged'),
+      k: 'w:', kind: 'sec', label: tr("Changes"), count: work.length, note: work.length || more ? undefined : tr("Nothing to commit"),
+      kids: fileNodes('w:', work, mode, (f) => ({ side: f.status === 'untracked' ? 'untracked' : 'work', path: f.path }), tr("Not staged")),
     });
   }
   // The server lists the first 300 files and does not say which group the rest belong to, so they get one row of their own.
-  out.push(...moreRow('x:', more, 'changed files not listed'));
+  out.push(...moreRow('x:', more, tr(more === 1 ? "+{n} more changed files not listed##singular" : "+{n} more changed files not listed", { n: num(more) })));
   const commits = ch.commits.slice(0, ROWS_MAX);
   const moreCommits = ch.moreCommits + Math.max(0, ch.commits.length - ROWS_MAX);
   out.push({
-    k: 'c:', kind: 'sec', label: 'Committed, not pushed', count: commits.length + moreCommits, extra: ch.base ? `vs ${ch.base}` : undefined,
-    note: !ch.base ? 'No remote branch to compare with' : commits.length ? undefined : 'Nothing to push',
+    k: 'c:', kind: 'sec', label: tr("Committed, not pushed"), count: commits.length + moreCommits, extra: ch.base ? tr("vs {base}", { base: ch.base }) : undefined,
+    note: !ch.base ? tr("No remote branch to compare with") : commits.length ? undefined : tr("Nothing to push"),
     kids: [
       ...commits.map((c): TNode => {
         const pre = `c:${c.sha}:`;
-        const where = `Commit ${c.sha.slice(0, 7)}`;
+        const where = tr("Commit {sha}", { sha: c.sha.slice(0, 7) });
         const cf = c.files.slice(0, ROWS_MAX);
+        const moreFiles = c.moreFiles + Math.max(0, c.files.length - ROWS_MAX);
         return {
           k: pre, kind: 'commit', label: c.subject, c, count: c.files.length + c.moreFiles,
-          kids: [...fileNodes(pre, cf, mode, (f) => ({ side: 'commit', sha: c.sha, path: f.path, ...(f.oldPath ? { oldPath: f.oldPath } : {}) }), where), ...moreRow(pre, c.moreFiles + Math.max(0, c.files.length - ROWS_MAX), 'files')],
+          kids: [...fileNodes(pre, cf, mode, (f) => ({ side: 'commit', sha: c.sha, path: f.path, ...(f.oldPath ? { oldPath: f.oldPath } : {}) }), where), ...moreRow(pre, moreFiles, tr(moreFiles === 1 ? "+{n} more files##singular" : "+{n} more files", { n: num(moreFiles) }))],
         };
       }),
-      ...moreRow('c:', moreCommits, 'commits'),
+      ...moreRow('c:', moreCommits, tr(moreCommits === 1 ? "+{n} more commits##singular" : "+{n} more commits", { n: num(moreCommits) })),
     ],
   });
   return out;
@@ -870,24 +873,24 @@ function ChangesView({ entry, root, retry, full, listId, labelledBy, picked, pic
       <div className="ghp-tb">
         <span className="ghp-tb-sum">
           {totals && (totals.files
-            ? <>{plural(totals.files, 'file')} not committed<span className="ct"><span className="add">+{num(totals.add)}</span><span className="del">−{num(totals.del)}</span></span></>
-            : 'Working tree clean')}
+            ? <>{tr(totals.files === 1 ? "{n} file not committed" : "{n} files not committed", { n: totals.files })}<span className="ct"><span className="add">+{num(totals.add)}</span><span className="del">−{num(totals.del)}</span></span></>
+            : tr("Working tree clean"))}
         </span>
-        <div className="ghp-view" role="group" aria-label="Show changes as">
-          <button type="button" aria-pressed={mode === 'list'} aria-label="List" title="Show as a list" onClick={() => choose('list')}>
+        <div className="ghp-view" role="group" aria-label={tr("Show changes as")}>
+          <button type="button" aria-pressed={mode === 'list'} aria-label={tr("List")} title={tr("Show as a list")} onClick={() => choose('list')}>
             <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" aria-hidden="true"><path d="M2.5 3.5h9M2.5 7h9M2.5 10.5h9" /></svg>
           </button>
-          <button type="button" aria-pressed={mode === 'tree'} aria-label="Tree" title="Show as a folder tree" onClick={() => choose('tree')}>
+          <button type="button" aria-pressed={mode === 'tree'} aria-label={tr("Tree")} title={tr("Show as a folder tree")} onClick={() => choose('tree')}>
             <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2.5 2.5h4M4.5 2.5v8h2.5M4.5 6.5h2.5M9 6.5h2.5M9 10.5h2.5" /></svg>
           </button>
         </div>
       </div>
       <div className="ghp-list" id={listId} role="tabpanel" aria-labelledby={labelledBy}>
-        {!list ? <p className="ghp-wait ghp-pad-x"><Led size="sm" pattern="calm" />Loading changes…</p>
+        {!list ? <p className="ghp-wait ghp-pad-x"><Led size="sm" pattern="calm" />{tr("Loading changes…")}</p>
           : 'error' in list ? (
             <div className="ghp-note bad ghp-pad-m">
               <p>{list.error}</p>
-              <button type="button" className="ghp-go" onClick={retry}>Try again</button>
+              <button type="button" className="ghp-go" onClick={retry}>{tr("Try again")}</button>
             </div>
           )
           : ch && <ChangeTree ch={ch} mode={mode} root={root} full={full} picked={picked} pick={pick} />}
@@ -963,7 +966,7 @@ function ChangeTree({ ch, mode, root, full, picked, pick }: { ch: GhChanges; mod
 
   return (
     <div
-      ref={tree} className={`ghp-tree ${mode}`} role="tree" aria-label="Changes" onClick={onClick} onKeyDown={onKey}
+      ref={tree} className={`ghp-tree ${mode}`} role="tree" aria-label={tr("Changes")} onClick={onClick} onKeyDown={onKey}
       onFocus={(e) => {
         const hit = rowAt(e.target);
         if (hit?.r) setActive(hit.r.k);
@@ -993,7 +996,7 @@ function ChangeTree({ ch, mode, root, full, picked, pick }: { ch: GhChanges; mod
               <Chev />
               <FileIcon name={r.label.slice(r.label.lastIndexOf('/') + 1)} dir open={!!r.open} />
               <span className="nm" id={`${id}n`}>{r.label}</span>
-              <em id={`${id}d`} aria-label={plural(r.count ?? 0, 'file')}>{num(r.count ?? 0)}</em>
+              <em id={`${id}d`} aria-label={filesText(r.count ?? 0)}>{num(r.count ?? 0)}</em>
             </div>
           );
         }
@@ -1004,7 +1007,7 @@ function ChangeTree({ ch, mode, root, full, picked, pick }: { ch: GhChanges; mod
               <Chev />
               <span className="m">
                 <span className="nm" id={`${id}n`}>{c.subject}</span>
-                <small id={`${id}d`}><span className="mono">{c.sha.slice(0, 7)}</span> · {c.author} · {ago(Date.parse(c.at))} · {plural(r.count ?? 0, 'file')}</small>
+                <small id={`${id}d`}><span className="mono">{c.sha.slice(0, 7)}</span> · {c.author} · {ago(Date.parse(c.at))} · {filesText(r.count ?? 0)}</small>
               </span>
             </div>
           );
@@ -1018,7 +1021,7 @@ function ChangeTree({ ch, mode, root, full, picked, pick }: { ch: GhChanges; mod
         const from = f.oldPath ? `${f.oldPath} → ` : '';
         const folder = f.path.endsWith('/');
         const inert = !full && (f.status === 'deleted' || folder);
-        const open = full ? 'Show the changes in' : f.status === 'deleted' ? 'Deleted:' : folder ? 'New folder:' : 'Open';
+        const open = full ? tr("Show the changes in") : f.status === 'deleted' ? tr("Deleted:") : folder ? tr("New folder:") : tr("Open##verb");
         return (
           <div
             key={r.k} {...common} className={`${cls} ${f.status}`} aria-describedby={`${id}d`} aria-selected={full ? picked === r.k : undefined}
@@ -1029,9 +1032,9 @@ function ChangeTree({ ch, mode, root, full, picked, pick }: { ch: GhChanges; mod
             <span className="p">
               <span className="nm" id={`${id}n`}>{r.label}</span>
               <span className="dir" id={`${id}d`}>
-                {miss === r.k ? <span className="ghp-fnote" role="status">Not in this session&rsquo;s folder</span>
+                {miss === r.k ? <span className="ghp-fnote" role="status">{tr("Not in this session’s folder")}</span>
                   : <span className={mode === 'tree' ? 'ub-sr' : undefined}>{dir}{f.oldPath && <span className="from"> ← {f.oldPath}</span>}</span>}
-                <span className="ub-sr">{`, ${st.label}${f.add !== null ? `, ${f.add} added` : ''}${f.del !== null ? `, ${f.del} removed` : ''}`}</span>
+                <span className="ub-sr">{`, ${st.label}${f.add !== null ? tr(", {n} added", { n: f.add }) : ''}${f.del !== null ? tr(", {n} removed", { n: f.del }) : ''}`}</span>
               </span>
             </span>
             <span className="ct" aria-hidden="true">
@@ -1079,8 +1082,8 @@ function DiffPane({ sessionId, picked, root }: { sessionId: string; picked: Pick
   if (!picked) {
     return (
       <div className="ghp-dvp">
-        <h2 className="ghp-colh">Diff</h2>
-        <div className="ghp-dv-none"><p>Select a file to see its changes</p></div>
+        <h2 className="ghp-colh">{tr("Diff")}</h2>
+        <div className="ghp-dv-none"><p>{tr("Select a file to see its changes")}</p></div>
       </div>
     );
   }
@@ -1097,21 +1100,21 @@ function DiffPane({ sessionId, picked, root }: { sessionId: string; picked: Pick
   );
   return (
     <div className="ghp-dvp">
-      <h2 className="ghp-colh">Diff</h2>
-      <section className="dv-main ghp-dv" aria-busy={waiting} aria-label={`Changes in ${f.path}`}>
+      <h2 className="ghp-colh">{tr("Diff")}</h2>
+      <section className="dv-main ghp-dv" aria-busy={waiting} aria-label={tr("Changes in {path}", { path: f.path })}>
         <header className="dv-head ghp-dvh">
           <FileIcon name={baseOf(f.path).replace(/\/$/, '')} dir={f.path.endsWith('/')} open={false} />
           <span className="dv-path mono" title={f.oldPath ? `${f.oldPath} → ${f.path}` : f.path}><b>{baseOf(f.path)}</b> <span>{dirOf(f.path)}</span></span>
-          <CopyBtn text={f.path} what="path" label={false} />
+          <CopyBtn text={f.path} what={tr("path")} label={false} />
           <span className="dv-tag">{picked.where}</span>
           {(add !== null || rm !== null) && <span className="mono"><span className="dv-add">+{num(add ?? 0)}</span> <span className="dv-rm">−{num(rm ?? 0)}</span></span>}
           <span className="ghp-dvh-act">
             {f.status !== 'deleted' && picked.spec.side !== 'commit' && (
-              <button type="button" className="dv-open" onClick={(e) => openFile(root ? `${root.replace(/\/$/, '')}/${f.path}` : f.path, undefined, e.currentTarget)}>Open file</button>
+              <button type="button" className="dv-open" onClick={(e) => openFile(root ? `${root.replace(/\/$/, '')}/${f.path}` : f.path, undefined, e.currentTarget)}>{tr("Open file")}</button>
             )}
-            <span className="dv-seg" role="group" aria-label="Diff layout">
-              <button type="button" aria-pressed={layout === 'split'} onClick={() => pickLayout('split')} title="Old and new side by side">Split</button>
-              <button type="button" aria-pressed={layout === 'unified'} onClick={() => pickLayout('unified')} title="One column, removed lines above added ones">Unified</button>
+            <span className="dv-seg" role="group" aria-label={tr("Diff layout")}>
+              <button type="button" aria-pressed={layout === 'split'} onClick={() => pickLayout('split')} title={tr("Old and new side by side")}>{tr("Split")}</button>
+              <button type="button" aria-pressed={layout === 'unified'} onClick={() => pickLayout('unified')} title={tr("One column, removed lines above added ones")}>{tr("Unified")}</button>
             </span>
           </span>
         </header>
@@ -1124,13 +1127,13 @@ function DiffPane({ sessionId, picked, root }: { sessionId: string; picked: Pick
               </Suspense>
             </div>
           )
-          : <div className="dv-empty">No diff for this file</div>}
+          : <div className="dv-empty">{tr("No diff for this file")}</div>}
       </section>
     </div>
   );
 }
 
-const EMPTY: Record<Kind, string> = { changes: 'Nothing to commit.', prs: 'No open pull requests.', issues: 'No open issues.', branches: 'No local branches.' };
+const EMPTY: Record<Kind, string> = { changes: tr("Nothing to commit."), prs: tr("No open pull requests."), issues: tr("No open issues."), branches: tr("No local branches.") };
 
 type RowItem = { label: string; sub: string; off?: string; go: () => void };
 
@@ -1142,15 +1145,15 @@ function RowActs({ name, prim, items, busy, running }: { name: string; prim: Row
   usePop(btn, pop, 'end', (open) => open && pop.current?.querySelector<HTMLElement>('.mi:not(:disabled)')?.focus({ preventScroll: true }));
   return (
     <>
-      <span className="ghp-split" role="group" aria-label={`Actions for ${name}`}>
+      <span className="ghp-split" role="group" aria-label={tr("Actions for {name}", { name })}>
         <button type="button" className="ghp-go" aria-haspopup="dialog" disabled={running || !!prim.off} title={prim.off ?? prim.sub} onClick={prim.go}>
           {busy ? <><Led size="sm" pattern="calm" />{busy}…</> : prim.label}
         </button>
-        <button ref={btn} type="button" className="ghp-go ghp-mr" popoverTarget={id} aria-haspopup="menu" aria-label={`More actions for ${name}`} title="More actions" disabled={running}>
+        <button ref={btn} type="button" className="ghp-go ghp-mr" popoverTarget={id} aria-haspopup="menu" aria-label={tr("More actions for {name}", { name })} title={tr("More actions")} disabled={running}>
           <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2.5 3.8 5 6.3l2.5-2.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
         </button>
       </span>
-      <div id={id} ref={pop} className="pop mpop ctx ghp-menu" popover="auto" role="menu" aria-label={`Actions for ${name}`} onKeyDown={menuKeys}>
+      <div id={id} ref={pop} className="pop mpop ctx ghp-menu" popover="auto" role="menu" aria-label={tr("Actions for {name}", { name })} onKeyDown={menuKeys}>
         {items.map((it) => (
           <button
             key={it.label} type="button" className="mi" role="menuitem" disabled={!!it.off} title={it.off ?? it.sub}
@@ -1174,12 +1177,12 @@ function ListBody({ entry, kind, home, busy, running, act, narrow, run, retry, d
   run: Run; retry: () => void; dismiss: () => void; readOnly: boolean;
 }) {
   const list = entry?.list;
-  if (!list) return <p className="ghp-wait ghp-pad-x"><Led size="sm" pattern="calm" />Loading {LIST_NAMES[kind].toLowerCase()}…</p>;
+  if (!list) return <p className="ghp-wait ghp-pad-x"><Led size="sm" pattern="calm" />{tr(kind === 'prs' ? "Loading pull requests…" : kind === 'issues' ? "Loading issues…" : kind === 'branches' ? "Loading branches…" : "Loading changes…")}</p>;
   if ('error' in list) {
     return (
       <div className="ghp-note bad ghp-pad-m">
         <p>{list.error}</p>
-        <button type="button" className="ghp-go" onClick={retry}>Try again</button>
+        <button type="button" className="ghp-go" onClick={retry}>{tr("Try again")}</button>
       </div>
     );
   }
@@ -1194,16 +1197,16 @@ function ListBody({ entry, kind, home, busy, running, act, narrow, run, retry, d
           <div className="ghp-row">
             <PrIcon />
             <div className="m">
-              <a href={p.url} target="_blank" rel="noreferrer" title={`${p.title} · open on GitHub`}>{p.title}</a>
+              <a href={p.url} target="_blank" rel="noreferrer" title={tr("{name} · open on GitHub", { name: p.title })}>{p.title}</a>
               {/* The number leads the meta line so a clamped title never hides it. */}
-              <small>{[`#${p.number}`, p.branch, p.mine ? 'you' : p.author, p.draft && 'draft', p.checks === 'fail' ? 'checks failing' : p.checks === 'pending' && 'checks running', p.review === 'requested' ? 'review requested' : p.review === 'approved' ? 'approved' : p.review === 'changes' && 'changes requested'].filter(Boolean).join(' · ')}</small>
+              <small>{[`#${p.number}`, p.branch, p.mine ? tr("you") : p.author, p.draft && tr("draft"), p.checks === 'fail' ? tr("checks failing") : p.checks === 'pending' && tr("checks running"), p.review === 'requested' ? tr("review requested") : p.review === 'approved' ? tr("approved") : p.review === 'changes' && tr("changes requested")].filter(Boolean).join(' · ')}</small>
             </div>
-            {p.current ? <span className="ghp-tag">this branch</span> : !readOnly && (
+            {p.current ? <span className="ghp-tag">{tr("this branch")}</span> : !readOnly && (
               <RowActs
                 name={`#${p.number}`} busy={busyOn(`pr:${p.number}`)} running={running}
-                prim={{ label: 'New session', sub: `Open #${p.number} in a new session, in its own folder`, go: () => run(`pr:${p.number}`, { kind: 'open-pr', number: p.number }) }}
+                prim={{ label: tr("New session"), sub: tr("Open #{n} in a new session, in its own folder", { n: p.number }), go: () => run(`pr:${p.number}`, { kind: 'open-pr', number: p.number }) }}
                 items={[{
-                  label: 'Check out here…', sub: "Switches this session's folder to the PR", off: busy ? BUSY_WHY : undefined,
+                  label: tr("Check out here…"), sub: tr("Switches this session's folder to the PR"), off: busy ? BUSY_WHY : undefined,
                   go: () => run(`pr:${p.number}`, { kind: 'checkout-pr', number: p.number }, p.branch),
                 }]}
               />
@@ -1217,10 +1220,10 @@ function ListBody({ entry, kind, home, busy, running, act, narrow, run, retry, d
           <div className="ghp-row">
             <IssueIcon />
             <div className="m">
-              <a href={i.url} target="_blank" rel="noreferrer" title={`${i.title} · open on GitHub`}>{i.title}</a>
-              <small>{[`#${i.number}`, i.labels.join(', '), i.assignedToMe && 'assigned to you', i.comments > 0 && plural(i.comments, 'comment'), `updated ${ago(Date.parse(i.updatedAt))}`].filter(Boolean).join(' · ')}</small>
+              <a href={i.url} target="_blank" rel="noreferrer" title={tr("{name} · open on GitHub", { name: i.title })}>{i.title}</a>
+              <small>{[`#${i.number}`, i.labels.join(', '), i.assignedToMe && tr("assigned to you"), i.comments > 0 && tr(i.comments === 1 ? "{n} comment" : "{n} comments", { n: i.comments }), tr("updated {when}", { when: ago(Date.parse(i.updatedAt)) })].filter(Boolean).join(' · ')}</small>
             </div>
-            <button type="button" className="ghp-go" title="Puts a prompt about this issue in the message box" onClick={() => draft(`Work on issue #${i.number}: ${i.title} (${i.url})`, narrow)}>Work on it</button>
+            <button type="button" className="ghp-go" title={tr("Puts a prompt about this issue in the message box")} onClick={() => draft(`Work on issue #${i.number}: ${i.title} (${i.url})`, narrow)}>{tr("Work on it")}</button>
           </div>
         </li>
       ))}
@@ -1233,16 +1236,16 @@ function ListBody({ entry, kind, home, busy, running, act, narrow, run, retry, d
               <small>{[b.isDefault && 'default', b.updatedAt && ago(Date.parse(b.updatedAt))].filter(Boolean).join(' · ')}</small>
             </div>
             {/* git refuses to switch to, open or delete a branch checked out in any folder, so these rows only say where. */}
-            {b.current ? <span className="ghp-tag" title="Checked out in this session's folder, so it cannot be switched to, opened in a new session or deleted">current</span>
-              : b.worktree ? <span className="ghp-tag off" aria-disabled="true" title={`Open in ${tilde(b.worktree, home)}. Checked out there, so it cannot be switched to, opened in a new session or deleted here`}>in worktree</span>
+            {b.current ? <span className="ghp-tag" title={tr("Checked out in this session's folder, so it cannot be switched to, opened in a new session or deleted")}>{tr("current")}</span>
+              : b.worktree ? <span className="ghp-tag off" aria-disabled="true" title={tr("Open in {path}. Checked out there, so it cannot be switched to, opened in a new session or deleted here", { path: tilde(b.worktree, home) })}>{tr("in worktree")}</span>
               : !readOnly && (
                 <RowActs
                   name={b.name} busy={busyOn(`br:${b.name}`)} running={running}
-                  prim={{ label: 'Switch', sub: `Switch to ${b.name}`, off: busy ? BUSY_WHY : undefined, go: () => run(`br:${b.name}`, { kind: 'checkout', branch: b.name }) }}
+                  prim={{ label: tr("Switch"), sub: tr("Switch to {branch}", { branch: b.name }), off: busy ? BUSY_WHY : undefined, go: () => run(`br:${b.name}`, { kind: 'checkout', branch: b.name }) }}
                   items={[
-                    { label: 'Open in a new session…', sub: "In its own folder; this session's folder stays", go: () => run(`br:${b.name}`, { kind: 'open-branch', branch: b.name }) },
+                    { label: tr("Open in a new session…"), sub: tr("In its own folder; this session's folder stays"), go: () => run(`br:${b.name}`, { kind: 'open-branch', branch: b.name }) },
                     {
-                      label: 'Delete branch…', sub: "Local branch only; GitHub's copy stays", off: b.isDefault ? 'Not available for the default branch' : undefined,
+                      label: tr("Delete branch…"), sub: tr("Local branch only; GitHub's copy stays"), off: b.isDefault ? tr("Not available for the default branch") : undefined,
                       go: () => run(`br:${b.name}`, { kind: 'delete-branch', branch: b.name }),
                     },
                   ]}

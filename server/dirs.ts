@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { tr } from './i18n.ts';
 import { opendir, readdir, stat } from 'node:fs/promises';
 import { watch, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
@@ -117,7 +118,7 @@ export async function listDirs(input: string): Promise<{ path: string; branch: s
     entries = await readdir(path, { withFileTypes: true });
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    throw new Error(code === 'ENOENT' ? `No such folder: ${input}` : code === 'ENOTDIR' ? `Not a folder: ${input}` : code === 'EACCES' ? `No permission to read ${input}` : String(err));
+    throw new Error(code === 'ENOENT' ? tr('No such folder: {input}', { input }) : code === 'ENOTDIR' ? tr('Not a folder: {input}', { input }) : code === 'EACCES' ? tr('No permission to read {input}', { input }) : String(err));
   }
   const keep = await Promise.all(entries.map((d) => dirEntry(path, d)));
   const names = entries.filter((_, i) => keep[i]).map((d) => d.name).sort(byName).slice(0, MAX_DIRS);

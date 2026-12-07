@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { heavy } from '../perf.ts';
 import type { Shape } from './shapes.ts';
@@ -227,7 +228,7 @@ export function Skeleton({ label, sample }: { label: string; sample: ReactNode }
   const { ghost, layer, said } = useBones(true, label);
   return (
     <div className="skl" aria-busy="true">
-      <span className="sr" role="status">{said}</span>
+      <span className="sr" role="status">{tr(said)}</span>
       <Pane ghost={ghost} layer={layer} sample={sample} />
     </div>
   );
@@ -349,7 +350,7 @@ export function Reveal({ ready, label, done, sample, shape, sweep = true, childr
 
   return (
     <div className="skl" aria-busy={!ready || undefined}>
-      <span className="sr" role="status">{said}</span>
+      <span className="sr" role="status">{tr(said)}</span>
       {ready && <div ref={inner}>{children}</div>}
       {!gone && <Pane pane={pane} ghost={ghost} layer={layer} html={html} sample={sample} />}
     </div>

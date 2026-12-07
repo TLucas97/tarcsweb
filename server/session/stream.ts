@@ -1,7 +1,8 @@
 import type { SDKMessage, SDKRateLimitInfo } from '@anthropic-ai/claude-agent-sdk';
 import type { ServerEvent } from '../protocol.ts';
 import { APP_TOOLS, STREAMED, VISUAL_TOOL, describeTool, parsePartial, type ToolLog } from '../tools.ts';
-import { connect } from '../connect.ts';
+import { connectFor } from '../connect.ts';
+import { tr } from '../i18n.ts';
 import { localOutput } from '../commands.ts';
 import { isPlaceholder } from '../text.ts';
 import { tuning } from '../profile.ts';
@@ -22,6 +23,7 @@ export type ResultMessage = Extract<SDKMessage, { type: 'result' }>;
 export type SystemMessage = Extract<SDKMessage, { type: 'system' }>;
 
 export type StreamHost = {
+  accountId: string;
   cwd: string;
   tools: ToolLog;
   workRoots: WorkRoots;
@@ -143,8 +145,9 @@ export class Stream {
         // The CLI's own text says to run /login, which this app has no use for; a fresh check shows the sign-in gate instead.
         const signedOut = m.error === 'authentication_failed';
         if (signedOut) {
-          void connect.recheck();
-          h.push({ type: 'error', message: 'Claude is signed out or its sign-in expired. Sign in again from Settings › Account.' });
+          if (h.accountId !== 'main') return connectFor(h.accountId).expired();
+          void connectFor(h.accountId).recheck();
+          h.push({ type: 'error', message: tr('Claude is signed out or its sign-in expired. Sign in again from Settings › Account.') });
         } else if (m.error) h.push({ type: 'error', message: `Assistant error: ${m.error}` });
         const msg = m.message;
         for (const [index, block] of msg.content.entries()) {

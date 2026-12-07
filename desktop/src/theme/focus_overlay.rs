@@ -354,7 +354,7 @@ impl Render for FocusLayer {
                                                     .size(px(32.))
                                                     .rounded(px(8.))
                                                     .text_color(p.muted)
-                                                    .accessibility_label("Close")
+                                                    .accessibility_label(crate::i18n::tr("Close"))
                                                     .on_click(cx.listener(
                                                         move |layer, _, window, cx| {
                                                             if topmost {

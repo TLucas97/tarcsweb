@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useLayoutVars } from '../layoutVars.ts';
@@ -42,9 +43,9 @@ export function SkillsButton(props: Props) {
     <>
       <button
         type="button" ref={btnRef} className="mi" role="menuitem" popoverTarget="skillsPop" aria-haspopup="dialog" aria-expanded={open}
-        title={active ? `Skills library · ${active} active in this chat` : 'Skills library'}
+        title={active ? tr(active === 1 ? "Skills library · {n} active in this chat##singular" : "Skills library · {n} active in this chat", { n: active }) : tr("Skills library")}
       >
-        <span className="nm2"><SkillIcon size={14} />Skills</span>
+        <span className="nm2"><SkillIcon size={14} />{tr("Skills")}</span>
         {(props.chips.length > 0 || active > 0) && (
           <span className="side">
             {props.chips.length > 0 && `${props.chips.length} attached`}
@@ -53,9 +54,9 @@ export function SkillsButton(props: Props) {
         )}
       </button>
       {createPortal(
-        <div className="sk-pop" id="skillsPop" popover="auto" ref={bindVars} role="dialog" aria-label="Skills library">
+        <div className="sk-pop" id="skillsPop" popover="auto" ref={bindVars} role="dialog" aria-label={tr("Skills library")}>
           {ever && (
-            <Suspense fallback={<div className="sk-wait" role="status">Loading skills…</div>}>
+            <Suspense fallback={<div className="sk-wait" role="status">{tr("Loading skills…")}</div>}>
               <Library {...props} open={open} />
             </Suspense>
           )}

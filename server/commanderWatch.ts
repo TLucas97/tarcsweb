@@ -9,7 +9,8 @@ import { LIVE_SERVER, tmpName, type Tab } from './workspace.ts';
 import { waitingText, type AskSettle } from './session/asks.ts';
 import { guard } from './session/util.ts';
 import { oneLine } from './text.ts';
-import { APPROVAL_BATCH, APPROVAL_CHARS, approvalFits, approvalText, wakeText } from './commander.ts';
+import { say } from './modelText.ts';
+import { APPROVAL_BATCH, APPROVAL_CHARS, approvalFits, approvalText, outcomeText, wakeText } from './commander.ts';
 import { destructive, type AskFacts } from './destructive.ts';
 import type { Session } from './session.ts';
 import type { GroupStore } from './groups.ts';
@@ -95,7 +96,7 @@ type Completion = { at: number; outcome: string; text: string; from: RelayFrom; 
 type Delegation = { id: string; savedId: string | null; end: number; notice?: string; reported?: boolean; human?: string | null; terminal?: boolean; completion?: Completion };
 
 function boundedNotice(text: string) {
-  const omitted = '\n\n[Reply omitted: notice exceeded its size limit. Use session_read on the delegated session for the full result.]';
+  const omitted = `\n\n${say('[Reply omitted: notice exceeded its size limit. Use session_read on the delegated session for the full result.]', '[Resposta omitida: o aviso passou do limite de tamanho. Use session_read na sessão delegada para o resultado completo.]')}`;
   return text.length <= NOTICE_MAX ? text : text.slice(0, NOTICE_MAX - omitted.length) + omitted;
 }
 
@@ -121,11 +122,16 @@ function readDelegations(): Map<string, Map<string, Delegation>> {
         const c = d.completion;
         // Losing execution blockers is interruption, not proof of success; legacy pending records lack that proof too.
         if (!d.terminal && c && (c.blockers ? Object.values(c.blockers).some(Boolean) : !c.ready)) {
-          const pending = c.blockers ? [c.blockers.background && 'background work', c.blockers.queued && 'queued messages or reports', c.blockers.active && 'an active turn', c.blockers.ask && 'an unanswered ask'].filter(Boolean).join(', ') : 'unconfirmed work';
+          const b = c.blockers;
+          const pending = b ? [
+            b.background && say('background work', 'trabalho em segundo plano'), b.queued && say('queued messages or reports', 'mensagens ou relatórios na fila'),
+            b.active && say('an active turn', 'um turno ativo'), b.ask && say('an unanswered ask', 'um pedido sem resposta'),
+          ].filter(Boolean).join(', ') : say('unconfirmed work', 'trabalho não confirmado');
           c.outcome = INTERRUPTED;
-          c.text = boundedNotice(`A task you delegated ${INTERRUPTED}: session "${c.from.name}" (${c.from.sessionId}).\n\nIt was still waiting on ${pending}. Completion was not confirmed; inspect the session before resuming or reporting success.`);
+          c.text = boundedNotice(say(`A task you delegated ${INTERRUPTED}: session "${c.from.name}" (${c.from.sessionId}).\n\nIt was still waiting on ${pending}. Completion was not confirmed; inspect the session before resuming or reporting success.`,
+            `Uma tarefa que você delegou foi interrompida por um reinício do servidor: sessão "${c.from.name}" (${c.from.sessionId}).\n\nEla ainda esperava por ${pending}. A conclusão não foi confirmada; inspecione a sessão antes de retomar ou relatar sucesso.`));
           delete c.reply;
-          d.notice = boundedNotice(c.text + (d.notice ? `\n\nEarlier completion notice:\n${d.notice}` : ''));
+          d.notice = boundedNotice(c.text + (d.notice ? `\n\n${say('Earlier completion notice', 'Aviso de conclusão anterior')}:\n${d.notice}` : ''));
           d.terminal = true;
         }
         return [d];
@@ -306,6 +312,11 @@ export class CommanderWatch {
 
   private parentOf(id: string) {
     const g = this.host.groups?.of(id);
+    if (g) {
+      const main = this.host.session?.(g.main.id) ?? this.host.parkedSession?.(g.main.id);
+      const child = this.host.session?.(id) ?? this.host.parkedSession?.(id);
+      if ((main?.accountId ?? 'main') !== (child?.accountId ?? 'main')) return undefined;
+    }
     return g && g.main.id !== id && g.main.savedId !== id ? this.forGroup(g) : undefined;
   }
 
@@ -457,11 +468,11 @@ export class CommanderWatch {
     const key = `${s?.id} ${askId}`;
     const gen = this.gen;
     const ready = () => {
-      if (!this.auto || this.gen !== gen) throw new Error('Auto-approve is off or was switched since, so the user answers this ask. Do not answer it.');
+      if (!this.auto || this.gen !== gen) throw new Error(say('Auto-approve is off or was switched since, so the user answers this ask. Do not answer it.', 'A aprovação automática está desligada ou foi trocada desde então, então quem responde a este pedido é o usuário. Não responda.'));
       const a = s?.askCards.get(askId);
-      if (!s || !a?.card || !this.pins.has(key)) throw new Error('That ask is no longer waiting: the user or its session settled it.');
+      if (!s || !a?.card || !this.pins.has(key)) throw new Error(say('That ask is no longer waiting: the user or its session settled it.', 'Esse pedido não está mais esperando: o usuário ou a sessão dele o resolveu.'));
       const r = this.review.get(key);
-      if (r?.state !== 'reviewing' || r.gen !== gen) throw new Error('That ask was not handed to you in this turn, so it stays with the user.');
+      if (r?.state !== 'reviewing' || r.gen !== gen) throw new Error(say('That ask was not handed to you in this turn, so it stays with the user.', 'Esse pedido não foi entregue a você neste turno, então fica com o usuário.'));
       return { s, a };
     };
     const { a } = ready();
@@ -469,17 +480,17 @@ export class CommanderWatch {
     ready();
     if (why) {
       this.mark(key, { state: 'held', why });
-      throw new Error(`${why}. It stays with the user.`);
+      throw new Error(`${why}. ${say('It stays with the user.', 'Ele fica com o usuário.')}`);
     }
     if (decision === 'leave') {
       this.mark(key, { state: 'left', why: reason });
-      return 'Left with the user; its pin shows your reason.';
+      return say('Left with the user; its pin shows your reason.', 'Deixado com o usuário; o pin dele mostra o seu motivo.');
     }
     this.answering = { key, reason };
-    s!.answerPermission(askId, decision === 'allow', decision === 'deny' ? { feedback: `Denied by the commander session under auto-approve: ${reason}` } : undefined);
+    s!.answerPermission(askId, decision === 'allow', decision === 'deny' ? { feedback: `${say('Denied by the commander session under auto-approve', 'Negado pela sessão comandante, na aprovação automática')}: ${reason}` } : undefined);
     this.answering = null;
-    if (s!.askCards.has(askId)) throw new Error('That ask is no longer waiting.');
-    return decision === 'allow' ? 'Allowed.' : 'Denied; the session was told your reason.';
+    if (s!.askCards.has(askId)) throw new Error(say('That ask is no longer waiting.', 'Esse pedido não está mais esperando.'));
+    return decision === 'allow' ? say('Allowed.', 'Permitido.') : say('Denied; the session was told your reason.', 'Negado; a sessão foi informada do seu motivo.');
   }
 
   private mark(key: string, r: Review) {
@@ -533,6 +544,7 @@ export class CommanderWatch {
     if (this.stopped) return;
     if (s.kind === 'commander' || e.type === 'cmdr-relay' || e.type === 'cmdr-relay-end') return;
     this.parentOf(s.id)?.relay(s, e);
+    if (!this.group && s.accountId !== 'main') return;
     const key = 'id' in e ? `${s.id}:${e.id}` : '';
     switch (e.type) {
       case 'tool': {
@@ -649,7 +661,7 @@ export class CommanderWatch {
     const d = this.delegated.get(sessionId);
     if (d) {
       d.terminal = true;
-      if (!d.reported || d.completion) d.notice ??= d.completion?.ready ? d.completion.text : boundedNotice(`Delegated session ${sessionId} was closed before completion could be confirmed. Its work is no longer being watched.`);
+      if (!d.reported || d.completion) d.notice ??= d.completion?.ready ? d.completion.text : boundedNotice(say(`Delegated session ${sessionId} was closed before completion could be confirmed. Its work is no longer being watched.`, `A sessão delegada ${sessionId} foi fechada antes de a conclusão ser confirmada. O trabalho dela não é mais acompanhado.`));
       if (this.group) {
         if (d.notice) this.putRelay({ type: 'cmdr-relay', id: `${sessionId}:closed`, from: d.completion?.from ?? { sessionId, name: sessionId, cwd: '' }, event: { type: 'text', id: 'closed', delta: d.notice } });
         this.delegated.delete(sessionId);
@@ -670,7 +682,7 @@ export class CommanderWatch {
     if (this.stopped) return;
     if (!this.delegated.has(target.id) && this.delegated.size >= DELEGATIONS_MAX) {
       const retired = [...this.delegated].find(([, d]) => d.reported && !d.notice);
-      if (!retired) throw new Error('Too many pending delegations; wait for a completion before delegating more work.');
+      if (!retired) throw new Error(say('Too many pending delegations; wait for a completion before delegating more work.', 'Delegações pendentes demais; espere uma conclusão antes de delegar mais trabalho.'));
       this.delegated.delete(retired[0]);
     }
     const notice = this.delegated.get(target.id)?.notice;
@@ -705,7 +717,8 @@ export class CommanderWatch {
           const last = events.findLast((e) => e.type === 'text' || e.type === 'user');
           const reply = last?.type === 'text' && s.lastEnd === 'ok' ? boundedNotice(events.map((e) => e.type === 'text' && e.id === last.id ? e.delta : '').join('')) : undefined;
           d.completion = { at: s.doneAt, outcome, from: fromOf(s), reply, ready: false, blockers: s.completionBlockers,
-            text: boundedNotice(`${wakeText(s, outcome)}\n\nCompletion is inferred from tracked work and a quiet interval. Recognized services and unknown shell commands older than 60 seconds do not block this report; verify the result before calling it complete.`) };
+            text: boundedNotice(`${wakeText(s, outcome)}\n\n${say('Completion is inferred from tracked work and a quiet interval. Recognized services and unknown shell commands older than 60 seconds do not block this report; verify the result before calling it complete.',
+              'A conclusão é deduzida do trabalho acompanhado e de um intervalo quieto. Serviços reconhecidos e comandos de shell desconhecidos com mais de 60 segundos não bloqueiam este aviso; confira o resultado antes de chamá-lo de concluído.')}`) };
         }
         this.save();
       }
@@ -727,7 +740,7 @@ export class CommanderWatch {
       }
       if (!d.terminal && !s && ((!tab) || tab.interrupted)) {
         d.terminal = true;
-        if (!d.reported || c) d.notice ??= c?.ready ? c.text : boundedNotice(`Delegated session ${id} ${tab ? 'was interrupted by a server restart' : 'was closed or deleted'} before completion could be confirmed.`);
+        if (!d.reported || c) d.notice ??= c?.ready ? c.text : boundedNotice(say(`Delegated session ${id} ${tab ? 'was interrupted by a server restart' : 'was closed or deleted'} before completion could be confirmed.`, `A sessão delegada ${id} foi ${tab ? 'interrompida por um reinício do servidor' : 'fechada ou excluída'} antes de a conclusão ser confirmada.`));
         delete d.completion;
         this.save();
       } else if (!d.terminal && c) {
@@ -735,7 +748,7 @@ export class CommanderWatch {
         if (c.ready && Date.now() - (c.quiet ?? c.at) >= QUIET_MS && !d.notice) {
           d.end = c.at;
           d.reported = true;
-          if (s) this.host.log(s, `Delegated task ${c.outcome}.`);
+          if (s) this.host.log(s, `${say('Delegated task', 'A tarefa delegada')} ${outcomeText(c.outcome)}.`);
           this.note(c.outcome === 'finished' ? 'done' : 'failed', { sessionId: c.from.sessionId, name: c.from.name, text: c.outcome, at: c.at });
           if (c.reply) this.putRelay({ type: 'cmdr-relay', id: `${id}:completion:${c.at}`, from: c.from, event: { type: 'text', id: `completion:${c.at}`, delta: c.reply } });
           if (!this.group) d.notice = c.text;

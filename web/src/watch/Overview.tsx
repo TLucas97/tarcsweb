@@ -1,8 +1,9 @@
+import { tr } from '../i18n.ts';
 import { useEffect, useReducer, useRef, type CSSProperties } from 'react';
 import { useEscape } from '../bits.tsx';
 import type { CheckAt, Row, Station, WatchModel } from './model.ts';
 import { legAt } from './director.ts';
-import { World, checkText, clockOf, dur, latestChecks, visibleRows } from './world.ts';
+import { World, answerLabel, checkText, clockOf, dur, latestChecks, visibleRows } from './world.ts';
 
 // Watch mode's Overview: the turn at view time as one column per step, with the large sculpture he built there,
 // how long it took and what it touched. Plain DOM over the sleeping stage; only the sculptures are canvases.
@@ -13,7 +14,7 @@ const C = 20;
 const GAP = Math.round(C * 0.28);
 const ART_W = 5 * (C + GAP) + 46;
 const ROWS_SHOWN = 8;
-const PHASE: Record<string, string> = { explore: 'EXPLORE', build: 'BUILD', check: 'CHECK' };
+const PHASE: Record<string, string> = { explore: tr("EXPLORE"), build: tr("BUILD"), check: tr("CHECK") };
 const pad2 = (i: number) => String(i).padStart(2, '0');
 
 type Tone = 'run' | 'ok' | 'bad' | 'mute';
@@ -70,23 +71,23 @@ function summarize(m: WatchModel, w: World, T: number, _ver: number): Sum {
         if (s === 'failed') failed++;
         cards.push({
           key: r.key, kind: 'agent', title: e.p?.name || r.label,
-          tag: s === 'running' ? 'running' : s === 'done' ? 'returned' : s, tone: s === 'running' ? 'run' : s === 'done' ? 'ok' : s === 'failed' ? 'bad' : 'mute',
+          tag: tr(s === 'running' ? "running" : s === 'done' ? "returned" : s === 'failed' ? "failed" : "stopped"), tone: s === 'running' ? 'run' : s === 'done' ? 'ok' : s === 'failed' ? 'bad' : 'mute',
           line: s === 'running' ? (e.fin === 'running' ? e.p?.now ?? '' : '') : e.p?.said ?? '',
         });
       } else rows.push(r);
     }
     if (needs) {
       const open = needs.res === null || T < needs.res;
-      cards.push({ key: needs.key, kind: 'needs', title: needs.label, tag: open ? 'Needs you' : needs.ans || 'Answered', tone: open ? 'run' : needs.err ? 'mute' : 'ok', line: '' });
+      cards.push({ key: needs.key, kind: 'needs', title: needs.label, tag: open ? tr("Needs you") : answerLabel(needs.ans) || tr("Answered"), tone: open ? 'run' : needs.err ? 'mute' : 'ok', line: '' });
     }
     const earlier = Math.max(0, rows.length - ROWS_SHOWN) + (n === st.rows.length ? st.more : 0);
     const shown = !here || st.past ? '' : dur(durs[j]);
-    const when = !here || st.past ? '' : done ? `${clockOf(wall(st.arr))} → ${clockOf(wall(end))}` : `since ${clockOf(wall(st.arr))}`;
+    const when = !here || st.past ? '' : done ? `${clockOf(wall(st.arr))} → ${clockOf(wall(end))}` : tr("since {time}", { time: clockOf(wall(st.arr)) });
     return {
       st, n, rows: rows.slice(-ROWS_SHOWN), earlier, cards, took: shown, when, frac: durs[j] / maxD, cur: i === cur,
       checks: here ? latestChecks(m.checksAt(st, T)) : [],
-      tag: st.kind === 'step' ? pad2(st.num + 1) : PHASE[st.phase ?? ''] ?? 'WORK',
-      status: done ? 'done' : here ? 'doing' : 'todo', title: st.label || 'Working',
+      tag: st.kind === 'step' ? pad2(st.num + 1) : PHASE[st.phase ?? ''] ?? tr("WORK"),
+      status: done ? 'done' : here ? 'doing' : 'todo', title: st.label || tr("Working"),
     };
   });
   const allDone = !!list.length && cols.every((c) => c.status === 'done');
@@ -95,14 +96,14 @@ function summarize(m: WatchModel, w: World, T: number, _ver: number): Sum {
   const past = !!list[0]?.st.past;
   // Titled by the plan he is on at T, else by the prompt that started the turn.
   const plan = m.stations[cur]?.plan ?? (list.length && list.every((x) => x.st.plan === list[0].st.plan) ? list[0].st.plan : null);
-  const parts = [`${cols.length} ${cols.length === 1 ? 'step' : 'steps'}`];
+  const parts = [tr(cols.length === 1 ? "{n} step" : "{n} steps", { n: cols.length })];
   if (!past) parts.push(dur(Math.max(0, wall(t1) - wall(t0))));
-  parts.push(`${paths.size} ${paths.size === 1 ? 'file' : 'files'}, +${add} −${rm}`);
-  if (agents) parts.push(`${agents} ${agents === 1 ? 'agent' : 'agents'}${failed ? ` (${failed} failed)` : ''}`);
-  if (fixed) parts.push(`${fixed} ${fixed === 1 ? 'error' : 'errors'} recovered`);
+  parts.push(tr(paths.size === 1 ? "{n} file, +{add} −{rm}" : "{n} files, +{add} −{rm}", { n: paths.size, add, rm }));
+  if (agents) parts.push(tr(agents === 1 ? "{n} agent" : "{n} agents", { n: agents }) + (failed ? ` (${tr(failed === 1 ? "{n} failed##singular" : "{n} failed", { n: failed })})` : ''));
+  if (fixed) parts.push(tr(fixed === 1 ? "{n} error recovered" : "{n} errors recovered", { n: fixed }));
   return {
-    title: plan?.title || ask?.label || 'This session', stats: parts.join(' · '), cols,
-    artH: rowsMax * (C + GAP) + 40, end: allDone ? 'DONE' : m.workingAt(T) ? 'WORKING' : 'IDLE', endTone: allDone ? 'ok' : 'mute',
+    title: plan?.title || ask?.label || tr("This session"), stats: parts.join(' · '), cols,
+    artH: rowsMax * (C + GAP) + 40, end: tr(allDone ? "DONE" : m.workingAt(T) ? "WORKING" : "IDLE"), endTone: allDone ? 'ok' : 'mute',
   };
 }
 
@@ -155,7 +156,7 @@ export default function Overview({ host, onClose }: { host: OverviewHost; onClos
   }, [sum, host, T]);
 
   return (
-    <section className="wt-ov" aria-label="Overview">
+    <section className="wt-ov" aria-label={tr("Overview")}>
       <header className="ov-head">
         <h2>{sum.title}</h2>
         <span className="mono">{sum.stats}</span>
@@ -165,7 +166,7 @@ export default function Overview({ host, onClose }: { host: OverviewHost; onClos
           <article key={c.st.id} className="ov-col" data-s={c.status} data-cur={c.cur ? '' : undefined}>
             <div className="ov-meta mono">
               <b>{c.tag}</b>
-              <span>{c.status === 'done' ? '✓' : c.status === 'doing' ? '● now' : 'next'}</span>
+              <span>{c.status === 'done' ? '✓' : tr(c.status === 'doing' ? "● now" : "next")}</span>
               {c.took && <span className="ov-took">{c.took}</span>}
               {c.checks.map((k) => <span key={k.kind} className="ov-ck" data-s={k.state}>{checkText(k)}</span>)}
               <i className="ov-bar" aria-hidden="true"><i style={{ transform: `scaleX(${c.frac.toFixed(3)})` }} /></i>
@@ -175,7 +176,7 @@ export default function Overview({ host, onClose }: { host: OverviewHost; onClos
             <canvas className="ov-art" aria-hidden="true" />
             <div className="ov-floor" aria-hidden="true"><span className="mono">{c.tag}</span></div>
             <div className="ov-list">
-              {c.earlier > 0 && <p className="ov-more mono">+{c.earlier} earlier</p>}
+              {c.earlier > 0 && <p className="ov-more mono">{tr("+{n} earlier", { n: c.earlier })}</p>}
               <ul>
                 {c.rows.map((r) => <RowLine key={r.key} r={r} T={T} />)}
               </ul>
@@ -209,10 +210,10 @@ function RowLine({ r, T }: { r: Row; T: number }) {
   let name = r.label, meta: [string, string][] = [];
   if (r.kind === 'file') {
     name = r.label.slice(r.label.lastIndexOf('/') + 1) || r.label;
-    meta = r.mode === 'read' ? [['read', '']] : [[`+${r.add}`, 'g'], [`−${r.rm}`, 'r'], ...(r.created ? [['new', 'a'] as [string, string]] : [])];
-  } else if (r.kind === 'run') meta = r.res !== null && T >= r.res ? [[r.err ? 'failed' : 'ok', r.err ? 'r' : 'g']] : [['running', 'a']];
-  else if (r.kind === 'search') meta = [['search', '']];
-  else if (r.kind === 'fault') meta = r.res !== null && T >= r.res ? [['recovered', 'g']] : [['error', 'r']];
+    meta = r.mode === 'read' ? [[tr("read"), '']] : [[`+${r.add}`, 'g'], [`−${r.rm}`, 'r'], ...(r.created ? [[tr("new"), 'a'] as [string, string]] : [])];
+  } else if (r.kind === 'run') meta = r.res !== null && T >= r.res ? [[tr(r.err ? "failed" : "ok"), r.err ? 'r' : 'g']] : [[tr("running"), 'a']];
+  else if (r.kind === 'search') meta = [[tr("search"), '']];
+  else if (r.kind === 'fault') meta = r.res !== null && T >= r.res ? [[tr("recovered"), 'g']] : [[tr("error"), 'r']];
   const fixed = r.kind === 'fault' && r.res !== null && T >= r.res;
   return (
     <li data-k={r.kind === 'file' ? (r.mode === 'read' ? 'read' : r.created ? 'new' : 'edit') : r.kind} title={r.label}>

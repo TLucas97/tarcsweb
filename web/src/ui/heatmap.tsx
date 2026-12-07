@@ -1,4 +1,5 @@
 import { useState, type KeyboardEvent, type PointerEvent } from 'react';
+import { tr } from '../i18n.ts';
 import { Card } from './card.tsx';
 import { thin } from './chart.tsx';
 import { defineUi } from './define.ts';
@@ -87,7 +88,7 @@ function Grid({ b, w }: { b: Data; w: number }) {
   return (
     <div
       className="ub-plot" tabIndex={0} role="group"
-      aria-label={`${b.title || 'Heatmap'}, heatmap of ${nr} rows by ${nc} columns. Arrow keys read the cells.`}
+      aria-label={tr('{title}, heatmap of {rows} rows by {columns} columns. Arrow keys read the cells.', { title: b.title || tr('Heatmap'), rows: nr, columns: nc })}
       onKeyDown={onKey}
       onFocus={(e) => e.currentTarget.matches(':focus-visible') && active === null && setActive([0, 0])}
       onBlur={() => setActive(null)}
@@ -125,12 +126,12 @@ function Grid({ b, w }: { b: Data; w: number }) {
         <span>{inline(b.unit) ? withUnit(short(sc.lo), b.unit) : short(sc.lo)}</span>
         <i style={{ background: `linear-gradient(90deg,${STOPS.join(',')})` }}></i>
         <span>{inline(b.unit) ? withUnit(short(sc.hi), b.unit) : short(sc.hi)}</span>
-        {b.values.flat().some((v) => typeof v !== 'number') || b.values.length < nr || b.values.some((r) => r.length < nc) ? <><i className="none"></i><span>No data</span></> : null}
+        {b.values.flat().some((v) => typeof v !== 'number') || b.values.length < nr || b.values.some((r) => r.length < nc) ? <><i className="none"></i><span>{tr('No data')}</span></> : null}
       </div>
       <Tip
         at={active && { x: x(active[1]) + cw, y: y(active[0]) + chh / 2 }}
         title={active ? `${b.rows[active[0]]} · ${b.cols[active[1]]}` : ''}
-        rows={active ? [{ color: on === null ? 'var(--soft)' : shade(sc.t(on)), value: on === null ? 'No data' : withUnit(exact(on), b.unit), name: '' }] : []}
+        rows={active ? [{ color: on === null ? 'var(--soft)' : shade(sc.t(on)), value: on === null ? tr('No data') : withUnit(exact(on), b.unit), name: '' }] : []}
       />
     </div>
   );
@@ -152,13 +153,13 @@ const enter: Stage = (root) => {
 function Heatmap({ b }: { b: Data }) {
   const [ref, w] = useWidth();
   return (
-    <Card title={b.title} label="Heatmap" stage={enter} className="ub-chart ub-hm" head={b.unit && !inline(b.unit) ? <span className="ub-unit">{b.unit}</span> : undefined}>
+    <Card title={b.title} label={tr('Heatmap')} stage={enter} className="ub-chart ub-hm" head={b.unit && !inline(b.unit) ? <span className="ub-unit">{b.unit}</span> : undefined}>
       <div ref={ref} className="ub-cw">{w > 0 && <Grid b={b} w={w} />}</div>
       <div className="ub-sr"><table>
         <thead><tr><th></th>{b.cols.map((c, i) => <th key={i}>{c}</th>)}</tr></thead>
         <tbody>
           {b.rows.map((r, i) => (
-            <tr key={i}><th>{r}</th>{b.cols.map((_, j) => { const v = cellAt(b, i, j); return <td key={j}>{v === null ? 'No data' : withUnit(exact(v), b.unit)}</td>; })}</tr>
+            <tr key={i}><th>{r}</th>{b.cols.map((_, j) => { const v = cellAt(b, i, j); return <td key={j}>{v === null ? tr('No data') : withUnit(exact(v), b.unit)}</td>; })}</tr>
           ))}
         </tbody>
       </table></div>
@@ -166,4 +167,4 @@ function Heatmap({ b }: { b: Data }) {
   );
 }
 
-export const heatmap = defineUi({ schema, Component: Heatmap, label: 'Building heatmap…' });
+export const heatmap = defineUi({ schema, Component: Heatmap, label: tr('Building heatmap…') });

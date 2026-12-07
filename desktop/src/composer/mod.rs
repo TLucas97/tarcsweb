@@ -1,10 +1,11 @@
+use crate::i18n::tr;
 mod attachments;
 
 /// The image viewer's decoded size (width << 32 | height), read by the behavior suite.
 pub(crate) static VIEWER_DECODED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Per-frame composer geometry for the behavior suite; `None` keeps recording off.
 pub(crate) static FRAME_PROBE: std::sync::Mutex<Option<Vec<serde_json::Value>>> = std::sync::Mutex::new(None);
-pub(crate) use attachments::{image_format, prepare_upload_image};
+pub(crate) use attachments::{AttachmentIssue, image_format, prepare_upload_image};
 mod drafts;
 mod focus;
 pub(crate) mod outbox;
@@ -295,7 +296,7 @@ impl Desktop {
     ) -> Entity<TextareaState> {
         let editor = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Ask anything")
+                .placeholder(tr("Ask anything"))
                 .submit_on_enter(true)
         });
         // The composer sizes the field from its wrapped rows, so a rewrap must render it again.
@@ -357,6 +358,11 @@ impl Desktop {
         })
         .detach();
         cx.subscribe_in(&editor, window, |app, _, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::Focus => app.composer_focus_changed(true),
+                InputEvent::Blur => app.composer_focus_changed(false),
+                _ => {}
+            }
             if matches!(event, InputEvent::Change) {
                 let picker_closed = app.composer_ui.picker.is_closed();
                 let had_link = app.composer_ui.link_clicked.is_some();
@@ -493,6 +499,9 @@ impl Desktop {
         if self.stress.is_none() && current.is_some() {
             self.focus_composer(window, cx);
             self.restore_attachment_previews(window, cx);
+            if !self.composer_empty(cx) {
+                self.warm_current_spare();
+            }
         }
     }
 
@@ -501,6 +510,7 @@ impl Desktop {
         if crate::blocks::replay_open(cx) || crate::theme::focus_overlay::focus_open(cx) {
             return;
         }
+        self.composer_ui.typing.app_focus();
         self.composer
             .update(cx, |state, cx| state.focus(window, cx));
     }
@@ -865,12 +875,12 @@ impl Desktop {
         self.composer_ui.external_file_drag &= cx.has_active_drag();
         let external_file_drag = self.composer_ui.external_file_drag;
         let working = self.store.active.transcript.status == Status::Working;
-        let hold = self.handoff_label();
+        let hold = self.handoff_label().map(tr);
         self.report_permission_composer_ready(self.permission_composer_ready());
         let placeholder = hold.unwrap_or(if working {
-            "Queue a message…"
+            tr("Queue a message…")
         } else {
-            "Ask anything"
+            tr("Ask anything")
         });
         if Some(placeholder) != self.composer_ui.placeholder {
             self.composer_ui.placeholder = Some(placeholder);
@@ -991,7 +1001,7 @@ impl Desktop {
             compact_text_height
         };
         let text = Textarea::new(&self.composer)
-            .aria_label("Message")
+            .aria_label(tr("Message"))
             .appearance(false)
             .with_size(gpui_component::Size::XSmall)
             .readonly(self.stress.is_some() && !self.stress_composer)
@@ -1123,8 +1133,8 @@ impl Desktop {
         };
         let add = Button::new("composer-add").cursor_pointer()
             .track_focus(&self.composer_triggers.add)
-            .accessibility_label("Attach and more")
-            .tooltip("Attach, voice, skills and more")
+            .accessibility_label(tr("Attach and more"))
+            .tooltip(tr("Attach, voice, skills and more"))
             .group("composer-attach")
             // Open, the web + turns 45° into an × on a soft disc.
             .child(div().id("attach-icon").group_hover("composer-attach", |icon| icon.text_color(palette.ink))
@@ -1147,15 +1157,15 @@ impl Desktop {
                 app.toggle_composer_trigger(Picker::Add, window, cx)
             }));
         let send_label = if stop {
-            "Stop"
+            tr("Stop")
         } else if draft.tray.is_reading() {
-            "Reading attachments…"
+            tr("Reading attachments…")
         } else if hold.is_some() {
-            "Send after the handoff"
+            tr("Send after the handoff")
         } else if working {
-            "Queue message"
+            tr("Queue message")
         } else {
-            "Send"
+            tr("Send")
         };
         let send_disabled = self.stress.is_some()
             || stop && !writable
@@ -1165,7 +1175,7 @@ impl Desktop {
         let mic_title = self.mic_title();
         let mic = (self.show_mic() && !(compact && width <= px(340.))).then(|| {
             div().id("composer-mic").role(gpui::Role::Button)
-                .aria_label(if mic_pressed { "Stop dictating" } else { "Dictate" })
+                .aria_label(if mic_pressed { tr("Stop dictating") } else { tr("Dictate") })
                 .aria_toggled(if mic_pressed { gpui::accesskit::Toggled::True } else { gpui::accesskit::Toggled::False })
                 .size(px(30.)).flex().items_center().justify_center().rounded(px(8.))
                 .text_color(if mic_pressed { palette.accent_text } else { palette.muted })
@@ -1222,7 +1232,7 @@ impl Desktop {
                     .when(!send_disabled, |b| b.cursor_pointer())
                     .ml(px(4.))
                     .accessibility_label(send_label)
-                    .tooltip(if stop { "Stop (Esc)" } else { send_label })
+                    .tooltip(if stop { tr("Stop (Esc)") } else { send_label })
                     .ghost()
                     .p_0()
                     .child(div().size(px(32. * send_scale)).rounded_full().bg(send_fill)
@@ -1321,7 +1331,7 @@ impl Desktop {
             .id("composer")
             .track_focus(&self.composer_triggers.frame)
             .role(if expanded { gpui::Role::Dialog } else { gpui::Role::Group })
-            .aria_label(if expanded { "Composer focus mode" } else { "Composer" })
+            .aria_label(if expanded { tr("Composer focus mode") } else { tr("Composer") })
             .relative()
             .w_full()
             .min_h(px(52.))

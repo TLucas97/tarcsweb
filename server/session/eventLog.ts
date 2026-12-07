@@ -1,6 +1,8 @@
 import type { FindHit, SeqEvent, ServerEvent, TimedEvent } from '../protocol.ts';
 import { ColdLog, FIND_MAX, hitOf, mergeHits, trimPoint } from '../coldLog.ts';
 import { fullText } from '../stretch.ts';
+import { say } from '../modelText.ts';
+import { tr } from '../i18n.ts';
 import { tuning } from '../profile.ts';
 import { guard } from './util.ts';
 
@@ -92,7 +94,7 @@ export class EventLog {
       if (this.spillLost) return;
       this.spillLost = true;
       // Not inside emit(), so the notice never lands ahead of the event being pushed.
-      queueMicrotask(() => this.push({ type: 'error', message: 'Older messages could not be saved to disk, so the oldest part of this conversation no longer shows in this tab.' }));
+      queueMicrotask(() => this.push({ type: 'error', message: tr('Older messages could not be saved to disk, so the oldest part of this conversation no longer shows in this tab.') }));
       return;
     }
     // A streaming call's partial frames are dropped once it finishes, so they never go to disk.
@@ -304,7 +306,7 @@ export class EventLog {
 
   // agent is the tab's provider name, so a Codex tab's replies never read as Claude's.
   recentText(agent: string, budget = RECENT_CHARS) {
-    return this.messages(budget).map((m) => `${m.user ? 'User' : agent}: ${m.text}`).join('\n\n') || '(no messages yet)';
+    return this.messages(budget).map((m) => `${m.user ? say('User', 'Usuário') : agent}: ${m.text}`).join('\n\n') || say('(no messages yet)', '(ainda sem mensagens)');
   }
 
   close() {

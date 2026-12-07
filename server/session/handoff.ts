@@ -1,4 +1,5 @@
 import { randomUUID, type UUID } from 'node:crypto';
+import { tr } from '../i18n.ts';
 import { copyFile, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
@@ -9,11 +10,12 @@ import { HANDOFF_PREFIX, PROVIDER_LABEL, SWITCH_PREFIX, TASK_PREFIX, TRANSFER_PR
 import { fullText } from '../stretch.ts';
 import { CACHE_DIR, config, handoffAt } from '../config.ts';
 import { fileUrls } from '../files.ts';
+import { say } from '../modelText.ts';
 import { oneLine } from '../text.ts';
 import { guard } from './util.ts';
 
 // From the context-handoff mod, plus the screenshots line: the app appends the files but cannot say what they mean.
-const HANDOFF_PROMPT = `Write a handoff document summarising this conversation so a fresh agent can continue the work exactly where it stands.
+const HANDOFF_EN = `Write a handoff document summarising this conversation so a fresh agent can continue the work exactly where it stands.
 
 Include:
 - Objective and current status (done, in progress, blocked)
@@ -26,12 +28,38 @@ Include:
 
 Do not duplicate content already captured in other artifacts (specs, plans, ADRs, issues, commits, diffs); reference them by path or URL.
 Redact any sensitive information such as API keys, passwords or personal data.
-Answer with the document only, in Markdown, in English.`;
-const COMPACT_INSTRUCTIONS =
-  'A detailed handoff document was written just before this compaction and will be handed to you. Keep this summary short: the task in progress, the files open and any request from the user still pending.';
+Answer with the document only, in Markdown, in English.
+
+Do not call any tool or skill here. Answer with the handoff document itself, as plain text.`;
+const HANDOFF_PT = `Escreva um documento de handoff que resume esta conversa, para que um novo agente continue o trabalho exatamente de onde ele está.
+
+Inclua:
+- Objetivo e status atual (feito, em andamento, bloqueado)
+- Decisões tomadas e por quê, incluindo as preferências e restrições do usuário
+- Arquivos alterados ou relevantes, por caminho
+- Para cada captura de tela ou protótipo que importa, uma frase curta sobre o que mostra e o que o usuário decidiu a respeito (o app anexa os arquivos)
+- Os próximos passos exatos, do mais urgente ao menos
+- Perguntas em aberto que esperam o usuário
+- Uma seção "skills sugeridas" dizendo quais skills o próximo agente deve carregar
+
+Não duplique conteúdo já registrado em outros artefatos (especificações, planos, ADRs, issues, commits, diffs); aponte para eles por caminho ou URL.
+Oculte qualquer informação sensível, como chaves de API, senhas ou dados pessoais.
+Responda só com o documento, em Markdown, em português do Brasil.
+
+Não chame nenhuma ferramenta ou skill aqui. Responda com o próprio documento de handoff, em texto simples.`;
+const handoffPrompt = () => say(HANDOFF_EN, HANDOFF_PT);
+const compactInstructions = () => say(
+  'A detailed handoff document was written just before this compaction and will be handed to you. Keep this summary short: the task in progress, the files open and any request from the user still pending.',
+  'Um documento de handoff detalhado foi escrito logo antes desta compactação e será entregue a você. Mantenha este resumo curto e em português do Brasil: a tarefa em andamento, os arquivos abertos e qualquer pedido do usuário ainda pendente.');
 const HANDOFF_DIR = process.platform === 'win32' ? join(tmpdir(), 'claude-handoffs') : '/tmp/claude-handoffs';
-export const HANDOFF_TAIL ='This message was sent automatically. Reply only with "Handoff loaded." and wait for the next message.';
-const HANDOFF_GO_ON = 'This message was sent automatically. The task was still in progress: continue it from where it stopped, without asking the user first.';
+// The clients cut the note card at this English sentence (web/src/handoff.ts, desktop conversation/notes.rs), so it stays in both languages.
+export const AUTO_SENT = 'This message was sent automatically.';
+const TAIL_EN = `${AUTO_SENT} Reply only with "Handoff loaded." and wait for the next message.`;
+const TAIL_PT = `${AUTO_SENT} Responda só com "Handoff carregado." e espere a próxima mensagem.`;
+const handoffTail = () => say(TAIL_EN, TAIL_PT);
+// A hand-over message of either language; saved conversations keep the one it was sent in.
+export const endsInHandoff = (text: string) => text.endsWith(TAIL_EN) || text.endsWith(TAIL_PT);
+const handoffGoOn = () => `${AUTO_SENT} ${say('The task was still in progress: continue it from where it stopped, without asking the user first.', 'A tarefa ainda estava em andamento: continue de onde parou, sem perguntar antes ao usuário.')}`;
 // A compaction must free at least this much before another handoff can start.
 const HANDOFF_GAIN = 10_000;
 const HANDOFF_TRIES = 2;
@@ -63,14 +91,14 @@ const VISUALS_MAX = 6;
 type Shown = { kind: 'Render' | 'Prototype'; title: string; question: string; pages: { label?: string; html: string }[]; png?: string; answer?: ProtoAnswer | null };
 
 function answerText(a: ProtoAnswer | null | undefined) {
-  if (a === undefined) return 'no answer yet';
-  if (a === null) return 'no answer';
+  if (a === undefined) return say('no answer yet', 'ainda sem resposta');
+  if (a === null) return say('no answer', 'sem resposta');
   return [
-    a.variant && `picked variant ${JSON.stringify(a.variant)}`,
-    Object.keys(a.values).length && `values ${JSON.stringify(a.values).slice(0, 2000)}`,
-    a.note.trim() && `note ${JSON.stringify(a.note.trim())}`,
-    a.comments?.length && `comments ${JSON.stringify(a.comments.map((c) => `${c.on}: ${c.text}`))}`,
-  ].filter(Boolean).join('; ') || 'nothing (answered in chat)';
+    a.variant && `${say('picked variant', 'variante escolhida')} ${JSON.stringify(a.variant)}`,
+    Object.keys(a.values).length && `${say('values', 'valores')} ${JSON.stringify(a.values).slice(0, 2000)}`,
+    a.note.trim() && `${say('note', 'nota')} ${JSON.stringify(a.note.trim())}`,
+    a.comments?.length && `${say('comments', 'comentários')} ${JSON.stringify(a.comments.map((c) => `${c.on}: ${c.text}`))}`,
+  ].filter(Boolean).join('; ') || say('nothing (answered in chat)', 'nada (respondeu no chat)');
 }
 
 // The "Visual context" section for a new tab: the source's newest attached images, prototypes and renders, copied to disk. Empty with none.
@@ -102,13 +130,14 @@ export async function visualContext(events: readonly SeqEvent[]): Promise<string
   void readdir(MEDIA_DIR).then((names) => Promise.all(names.sort().slice(0, -MEDIA_KEEP).map((n) => rm(join(MEDIA_DIR, n), { recursive: true, force: true })))).catch(() => {});
   // A source a cache already pruned is left out.
   const copy = (from: string, name: string) => copyFile(from, join(dir, name)).then(() => join(dir, name), () => null);
-  const lines = ['', '', '## Visual context', '', `Added by the app: what the user showed in the source session, copied to ${dir}. Open or Read the files before working on what they show.`];
+  const lines = ['', '', say('## Visual context', '## Contexto visual'), '', say(`Added by the app: what the user showed in the source session, copied to ${dir}. Open or Read the files before working on what they show.`,
+    `Acrescentado pelo app: o que o usuário mostrou na sessão de origem, copiado para ${dir}. Abra ou leia os arquivos antes de trabalhar no que eles mostram.`)];
   const picLines: string[] = [];
   for (const [i, p] of pics.entries()) {
     const path = await copy(p.path, `image-${i + 1}${extname(p.path)}`);
     if (path) picLines.push(`- ${path} (${JSON.stringify(p.name)})`);
   }
-  if (picLines.length) lines.push('', 'Images the user attached, oldest first:', ...picLines);
+  if (picLines.length) lines.push('', say('Images the user attached, oldest first:', 'Imagens que o usuário anexou, da mais antiga à mais nova:'), ...picLines);
   const visLines: string[] = [];
   for (const [i, v] of visuals.entries()) {
     const n = i + 1;
@@ -122,13 +151,14 @@ export async function visualContext(events: readonly SeqEvent[]): Promise<string
     for (const [j, p] of v.pages.entries()) {
       const path = join(dir, `prototype-${n}${p.label ? `-${String.fromCharCode(97 + j)}` : ''}.html`);
       await writeFile(path, fileUrls(p.html));
-      files.push(p.label ? `${path} (variant ${JSON.stringify(p.label)})` : path);
+      files.push(p.label ? `${path} (${say('variant', 'variante')} ${JSON.stringify(p.label)})` : path);
     }
     if (!files.length) continue;
-    const head = `- ${v.kind}${v.title ? ` ${JSON.stringify(v.title)}` : ''}${v.question ? `, asked: ${v.question}` : ''}`;
-    visLines.push(head, ...files.map((f) => `  - ${f}`), ...(v.kind === 'Prototype' ? [`  - The user sent: ${answerText(v.answer)}`] : []));
+    const kind = v.kind === 'Render' ? 'Render' : say('Prototype', 'Protótipo');
+    const head = `- ${kind}${v.title ? ` ${JSON.stringify(v.title)}` : ''}${v.question ? `, ${say('asked', 'perguntou')}: ${v.question}` : ''}`;
+    visLines.push(head, ...files.map((f) => `  - ${f}`), ...(v.kind === 'Prototype' ? [`  - ${say('The user sent', 'O usuário enviou')}: ${answerText(v.answer)}`] : []));
   }
-  if (visLines.length) lines.push('', 'Prototypes and renders shown, oldest first:', ...visLines);
+  if (visLines.length) lines.push('', say('Prototypes and renders shown, oldest first:', 'Protótipos e renders mostrados, do mais antigo ao mais novo:'), ...visLines);
   return picLines.length || visLines.length ? lines.join('\n') : '';
 }
 
@@ -300,11 +330,11 @@ export class Handoff {
 
   // The card's "Try again" and the tab menu's "Hand off now": skips the tries cap and the gain guard. Returns why it can't.
   now(): string | null {
-    if (this.host.provider() === 'codex') return 'Codex compacts the conversation on its own';
-    if (this.host.provider() === 'opencode') return 'Handoff is not available on OpenCode tabs yet';
-    if (this.running) return 'A handoff is already running';
-    if (!this.host.resumeId()) return 'Nothing to hand off yet; send a message first';
-    if (this.host.status() === 'working' || this.host.waiting()) return 'Session is busy, try again when it finishes';
+    if (this.host.provider() === 'codex') return tr('Codex compacts the conversation on its own');
+    if (this.host.provider() === 'opencode') return tr('Handoff is not available on OpenCode tabs yet');
+    if (this.running) return tr('A handoff is already running');
+    if (!this.host.resumeId()) return tr('Nothing to hand off yet; send a message first');
+    if (this.host.status() === 'working' || this.host.waiting()) return tr('Session is busy, try again when it finishes');
     void this.run(this.host.ctxUsed() ?? null);
     return null;
   }
@@ -318,7 +348,7 @@ export class Handoff {
       return;
     }
     this.abortCtl?.abort();
-    this.stopWait(new Error('Stopped'));
+    this.stopWait(new Error(tr('Stopped##handoff')));
   }
 
   private async run(pre: number | null, idle = false) {
@@ -339,15 +369,16 @@ export class Handoff {
       abort.signal.throwIfAborted();
       this.doc = doc;
       this.set({ path: doc.path }, 'compacting');
-      await this.turn(`/compact ${COMPACT_INSTRUCTIONS}`, COMPACT_MS, 'The compaction took more than 10 minutes');
+      await this.turn(`/compact ${compactInstructions()}`, COMPACT_MS, tr('The compaction took more than 10 minutes'));
       abort.signal.throwIfAborted();
       this.set({}, 'handing');
-      const lead = midTask ? 'Continue the work from it, together with the compaction summary above.' : 'Read it together with the compaction summary above; it is the context for the next message.';
-      const text = [`${HANDOFF_PREFIX}${doc.path}.`, lead, '', doc.text, '', '---', midTask ? HANDOFF_GO_ON : HANDOFF_TAIL].join('\n');
+      const lead = midTask ? say('Continue the work from it, together with the compaction summary above.', 'Continue o trabalho a partir dele, junto com o resumo da compactação acima.')
+        : say('Read it together with the compaction summary above; it is the context for the next message.', 'Leia-o junto com o resumo da compactação acima; ele é o contexto da próxima mensagem.');
+      const text = [`${HANDOFF_PREFIX}${doc.path}.`, lead, '', doc.text, '', '---', midTask ? handoffGoOn() : handoffTail()].join('\n');
       const id = randomUUID();
       this.host.push({ type: 'user', id, text });
-      this.host.chapter(id, 'Context handoff');
-      await this.turn(text, HAND_OVER_MS, 'Claude Code did not start the hand-over turn within 5 minutes');
+      this.host.chapter(id, tr('Context handoff'));
+      await this.turn(text, HAND_OVER_MS, tr('Claude Code did not start the hand-over turn within 5 minutes'));
       abort.signal.throwIfAborted();
       this.doc = null;
       this.tries = 0;
@@ -357,7 +388,7 @@ export class Handoff {
       if (this.disposed) return;
       this.tries++;
       const aborted = abort.signal.aborted;
-      this.set({ error: aborted ? 'Stopped' : err instanceof Error ? err.message : String(err) }, 'failed');
+      this.set({ error: aborted ? tr('Stopped##handoff') : err instanceof Error ? err.message : String(err) }, 'failed');
       if (this.host.status() === 'working' && !this.wait) this.host.setStatus('idle');
     } finally {
       this.abortCtl = null;
@@ -375,11 +406,11 @@ export class Handoff {
   private async write(abort: AbortController): Promise<HandoffDoc> {
     const id = this.host.resumeId()!;
     const fork = query({
-      prompt: `${HANDOFF_PROMPT}\n\nDo not call any tool or skill here. Answer with the handoff document itself, as plain text.`,
+      prompt: handoffPrompt(),
       options: {
         ...this.host.baseOptions(),
         resume: id, forkSession: true, persistSession: false, maxTurns: 3, abortController: abort, permissionMode: 'default',
-        canUseTool: async () => ({ behavior: 'deny', message: 'Tools are off here; answer with the handoff document as plain text.' }),
+        canUseTool: async () => ({ behavior: 'deny', message: say('Tools are off here; answer with the handoff document as plain text.', 'As ferramentas estão desligadas aqui; responda com o documento de handoff em texto simples.') }),
       },
     });
     let text = '';
@@ -389,24 +420,23 @@ export class Handoff {
       if (m.subtype === 'success' && !m.is_error) text = fullText(m.result);
       else failure = m.subtype;
     }
-    if (!text.trim()) throw new Error(failure ? `The handoff could not be written (${failure})` : 'The handoff came back empty');
+    if (!text.trim()) throw new Error(failure ? tr('The handoff could not be written ({reason})', { reason: failure }) : tr('The handoff came back empty'));
     return saveHandoff(id, text);
   }
 
   // A sub-session opened by the user: only the doc, with no card or held messages here. Null with no conversation yet.
   writeOnly(signal: AbortSignal): Promise<HandoffDoc | null> {
     // A listener never fires for a signal that was already aborted.
-    if (signal.aborted) return Promise.reject(new Error('Stopped'));
+    if (signal.aborted) return Promise.reject(new Error(tr('Stopped##handoff')));
     const abort = new AbortController();
     signal.addEventListener('abort', () => abort.abort(), { once: true });
     if (this.host.provider() === 'codex') return this.host.codexThreadId() ? this.writeCodex(abort.signal) : Promise.resolve(null);
-    if (this.host.provider() === 'opencode') return Promise.reject(new Error('Handoffs from OpenCode sessions are not available yet.'));
+    if (this.host.provider() === 'opencode') return Promise.reject(new Error(tr('Handoffs from OpenCode sessions are not available yet.')));
     return this.host.persisted() && this.host.resumeId() ? this.write(abort) : Promise.resolve(null);
   }
 
   private async writeCodex(signal: AbortSignal): Promise<HandoffDoc> {
-    const prompt = `${HANDOFF_PROMPT}\n\nDo not call any tool or skill here. Answer with the handoff document itself, as plain text.`;
-    const { text, ephemeral } = await this.host.codexHandoff(prompt, signal);
+    const { text, ephemeral } = await this.host.codexHandoff(handoffPrompt(), signal);
     console.info(`[codex] handoff written by ${ephemeral ? 'an ephemeral fork' : 'a saved fork, now hidden and archived'}`);
     return saveHandoff(this.host.codexThreadId() ?? this.host.id, text);
   }
@@ -418,8 +448,8 @@ export class Handoff {
     if (instruction === undefined) this.host.nameSwitched(name);
     const who = PROVIDER_LABEL[from];
     const text = !doc ? [TASK_PREFIX, '', instruction ?? ''].join('\n') : instruction === undefined
-      ? [`${SWITCH_PREFIX}${doc.path}.`, `${who} held this conversation until now and wrote it for you. Continue the work from it.`, '', doc.text, '', '---', HANDOFF_TAIL].join('\n')
-      : [`${TRANSFER_PREFIX}${doc.path}.`, `The session "${name}" wrote it for you and keeps running.`, '', doc.text, '', '---', instruction].join('\n');
+      ? [`${SWITCH_PREFIX}${doc.path}.`, say(`${who} held this conversation until now and wrote it for you. Continue the work from it.`, `${who} conduziu esta conversa até agora e o escreveu para você. Continue o trabalho a partir dele.`), '', doc.text, '', '---', handoffTail()].join('\n')
+      : [`${TRANSFER_PREFIX}${doc.path}.`, say(`The session "${name}" wrote it for you and keeps running.`, `A sessão "${name}" o escreveu para você e continua rodando.`), '', doc.text, '', '---', instruction].join('\n');
     this.afterSeed = held;
     this.host.sendText(text, origin, files);
   }
@@ -429,7 +459,7 @@ export class Handoff {
     if (!this.running || !this.state) return false;
     if (h.cid && this.held.some((x) => x.cid === h.cid)) return true;
     this.held.push(h);
-    const preview = oneLine(h.text || h.files.map((f) => f.name).join(', ') || 'Pasted text', 80);
+    const preview = oneLine(h.text || h.files.map((f) => f.name).join(', ') || tr('Pasted text'), 80);
     this.state = { ...this.state, held: [...this.state.held, preview] };
     this.host.mapChanged();
     return true;
@@ -466,7 +496,7 @@ export class Handoff {
       }
     } else if (state === 'cancelled' || state === 'discarded' || state === 'refused') {
       this.wait = null;
-      w.reject(new Error(state === 'cancelled' ? 'The handoff was stopped' : 'Claude Code did not take the handoff'));
+      w.reject(new Error(tr(state === 'cancelled' ? 'The handoff was stopped' : 'Claude Code did not take the handoff')));
     }
   }
 
@@ -479,7 +509,7 @@ export class Handoff {
     const w = this.wait!;
     this.wait = null;
     if (this.compactedNow) w.resolve();
-    else w.reject(new Error(compactError ?? (ok ? 'The compaction did not run' : 'The compaction was stopped')));
+    else w.reject(new Error(compactError ?? tr(ok ? 'The compaction did not run' : 'The compaction was stopped')));
   }
 
   compacted(pre: number, post: number | null) {

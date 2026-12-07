@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { Suspense, lazy, useEffect, useState, type KeyboardEvent } from 'react';
 import { folderTabs, setPalette, useStore } from './store.ts';
 import { openSession, send } from './socket.ts';
@@ -24,13 +25,13 @@ const Reveal = lazy(() => import('./skeleton/Reveal.tsx').then((m) => ({ default
 // The skeleton's shape: the list holds at most RECENT_MAX rows of one height.
 const RECENT_SAMPLE = (
   <div className="st-sec">
-    <div className="st-lbl"><h2>Pick up again</h2><span className="st-all">All sessions</span></div>
+    <div className="st-lbl"><h2>{tr("Pick up again")}</h2><span className="st-all">{tr("All sessions")}</span></div>
     <div className="st-list past">
       {['Fix the dock overflow on narrow windows', 'Release notes for the next version', 'Review the session search index', 'Plan the settings page', 'Clean up old worktrees'].map((n) => (
         <div key={n} className="st-row">
           <span className="st-ic"><HistIcon /></span>
-          <span className="st-n">{n}</span>
-          <span className="st-meta"><span className="st-f">project</span><span className="st-st">3h ago</span></span>
+          <span className="st-n">{tr(n)}</span>
+          <span className="st-meta"><span className="st-f">{tr("project")}</span><span className="st-st">{tr("3h ago")}</span></span>
         </div>
       ))}
     </div>
@@ -49,16 +50,15 @@ const RANK: Record<Kind, number> = { need: 0, finished: 1, working: 2, agents: 3
 
 // "12m ago", "3h ago", "yesterday", "Oct 8".
 function since(ms: number) {
-  const a = ago(ms);
-  return a === 'now' ? 'just now' : /\d[mh]$/.test(a) ? `${a} ago` : a;
+  return ago(ms, true);
 }
 
 function stateLabel(r: SessionSummary, k: Kind) {
-  if (k === 'need') return 'Needs you';
-  if (k === 'working') return 'Working';
-  if (k === 'agents') return 'Agents running';
-  if (k === 'finished') return `Finished ${since(r.doneAt || r.lastActive)}`;
-  return `Idle · ${since(r.doneAt || r.lastActive)}`;
+  if (k === 'need') return tr('Needs you');
+  if (k === 'working') return tr('Working');
+  if (k === 'agents') return tr('Agents running');
+  if (k === 'finished') return tr('Finished {time}', { time: since(r.doneAt || r.lastActive) });
+  return tr('Idle · {time}', { time: since(r.doneAt || r.lastActive) });
 }
 
 // Idle labels say "12m ago", so they refresh once a minute while the page is on screen.
@@ -71,17 +71,17 @@ function useMinuteTick() {
 }
 
 function Status({ open, connected }: { open: SessionSummary[]; connected: boolean }) {
-  if (!connected && !open.length) return <p className="st-status">Connecting to the server…</p>;
-  if (!open.length) return <p className="st-status">Nothing is running. Start a session or pick up a recent one.</p>;
+  if (!connected && !open.length) return <p className="st-status">{tr("Connecting to the server…")}</p>;
+  if (!open.length) return <p className="st-status">{tr("Nothing is running. Start a session or pick up a recent one.")}</p>;
   const n: Record<Kind, number> = { need: 0, finished: 0, working: 0, agents: 0, idle: 0 };
   for (const r of open) n[kindOf(r)]++;
   return (
     <p className="st-status">
-      {n.need > 0 && <span className="st-seg need"><Glyph state="waiting" />{n.need} need{n.need === 1 ? 's' : ''} you</span>}
-      {n.working > 0 && <span className="st-seg"><Robot size={GLYPH} state="calm" />{n.working} working</span>}
-      {n.agents > 0 && <span className="st-seg"><Robot size={GLYPH} state="calm" />{n.agents} with agents running</span>}
-      {n.finished > 0 && <span className="st-seg"><span className="g dot d"></span>{n.finished} finished</span>}
-      {n.idle > 0 && <span className="st-seg"><span className="g dot"></span>{n.idle} idle</span>}
+      {n.need > 0 && <span className="st-seg need"><Glyph state="waiting" />{tr(n.need === 1 ? '{n} needs you' : '{n} need you', { n: n.need })}</span>}
+      {n.working > 0 && <span className="st-seg"><Robot size={GLYPH} state="calm" />{tr('{n} working', { n: n.working })}</span>}
+      {n.agents > 0 && <span className="st-seg"><Robot size={GLYPH} state="calm" />{tr('{n} with agents running', { n: n.agents })}</span>}
+      {n.finished > 0 && <span className="st-seg"><span className="g dot d"></span>{tr('{n} finished', { n: n.finished })}</span>}
+      {n.idle > 0 && <span className="st-seg"><span className="g dot"></span>{tr('{n} idle', { n: n.idle })}</span>}
     </p>
   );
 }
@@ -126,9 +126,9 @@ export function Start() {
   const again = recent.length > 0 && (
     <div className="st-sec st-in">
       <div className="st-lbl">
-        <h2>Pick up again</h2>
+        <h2>{tr("Pick up again")}</h2>
         <button type="button" className="st-all" onClick={() => setPalette('switch')}>
-          All sessions<kbd>ctrl K</kbd>
+          {tr('All sessions')}<kbd>ctrl K</kbd>
         </button>
       </div>
       <div className="st-list past">
@@ -151,25 +151,25 @@ export function Start() {
   );
 
   return (
-    <section className="start" aria-label="Start" aria-busy={!!busy} onKeyDown={onKeyDown}>
+    <section className="start" aria-label={tr("Start")} aria-busy={!!busy} onKeyDown={onKeyDown}>
       <header className="st-head st-in">
         <HeroRobot />
         <div className="st-hd">
-          <h1>No session open</h1>
+          <h1>{tr("No session open")}</h1>
           <Status open={open} connected={connected} />
         </div>
       </header>
 
       {open.length > 0 && (
         <div className="st-sec st-in">
-          <div className="st-lbl"><h2>Open now</h2></div>
+          <div className="st-lbl"><h2>{tr('Open now##sessions')}</h2></div>
           <div className="st-list open">
             {open.slice(0, OPEN_MAX).map((r) => {
               const k = kindOf(r);
               return (
                 <button key={r.id} type="button" className="st-row" data-k={k} title={`${r.name}\n${tilde(r.cwd, home)}`} onClick={() => openSession(r.id)}>
                   <span className="st-ic"><Glyph state={r.state} background={r.background} /></span>
-                  <span className="st-n"><ProviderTag p={r.provider} />{r.name}</span>
+                  <span className="st-n"><ProviderTag p={r.provider} />{r.kind === 'commander' ? tr(r.name) : r.name}</span>
                   <span className="st-meta">
                     <span className="st-f">{where(r.cwd)}</span>
                     <span className="st-st">{stateLabel(r, k)}</span>
@@ -180,7 +180,7 @@ export function Start() {
             {open.length > OPEN_MAX && (
               <button type="button" className="st-row st-more" onClick={() => setPalette('switch')}>
                 <span className="st-ic"><ListIcon /></span>
-                <span className="st-n">{open.length - OPEN_MAX} more open…</span>
+                <span className="st-n">{tr('{n} more open…', { n: open.length - OPEN_MAX })}</span>
               </button>
             )}
             <i className="hl"></i>
@@ -189,11 +189,11 @@ export function Start() {
       )}
 
       <div className="st-sec st-in">
-        <div className="st-lbl"><h2 id="st-new">New session in</h2></div>
+        <div className="st-lbl"><h2 id="st-new">{tr("New session in")}</h2></div>
         <div className="st-chips" role="group" aria-labelledby="st-new">
           {folders.map((cwd) => (
             <button
-              key={cwd} type="button" className="st-chip" title={`New session in ${tilde(cwd, home)}`} disabled={!!busy && busy !== newKey(cwd)}
+              key={cwd} type="button" className="st-chip" title={tr('New session in {folder}', { folder: tilde(cwd, home) })} disabled={!!busy && busy !== newKey(cwd)}
               onClick={() => openNew(cwd)}
             >
               {busy === newKey(cwd) ? <span className="g spin"></span> : <FolderIcon />}
@@ -202,7 +202,7 @@ export function Start() {
           ))}
           <button type="button" className="st-chip other" disabled={!!busy} onClick={() => setPalette('folder')}>
             <PlusIcon />
-            <span className="st-cn">{folders.length ? 'Other folder…' : 'Choose a folder…'}</span>
+            <span className="st-cn">{tr(folders.length ? 'Other folder…' : 'Choose a folder…')}</span>
             <kbd>alt N</kbd>
           </button>
         </div>
@@ -211,7 +211,7 @@ export function Start() {
       {/* If the skeleton's chunk fails to load, the list still shows, without it. */}
       <ChunkGuard fallback={again}>
         <Suspense fallback={null}>
-          <Reveal ready={pastLoaded} label="Loading recent sessions…" done="Recent sessions loaded" sample={RECENT_SAMPLE}>{again}</Reveal>
+          <Reveal ready={pastLoaded} label={tr("Loading recent sessions…")} done={tr("Recent sessions loaded")} sample={RECENT_SAMPLE}>{again}</Reveal>
         </Suspense>
       </ChunkGuard>
     </section>

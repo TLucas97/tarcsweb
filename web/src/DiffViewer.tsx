@@ -1,3 +1,4 @@
+import { tr, trx } from './i18n.ts';
 import { memo, useEffect, useEffectEvent, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import type { ChangeFile, DiffLine, FileDiff } from '../../server/protocol.ts';
 import { useStore } from './store.ts';
@@ -278,12 +279,12 @@ const Half = ({ s }: { s: Side | null }) =>
 
 // A gap opens on click when the old side is kept (d.lines is set).
 function GapRow({ g, onGap }: { g: Gap; onGap: ((g: Gap) => void) | null }) {
-  const label = g.gap > 0 ? `⋯ ${g.gap} unchanged line${g.gap === 1 ? '' : 's'}` : '⋯';
+  const label = g.gap > 0 ? tr(g.gap === 1 ? "⋯ {n} unchanged line" : "⋯ {n} unchanged lines", { n: g.gap }) : '⋯';
   if (!onGap || g.gap <= 0) return <div className="dv-gap">{label}</div>;
   const n = Math.min(g.gap, GAP_STEP);
   return (
-    <button type="button" className="dv-gap dv-gapb" onClick={() => onGap(g)} title={n < g.gap ? `Show ${n} more lines` : 'Show these lines'}>
-      {label}<span className="dv-gapx">{n < g.gap ? `Show ${n}` : 'Show'}</span>
+    <button type="button" className="dv-gap dv-gapb" onClick={() => onGap(g)} title={n < g.gap ? tr("Show {n} more lines", { n }) : tr("Show these lines")}>
+      {label}<span className="dv-gapx">{n < g.gap ? tr("Show {n}", { n }) : tr("Show")}</span>
     </button>
   );
 }
@@ -417,7 +418,7 @@ export const DiffBody = memo(function DiffBody({ d, gaps, layout, jump, onAt, on
   }, [jump, visible, starts, chunks]);
 
   if (d.note) return <div className="dv-empty">{d.note}</div>;
-  if (!rows.length) return <div className="dv-empty">No line changes</div>;
+  if (!rows.length) return <div className="dv-empty">{tr("No line changes")}</div>;
   // A drag that starts on one side selects only that side's code.
   const pickSide = (e: ReactMouseEvent) => {
     const h = (e.target as Element).closest('.dv-sr > .dv-h');
@@ -446,7 +447,7 @@ export const DiffBody = memo(function DiffBody({ d, gaps, layout, jump, onAt, on
           })}
         </div>
       ))}
-      {d.truncated && <div className="dv-gap">The rest of this diff is too long to show</div>}
+      {d.truncated && <div className="dv-gap">{tr("The rest of this diff is too long to show")}</div>}
     </div>
   );
 });
@@ -459,7 +460,7 @@ function FileRow({ f, on, pick }: { f: ChangeFile; on: boolean; pick: () => void
   return (
     <button ref={ref} className="dv-f" aria-current={on || undefined} onClick={pick} title={f.path}>
       <span className="dv-fn"><b>{baseOf(f.path)}</b><small>{dirOf(f.path)}</small></span>
-      {f.note ? <span className="dv-fnote">{f.note === 'Binary file' ? 'binary' : 'skipped'}</span> : (
+      {f.note ? <span className="dv-fnote">{tr(f.note === 'Binary file' ? "binary" : "skipped")}</span> : (
         <span className="dv-fc mono"><span className="dv-add">+{f.add}</span> <span className="dv-rm">−{f.rm}</span></span>
       )}
     </button>
@@ -531,7 +532,7 @@ export function DiffViewer({ source, close, only }: { source: DiffSource; close:
   const revert = (h: number | null) => {
     if (!file || !canRevert) return;
     const req = newReq();
-    startRevert(source.sessionId, req, h === null ? file.path : `change ${h + 1} in ${file.path}`, false);
+    startRevert(source.sessionId, req, h === null ? file.path : tr("change {n} in {path}", { n: h + 1, path: file.path }), false);
     send({ type: 'changes-revert', sessionId: source.sessionId, id: source.card, path: file.path, ...(h === null ? {} : { hunk: h }), req });
   };
   const undo = () => {
@@ -540,7 +541,7 @@ export function DiffViewer({ source, close, only }: { source: DiffSource; close:
     startRevert(source.sessionId, req, last.label, true);
     send({ type: 'changes-undo', sessionId: source.sessionId, undo: last.undo, req });
   };
-  const waitTitle = 'Wait for the turn to end';
+  const waitTitle = tr("Wait for the turn to end");
 
   const choose = (p: string) => {
     setPath(p);
@@ -584,51 +585,45 @@ export function DiffViewer({ source, close, only }: { source: DiffSource; close:
                     <b>{baseOf(file.path)}</b>
                     {dirOf(file.path) && <span className="dv-dir">{dirOf(file.path)}</span>}
                   </span>
-                  <CopyBtn text={file.path} what="path" label={false} />
-                  {file.created && <span className="dv-tag">new</span>}
-                  {card?.kind === 'shell' && <span className="dv-tag dv-shell" title="Changed by a command or another program, so it shows against the last commit">no file tool</span>}
+                  <CopyBtn text={file.path} what={tr("path")} label={false} />
+                  {file.created && <span className="dv-tag">{tr("new")}</span>}
+                  {card?.kind === 'shell' && <span className="dv-tag dv-shell" title={tr("Changed by a command or another program, so it shows against the last commit")}>{tr("no file tool")}</span>}
                   <span className="mono"><span className="dv-add">+{file.add}</span> <span className="dv-rm">−{file.rm}</span></span>
                   <span className="sp"></span>
                   {hunks.length > 1 && (
-                    <span className="dv-nav" role="group" aria-label="Changes in this file">
-                      <button onClick={() => toHunk(hunk - 1)} disabled={hunk === 0} aria-label="Previous change" title="Previous change (p)">
+                    <span className="dv-nav" role="group" aria-label={tr("Changes in this file")}>
+                      <button onClick={() => toHunk(hunk - 1)} disabled={hunk === 0} aria-label={tr("Previous change")} title={tr("Previous change (p)")}>
                         <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M7.5 2.5 4 6l3.5 3.5" /></svg>
                       </button>
-                      <span>Change {hunk + 1} / {hunks.length}</span>
-                      <button onClick={() => toHunk(hunk + 1)} disabled={hunk === hunks.length - 1} aria-label="Next change" title="Next change (n)">
+                      <span>{tr("Change {current} / {total}", { current: hunk + 1, total: hunks.length })}</span>
+                      <button onClick={() => toHunk(hunk + 1)} disabled={hunk === hunks.length - 1} aria-label={tr("Next change")} title={tr("Next change (n)")}>
                         <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M4.5 2.5 8 6 4.5 9.5" /></svg>
                       </button>
                     </span>
                   )}
                   {diff?.revertable && hunks.length > 1 && (
-                    <button type="button" className="dv-open" disabled={!canRevert} onClick={() => revert(hunk)} title={working ? waitTitle : `Put change ${hunk + 1} back as it was`}>
-                      Revert change
-                    </button>
+                    <button type="button" className="dv-open" disabled={!canRevert} onClick={() => revert(hunk)} title={working ? waitTitle : tr("Put change {n} back as it was", { n: hunk + 1 })}>{tr("Revert change")}</button>
                   )}
                   {diff?.revertable && (
                     <button
                       type="button" className="dv-open" disabled={!canRevert} onClick={() => revert(null)}
-                      title={working ? waitTitle : card?.kind === 'revert' ? 'Put this file back as it was before the revert' : 'Put this file back as it was before these edits'}
-                    >
-                      Revert file
-                    </button>
+                      title={working ? waitTitle : tr(card?.kind === 'revert' ? "Put this file back as it was before the revert" : "Put this file back as it was before these edits")}
+                    >{tr("Revert file")}</button>
                   )}
                   {!gone && (
-                    <button type="button" className="dv-open" onClick={(e) => openFile(file.path, line, e.currentTarget)} title={line ? `Open the file at line ${line}` : 'Open the file'}>
-                      Open file
-                    </button>
+                    <button type="button" className="dv-open" onClick={(e) => openFile(file.path, line, e.currentTarget)} title={line ? tr("Open the file at line {line}", { line }) : tr("Open the file")}>{tr("Open file")}</button>
                   )}
-                  <div className="dv-seg" role="group" aria-label="Diff layout">
-                    <button type="button" aria-pressed={layout === 'split'} onClick={() => pick('split')} title="Old and new side by side">Split</button>
-                    <button type="button" aria-pressed={layout === 'unified'} onClick={() => pick('unified')} title="One column, removed lines above added ones">Unified</button>
+                  <div className="dv-seg" role="group" aria-label={tr("Diff layout")}>
+                    <button type="button" aria-pressed={layout === 'split'} onClick={() => pick('split')} title={tr("Old and new side by side")}>{tr("Split")}</button>
+                    <button type="button" aria-pressed={layout === 'unified'} onClick={() => pick('unified')} title={tr("One column, removed lines above added ones")}>{tr("Unified")}</button>
                   </div>
                   {files.length > 1 && only === undefined && (
                     <span className="dv-nav">
-                      <button onClick={() => go(-1)} aria-label="Previous file" title="Previous file (↑)">
+                      <button onClick={() => go(-1)} aria-label={tr("Previous file")} title={tr("Previous file (↑)")}>
                         <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M2.5 7.5 6 4l3.5 3.5" /></svg>
                       </button>
                       <span>{idx + 1} / {files.length}</span>
-                      <button onClick={() => go(1)} aria-label="Next file" title="Next file (↓)">
+                      <button onClick={() => go(1)} aria-label={tr("Next file")} title={tr("Next file (↓)")}>
                         <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M2.5 4.5 6 8l3.5-3.5" /></svg>
                       </button>
                     </span>
@@ -636,13 +631,13 @@ export function DiffViewer({ source, close, only }: { source: DiffSource; close:
                   {last && (
                     <div className={`dv-rev ${last.state}`} role="status">
                       <span>
-                        {last.state === 'pending' ? (last.undoing ? 'Undoing the revert…' : 'Reverting…')
+                        {last.state === 'pending' ? (tr(last.undoing ? "Undoing the revert…" : "Reverting…"))
                           : last.state === 'failed' ? last.error
-                          : last.undoing ? `Revert undone: ${last.label} is back` : `Reverted ${last.label}`}
+                          : tr(last.undoing ? "Revert undone: {label} is back" : "Reverted {label}", { label: last.label })}
                       </span>
-                      {last.state === 'done' && last.undo && <button type="button" className="dv-open" onClick={undo}>Undo revert</button>}
+                      {last.state === 'done' && last.undo && <button type="button" className="dv-open" onClick={undo}>{tr("Undo revert")}</button>}
                       {last.state !== 'pending' && (
-                        <button type="button" className="dv-revx" aria-label="Dismiss" title="Dismiss" onClick={clearRevert}>
+                        <button type="button" className="dv-revx" aria-label={tr("Dismiss")} title={tr("Dismiss")} onClick={clearRevert}>
                           <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M2 2l6 6M8 2 2 8" /></svg>
                         </button>
                       )}
@@ -651,13 +646,13 @@ export function DiffViewer({ source, close, only }: { source: DiffSource; close:
                 </header>
                 {diff === undefined && only !== undefined ? (
                   <div className="dv-wait" aria-busy="true">
-                    <span className="sr" role="status">Loading…</span>
+                    <span className="sr" role="status">{tr("Loading…")}</span>
                     {shown ? <DiffBody key={shown.key} d={shown.d} gaps={NO_GAPS} layout={layout} jump={null} onGap={null} onAt={NO_AT} />
                       : <div className="dv-skel" aria-hidden="true">{SKEL.map((w, i) => <i key={i} style={{ width: `${w}%` }} />)}</div>}
                   </div>
                 )
-                  : diff === undefined ? <div className="dv-empty"><span className="spin"></span><span className="sr" role="status">Loading…</span></div>
-                  : diff === null ? <div className="dv-empty">This diff is no longer available</div>
+                  : diff === undefined ? <div className="dv-empty"><span className="spin"></span><span className="sr" role="status">{tr("Loading…")}</span></div>
+                  : diff === null ? <div className="dv-empty">{tr("This diff is no longer available")}</div>
                   : (
                     <DiffBody
                       key={key} d={diff} gaps={gaps} layout={layout} jump={jump?.key === key ? jump : null} onGap={onGap} onAt={onAt}
@@ -665,7 +660,7 @@ export function DiffViewer({ source, close, only }: { source: DiffSource; close:
                   )}
               </>
             ) : (
-              <div className="dv-empty">{only !== undefined ? 'This file is no longer in its change card' : 'No changed files'}</div>
+              <div className="dv-empty">{tr(only !== undefined ? "This file is no longer in its change card" : "No changed files")}</div>
             )}
           </section>
   );
@@ -674,21 +669,21 @@ export function DiffViewer({ source, close, only }: { source: DiffSource; close:
   return (
     <div className="fx-body" ref={root}>
       <div className="fx-top">
-        <span className="fx-label"><b className="dv-who">{card?.name ?? 'Changes'}</b> · {files.length} file{files.length === 1 ? '' : 's'}</span>
+        <span className="fx-label"><b className="dv-who">{card?.name ?? tr("Changes")}</b> · {tr(files.length === 1 ? "{n} file" : "{n} files", { n: files.length })}</span>
         {card && <span className="mono dv-tot"><span className="dv-add">+{card.add}</span> <span className="dv-rm">−{card.rm}</span></span>}
         <span className="sp"></span>
         {close}
       </div>
       <div className="fx-stage dv-stage" tabIndex={-1}>
         <div className="dv">
-          <nav className="dv-files" aria-label="Changed files">
+          <nav className="dv-files" aria-label={tr("Changed files")}>
             {files.map((f, i) => <FileRow key={f.path} f={f} on={i === idx} pick={() => choose(f.path)} />)}
-            {card && card.more > 0 && <div className="dv-fmore">{card.more} more files not tracked</div>}
+            {card && card.more > 0 && <div className="dv-fmore">{tr(card.more === 1 ? "{n} more files not tracked##singular" : "{n} more files not tracked", { n: card.more })}</div>}
           </nav>
           {body}
         </div>
       </div>
-      <div className="fx-foot"><kbd>↑</kbd><kbd>↓</kbd>switch files · <kbd>p</kbd><kbd>n</kbd>previous or next change</div>
+      <div className="fx-foot">{trx("{files}switch files · {changes}previous or next change", { files: <><kbd>↑</kbd><kbd>↓</kbd></>, changes: <><kbd>p</kbd><kbd>n</kbd></> })}</div>
     </div>
   );
 }

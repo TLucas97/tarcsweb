@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { bboxOf } from './geom.ts';
 import { fitLabel, makeText, shape, SHAPE_SIZE } from './shapes.ts';
 import type { ToolId } from './tool.ts';
@@ -15,39 +16,39 @@ export type StylePatch = Partial<Style>;
 export type Summary = { [K in StyleKey]?: Style[K] | null };
 
 export const COLORS = [
-  { id: INK, label: 'Ink' },
-  { id: 'gray', label: 'Gray' },
-  { id: 'accent', label: 'Blue' },
-  { id: 'note', label: 'Annotation' },
+  { id: INK, label: tr("Ink") },
+  { id: 'gray', label: tr("Gray") },
+  { id: 'accent', label: tr("Blue") },
+  { id: 'note', label: tr("Annotation") },
 ] as const;
 export const WIDTHS = [
-  { px: 2, label: 'Thin' },
-  { px: SHAPE_SIZE, label: 'Regular' },
-  { px: 5, label: 'Bold' },
-  { px: 8, label: 'Extra bold' },
+  { px: 2, label: tr("Thin") },
+  { px: SHAPE_SIZE, label: tr("Regular") },
+  { px: 5, label: tr("Bold") },
+  { px: 8, label: tr("Extra bold") },
 ] as const;
 export const DASHES = [
-  { id: 'solid', label: 'Solid' },
-  { id: 'dashed', label: 'Dashed' },
-  { id: 'dotted', label: 'Dotted' },
+  { id: 'solid', label: tr("Solid") },
+  { id: 'dashed', label: tr("Dashed") },
+  { id: 'dotted', label: tr("Dotted") },
 ] as const;
 export const FILLS = [
-  { id: 'none', label: 'No fill' },
-  { id: 'light', label: 'Light fill' },
-  { id: 'medium', label: 'Medium fill' },
+  { id: 'none', label: tr("No fill") },
+  { id: 'light', label: tr("Light fill") },
+  { id: 'medium', label: tr("Medium fill") },
 ] as const;
 export const RADII = [
-  { px: 0, label: 'Square corners' },
-  { px: 6, label: 'Slightly rounded' },
-  { px: 14, label: 'Rounded' },
-  { px: 28, label: 'Very rounded' },
+  { px: 0, label: tr("Square corners") },
+  { px: 6, label: tr("Slightly rounded") },
+  { px: 14, label: tr("Rounded") },
+  { px: 28, label: tr("Very rounded") },
 ] as const;
 // Text sizes in CSS px at the zoom new text is placed at, and in world units for a selection.
 export const FONTS = [
-  { px: 14, label: 'Small', short: 'S' },
-  { px: 20, label: 'Medium', short: 'M' },
-  { px: 28, label: 'Large', short: 'L' },
-  { px: 40, label: 'Extra large', short: 'XL' },
+  { px: 14, label: tr("Small"), short: tr("S##size") },
+  { px: 20, label: tr("Medium"), short: tr("M##size") },
+  { px: 28, label: tr("Large"), short: tr("L##size") },
+  { px: 40, label: tr("Extra large"), short: tr("XL##size") },
 ] as const;
 
 export const FILL_ALPHA: Record<Fill, number> = { light: 0.08, medium: 0.18 };

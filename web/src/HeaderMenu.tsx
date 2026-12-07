@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { Suspense, lazy, useEffect, useRef, useState, type MouseEvent } from 'react';
 import { currentSummary, useStore } from './store.ts';
 import { showStart } from './socket.ts';
@@ -26,19 +27,19 @@ export function HeaderActions() {
   const calling = useCallActive();
   const run = (fn: (from: HTMLElement) => void) => (e: MouseEvent<HTMLButtonElement>) => fn(e.currentTarget);
   return (
-    <div className="hdr-acts" role="toolbar" aria-label="Session tools">
+    <div className="hdr-acts" role="toolbar" aria-label={tr("Session tools")}>
       {summary && (
         <>
-          <button type="button" aria-label="Find in conversation" title="Find in conversation (Ctrl F)" onClick={openFind}><FindIcon /></button>
+          <button type="button" aria-label={tr("Find in conversation")} title={tr("Find in conversation (Ctrl F)")} onClick={openFind}><FindIcon /></button>
           {/* The commander's folder belongs to the app, not to a project. */}
-          {summary.kind !== 'commander' && <button type="button" aria-label="Browse files" title="Browse files" onPointerEnter={prefetchFiles} onClick={run(openFiles)}><FolderIcon /></button>}
+          {summary.kind !== 'commander' && <button type="button" aria-label={tr("Browse files")} title={tr("Browse files")} onPointerEnter={prefetchFiles} onClick={run(openFiles)}><FolderIcon /></button>}
         </>
       )}
       {/* During a call it brings the call back full screen, whichever session is open. */}
       {summary && codexIn && (
         <button
-          type="button" aria-label={calling ? 'Show the voice call' : 'Voice call with Codex'}
-          title={calling ? 'Show the call full screen' : 'Voice call with Codex about this session'}
+          type="button" aria-label={tr(calling ? 'Show the voice call' : 'Voice call with Codex')}
+          title={tr(calling ? 'Show the call full screen' : 'Voice call with Codex about this session')}
           onPointerEnter={() => warmCall(summary.id)} onPointerLeave={() => warmCall(null)}
           onClick={() => (calling ? setCallFull(true) : void startCall(summary.id, summary.name))}
         >
@@ -46,10 +47,10 @@ export function HeaderActions() {
           {calling && <i className="mcp-dot" aria-hidden="true" />}
         </button>
       )}
-      <button type="button" aria-label="Browser" title={brw.title} aria-pressed={brw.going} onClick={run(toggleBrowser)}>
-        <BrowserIcon />{brw.going && <i className={`mcp-dot${brw.live ? '' : ' wait'}`} aria-label={brw.live ? 'running' : 'starting'} />}
+      <button type="button" aria-label={tr("Browser")} title={brw.title} aria-pressed={brw.going} onClick={run(toggleBrowser)}>
+        <BrowserIcon />{brw.going && <i className={`mcp-dot${brw.live ? '' : ' wait'}`} aria-label={tr(brw.live ? 'running' : 'starting')} />}
       </button>
-      {summary && watchable && <button type="button" aria-label="Watch" title="Watch" onClick={run((from) => setWatch(true, from))}><WatchIcon /></button>}
+      {summary && watchable && <button type="button" aria-label={tr("Watch")} title={tr("Watch")} onClick={run((from) => setWatch(true, from))}><WatchIcon /></button>}
     </div>
   );
 }
@@ -88,16 +89,16 @@ export function HeaderMenu() {
   return (
     <>
       <button
-        ref={btn} type="button" className="fnd-open hm-open" popoverTarget="hdrPop" aria-haspopup="menu" aria-expanded={open} aria-label="Session tools" title="Tools"
+        ref={btn} type="button" className="fnd-open hm-open" popoverTarget="hdrPop" aria-haspopup="menu" aria-expanded={open} aria-label={tr("Session tools")} title={tr("Tools")}
         onPointerEnter={warmSettings}
       >
         <Chev />
       </button>
-      <div className="pop mpop ctx hm-pop" id="hdrPop" popover="auto" ref={pop} role="menu" aria-label="Session tools" onKeyDown={roveMenu}>
-        {summary && <button className="mi" role="menuitem" onClick={act(showStart)}><span className="nm2"><HomeIcon />Back to Start</span><i className="hm-dot" /></button>}
-        {summary?.kind === 'commander' && <button className="mi" role="menuitem" onClick={act(openCommanderLog)}><span className="nm2"><LogIcon />Commander log</span><i className="hm-dot" /></button>}
-        <button className="mi" role="menuitem" onClick={act(openSettings)}><span className="nm2"><GearIcon />Settings</span><i className="hm-dot" /></button>
-        <button className="mi hm-quit" role="menuitem" onClick={act(() => setQuitting(true))}><span className="nm2"><PowerIcon />Quit tarcsweb…</span><i className="hm-dot" /></button>
+      <div className="pop mpop ctx hm-pop" id="hdrPop" popover="auto" ref={pop} role="menu" aria-label={tr("Session tools")} onKeyDown={roveMenu}>
+        {summary && <button className="mi" role="menuitem" onClick={act(showStart)}><span className="nm2"><HomeIcon />{tr("Back to Start")}</span><i className="hm-dot" /></button>}
+        {summary?.kind === 'commander' && <button className="mi" role="menuitem" onClick={act(openCommanderLog)}><span className="nm2"><LogIcon />{tr("Commander log")}</span><i className="hm-dot" /></button>}
+        <button className="mi" role="menuitem" onClick={act(openSettings)}><span className="nm2"><GearIcon />{tr("Settings")}</span><i className="hm-dot" /></button>
+        <button className="mi hm-quit" role="menuitem" onClick={act(() => setQuitting(true))}><span className="nm2"><PowerIcon />{tr("Quit tarcsweb…")}</span><i className="hm-dot" /></button>
       </div>
       <SettingsHost origin={btn} />
       {quitting && !stopped && <Suspense fallback={null}><QuitDialog onClose={() => setQuitting(false)} /></Suspense>}

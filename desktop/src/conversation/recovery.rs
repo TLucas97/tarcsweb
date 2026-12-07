@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use super::{Kind, Row, action, is_prompt_id};
 use crate::{protocol::Status, shell::Desktop, theme::TypeRole};
 use gpui::{Entity, ParentElement as _, SharedString, div};
@@ -13,8 +14,8 @@ impl Desktop {
 
     pub(super) fn stopped_prompt_actions(&self, row: &Row, entity: &Entity<Self>) -> [Button; 2] {
         [
-            self.recover_action("resend-stopped", "Send again", row.id.clone(), true, None, entity),
-            self.recover_action("edit-stopped", "Edit", row.id.clone(), false, None, entity),
+            self.recover_action("resend-stopped", tr("Send again"), row.id.clone(), true, None, entity),
+            self.recover_action("edit-stopped", tr("Edit"), row.id.clone(), false, None, entity),
         ].map(|button| button.xsmall()
             .text_color(self.palette.muted))
     }
@@ -50,7 +51,7 @@ impl Desktop {
             let error = row.id.clone();
             return Some(
                 action("continue-after-error", "Continue")
-                    .label("Continue")
+                    .label(tr("Continue"))
                     .xsmall()
                     .rounded(gpui::px(6.))
                     .disabled(!self.recovery_available())
@@ -91,7 +92,7 @@ impl Desktop {
         }
         Some(self.recover_action(
             "retry-after-error",
-            "Retry",
+            tr("Retry"),
             previous.id.clone(),
             true,
             Some(row.id.clone()),
@@ -127,7 +128,7 @@ impl Desktop {
         let desktop = entity.downgrade();
         Some(
             action("ask-for-result", "Ask for the result")
-                .label("Ask for the result")
+                .label(tr("Ask for the result"))
                 .tooltip(message)
                 .disabled(!self.recovery_available())
                 .on_click(move |_, window, cx| {
@@ -169,11 +170,11 @@ impl Desktop {
         action(id, label)
             .xsmall()
             .rounded(gpui::px(6.))
-            .child(div().text_size(self.text_scale.reading_size(TypeRole::Caption)).child(label))
+            .child(div().text_size(self.text_scale.reading_size(TypeRole::Caption)).child(tr(label)))
             .tooltip(if resend {
-                "Send the message again"
+                tr("Send the message again")
             } else {
-                "Edit the message in the composer"
+                tr("Edit the message in the composer")
             })
             .disabled(!self.recovery_available())
             .on_click(move |_, window, cx| {

@@ -1,5 +1,6 @@
+use crate::i18n::{pt_br, tr, trf};
 use crate::protocol::{
-    Attachment, ChangeFile, RelayFrom, RelayedEvent, ServerEvent, SessionOrigin, Status, TextLink,
+    Attachment, ChangeFile, CmdrNote, RelayFrom, RelayedEvent, ServerEvent, SessionOrigin, Status, TextLink,
     ToolDetail, WakeVia,
 };
 use gpui::SharedString;
@@ -98,6 +99,7 @@ pub struct Row {
     pub(super) activities: Vec<Activity>,
     pub(super) changes: Vec<Change>,
     pub(super) advisor: Option<Box<ServerEvent>>,
+    commander: Option<Box<CmdrNote>>,
     pub(super) relay: Option<Relay>,
     pub(super) tldr: Option<(SharedString, f64)>,
     pub(super) at: Option<f64>,
@@ -122,6 +124,57 @@ pub struct Transcript {
 }
 
 impl Row {
+    pub(crate) fn permission_title(&self) -> String {
+        match self.permission.as_ref().and_then(|permission| permission.request.as_deref()) {
+            Some(ServerEvent::Permission { tool, title: None, .. }) => trf("Allow {tool}?", &[("tool", tool)]),
+            _ => self.text.clone(),
+        }
+    }
+
+    pub(super) fn display_notice(&self) -> (String, Option<std::ops::Range<usize>>) {
+        if !pt_br() {
+            return (self.text.clone(), self.wake_subject.clone());
+        }
+        if self.summary == "quiet" {
+            return (tr("Agent reports arrived, but Main did not reply").into(), None);
+        }
+        if let Some(note) = self.commander.as_deref() {
+            let text = match note {
+                CmdrNote::Ask { refs } => trf("{n} waiting for input", &[("n", &refs.len())]),
+                CmdrNote::Failed { refs } => trf("{n} failed", &[("n", &refs.len())]),
+                CmdrNote::Done { refs } => trf("{n} finished", &[("n", &refs.len())]),
+                CmdrNote::Answered { tool, command, .. } => {
+                    trf("Answered {tool} · {command}", &[("tool", tool), ("command", command)])
+                }
+                _ => self.text.clone(),
+            };
+            return (text, None);
+        }
+        if self.wake && self.wake_subject.is_none() {
+            return (tr("Update · continued on its own").into(), None);
+        }
+        let Some(subject) = self.wake_subject.clone() else {
+            return (self.text.clone(), None);
+        };
+        let before = &self.text[..subject.start];
+        let name = &self.text[subject.clone()];
+        let after = &self.text[subject.end..];
+        let (key, suffix) = match before {
+            "Background agent " => ("Background agent {name} finished", " finished"),
+            "Background command " => ("Background command {name} finished", " finished"),
+            "Monitor event " => ("Monitor event {name}", ""),
+            _ => ("Update · {name}", ""),
+        };
+        let (prefix, tail) = tr(key).split_once("{name}").unwrap_or(("", ""));
+        let mut text = format!("{prefix}{name}{tail}");
+        if let Some(count) = after.strip_prefix(suffix).and_then(|s| s.strip_prefix(" +"))
+            .and_then(|s| s.strip_suffix(" more"))
+        {
+            text.push_str(&trf(" +{n} more", &[("n", &count)]));
+        }
+        (text, Some(prefix.len()..prefix.len() + name.len()))
+    }
+
     pub(crate) fn outgoing(message: &crate::protocol::ClientMessage) -> Self {
         let crate::protocol::ClientMessage::Send { id: Some(id), text, files, thumbs, pastes, links, .. } = message else {
             unreachable!("outbox stores identified sends");
@@ -155,6 +208,7 @@ impl Row {
             activities: Vec::new(),
             changes: Vec::new(),
             advisor: None,
+            commander: None,
             relay: None,
             tldr: None,
             at: None,
@@ -498,7 +552,6 @@ impl Transcript {
                 Some(index)
             }
             ServerEvent::CmdrNote { id, note } => {
-                use crate::protocol::CmdrNote;
                 let text = match note {
                     CmdrNote::Ask { refs } => format!("{} waiting for input", refs.len()),
                     CmdrNote::Failed { refs } => format!("{} failed", refs.len()),
@@ -509,7 +562,9 @@ impl Transcript {
                     }
                     CmdrNote::Unknown(_) => return None,
                 };
-                self.notice(id, text, at)
+                let index = self.notice(id, text, at)?;
+                self.rows[index].commander = Some(Box::new(note.clone()));
+                Some(index)
             }
             ServerEvent::CmdrRelay { id, from, event } => {
                 let original = match event {

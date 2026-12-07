@@ -1,7 +1,9 @@
+use crate::i18n::{tr, trf};
 use super::*;
 use crate::theme::CODE_FONT;
 use crate::theme::block_motion::duration::{CHECKLIST_CHECK, CHECKLIST_ITEM, CHECKLIST_TALLY};
 use gpui::{Element, FontWeight, GlobalElementId, InspectorElementId, LayoutId, RenderOnce, ScrollHandle, SharedString, Window, img, point};
+use gpui_base::SelectableText;
 use gpui_component::Icon;
 use gpui_kit_assets::IconName;
 use std::{cell::OnceCell, collections::{BTreeMap, BTreeSet, HashSet}, time::Instant};
@@ -50,7 +52,7 @@ pub(super) fn topic(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Visu
             .pb(px(3.))
             .text_size(ctx.text_scale.reading_size(crate::theme::TypeRole::Heading))
             .font_weight(FontWeight::SEMIBOLD)
-            .child(title)
+            .child(SelectableText::new("topic-title", title))
             .into_any_element(),
     )
 }
@@ -87,16 +89,16 @@ pub(super) fn callout(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vi
         .as_str()
     {
         "tip" | "hint" | "success" | "good" => {
-            ("Tip", IconName::Star, tone(p, "good").0, tone(p, "good").1)
+            (tr("Tip"), IconName::Star, tone(p, "good").0, tone(p, "good").1)
         }
         "warning" | "warn" | "caution" | "important" => {
-            ("Warning", IconName::TriangleAlert, p.amber, p.amber_bg)
+            (tr("Warning"), IconName::TriangleAlert, p.amber, p.amber_bg)
         }
         "risk" | "danger" | "error" | "critical" | "bad" => {
-            ("Risk", IconName::CircleAlert, p.red, tone(p, "bad").1)
+            (tr("Risk"), IconName::CircleAlert, p.red, tone(p, "bad").1)
         }
         _ => (
-            "Note",
+            tr("Note"),
             IconName::Info,
             p.muted,
             color(p, "--surface2", p.soft),
@@ -133,7 +135,8 @@ pub(super) fn callout(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vi
                     .children(body.iter().flat_map(|body| {
                         body.lines()
                             .filter(|line| !line.trim().is_empty())
-                            .map(|line| div().child(line.to_owned()))
+                            .enumerate()
+                            .map(|(i, line)| div().child(SelectableText::new(("callout-line", i), line.to_owned())))
                     })),
             ),
     ))
@@ -217,10 +220,10 @@ fn sequence_row(
     linked: bool,
 ) -> impl IntoElement {
     let (status, glyph, color, bg) = match entry.state {
-        Some(State::Done) => ("Done", "✓".into(), tone(p, "good").0, tone(p, "good").1),
-        Some(State::Blocked) => ("Blocked", "−".into(), p.amber, p.amber_bg),
+        Some(State::Done) => (tr("Done"), "✓".into(), tone(p, "good").0, tone(p, "good").1),
+        Some(State::Blocked) => (tr("Blocked"), "−".into(), p.amber, p.amber_bg),
         Some(State::Current) => (
-            "Current",
+            tr("Current"),
             if number {
                 (index + 1).to_string()
             } else {
@@ -230,7 +233,7 @@ fn sequence_row(
             p.selection,
         ),
         Some(State::Next) | None => (
-            "Upcoming",
+            tr("Upcoming"),
             if number {
                 (index + 1).to_string()
             } else {
@@ -324,7 +327,7 @@ pub(super) fn timeline(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &V
                 .gap(px(if date_width > px(0.) { 12. } else { 4. }))
                 .when(date_width > px(0.), |el| {
                     el.child(
-                        muted(p, item.date.clone().unwrap_or_default())
+                        muted_copy(p, ("timeline-date", index), item.date.clone().unwrap_or_default())
                             .w(date_width)
                             .flex_shrink_0()
                             .text_right()
@@ -388,12 +391,13 @@ pub(super) fn timeline(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &V
                                 .child(
                                     div()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .child(item.label.clone()),
+                                        .child(SelectableText::new(("timeline-label", index), item.label.clone())),
                                 )
-                                .when(active, |el| el.child(tag(p, "Now", "warning"))),
+                                .when(active, |el| el.child(tag(p, tr("Now"), "warning"))),
                         )
                         .children(item.note.clone().map(|note| {
-                            muted(p, note).text_size(ctx.text_scale.reading_size(crate::theme::TypeRole::Meta))
+                            muted_copy(p, ("timeline-note", index), note)
+                                .text_size(ctx.text_scale.reading_size(crate::theme::TypeRole::Meta))
                         })),
                 )
         })
@@ -401,7 +405,7 @@ pub(super) fn timeline(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &V
     Some(card(
         data,
         ctx,
-        "Timeline",
+        tr("Timeline"),
         600.,
         div()
             .id("timeline-items")
@@ -450,7 +454,12 @@ pub(super) fn steps(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Visu
             }
         }
     }
+    // Long titles or details squeeze into unreadable columns, so those steps stay vertical (web `WORDY_*`).
+    let wordy = items.iter().any(|item| {
+        item.label.chars().count() > 32 || item.note.as_ref().is_some_and(|note| note.chars().count() > 64)
+    });
     let width = match items.len() {
+        _ if wordy => 560.,
         2 => 440.,
         3 => 560.,
         4 => 690.,
@@ -460,10 +469,11 @@ pub(super) fn steps(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Visu
     Some(card(
         data,
         ctx,
-        "Steps",
+        tr("Steps"),
         width,
         StepsBody {
             items,
+            wordy,
             palette: ctx.palette,
             text_scale: ctx.text_scale,
         },
@@ -472,10 +482,10 @@ pub(super) fn steps(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Visu
 
 fn entry_label(item: &Entry) -> String {
     let state = match item.state {
-        Some(State::Done) => "Done",
-        Some(State::Current) => "Current",
-        Some(State::Next) => "Upcoming",
-        Some(State::Blocked) => "Blocked",
+        Some(State::Done) => tr("Done"),
+        Some(State::Current) => tr("Current"),
+        Some(State::Next) => tr("Upcoming"),
+        Some(State::Blocked) => tr("Blocked"),
         None => return item.label.clone(),
     };
     format!("{}, {state}", item.label)
@@ -484,6 +494,7 @@ fn entry_label(item: &Entry) -> String {
 #[derive(IntoElement)]
 struct StepsBody {
     items: Vec<Entry>,
+    wordy: bool,
     palette: Palette,
     text_scale: crate::theme::TextScale,
 }
@@ -492,11 +503,13 @@ impl RenderOnce for StepsBody {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = self.palette;
         let count = self.items.len();
+        let wordy = self.wordy;
         let state = window.use_keyed_state("steps-layout", cx, |_, _| false);
         let horizontal = *state.read(cx);
         div()
             .on_children_prepainted(move |bounds, window, cx| {
-                let next = (2..=5).contains(&count)
+                let next = !wordy
+                    && (2..=5).contains(&count)
                     && bounds
                         .first()
                         .is_some_and(|b| b.size.width >= px(count as f32 * 140.));
@@ -583,7 +596,7 @@ impl RenderOnce for StepsBody {
                         div()
                             .id(index)
                             .role(Role::ListItem)
-                            .aria_label(format!("Step {}. {}", index + 1, entry_label(item)))
+                            .aria_label(trf("Step {n}. {name}", &[("n", &(index + 1)), ("name", &entry_label(item))]))
                             .flex()
                             .min_w_0()
                             .when(horizontal, |el| el.flex_1().flex_col())
@@ -601,10 +614,10 @@ impl RenderOnce for StepsBody {
                                             .when(item.state == Some(State::Next), |el| {
                                                 el.text_color(p.muted)
                                             })
-                                            .child(item.label.clone()),
+                                            .child(SelectableText::new(("step-title", index), item.label.clone())),
                                     )
                                     .children(item.note.clone().map(|note| {
-                                        muted(p, note)
+                                        muted_copy(p, ("step-detail", index), note)
                                             .text_size(self.text_scale.reading_size(crate::theme::TypeRole::Meta))
                                             .line_height(px(17.4 * self.text_scale.multiplier()))
                                     })),
@@ -673,9 +686,9 @@ pub(super) fn checklist(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &
                         .line_height(note_size * 1.45)
                         .text_color(p.muted)
                         .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child(done.to_string()))
-                        .child(format!("of {len} done"))
+                        .child(trf("of {len} done", &[("len", &len)]))
                         .when(blocked > 0, |tally| {
-                            tally.child("·").child(div().text_color(p.red).child(format!("{blocked} blocked")))
+                            tally.child("·").child(div().text_color(p.red).child(trf("{n} blocked", &[("n", &blocked)])))
                         }),
                 )
                 .child(
@@ -699,11 +712,11 @@ pub(super) fn checklist(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &
                 let done = item.state == Some(State::Done);
                 let blocked = item.state == Some(State::Blocked);
                 let status = if done {
-                    "Done"
+                    tr("Done")
                 } else if blocked {
-                    "Blocked"
+                    tr("Blocked")
                 } else {
-                    "Not done"
+                    tr("Not done")
                 };
                 let marker = div()
                     .flex_none()
@@ -771,7 +784,7 @@ pub(super) fn checklist(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &
                 }
             }),
         ));
-    Some(card(data, ctx, "Checklist", width, body))
+    Some(card(data, ctx, tr("Checklist"), width, body))
 }
 
 #[derive(IntoElement)]
@@ -905,11 +918,11 @@ pub(super) fn compare(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vi
         + 30.)
         .clamp(110., 170.);
     let scroll = Rc::new(OnceCell::new());
-    let label_cell = |text: String| PinnedKey {
+    let label_cell = |content: Div| PinnedKey {
         scroll: scroll.clone(),
         cell: row_cell(
             p,
-            muted(p, text).text_size(ctx.text_scale.reading_size(crate::theme::TypeRole::Meta)),
+            content.text_size(ctx.text_scale.reading_size(crate::theme::TypeRole::Meta)),
             false,
         )
             .flex_basis(px(label_width))
@@ -938,15 +951,16 @@ pub(super) fn compare(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vi
     let header = div().flex().flex_row_reverse().children(
         options
             .iter()
+            .enumerate()
             .zip(&option_widths)
             .rev()
-            .map(|((name, badge, _, _), width)| {
+            .map(|((o, (name, badge, _, _)), width)| {
                 let best = pick.as_ref() == Some(name);
                 row_cell(
                     p,
                     div()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
-                        .when(best, |el| el.child(tag(p, "Recommended", "good")))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(SelectableText::new(("compare-name", o), name.clone())))
+                        .when(best, |el| el.child(tag(p, tr("Recommended"), "good")))
                         .children(badge.clone().map(|badge| tag(p, badge, "neutral"))),
                     best,
                 )
@@ -955,53 +969,55 @@ pub(super) fn compare(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vi
                 .flex_shrink(1.)
                 .min_w(px(150.))
             }),
-    ).child(label_cell(String::new()));
+    ).child(label_cell(div()));
     let body = div()
         .child(header)
-        .children(keys.into_iter().map(|key| {
+        .children(keys.into_iter().enumerate().map(|(k, key)| {
             div().flex().flex_row_reverse().children(
                 options
                     .iter()
+                    .enumerate()
                     .zip(&option_widths)
                     .rev()
-                    .map(|((name, _, _, facts), width)| {
+                    .map(|((o, (name, _, _, facts)), width)| {
+                        let value = facts.get(key).and_then(fact).unwrap_or_else(|| "—".into());
                         row_cell(
                             p,
-                            div()
-                                .child(facts.get(key).and_then(fact).unwrap_or_else(|| "—".into())),
+                            div().child(SelectableText::new(("compare-fact", k * 4 + o), value)),
                             pick.as_ref() == Some(name),
                         )
                         .flex_basis(px(*width))
                         .flex_shrink(1.)
                         .min_w(px(150.))
                     }),
-            ).child(label_cell(key.clone()))
+            ).child(label_cell(muted_copy(p, ("compare-key", k), key.clone())))
         }))
         .when(options.iter().any(|(_, _, note, _)| note.is_some()), |el| {
             el.child(
                 div().flex().flex_row_reverse().children(
                     options
                         .iter()
+                        .enumerate()
                         .zip(&option_widths)
                         .rev()
-                        .map(|((name, _, note, _), width)| {
+                        .map(|((o, (name, _, note, _)), width)| {
                             row_cell(
                                 p,
-                                muted(p, note.clone().unwrap_or_default()),
+                                muted_copy(p, ("compare-note", o), note.clone().unwrap_or_default()),
                                 pick.as_ref() == Some(name),
                             )
                             .flex_basis(px(*width))
                             .flex_shrink(1.)
                             .min_w(px(150.))
                         }),
-                ).child(label_cell("Notes".into())),
+                ).child(label_cell(muted(p, tr("Notes")))),
             )
         });
     let width = label_width + option_widths.iter().sum::<f32>();
     Some(card(
         data,
         ctx,
-        "Comparison",
+        tr("Comparison"),
         width,
         PinnedTable {
             id: "compare-table", scroll,
@@ -1067,29 +1083,30 @@ pub(super) fn kv(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &VisualD
     let body = div()
         .px(px(16.))
         .py(px(6.))
-        .children(groups.into_iter().map(|(name, rows)| {
+        .children(groups.into_iter().enumerate().map(|(g, (name, rows))| {
             div()
-                .children(
-                    name.map(|name| muted(p, name).font_weight(FontWeight::SEMIBOLD).mt(px(7.))),
-                )
-                .children(rows.into_iter().map(|(key, value, hint)| {
+                .children(name.map(|name| {
+                    muted_copy(p, ("kv-group", g), name).font_weight(FontWeight::SEMIBOLD).mt(px(7.))
+                }))
+                .children(rows.into_iter().enumerate().map(move |(r, (key, value, hint))| {
+                    let at = g * 1000 + r;
                     div()
                         .flex()
                         .gap(px(20.))
                         .border_b_1()
                         .border_color(p.soft)
                         .py(px(7.))
-                        .child(muted(p, key).w(relative(0.37)).flex_shrink_0())
+                        .child(muted_copy(p, ("kv-key", at), key).w(relative(0.37)).flex_shrink_0())
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(value)
-                                .children(hint.map(|hint| muted(p, hint))),
+                                .child(SelectableText::new(("kv-value", at), value))
+                                .children(hint.map(|hint| muted_copy(p, ("kv-hint", at), hint))),
                         )
                 }))
         }));
-    Some(card(data, ctx, "Facts", 560., body))
+    Some(card(data, ctx, tr("Facts"), 560., body))
 }
 
 pub(super) fn proscons(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &VisualDiagnostic) -> Option<AnyElement> {
@@ -1123,23 +1140,24 @@ pub(super) fn proscons(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &V
         .map(Option::unwrap_or_default)
     };
     let columns =
-        |title: &'static str, mark: &'static str, kind: &'static str, values: Vec<String>| {
+        |title: &'static str, mark: &'static str, kind: &'static str, values: Vec<String>, option: usize| {
             div().min_w_0().flex_1().child(muted(p, title))
                 .when(values.iter().all(String::is_empty), |column| {
                     let scale = ctx.text_scale.multiplier() * ctx.stage.map_or(1., |stage| stage.scale);
-                    column.child(div().text_size(crate::theme::TypeRole::Meta.scaled(scale)).text_color(p.faint).child("None"))
+                    column.child(div().text_size(crate::theme::TypeRole::Meta.scaled(scale)).text_color(p.faint).child(tr("None")))
                 }).children(
                 values
                     .into_iter()
                     .filter(|p| !p.is_empty())
-                    .map(move |value| {
+                    .enumerate()
+                    .map(move |(i, value)| {
                         div()
                             .flex()
                             .items_start()
                             .gap(px(6.))
                             .py(px(3.))
                             .child(tag(p, mark, kind))
-                            .child(div().min_w_0().child(value))
+                            .child(div().min_w_0().child(SelectableText::new((title, option * 100 + i), value)))
                     }),
             )
         };
@@ -1167,28 +1185,28 @@ pub(super) fn proscons(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &V
                             .flex()
                             .gap(px(8.))
                             .mb(px(6.))
-                            .children(name)
-                            .when(best, |el| el.child(tag(p, "Recommended", "good"))),
+                            .children(name.map(|name| SelectableText::new(("proscons-name", index), name)))
+                            .when(best, |el| el.child(tag(p, tr("Recommended"), "good"))),
                     )
                     .child(
                         div()
                             .flex()
                             .gap(px(24.))
-                            .child(columns("Pros", "+", "good", points(item, "pros", index)?))
-                            .child(columns("Cons", "−", "bad", points(item, "cons", index)?)),
+                            .child(columns(tr("Pros"), "+", "good", points(item, "pros", index)?, index))
+                            .child(columns(tr("Cons"), "−", "bad", points(item, "cons", index)?, index)),
                     )
-                    .children(note.map(|note| muted(p, note).mt(px(7.)))),
+                    .children(note.map(|note| muted_copy(p, ("proscons-verdict", index), note).mt(px(7.)))),
             )
         })
         .collect::<Option<Vec<_>>>()?;
     Some(card(
         data,
         ctx,
-        "Pros and cons",
+        tr("Pros and cons"),
         640.,
         div()
             .children(options)
-            .children(verdict.map(|value| muted(p, format!("Verdict · {value}")).p(px(14.)))),
+            .children(verdict.map(|value| muted_copy(p, "proscons-final", trf("Verdict · {value}", &[("value", &value)])).p(px(14.)))),
     ))
 }
 
@@ -1204,8 +1222,8 @@ impl Score {
         let score = match value {
             Value::Null => Self::Empty,
             Value::Number(n) => Self::Number(n.as_f64()?, n.to_string()),
-            Value::Bool(true) => Self::Mark(1., "Good", "good"),
-            Value::Bool(false) => Self::Mark(0., "Poor", "bad"),
+            Value::Bool(true) => Self::Mark(1., tr("Good"), "good"),
+            Value::Bool(false) => Self::Mark(0., tr("Poor"), "bad"),
             Value::String(raw) if raw.is_empty() => Self::Empty,
             Value::String(raw) => {
                 let label = raw
@@ -1220,13 +1238,13 @@ impl Score {
                 }
                 match raw.trim().to_ascii_lowercase().as_str() {
                     "good" | "yes" | "y" | "true" | "pass" | "✓" | "✔" | "✅" | "+" => {
-                        Self::Mark(1., "Good", "good")
+                        Self::Mark(1., tr("Good"), "good")
                     }
                     "ok" | "okay" | "partial" | "some" | "mixed" | "fair" | "~" | "±" => {
-                        Self::Mark(0.5, "Partial", "warning")
+                        Self::Mark(0.5, tr("Partial"), "warning")
                     }
                     "bad" | "no" | "n" | "false" | "fail" | "poor" | "✗" | "✕" | "❌" | "-" => {
-                        Self::Mark(0., "Poor", "bad")
+                        Self::Mark(0., tr("Poor"), "bad")
                     }
                     _ => Self::Text(raw.clone()),
                 }
@@ -1396,7 +1414,7 @@ pub(super) fn matrix(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vis
                 row_cell(
                     p,
                     div()
-                        .child(div().font_weight(FontWeight::MEDIUM).child(name.clone()))
+                        .child(div().font_weight(FontWeight::MEDIUM).child(SelectableText::new(("matrix-name", i), name.clone())))
                         .when(best == Some(i) || badge.is_some(), |el| {
                             el.child(
                                 div()
@@ -1409,9 +1427,9 @@ pub(super) fn matrix(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vis
                                             tag(
                                                 p,
                                                 if pick.is_some() {
-                                                    "Recommended"
+                                                    tr("Recommended")
                                                 } else {
-                                                    "Top score"
+                                                    tr("Top score")
                                                 },
                                                 "good",
                                             )
@@ -1471,11 +1489,13 @@ pub(super) fn matrix(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vis
                                 })
                                 .into_any_element()
                         }
-                        Score::Text(value) => div().child(value.clone()).into_any_element(),
+                        Score::Text(value) => div()
+                            .child(SelectableText::new(("matrix-text", i * options.len() + j), value.clone()))
+                            .into_any_element(),
                     },
                     best == Some(j),
                 ).min_w(px(124.))
-            })).child(label_cell(muted(p, if weighted { format!("{name} ×{weight}") } else { name.clone() })))
+            })).child(label_cell(muted_copy(p, ("matrix-key", i), if weighted { format!("{name} ×{weight}") } else { name.clone() })))
     });
     let body = div().child(header).children(rows).when(show_total, |el| {
         el.child(
@@ -1502,11 +1522,11 @@ pub(super) fn matrix(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vis
                     ).min_w(px(124.))
                 }))
                 .child(label_cell(muted(p, if weighted {
-                    "Weighted score"
+                    tr("Weighted score")
                 } else if numeric.is_some() {
-                    "Average"
+                    tr("Average")
                 } else {
-                    "Overall"
+                    tr("Overall")
                 }).text_color(p.ink))),
         )
     });
@@ -1514,13 +1534,13 @@ pub(super) fn matrix(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vis
     Some(card_with_header(
         data,
         ctx,
-        "Scores",
+        tr("Scores"),
         width,
         PinnedTable {
             id: "matrix-table", scroll,
             body: body.w_full().min_w(px(110. + options.len() as f32 * 124.)),
         },
-        weighted.then(|| muted(p, "weighted").into_any_element()),
+        weighted.then(|| muted(p, tr("weighted")).into_any_element()),
     ))
 }
 
@@ -1574,9 +1594,9 @@ pub(super) fn files(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Visu
         let deleted = status.is_some_and(|(_, label, _)| label == "Deleted");
         let changed = status.is_some();
         let label = line.map_or_else(|| path.clone(), |line| format!("{path}:{line}"));
-        let path_tip = if deleted { label.clone() } else { format!("Open {label}") };
+        let path_tip = if deleted { label.clone() } else { trf("Open {label}", &[("label", &label)]) };
         let path_tip = match status {
-            Some((_, status, _)) => format!("{status} · {path_tip}"),
+            Some((_, status, _)) => format!("{} · {path_tip}", tr(status)),
             None => path_tip,
         };
         let desktop = ctx.desktop.clone();
@@ -1594,7 +1614,7 @@ pub(super) fn files(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Visu
                 .rounded(px(7.))
                 .px(px(10.))
                 .aria_label(match status {
-                    Some((_, status, _)) => format!("{status}: {label}"),
+                    Some((_, status, _)) => format!("{}: {label}", tr(status)),
                     None => label.clone(),
                 })
                 .focusable()
@@ -1840,7 +1860,7 @@ pub(super) fn beforeafter(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic:
             return Some(card(
                 data,
                 ctx,
-                "Before and after",
+                tr("Before and after"),
                 680.,
                 div()
                     .child(
@@ -1848,8 +1868,8 @@ pub(super) fn beforeafter(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic:
                             .flex()
                             .border_b_1()
                             .border_color(p.line)
-                            .child(heading(before_label, "Before", before_lang))
-                            .child(heading(after_label, "After", after_lang)),
+                            .child(heading(before_label, tr("Before"), before_lang))
+                            .child(heading(after_label, tr("After"), after_lang)),
                     )
                     .child(CodeDiff { files, height })
                     .children(note.map(|note| muted(p, note).p(px(12.)))),
@@ -1900,21 +1920,21 @@ pub(super) fn beforeafter(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic:
     Some(card(
         data,
         ctx,
-        "Before and after",
+        tr("Before and after"),
         680.,
         div()
             .child(
                 div()
                     .flex()
                     .child(pane(
-                        before_label.unwrap_or_else(|| "Before".into()),
+                        before_label.unwrap_or_else(|| tr("Before").into()),
                         before_lang,
                         a,
                         removed,
                         false,
                     ))
                     .child(pane(
-                        after_label.unwrap_or_else(|| "After".into()),
+                        after_label.unwrap_or_else(|| tr("After").into()),
                         after_lang,
                         b,
                         added,
@@ -2124,7 +2144,7 @@ impl Node {
         );
         let label = format!(
             "{}{name}",
-            if self.directory { "Folder: " } else { "File: " }
+            if self.directory { tr("Folder: ") } else { tr("File: ") }
         );
         let status_name = self.status.map(|(_, label, _)| label);
         let label = match status_name {
@@ -2281,7 +2301,7 @@ pub(super) fn tree(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Visua
     Some(card(
         data,
         ctx,
-        "File tree",
+        tr("File tree"),
         600.,
         TreeBody {
             nodes,

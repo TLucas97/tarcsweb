@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { CodeFrame, CopyBtn } from './Code.tsx';
 import { FxBtn } from './Focus.tsx';
@@ -53,7 +54,7 @@ function useFigure(box: RefObject<HTMLDivElement | null>, cache: Cache, src: str
     if (key === null || out || !near) return;
     let stop = false;
     draw(src)
-      .then((o) => (cache.set(key, o), o), (): Out => ({ error: 'the renderer did not load' }))
+      .then((o) => (cache.set(key, o), o), (): Out => ({ error: tr('the renderer did not load') }))
       .then((o) => !stop && setGot({ key, out: o }));
     return () => {
       stop = true;
@@ -95,16 +96,16 @@ export function MermaidFrame({ code, done }: { code: string; done: boolean }) {
         <div className="frame mdf-dia">
           <div className="fh">
             <span className="n mono">mermaid</span>
-            <SendTextBtn text={() => fenced(code, 'mermaid')} what="the diagram" />
+            <SendTextBtn text={() => fenced(code, 'mermaid')} what={tr('the diagram')} />
             <CopyBtn code={code} />
-            <FxBtn label="Diagram" />
+            <FxBtn label={tr('Diagram')} />
           </div>
           <div className="mdf-svg" dangerouslySetInnerHTML={{ __html: out.html }} />
         </div>
       ) : (
         <>
           <CodeFrame code={code} lang="mermaid" done={done} />
-          {out && <p className="mdf-err">Could not draw the diagram: {out.error}</p>}
+          {out && <p className="mdf-err">{tr('Could not draw the diagram: {error}', { error: out.error })}</p>}
         </>
       )}
     </div>
@@ -133,7 +134,7 @@ export function MathFrame({ tex, done }: { tex: string; done: boolean }) {
       ) : (
         <>
           <CodeFrame code={tex} lang="math" done={done} />
-          {out && <p className="mdf-err">Could not draw the formula: {out.error}</p>}
+          {out && <p className="mdf-err">{tr('Could not draw the formula: {error}', { error: out.error })}</p>}
         </>
       )}
     </div>

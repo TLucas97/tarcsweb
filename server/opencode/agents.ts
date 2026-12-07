@@ -5,6 +5,8 @@ import type { CodexHost } from '../codex/agents.ts';
 import { changeTexts, changeDetail } from '../codex/agents.ts';
 import { lastStamp } from '../agents.ts';
 import { displayPath, oneLine } from '../text.ts';
+import { tr } from '../i18n.ts';
+import { say } from '../modelText.ts';
 import { tuning } from '../profile.ts';
 import { opencodeAccount } from './account.ts';
 import { opencode, type PermissionRequest } from './client.ts';
@@ -24,9 +26,16 @@ type Run = {
   actRevs: WeakMap<WatchEntry, number>; dropped: number; open: Map<string, WatchEntry>;
   unsub: () => void; idle?: ReturnType<typeof setTimeout>; chain: Promise<void>;
 };
-const DEV_NOTE = `You run as a background subagent of another coding agent in tarcsweb. The user watches your activity in the agents panel.
+const devNote = () => say(`You run as a background subagent of another coding agent in tarcsweb. The user watches your activity in the agents panel.
 - For work with 3 or more steps, keep your todo list up to date.
-- End with a short report: what you did, files changed, and anything unfinished or uncertain.`;
+- End with a short report: what you did, files changed, and anything unfinished or uncertain.`,
+`Você roda como subagente em segundo plano de outro agente de código no tarcsweb. O usuário acompanha a sua atividade no painel de agentes.
+- Para trabalho com 3 ou mais passos, mantenha a sua lista de tarefas atualizada.
+- Termine com um relatório curto: o que você fez, os arquivos alterados e o que ficou inacabado ou incerto.
+- Escreva suas mensagens, a lista de tarefas e o relatório em português do Brasil. Código, identificadores e conteúdo de arquivos mantêm o idioma que o projeto já usa.`);
+const closedText = () => tr('The session is closed.');
+const tooMany = () => say(`${tuning().opencodeAgents} OpenCode agents are already running. Wait for one to finish or stop one first.`, `${tuning().opencodeAgents} agentes OpenCode já estão rodando. Espere um terminar ou pare um antes.`);
+const loginTip = () => say('Run `opencode auth login` in a terminal.', 'Rode `opencode auth login` em um terminal.');
 const errText = (e: unknown) => e instanceof Error ? e.message : String(e);
 
 export class OpencodeAgents {
@@ -37,33 +46,36 @@ export class OpencodeAgents {
   constructor(host: CodexHost) { this.host = host; }
 
   async start(args: OpencodeStartArgs, id: string) {
-    if (this.closed) throw new Error('The session is closed.');
+    if (this.closed) throw new Error(closedText());
     if (this.starting + [...this.runs.values()].filter(r => r.state === 'running').length >= tuning().opencodeAgents) {
-      throw new Error(`${tuning().opencodeAgents} OpenCode agents are already running. Wait for one to finish or stop one first.`);
+      throw new Error(tooMany());
     }
     this.starting++;
     let thread: OpencodeThread | undefined;
     try {
       const cwd = args.cwd ? resolve(this.host.cwd, args.cwd) : this.host.cwd;
-      if (!(await stat(cwd).then(s => s.isDirectory(), () => false))) throw new Error(`The folder ${cwd} does not exist.`);
+      if (!(await stat(cwd).then(s => s.isDirectory(), () => false))) throw new Error(say(`The folder ${cwd} does not exist.`, `A pasta ${cwd} não existe.`));
       const location = { directory: cwd };
       const status = await opencodeAccount.get(location);
-      if (!status.installed) throw new Error('The opencode CLI is not installed. Install OpenCode 2.x first.');
-      if (!status.versionOk) throw new Error('OpenCode 2.x is required.');
-      if (!status.connected) throw new Error(`No usable OpenCode model. Run \`opencode auth login\` in a terminal.${status.error ? ` ${status.error}` : ''}`);
+      if (!status.installed) throw new Error(say('The opencode CLI is not installed. Install OpenCode 2.x first.', 'A CLI opencode não está instalada. Instale antes o OpenCode 2.x.'));
+      if (!status.versionOk) throw new Error(say('OpenCode 2.x is required.', 'É preciso ter o OpenCode 2.x.'));
+      if (!status.connected) throw new Error(`${say('No usable OpenCode model.', 'Nenhum modelo OpenCode utilizável.')} ${loginTip()}${status.error ? ` ${status.error}` : ''}`);
       const defaultModel = args.model ? null : (await opencode.defaultModel(location)).data;
       const model = args.model ?? (defaultModel ? `opencode:${defaultModel.providerID}/${defaultModel.id}` : null);
-      if (!model) throw new Error('No usable OpenCode default model. Run `opencode auth login` in a terminal.');
+      if (!model) throw new Error(`${say('No usable OpenCode default model.', 'Nenhum modelo padrão do OpenCode utilizável.')} ${loginTip()}`);
       const catalog = await opencodeAccount.models(location);
       const selected = catalog.find(m => m.id === model);
-      if (!selected) throw new Error(`OpenCode model ${model} is unavailable. Run \`opencode auth login\` in a terminal.`);
-      if (args.effort && !selected.efforts.includes(args.effort)) throw new Error(`OpenCode variant ${args.effort} is unavailable for ${model}. Available variants: ${selected.efforts.join(', ') || 'none'}.`);
-      thread = await startThread({ cwd, model, effort: args.effort, mode: this.host.mode(), instructions: DEV_NOTE, subagents: false });
+      if (!selected) throw new Error(`${say(`OpenCode model ${model} is unavailable.`, `O modelo OpenCode ${model} não está disponível.`)} ${loginTip()}`);
+      if (args.effort && !selected.efforts.includes(args.effort)) {
+        const list = selected.efforts.join(', ');
+        throw new Error(say(`OpenCode variant ${args.effort} is unavailable for ${model}. Available variants: ${list || 'none'}.`, `A variante ${args.effort} do OpenCode não está disponível para ${model}. Variantes disponíveis: ${list || 'nenhuma'}.`));
+      }
+      thread = await startThread({ accountId: this.host.accountId, cwd, model, effort: args.effort, mode: this.host.mode(), instructions: devNote(), subagents: false });
       await hiddenThreads.add(thread.id);
-      if (this.closed) throw new Error('The session is closed.');
+      if (this.closed) throw new Error(closedText());
       const now = Date.now();
       const r: Run = {
-        id, name: oneLine(args.description || 'OpenCode agent', 80), task: args.prompt.slice(0, 4000), thread,
+        id, name: oneLine(args.description || tr('OpenCode agent'), 80), task: args.prompt.slice(0, 4000), thread,
         state: 'running', startedAt: now, endedAt: null, lastAt: now, pending: 0, rev: 0,
         text: '', final: '', result: null, error: null, live: null, plan: [], planAt: now, planLast: now,
         files: new Map(), tokens: null, used: null, window: selected.contextWindow, activity: 'Starting', toolUses: 0, shell: false,
@@ -88,10 +100,10 @@ export class OpencodeAgents {
 
   async message(id: string, text: string) {
     const r = this.find(id);
-    if (!r) throw new Error(`No OpenCode agent with id ${id}.`);
-    if (r.thread.closed) throw new Error('This OpenCode agent is closed. Start a new agent.');
+    if (!r) throw new Error(tr('No OpenCode agent with id {id}.', { id }));
+    if (r.thread.closed) throw new Error(tr('This OpenCode agent is closed. Start a new agent.'));
     if (r.state !== 'running' && this.starting + [...this.runs.values()].filter(run => run.state === 'running').length >= tuning().opencodeAgents) {
-      throw new Error(`${tuning().opencodeAgents} OpenCode agents are already running. Wait for one to finish or stop one first.`);
+      throw new Error(tooMany());
     }
     clearTimeout(r.idle);
     r.followUps.push({ at: Date.now(), text: text.slice(0, 4000) });
@@ -196,7 +208,7 @@ export class OpencodeAgents {
         r.idle = setTimeout(() => void r.thread.close().catch(error => console.warn('[opencode] agent close failed', error)), 15 * 60_000); r.idle.unref(); break;
       case 'closed':
         clearTimeout(r.idle);
-        if (r.state === 'running') { r.error ??= r.stopping ? null : 'OpenCode stopped before finishing.'; this.finish(r, r.stopping ? 'stopped' : 'failed'); }
+        if (r.state === 'running') { r.error ??= r.stopping ? null : tr('OpenCode stopped before finishing.'); this.finish(r, r.stopping ? 'stopped' : 'failed'); }
         r.unsub(); break;
       default: return;
     }
@@ -226,7 +238,7 @@ export class OpencodeAgents {
     if (output !== undefined) entry.out = output.slice(-600);
     if (ended) {
       entry.end = Date.now();
-      if (tool.status === 'failed') { entry.err = true; entry.why = tool.error ?? 'Failed'; }
+      if (tool.status === 'failed') { entry.err = true; entry.why = tool.error ?? tr('Failed'); }
       r.open.delete(tool.id);
       if (tool.status === 'completed' && tool.edits?.length) r.chain = r.chain.then(() => this.edited(r, tool.edits!)).catch(error => console.warn('[opencode] file change not recorded', error));
     }
@@ -241,7 +253,7 @@ export class OpencodeAgents {
       const after = texts ? texts.after : edit.after ?? null;
       const add = texts?.add ?? (after?.split('\n').length ?? 0);
       const rm = texts?.rm ?? (before?.split('\n').length ?? 0);
-      this.host.edited(r.id, path, before, after, before === null || after === null ? 'Diff not available' : null, add, rm);
+      this.host.edited(r.id, path, before, after, before === null || after === null ? tr('Diff not available') : null, add, rm);
       const key = displayPath(this.host.cwd, path);
       const prev = r.files.get(key);
       r.files.delete(key); r.files.set(key, { path: key, mode: 'edited', add: (prev?.add ?? 0) + add, rm: (prev?.rm ?? 0) + rm, at: Date.now() });
@@ -274,7 +286,8 @@ export class OpencodeAgents {
     if (r.reported || r.stopping === 'session' || r.stopping === 'agent') return;
     r.reported = true;
     const status = state === 'done' ? 'completed' : state === 'stopped' ? 'killed' : 'failed';
-    this.host.report(`<task-notification>\n<task-id>${r.thread.id}</task-id>\n<tool-use-id>${r.id}</tool-use-id>\n<status>${status}</status>\n<summary>OpenCode agent "${r.name}" ${status}${r.error ? `: ${r.error}` : ''}</summary>\n<result>${(r.result ?? '').slice(0, 6000)}</result>\n</task-notification>\nThis is the result of OpenCode agent ${r.id}. Send a follow-up with mcp__app__opencode_message if needed.`, r.id);
+    const how = say(status, state === 'done' ? 'terminou' : state === 'stopped' ? 'foi parado' : 'falhou');
+    this.host.report(`<task-notification>\n<task-id>${r.thread.id}</task-id>\n<tool-use-id>${r.id}</tool-use-id>\n<status>${status}</status>\n<summary>${say('OpenCode agent', 'Agente OpenCode')} "${r.name}" ${how}${r.error ? `: ${r.error}` : ''}</summary>\n<result>${(r.result ?? '').slice(0, 6000)}</result>\n</task-notification>\n${say(`This is the result of OpenCode agent ${r.id}. Send a follow-up with mcp__app__opencode_message if needed.`, `Este é o resultado do agente OpenCode ${r.id}. Mande uma continuação com mcp__app__opencode_message se precisar.`)}`, r.id);
   }
   private trim() {
     for (const [id, r] of this.runs) {

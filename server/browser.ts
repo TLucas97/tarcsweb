@@ -1,4 +1,5 @@
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { tr } from './i18n.ts';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, chmod, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
@@ -1051,7 +1052,7 @@ class BrowserHost {
     if (m?.type === 'feedback') {
       // Only a capture the user asked for reports a failure; hover and off have nothing to say without a page.
       const asked = m.action === 'pick' || m.action === 'screenshot';
-      if (!cdp || !s) return void (asked && this.sendTo(ws, JSON.stringify({ type: 'feedback', error: 'The browser is not running' })));
+      if (!cdp || !s) return void (asked && this.sendTo(ws, JSON.stringify({ type: 'feedback', error: tr('The browser is not running') })));
       try {
         const item = await browserFeedback(cdp, s, m);
         if (item) this.sendTo(ws, JSON.stringify({ type: 'feedback', item } satisfies BrowserServerMessage));
@@ -1460,7 +1461,7 @@ class BrowserHost {
     if (this.state.setupWindow || this.closing) return;
     const f = this.found ?? (await this.detect(AbortSignal.timeout(2 * STEP_MS)).catch(() => null));
     if (this.state.setupWindow || this.closing) return;
-    const why = !f?.chrome || f.display !== 'xvfb' || this.claudeWhyNot || !deskMode() ? 'The setup window needs a desktop display and a Chrome that can run Claude in Chrome.'
+    const why = !f?.chrome || f.display !== 'xvfb' || this.claudeWhyNot || !deskMode() ? tr('The setup window needs a desktop display and a Chrome that can run Claude in Chrome.')
       : this.leases.size ? 'An agent is using the browser right now. Try again once its call ends.'
       : this.rec || this.state.rec ? 'Stop the recording first.' : null;
     if (why) return this.set({ setupError: why });
@@ -1482,11 +1483,11 @@ class BrowserHost {
       await mkdir(PROFILE, { recursive: true });
       await this.claim(r);
       if (stale()) return;
-      if (!(await this.portReady())) throw new Error(`Port ${this.port} is taken by another program, so the setup window cannot open DevTools there.`);
+      if (!(await this.portReady())) throw new Error(tr('Port {port} is taken by another program, so the setup window cannot open DevTools there.', { port: this.port }));
       const { chrome: found } = await this.detect(signal);
       const desk = deskMode();
       if (stale()) return;
-      if (!found || !desk) throw new Error('No Chrome or desktop display was found for the setup window.');
+      if (!found || !desk) throw new Error(tr('No Chrome or desktop display was found for the setup window.'));
       await nativeHost(found).catch((e) => console.log(`browser: native host setup failed: ${fault(e)}`));
       const url = await setupUrl();
       if (stale()) return;
@@ -1496,9 +1497,9 @@ class BrowserHost {
       r.chrome = chrome;
       this.track(chrome, true);
       chrome.stderr!.on('data', (d: Buffer) => (err = (err + d).slice(-4000)));
-      chrome.once('error', (e) => this.deskGone(r, `The setup window could not open: ${e.message}`));
+      chrome.once('error', (e) => this.deskGone(r, tr('The setup window could not open: {error}', { error: e.message })));
       // The owner closing the window ends Chrome; an exit before any tab showed up is a failed start.
-      chrome.once('exit', (code, sig) => this.deskGone(r, this.deskSeen || code === 0 ? null : `The setup window closed (${sig ?? `exit code ${code}`}). ${tail(err)}`.trim()));
+      chrome.once('exit', (code, sig) => this.deskGone(r, this.deskSeen || code === 0 ? null : tr('The setup window closed ({reason}). {details}', { reason: sig ?? tr('exit code {code}', { code: String(code) }), details: tail(err) }).trim()));
       await rename(await writeAside(OWNER, { server: process.pid, run: r.run, chrome: chrome.pid }), OWNER);
       const path = await this.waitPort(r, chrome, stale);
       const ws = await Cdp.open(`ws://127.0.0.1:${this.port}${path}`, signal);

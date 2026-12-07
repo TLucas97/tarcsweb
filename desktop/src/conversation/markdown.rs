@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use super::{
     Row, copy_button,
     images::{ConversationImage, Images},
@@ -55,6 +56,85 @@ pub(super) struct PreparedSource {
     tints: Vec<(usize, std::ops::Range<usize>)>,
     pub(super) shown: SharedString,
     features: MarkdownFeatures,
+    shorts: Option<Arc<std::collections::HashMap<usize, String>>>,
+}
+
+/// Values kept after their element unmounts, keyed by the element's path, so a row scrolled back
+/// into view or a session switched back to reuses its parse and highlights.
+pub(super) struct Retained<V> {
+    entries: std::collections::HashMap<gpui::GlobalElementId, (V, u64, usize)>,
+    clock: u64,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl<V: Clone> Retained<V> {
+    pub(super) fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self { entries: Default::default(), clock: 0, bytes: 0, max_entries, max_bytes }
+    }
+
+    pub(super) fn get(&self, key: &gpui::GlobalElementId) -> Option<&V> {
+        self.entries.get(key).map(|(value, _, _)| value)
+    }
+
+    pub(super) fn keep(&mut self, key: gpui::GlobalElementId, value: V, bytes: usize) {
+        self.clock += 1;
+        if let Some((_, _, old)) = self.entries.insert(key, (value, self.clock, bytes)) {
+            self.bytes -= old;
+        }
+        self.bytes += bytes;
+        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, (_, at, _))| *at).map(|(key, _)| key.clone()) else {
+                break;
+            };
+            if let Some((_, _, size)) = self.entries.remove(&oldest) {
+                self.bytes -= size;
+            }
+        }
+    }
+}
+
+// A retained text view state holds its parsed document and layout on top of the source.
+pub(super) const RETAINED_OVERHEAD: usize = 4096;
+
+thread_local! {
+    static RETAINED_CODE: RefCell<Retained<(SharedString, Entity<TextViewState>)>> =
+        RefCell::new(Retained::new(64, 4 << 20));
+}
+
+struct CodeState {
+    source: SharedString,
+    state: Entity<TextViewState>,
+    _observe: gpui::Subscription,
+}
+
+/// A highlighted code block's text view state, kept across unmounts while its code is unchanged.
+fn retained_code(source: SharedString, window: &mut Window, cx: &mut App) -> Entity<TextViewState> {
+    let key = window.with_global_id("highlighted-code".into(), |id, _| id.clone());
+    let lookup = key.clone();
+    let initial = source.clone();
+    let slot = window.use_keyed_state("highlighted-code", cx, move |_, cx| {
+        let kept = RETAINED_CODE.with_borrow(|retained| {
+            retained.get(&lookup).filter(|(text, _)| *text == initial).map(|(_, state)| state.clone())
+        });
+        let state = kept.unwrap_or_else(|| cx.new(|cx| TextViewState::markdown(&initial, cx)));
+        CodeState {
+            _observe: cx.observe(&state, |_, _, cx| cx.notify()),
+            source: initial,
+            state,
+        }
+    });
+    let state = slot.update(cx, |slot, cx| {
+        if slot.source != source {
+            slot.state.update(cx, |state, cx| state.set_text(&source, cx));
+            slot.source = source.clone();
+        }
+        slot.state.clone()
+    });
+    let bytes = source.len() + RETAINED_OVERHEAD;
+    RETAINED_CODE.with_borrow_mut(|retained| retained.keep(key, (source, state.clone()), bytes));
+    state
 }
 
 #[derive(Clone, Copy)]
@@ -131,19 +211,16 @@ pub(super) fn visible_source(session: &str, row: &Row, live: bool) -> PreparedSo
             raw
         };
         let features = MarkdownFeatures::scan(&text);
+        let shorts = features.stretch.then(|| Arc::new(stretch::shorts(&row.text)));
         PreparedSource {
             text,
             tints,
             shown,
             features,
+            shorts,
         }
     };
     // A streaming row stays cached so frames between deltas skip the rebuild.
-    if !live && row.text.len() > 16_384 {
-        // Drops the streaming copy this row left when it finished.
-        RECENT_MARKDOWN.with_borrow_mut(|recent| recent.retain(|entry| entry.id != row.id || entry.session != session));
-        return prepare();
-    }
     RECENT_MARKDOWN.with_borrow_mut(|recent| {
         let hit = recent.iter().position(|entry| {
             entry.id == row.id
@@ -169,8 +246,10 @@ pub(super) fn visible_source(session: &str, row: &Row, live: bool) -> PreparedSo
         };
         let source = entry.prepared.clone();
         recent.push_back(entry);
-        if recent.len() > 24 {
-            recent.pop_front();
+        let mut bytes: usize = recent.iter().map(|entry| entry.raw.len()).sum();
+        while recent.len() > 128 || bytes > 8 << 20 {
+            let Some(oldest) = recent.pop_front() else { break };
+            bytes -= oldest.raw.len();
         }
         source
     })
@@ -353,10 +432,11 @@ impl Desktop {
         let id = row.id.clone();
         let entity = entity.clone();
         let features = source.features;
+        let shorts = source.shorts;
         let view = move |view: TextView, cx: &App, document: &RenderedText, reading| {
             let app = entity.read(cx);
             let row = &app.store.active.transcript.rows[index];
-            app.markdown_document(row, index, &entity, features, live, view, document, reading)
+            app.markdown_document(row, index, &entity, features, shorts, live, view, document, reading)
         };
         let text = super::find::MessageText {
             source: source.text,
@@ -394,6 +474,7 @@ impl Desktop {
         index: usize,
         entity: &Entity<Self>,
         features: MarkdownFeatures,
+        shorts: Option<Arc<std::collections::HashMap<usize, String>>>,
         live: bool,
         view: TextView,
         document: &RenderedText,
@@ -499,7 +580,7 @@ impl Desktop {
                     desktop: gfm_desktop.clone(),
                     text: source,
                     prefix: "",
-                    tooltip: "Attach this table to your message",
+                    tooltip: tr("Attach this table to your message"),
                     icon_only: false,
                     font_size: text_scale.reading_size(TypeRole::Meta),
                 };
@@ -513,7 +594,7 @@ impl Desktop {
                     .in_focus(|style| style.opacity(1.))
                     .child(draft.clone())
                     .child(
-                        markdown_focus_button("read-table", "Table".into(), draft, palette, multiplier,
+                        markdown_focus_button("read-table", tr("Table").into(), draft, palette, multiplier,
                             move |_| inline_size, None)
                         // The web toolbar shows the ⤢ glyph, with the label as its tooltip.
                         .label("")
@@ -529,7 +610,7 @@ impl Desktop {
                 if let Some(path) = local_image_path(url) {
                     super::images::open_viewer(
                         path,
-                        "Image".into(),
+                        tr("Image").into(),
                         link_desktop.clone(),
                         window,
                         cx,
@@ -602,7 +683,7 @@ impl Desktop {
                 row_id: row_id.clone(),
                 index,
                 palette,
-                shorts: Arc::new(stretch::shorts(&row.text)),
+                shorts: shorts.unwrap_or_else(|| Arc::new(stretch::shorts(&row.text))),
                 find: stretch_search,
             })
         } else {
@@ -641,7 +722,7 @@ impl Desktop {
                         MarkdownNode::new("tarcsweb-table", table)
                             .text(code.value.clone())
                             .markdown(raw.to_owned())
-                            .accessibility_label("Table"),
+                            .accessibility_label(tr("Table")),
                     );
                 }
                 if code.lang.as_deref() != Some("ui") {
@@ -659,7 +740,7 @@ impl Desktop {
                             )
                             .text(code.value.clone())
                             .markdown(raw.to_owned())
-                            .accessibility_label("Code"),
+                            .accessibility_label(tr("Code")),
                         );
                     }
                     return None;
@@ -684,7 +765,7 @@ impl Desktop {
                     MarkdownNode::new("tarcsweb-ui", fence)
                         .text(code.value.clone())
                         .markdown(raw.to_owned())
-                        .accessibility_label("Inline card"),
+                        .accessibility_label(tr("Inline card")),
                 )
             })
             .markdown_block_renderer("tarcsweb-plain-code", move |node, _, _| {
@@ -742,9 +823,13 @@ impl Desktop {
                     );
                     let source =
                         format!("{fence}{}\n{code}\n{fence}", lang.as_deref().unwrap_or(""));
-                    highlighted_code(source.into(), palette, px(font_size), line_height)
-                        .selectable(false)
-                        .into_any_element()
+                    RetainedCode {
+                        source: source.into(),
+                        palette,
+                        font: px(font_size),
+                        line: line_height,
+                    }
+                    .into_any_element()
                 };
                 let offset = node.source_range().map_or(0, |range| range.start);
                 let frame_bounds = Rc::new(Cell::new(Bounds::default()));
@@ -867,7 +952,7 @@ impl Desktop {
                     )
                     .text(code.value.clone())
                     .markdown(raw.to_owned())
-                    .accessibility_label("Code"),
+                    .accessibility_label(tr("Code")),
                 )
             })
             .markdown_block_renderer("tarcsweb-folded-code", move |node, _, cx| {
@@ -954,9 +1039,9 @@ impl Desktop {
                     .child(toggle_button(
                         key,
                         if open {
-                            "Show less".to_owned()
+                            tr("Show less").to_owned()
                         } else {
-                            format!("Show all {lines} lines")
+                            trf("Show all {n} lines", &[("n", &lines)])
                         },
                         open,
                         row,
@@ -1067,6 +1152,37 @@ impl Desktop {
                     });
                 });
             }
+            let reason = match reason.as_str() {
+                "Render error" => tr("Render error").to_owned(),
+                "The closing fence is missing." => tr("The closing fence is missing.").to_owned(),
+                raw => {
+                    if let Some(value) = raw.strip_prefix("Unknown type ") {
+                        trf("Unknown type {value}", &[("value", &value)])
+                    } else if let Some((field, problem)) = raw.split_once(": ") {
+                        const PROBLEMS: &[&str] = &[
+                            "Expected an object", "Expected a string", "Expected text", "Expected nonempty text",
+                            "Expected text or an array of text", "Expected nonempty text or a title",
+                            "Expected a status value", "Expected a step number or label", "Expected text or a boolean",
+                            "Invalid fact rows", "Expected a list or object", "Expected at least one fact",
+                            "Expected a list of points", "Expected an option object", "Expected a list of nonnegative weights",
+                            "Expected a positive number", "Expected a nonnegative weight", "Expected scores",
+                            "Invalid score", "Expected a path or file object", "Expected at least one file path",
+                            "Expected text or a code object", "Expected a list of paths",
+                            "Expected a nonnegative whole number", "Expected at least one tree node", "Invalid block",
+                            "Expected 1 to 12 criteria", "Expected 1 to 4 options", "Expected 1 to 6 options",
+                            "Expected 2 to 4 options", "Expected a list of up to 60 files",
+                        ];
+                        if let Some(max) = problem.strip_prefix("Expected 1 to ").and_then(|value| value.strip_suffix(" entries")) {
+                            trf("{field}: Expected 1 to {max} entries", &[("field", &field), ("max", &max)])
+                        } else {
+                            let problem = PROBLEMS.iter().find(|&&key| key == problem).map_or(problem, |key| tr(key));
+                            format!("{field}: {problem}")
+                        }
+                    } else {
+                        reason
+                    }
+                }
+            };
             let code_session = render_session.clone();
             let code_desktop = render_weak.clone();
             div()
@@ -1097,7 +1213,7 @@ impl Desktop {
                         .gap_x(px(8.))
                         .text_color(palette.muted)
                         .text_size(text_scale.reading_size(TypeRole::Meta))
-                        .child("This visual could not be drawn")
+                        .child(tr("This visual could not be drawn"))
                         .child(div().min_w_0().text_color(palette.faint).child(reason)),
                 )
                 .into_any_element()
@@ -1294,7 +1410,7 @@ fn media_thumbnail(
         .role(Role::Button)
         .focusable()
         .tab_stop(true)
-        .aria_label(format!("Open {alt}"))
+        .aria_label(trf("Open {alt}", &[("alt", &alt)]))
         .cursor_pointer()
         .self_start()
         .max_w_full()
@@ -1515,7 +1631,7 @@ impl MarkdownPlugin for InlineMedia {
         };
         let media = markdown_image(path, image, self.web_url.as_deref())?;
         let label = if label.is_empty() {
-            "Image".to_owned()
+            tr("Image").to_owned()
         } else {
             label
         };
@@ -1852,9 +1968,9 @@ impl MarkdownPlugin for StretchLink {
             Button::new(("stretch", key)).cursor_pointer()
                 .text()
                 .accessibility_label(if open {
-                    "Show less".to_owned()
+                    tr("Show less").to_owned()
                 } else {
-                    format!("Show more: {short}")
+                    trf("Show more: {short}", &[("short", &short)])
                 })
                 .h(line_height)
                 .line_height(line_height)
@@ -2160,6 +2276,12 @@ fn code_width(code: &str, font: Pixels, zoom: f32) -> Pixels {
 }
 
 fn highlighted_code(source: SharedString, palette: Palette, font: Pixels, line: Pixels) -> TextView {
+    TextView::markdown("highlighted-code", source)
+        .style(highlighted_code_style(palette, font, line))
+        .code_block_actions(|_, _, _| div())
+}
+
+fn highlighted_code_style(palette: Palette, font: Pixels, line: Pixels) -> TextViewStyle {
     let mut style = TextViewStyle::default().code_block(
         StyleRefinement::default()
             .font_family(CODE_FONT)
@@ -2170,9 +2292,25 @@ fn highlighted_code(source: SharedString, palette: Palette, font: Pixels, line: 
             .bg(gpui::transparent_black()),
     );
     style.highlight_theme = palette.appearance.syntax_theme();
-    TextView::markdown("highlighted-code", source)
-        .style(style)
-        .code_block_actions(|_, _, _| div())
+    style
+}
+
+/// A reply's highlighted code block, whose parse and highlights outlive the row's unmount.
+#[derive(IntoElement)]
+struct RetainedCode {
+    source: SharedString,
+    palette: Palette,
+    font: Pixels,
+    line: Pixels,
+}
+
+impl RenderOnce for RetainedCode {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        TextView::new(&retained_code(self.source, window, cx))
+            .style(highlighted_code_style(self.palette, self.font, self.line))
+            .code_block_actions(|_, _, _| div())
+            .selectable(false)
+    }
 }
 
 fn numbered_code(
@@ -2238,9 +2376,9 @@ fn code_header(
 ) -> (gpui::Div, gpui::Stateful<gpui::Div>) {
     let language = lang.unwrap_or_else(|| "text".into());
     let title = if language.as_str() == "text" {
-        "Code".into()
+        tr("Code").into()
     } else {
-        format!("{language} code").into()
+        trf("{language} code", &[("language", &language)]).into()
     };
     let action_size = TypeRole::Meta.scaled(scale);
     let line_count = code.split('\n').count();
@@ -2257,7 +2395,7 @@ fn code_header(
             desktop: desktop.clone(),
             text: format!("{fence}{language}\n{code}\n{fence}").into(),
             prefix: "",
-            tooltip: "Attach this code to your message",
+            tooltip: tr("Attach this code to your message"),
             icon_only: false,
             font_size: action_size,
         }
@@ -2315,8 +2453,8 @@ fn markdown_focus_button(
 ) -> Button {
     Button::new(id)
         .ghost()
-        .tooltip("Full screen")
-        .accessibility_label(format!("Open {title} full screen"))
+        .tooltip(tr("Full screen"))
+        .accessibility_label(trf("Open {title} full screen", &[("title", &title)]))
         .on_click(move |_, window, cx| {
             let source = draft.text.clone();
             let body_draft = draft.clone();
@@ -2834,7 +2972,7 @@ fn image_block(raw: &str, web_url: Option<&str>) -> Option<(ConversationImage, S
     let label = if label.is_empty() {
         match &media {
             ConversationImage::Local(path) => path.file_name()?.to_string_lossy().into_owned(),
-            ConversationImage::Remote(_) => "Image".to_owned(),
+            ConversationImage::Remote(_) => tr("Image").to_owned(),
         }
     } else {
         label.to_owned()
@@ -3000,9 +3138,9 @@ pub(crate) fn open_app_link(
                 highlighted_code(source.clone(), palette, font, font * 1.5).into_any_element()
             }
             Some(Err(())) => div().id("file-preview-error").role(Role::Alert)
-                .child("File preview unavailable").into_any_element(),
+                .child(tr("File preview unavailable")).into_any_element(),
             None => div().id("file-preview-loading").role(Role::Status)
-                .child("Loading…").into_any_element(),
+                .child(tr("Loading…")).into_any_element(),
         }
     });
     open_focus(overlay, window, cx);

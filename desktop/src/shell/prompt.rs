@@ -104,7 +104,7 @@ impl Desktop {
                 .child(
                     Button::new("use-prompt-suggestion").cursor_pointer()
                         .ghost()
-                        .label("Use suggestion")
+                        .label(crate::i18n::tr("Use suggestion"))
                         .on_click(cx.listener(|app, _, window, cx| {
                             app.accept_prompt_suggestion(window, cx);
                             cx.notify();
@@ -113,7 +113,7 @@ impl Desktop {
                 .child(
                     Button::new("dismiss-prompt-suggestion").cursor_pointer()
                         .ghost()
-                        .label("Dismiss")
+                        .label(crate::i18n::tr("Dismiss"))
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.prompt_suggestion = None;
                             cx.notify();

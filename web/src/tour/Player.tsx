@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { useLayoutEffect, useRef, type KeyboardEvent } from 'react';
 import { FOSI, XIcon, reduceMotion, trapTab } from '../bits.tsx';
 import { closeTour, stepTour, type Play } from './state.ts';
@@ -60,18 +61,18 @@ export default function Player({ play }: { play: Play }) {
           {c.clip
             // Reduced motion gets the controls instead of a clip that starts on its own.
             ? <video key={c.id} src={`/tour/${c.clip}`} autoPlay={!still} controls={still} muted loop playsInline />
-            : <div className="tour-soon" aria-hidden="true"><b>{at + 1}</b><span>Clip coming soon</span></div>}
+            : <div className="tour-soon" aria-hidden="true"><b>{at + 1}</b><span>{tr("Clip coming soon")}</span></div>}
         </div>
         <div className="tour-body" key={c.id}>
-          <span className="tour-n">{at + 1} of {list.length}</span>
-          <h2 id="tour-t">{c.title}</h2>
-          <p id="tour-d">{c.blurb}</p>
+          <span className="tour-n">{tr('{at} of {total}', { at: at + 1, total: list.length })}</span>
+          <h2 id="tour-t">{tr(c.title)}</h2>
+          <p id="tour-d">{tr(c.blurb)}</p>
         </div>
         <div className="tour-foot">
           {list.length > 1 && (
             <div className="tour-segs">
               {list.map((x, i) => (
-                <button key={x.id} type="button" aria-label={`${i + 1}. ${x.title}`} title={x.title} aria-current={i === at ? 'step' : undefined} onClick={() => stepTour(i)}><i /></button>
+                <button key={x.id} type="button" aria-label={`${i + 1}. ${tr(x.title)}`} title={tr(x.title)} aria-current={i === at ? 'step' : undefined} onClick={() => stepTour(i)}><i /></button>
               ))}
             </div>
           )}
@@ -82,10 +83,10 @@ export default function Player({ play }: { play: Play }) {
               // Back disables itself on the first clip; focus moves on so the keys keep working.
               if (at === 1) box.current!.querySelector<HTMLElement>('.tour-next')?.focus({ preventScroll: true });
             }}
-          >Back</button>
-          <button type="button" className="set-btn tour-next" onClick={last ? close : () => stepTour(at + 1)}>{last ? 'Done' : 'Next'}</button>
+          >{tr("Back")}</button>
+          <button type="button" className="set-btn tour-next" onClick={last ? close : () => stepTour(at + 1)}>{tr(last ? 'Done' : 'Next')}</button>
         </div>
-        <button type="button" className="set-x" aria-label="Close" title="Close (esc)" onClick={close}><XIcon /></button>
+        <button type="button" className="set-x" aria-label={tr("Close")} title={tr("Close (esc)")} onClick={close}><XIcon /></button>
       </div>
     </div>
   );

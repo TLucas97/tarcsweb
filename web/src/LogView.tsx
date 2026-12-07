@@ -1,3 +1,4 @@
+import { tr, trx } from './i18n.ts';
 import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref, type UIEvent } from 'react';
 import { appendComposer } from './PluginBand.tsx';
 import { SendIcon } from './SendToChat.tsx';
@@ -45,7 +46,7 @@ const Line = memo(function Line({ n, id, trail }: { n: LogLine; id: string; trai
 
 const summary = (g: LogGroup) => {
   const ok = !g.worst || RANK[g.worst] < RANK.warn;
-  return `${g.count > 1 ? `ran ${g.count}× · ` : ''}${ok ? 'all fine' : g.worst === 'error' ? 'has errors' : 'has warnings'}`;
+  return `${g.count > 1 ? tr("ran {n}× · ", { n: g.count }) : ''}${tr(ok ? "all fine" : g.worst === 'error' ? "has errors" : "has warnings")}`;
 };
 
 function Group({ g, id, open, toggle }: { g: LogGroup; id: string; open: (g: LogGroup, id: string) => boolean; toggle: (id: string, on: boolean) => void }) {
@@ -74,7 +75,7 @@ function Group({ g, id, open, toggle }: { g: LogGroup; id: string; open: (g: Log
         {!on && !empty && (
           <span className="lg-sum">
             {summary(g)}
-            {g.last.length > 0 && <> · last <Fields fields={g.last} /></>}
+            {g.last.length > 0 && trx(" · last {fields}", { fields: <Fields fields={g.last} /> })}
           </span>
         )}
         {g.count > 1 && <span className="lg-n">×{g.count}</span>}
@@ -128,18 +129,18 @@ export default function LogView({ text, cut, loading, name, scrollRef, onScroll,
     <>
       <div className="lg-bar">
         {lead}
-        {!raw && (warns > 0 || errors > 0) && <>{chip('all', 'All', flat.length)}{warns > 0 && chip('warn', 'Warnings', warns)}{errors > 0 && chip('error', 'Errors', errors)}</>}
-        <button type="button" className="lg-raw" aria-pressed={raw} onClick={() => setRaw(!raw)} title={raw ? 'Show the readable log' : 'Show the output exactly as printed'}>Raw</button>
+        {!raw && (warns > 0 || errors > 0) && <>{chip('all', tr("All"), flat.length)}{warns > 0 && chip('warn', tr("Warnings"), warns)}{errors > 0 && chip('error', tr("Errors"), errors)}</>}
+        <button type="button" className="lg-raw" aria-pressed={raw} onClick={() => setRaw(!raw)} title={tr(raw ? "Show the readable log" : "Show the output exactly as printed")}>{tr("Raw")}</button>
       </div>
       <div className="lg-wrap">
         {raw || loading ? (
-          <pre className="logbody mono" ref={scrollRef as Ref<HTMLPreElement>} onScroll={onScroll}>{loading ? 'Loading…' : text}</pre>
+          <pre className="logbody mono" ref={scrollRef as Ref<HTMLPreElement>} onScroll={onScroll}>{loading ? tr("Loading…") : text}</pre>
         ) : (
           <div className="logbody lg" ref={scrollRef as Ref<HTMLDivElement>} onScroll={onScroll}>
             {rows
               ? rows.map((r, i) => <Line key={i} n={r.line} id={`f${i}`} trail={r.trail.join(' › ')} />)
               : <Nodes nodes={nodes} prefix="" open={open} toggle={toggle} />}
-            {rows && !rows.length && <div className="lg-none">No {filter === 'warn' ? 'warnings' : 'errors'} in this part of the log</div>}
+            {rows && !rows.length && <div className="lg-none">{tr(filter === 'warn' ? "No warnings in this part of the log" : "No errors in this part of the log")}</div>}
           </div>
         )}
         <SendSelection name={name} rawFor={raw ? null : (range, host) => {
@@ -217,9 +218,9 @@ export function SendSelection({ name, rawFor }: { name: string; rawFor: ((range:
     setAdded(true);
   };
   return (
-    <button type="button" className="xbtn lg-send" style={{ left: spot.left, top: spot.top }} onPointerDown={(e) => e.preventDefault()} onClick={go} title="Quote the selected lines in your message">
+    <button type="button" className="xbtn lg-send" style={{ left: spot.left, top: spot.top }} onPointerDown={(e) => e.preventDefault()} onClick={go} title={tr("Quote the selected lines in your message")}>
       <SendIcon />
-      <span aria-live="polite">{added ? 'Added' : 'Send to chat'}</span>
+      <span aria-live="polite">{tr(added ? "Added##attachment" : "Send to chat")}</span>
     </button>
   );
 }

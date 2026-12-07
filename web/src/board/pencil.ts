@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { bboxOf, round2, streamline } from './geom.ts';
 import { recognize, SNAP, type Candidate, type Recognition, type Snap } from './recognize.ts';
 import { colorOf, drawEl, strokeWith } from './render.ts';
@@ -192,7 +193,7 @@ export class Pencil implements Tool {
     const b = bboxOf(this.pts, 0);
     ctx.font = `${12 / z}px ui-monospace, monospace`;
     ctx.textBaseline = 'bottom';
-    const lines = [`snap: ${r.snap ? r.why : `none (${r.why})`}`, ...r.candidates.map((c) => `${c.name} ${c.score.toFixed(3)} max ${c.max.toFixed(3)} ${c.ok ? 'ok' : 'x'}${c.note ? ` ${c.note}` : ''}`)];
+    const lines = [tr(r.snap ? "snap: {reason}" : "snap: none ({reason})", { reason: r.why }), ...r.candidates.map((c) => `${c.name} ${c.score.toFixed(3)} max ${c.max.toFixed(3)} ${c.ok ? 'ok' : 'x'}${c.note ? ` ${c.note}` : ''}`)];
     lines.forEach((l, i) => {
       ctx.fillStyle = i ? DEBUG_COLORS[r.candidates[i - 1].name] : this.host.palette().ink;
       ctx.fillText(l, b.x0, b.y0 - (lines.length - 1 - i) * (15 / z) - 6 / z);

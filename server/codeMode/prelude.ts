@@ -19,6 +19,24 @@ await glob('src/**/*.ts', { path }); // matching paths as string[] (options opti
 await grep('TODO', { path, glob, type, ignoreCase, context, before, after, filesOnly, count, multiline, limit }); // ripgrep-style output string (options optional)
 console.log(...); // also info, warn, error, debug`;
 
+export const GUEST_API_PT = `// Escreva o corpo de uma função assíncrona. Use await e return.
+const r = await $\`git status --short\`; // { stdout, stderr, exitCode, interrupted }; saída diferente de zero lança ShellError com code e o fim de stderr
+await $\`npm test\`.nothrow(); // aceita saídas diferentes de zero
+await $\`ls src\`.text(); // stdout sem a quebra de linha final
+await $\`ls src\`.lines(); // linhas não vazias de stdout
+await $\`cat package.json\`.json(); // stdout interpretado como JSON
+await $\`make\`.timeout(300000); // ms, máximo 600000, o padrão é o do host
+await $\`ls\`.cwd('web'); // roda cd 'web' && ls
+await $('git log -1 --oneline'); // roda o texto como está
+// O texto do template é cru, como se digitado em um shell: as barras invertidas ficam como escritas.
+// Interpolações no template ganham aspas simples. Arrays se expandem em argumentos separados, cada um entre aspas.
+// Encadeie os modificadores antes do await. Cada chamada de shell roda uma vez, no primeiro await ou .then().
+await read('src/a.ts'); // texto do arquivo, lança erro se não existir
+await read('src/a.ts', { offset, limit }); // janela de linhas a partir de 1
+await glob('src/**/*.ts', { path }); // caminhos encontrados como string[] (opções opcionais)
+await grep('TODO', { path, glob, type, ignoreCase, context, before, after, filesOnly, count, multiline, limit }); // texto de saída no estilo do ripgrep (opções opcionais)
+console.log(...); // também info, warn, error, debug`;
+
 export const PRELUDE = String.raw`(function (dispatch, log) {
   'use strict';
   const parse = JSON.parse;

@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::{
     protocol::{
         ClientMessage, DiffDetail, DiffLineValueField1, FolderMenuView, ServerMessage,
@@ -64,7 +65,7 @@ impl Integrations {
                         reply
                             .backup
                             .as_ref()
-                            .map(|path| format!("Backup saved: {path}"))
+                            .map(|path| trf("Backup saved: {path}", &[("path", &path)]))
                     });
                     if reply.error.is_none() {
                         self.terminal_preview = None;
@@ -131,7 +132,7 @@ impl SettingsDialog {
                 let previewing = state.terminal_preview.is_some() || state.terminal_requested.is_some();
                 div().flex().flex_col().gap(px(12.))
                     .child(self.appearance_switch(app, "Connect terminal sessions",
-                        "Adds hooks to Claude Code's settings.json. An ask waits up to 2 minutes for you here; then the terminal asks as usual.",
+                        tr("Adds hooks to Claude Code's settings.json. An ask waits up to 2 minutes for you here; then the terminal asks as usual."),
                         state.terminal_preview.as_ref().map(|preview| preview.on)
                             .or(state.terminal_requested).unwrap_or(hooks.installed),
                         enabled && hooks.error.is_none() && !previewing, |app, on, cx| {
@@ -142,7 +143,7 @@ impl SettingsDialog {
                             cx.notify();
                         }))
                     .when(hooks.partial && !previewing, |card| card.child(hint(app,
-                        "Some of the hooks are missing. Turn this off and on again to restore them.")))
+                        tr("Some of the hooks are missing. Turn this off and on again to restore them."))))
                     .children(hooks.error.as_ref().map(|error| hint(app, error.clone()).text_color(p.red)))
             }))
             .children(state.terminal_preview.as_ref().map(|preview| {
@@ -156,8 +157,11 @@ impl SettingsDialog {
                     .children(preview.error.iter().cloned().map(|error| div().text_color(p.red).child(error)))
                     .children(preview.diff.as_ref().map(|diff| {
                         div().flex().flex_col().gap(px(8.))
-                        .child(hint(app, format!("{} these lines in {}. A backup is saved next to it first.",
-                            if on { "This adds" } else { "This removes" }, tilde(app, &diff.path))))
+                        .child(hint(app, trf(if on {
+                            "This adds these lines in {path}. A backup is saved next to it first."
+                        } else {
+                            "This removes these lines in {path}. A backup is saved next to it first."
+                        }, &[("path", &tilde(app, &diff.path))])))
                         .child(div().font_family(CODE_FONT).text_size(px(12.)).child(format!("+{} −{}", diff.add, diff.rm)))
                         .child(div().id("terminal-hooks-diff").max_h(px(235.)).overflow_y_scroll()
                             .font_family(CODE_FONT).text_size(px(12.))
@@ -169,11 +173,11 @@ impl SettingsDialog {
                                 };
                                 div().text_color(color).child(format!("{mark} {text}"))
                             }))
-                            .when(diff.more > 0., |diff_view| diff_view.child(format!("… {} more lines", diff.more))))
+                            .when(diff.more > 0., |diff_view| diff_view.child(trf("… {more} more lines", &[("more", &diff.more)]))))
                     }))
-                    .when(!changes && can_apply, |row| row.child(hint(app, "settings.json already matches. Nothing to write.")))
+                    .when(!changes && can_apply, |row| row.child(hint(app, tr("settings.json already matches. Nothing to write."))))
                     .child(div().flex().gap(px(6.))
-                        .child(Button::new("cancel-terminal-preview").cursor_pointer().small().ghost().label("Cancel")
+                        .child(Button::new("cancel-terminal-preview").cursor_pointer().small().ghost().label(tr("Cancel"))
                             .on_click(move |_, _, cx| {
                                 let _ = cancel.update(cx, |app, cx| {
                                     app.panel_ui.integrations.terminal_preview = None;
@@ -182,7 +186,7 @@ impl SettingsDialog {
                             }))
                         .when(can_apply, |row| row.child(
                             Button::new("apply-terminal-preview").cursor_pointer().small().primary()
-                                .label(if !changes { "Done" } else if on { "Add hooks" } else { "Remove hooks" })
+                                .label(if !changes { tr("Done") } else if on { tr("Add hooks") } else { tr("Remove hooks") })
                                 .disabled(!enabled)
                                 .on_click(move |_, _, cx| {
                                     let _ = apply.update(cx, |app, cx| {
@@ -206,12 +210,12 @@ impl SettingsDialog {
         let view = cx.weak_entity();
         let on = !menu.installed;
         let copy = if menu.platform.is_some() {
-            format!(
-                "Adds “New tarcsweb session here” and “Continue last tarcsweb session here” to {}.",
-                menu.r#where
+            trf(
+                "Adds “New tarcsweb session here” and “Continue last tarcsweb session here” to {where}.",
+                &[("where", &menu.r#where)],
             )
         } else {
-            "Not available on this desktop. It works in Dolphin, GNOME Files, Windows Explorer (with tarcsweb in WSL) and Finder.".to_owned()
+            tr("Not available on this desktop. It works in Dolphin, GNOME Files, Windows Explorer (with tarcsweb in WSL) and Finder.").to_owned()
         };
         let toggle = self.appearance_switch(
             app,
@@ -238,12 +242,12 @@ impl SettingsDialog {
         card(app).child(toggle)
             .children(menu.note.as_ref().map(|note| hint(app, note.clone())))
             .when(menu.partial && wanted.is_none(), |card| card.child(hint(app,
-                "Some items are missing or out of date. Turn this off and on again to restore them.")))
+                tr("Some items are missing or out of date. Turn this off and on again to restore them."))))
             .children(menu.error.as_ref().map(|error| hint(app, error.clone()).text_color(p.red)))
             .children(wanted.map(|on| {
                 let desktop = self.desktop.downgrade();
                 div().flex().flex_col().gap(px(8.)).p(px(10.)).rounded(px(10.)).bg(p.soft)
-                    .child(hint(app, if on { "This creates:" } else { "This removes, where tarcsweb made them:" }))
+                    .child(hint(app, if on { tr("This creates:") } else { tr("This removes, where tarcsweb made them:") }))
                     .child(div().font_family(CODE_FONT).text_size(px(13.)).p(px(8.)).rounded(px(8.))
                         .bg(p.surface).children(menu.entries.iter().map(|path| {
                             let color = if on { p.appearance.color("--green").unwrap_or(p.ink) } else { p.red };
@@ -251,14 +255,14 @@ impl SettingsDialog {
                         })))
                     .child(div().flex().gap(px(8.))
                         .child(Button::new("apply-folder-menu").cursor_pointer().primary().h(px(34.))
-                            .label(if on { "Add items" } else { "Remove items" }).disabled(!enabled)
+                            .label(if on { tr("Add items") } else { tr("Remove items") }).disabled(!enabled)
                             .on_click(move |_, _, cx| {
                                 let _ = desktop.update(cx, |app, cx| {
                                     let req = format!("gpui-{:016x}", rand::random::<u64>());
                                     app.apply_integration(ClientMessage::FolderMenuSet { on, req: req.clone() }, req, cx);
                                 });
                             }))
-                        .child(Button::new("cancel-folder-menu").cursor_pointer().ghost().h(px(34.)).label("Cancel").disabled(!enabled)
+                        .child(Button::new("cancel-folder-menu").cursor_pointer().ghost().h(px(34.)).label(tr("Cancel")).disabled(!enabled)
                             .on_click(move |_, _, cx| {
                                 let _ = view.update(cx, |view, cx| {
                                     view.folder_wanted = None;

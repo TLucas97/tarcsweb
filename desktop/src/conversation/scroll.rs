@@ -16,6 +16,7 @@ pub(super) const BOTTOM_INSET: Pixels = px(56.);
 
 #[derive(Default)]
 pub(crate) struct ConversationScroll {
+    pub(super) pt_br: std::cell::Cell<bool>,
     sends: VecDeque<(String, String)>,
     pin: Option<SendPin>,
     pub(super) room: Pixels,

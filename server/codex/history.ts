@@ -10,6 +10,7 @@ import { TOOL_SERVERS } from '../mcpHost.ts';
 import { codex } from './client.ts';
 import { changeDetail } from './agents.ts';
 import { plainError } from './main.ts';
+import { tr } from '../i18n.ts';
 import { linkWakeMark } from '../link/tools.ts';
 import { toItem } from './threads.ts';
 import type { ThreadItem, Turn, UserMessageContent } from './types.ts';
@@ -67,18 +68,18 @@ export function endStates(item: ThreadItem): [string, string | null][] {
       const out = (item.aggregatedOutput ?? '').slice(-OUTPUT_TAIL).trim();
       const failed = item.status === 'failed' || (item.exitCode !== null && item.exitCode !== 0);
       const tail = out ? `: ${oneLine(out.split('\n').pop() ?? '', 160)}` : '';
-      return [[id, item.status === 'declined' ? 'Declined' : failed ? `Exit code ${item.exitCode ?? '?'}${tail}` : null]];
+      return [[id, item.status === 'declined' ? tr('Declined') : failed ? `Exit code ${item.exitCode ?? '?'}${tail}` : null]];
     }
     case 'fileChange': {
-      const error = item.status === 'completed' ? null : item.status === 'declined' ? 'Declined' : 'Failed';
+      const error = item.status === 'completed' ? null : tr(item.status === 'declined' ? 'Declined' : 'Failed');
       return item.changes.map((_, i) => [`${id}:${i}`, error]);
     }
     case 'mcpToolCall':
-      return [[id, item.status === 'failed' || item.error ? oneLine(item.error?.message ?? 'Failed', 200) : null]];
+      return [[id, item.status === 'failed' || item.error ? oneLine(item.error?.message ?? tr('Failed'), 200) : null]];
     case 'dynamicToolCall':
-      return [[id, item.status === 'failed' || item.success === false ? 'Failed' : null]];
+      return [[id, item.status === 'failed' || item.success === false ? tr('Failed') : null]];
     case 'collabAgentToolCall':
-      return [[id, item.status === 'failed' ? 'Failed' : null]];
+      return [[id, item.status === 'failed' ? tr('Failed') : null]];
     default:
       return [];
   }

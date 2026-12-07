@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type RefObject } from 'react';
 import type { SessionSummary, TerminalSession } from '../../server/protocol.ts';
 import { heavy } from './perf.ts';
@@ -400,13 +401,13 @@ export function FolderChip({ folder, displayFolder = folder, side = false }: { f
       const working = rs.some((r) => r.state === 'working');
       const background = rs.some((r) => r.background);
       const right = needs ? (
-        <><Glyph state="waiting" />needs you</>
+        <><Glyph state="waiting" />{tr("needs you")}</>
       ) : working ? (
-        <><Robot size={GLYPH} state="think" />working</>
+        <><Robot size={GLYPH} state="think" />{tr("working")}</>
       ) : background ? (
-        <><Robot size={GLYPH} state="delegating" />agents running</>
+        <><Robot size={GLYPH} state="delegating" />{tr("agents running")}</>
       ) : (
-        <>{rs.length} open</>
+        <>{tr(rs.length === 1 ? '{n} open##singular' : '{n} open', { n: rs.length })}</>
       );
       return { cwd, here, right, needs };
     });
@@ -470,7 +471,7 @@ export function FolderChip({ folder, displayFolder = folder, side = false }: { f
     onMouseDown: (e: MouseEvent) => e.button === 1 && e.preventDefault(),
   });
   const sub = (r: SessionSummary, text: string) =>
-    armed === r.id ? <span className="fs farm" role="status">Stop and close? Click again</span> : <span className="fs">{text}</span>;
+    armed === r.id ? <span className="fs farm" role="status">{tr("Stop and close? Click again")}</span> : <span className="fs">{tr(text)}</span>;
   const back = () => {
     const was = into;
     swap(null);
@@ -505,12 +506,12 @@ export function FolderChip({ folder, displayFolder = folder, side = false }: { f
     const vPast = past.filter((p) => p.cwd === v && !p.archived && !openIds.has(p.id)).sort((a, b) => b.lastModified - a.lastModified);
     return (
       <>
-        <button type="button" role="menuitem" className="fr fback" aria-label="Back to folders" onClick={back}>
+        <button type="button" role="menuitem" className="fr fback" aria-label={tr("Back to folders")} onClick={back}>
           <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M8.5 3.5 5 7l3.5 3.5" /></svg>
           <span className="fn" dir="auto">{baseName(v)}</span>
           <span className="fp">{tilde(v, home)}</span>
         </button>
-        {vOpen.length > 0 && <div className="pg"><span>Open sessions</span></div>}
+        {vOpen.length > 0 && <div className="pg"><span>{tr("Open sessions")}</span></div>}
         {vOpen.map((r) => (
           <div key={r.id} className="frw">
             <button
@@ -525,7 +526,7 @@ export function FolderChip({ folder, displayFolder = folder, side = false }: { f
             <WidgetButton id={r.id} open className="fwg" onDone={hide} />
           </div>
         ))}
-        {vPast.length > 0 && <div className="pg"><span>Recent sessions</span></div>}
+        {vPast.length > 0 && <div className="pg"><span>{tr("Recent sessions")}</span></div>}
         {vPast.slice(0, 5).map((p) => (
           <div key={p.id} className="frw">
             <button type="button" role="menuitem" className="fr ss" title={p.name} onClick={() => { hide(); resumeSession(p.id); }}>
@@ -539,12 +540,12 @@ export function FolderChip({ folder, displayFolder = folder, side = false }: { f
         <div className="sep"></div>
         <button type="button" role="menuitem" className="fr fnew" onClick={() => { hide(); openNew(v); }}>
           <svg width="14" height="14" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1.5v9M1.5 6h9" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
-          <span className="fn">New session here</span>
+          <span className="fn">{tr("New session here")}</span>
         </button>
         {vPast.length > 5 && (
           <button type="button" role="menuitem" className="fr fall" onClick={() => { hide(); setPalette('switch', v); }}>
             <svg width="14" height="14" viewBox="0 0 13 13" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden="true"><path d="M2 3.5h9M2 6.5h9M2 9.5h6" /></svg>
-            <span className="fn">All {vPast.length} sessions…</span>
+            <span className="fn">{tr('All {n} sessions…', { n: vPast.length })}</span>
           </button>
         )}
       </>
@@ -562,7 +563,7 @@ export function FolderChip({ folder, displayFolder = folder, side = false }: { f
         <SessionTile id={r.id} state={r.state} needsYou={r.needsYou} background={r.background} />
         <span className="fn" dir="auto">{r.name}</span>
         <span className="ff">{baseName(r.cwd)}</span>
-        {sub(r, r.state === 'done' && !needsYou(r) ? `done · ${ago(r.doneAt)}` : subLabel(r))}
+        {sub(r, r.state === 'done' && !needsYou(r) ? tr('done · {time}', { time: ago(r.doneAt) }) : subLabel(r))}
         {n && n <= 9 ? <kbd className="fnum" title={`${mod}+${n}`}>{n}</kbd> : <span className="fnum" aria-hidden="true"></span>}
         <span className="fck" aria-hidden="true">{r.id === current && <Check />}</span>
       </button>
@@ -571,18 +572,18 @@ export function FolderChip({ folder, displayFolder = folder, side = false }: { f
 
   const rootView = () => (
     <>
-      {roster.length > 0 && <div className="pg"><span>Active</span></div>}
+      {roster.length > 0 && <div className="pg"><span>{tr("Active")}</span></div>}
       {activeWork.map((r) => activeRow(r, 'work'))}
       {activeWork.length > 0 && activeRest.length > 0 && <div className="fgap" aria-hidden="true"><i></i></div>}
       {activeRest.map((r) => activeRow(r, 'rest'))}
-      {openRows.length > 0 && <div className="pg"><span>Folders</span></div>}
+      {openRows.length > 0 && <div className="pg"><span>{tr("Folders")}</span></div>}
       {openRows.map(render)}
-      {recentRows.length > 0 && <div className="pg"><span>Recent</span></div>}
+      {recentRows.length > 0 && <div className="pg"><span>{tr("Recent")}</span></div>}
       {recentRows.map(render)}
       <div className="sep"></div>
       <button type="button" role="menuitem" className="fr fall" onClick={() => { hide(); setPalette('folder'); }}>
         <FolderIcon />
-        <span className="fn">All folders…</span>
+        <span className="fn">{tr("All folders…")}</span>
         <span className="fs"><kbd>alt N</kbd></span>
       </button>
     </>
@@ -595,23 +596,23 @@ export function FolderChip({ folder, displayFolder = folder, side = false }: { f
     <>
       <button
         type="button" ref={btnRef} className={`tab fchip-tab${side ? ' rc' : ''}`} popoverTarget="folderPop" aria-haspopup="menu" aria-expanded={open}
-        data-open={open ? '' : undefined} data-k="fchip" title={side ? undefined : displayFolder === folder ? tilde(folder, home) : `${tilde(displayFolder, home)} · worktree: ${tilde(folder, home)}`}
+        data-open={open ? '' : undefined} data-k="fchip" title={side ? undefined : displayFolder === folder ? tilde(folder, home) : tr('{folder} · worktree: {path}', { folder: tilde(displayFolder, home), path: tilde(folder, home) })}
       >
         <FolderIcon /><span className="fnm">{baseName(displayFolder)}</span>
         {displayFolder !== folder && <span className="dp-wt">worktree</span>}<Chev />
         {(elsewhere || busy) && (
-          <span className="fled" role="img" aria-label={elsewhere ? 'Another folder needs you' : 'Work is running in another folder'}>
+          <span className="fled" role="img" aria-label={tr(elsewhere ? 'Another folder needs you' : 'Work is running in another folder')}>
             <Robot size={GLYPH} state={elsewhere ? 'needs' : busyMain ? 'think' : 'delegating'} />
           </span>
         )}
         {doneN > 0 && (
-          <span className="fdn" role="img" aria-label={`${doneN} ${doneN > 1 ? 'sessions' : 'session'} finished`}>
+          <span className="fdn" role="img" aria-label={tr(doneN > 1 ? '{n} sessions finished' : '{n} session finished', { n: doneN })}>
             <svg width="9" height="9" viewBox="0 0 10 10" aria-hidden="true"><path d="M2.2 5.2 4.2 7.2 7.8 3.2" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>
             {doneN}
           </span>
         )}
       </button>
-      <div className="pop fpop" id="folderPop" popover="auto" ref={popRef} role="menu" aria-label={into ? `Sessions in ${baseName(into)}` : 'Folders'} onKeyDown={onKeyDown}>
+      <div className="pop fpop" id="folderPop" popover="auto" ref={popRef} role="menu" aria-label={into ? tr('Sessions in {folder}', { folder: baseName(into) }) : tr('Folders')} onKeyDown={onKeyDown}>
         <div className="fvs" ref={boxRef}>
           <i className="fhl" aria-hidden="true"></i>
           {leaving && leaving.v !== into && (

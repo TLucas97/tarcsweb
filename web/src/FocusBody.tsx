@@ -4,12 +4,13 @@ import { Reader } from './Reader.tsx';
 import { DiffViewer } from './DiffViewer.tsx';
 import { closeLog, LogBody } from './Agents.tsx';
 import { setLogClose, type View } from './Focus.tsx';
+import { tr } from './i18n.ts';
 
 setLogClose(closeLog);
 
 function LogView() {
   const log = useStore((s) => s.log);
-  if (!log) return <div className="frame log"><pre className="logbody mono">The log was closed.</pre></div>;
+  if (!log) return <div className="frame log"><pre className="logbody mono">{tr('The log was closed.')}</pre></div>;
   return <div className="frame log"><LogBody log={log} /></div>;
 }
 

@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 // The desktop app's window exposes its API as window.__TAURI__ (app.withGlobalTauri); a browser has none of it.
 type TauriApi = {
   core: { invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> };
@@ -27,7 +28,7 @@ if (inTauri()) {
 
 export function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const t = window.__TAURI__;
-  return t ? t.core.invoke<T>(cmd, args) : Promise.reject(new Error('Only the tarcsweb desktop app can do this'));
+  return t ? t.core.invoke<T>(cmd, args) : Promise.reject(new Error(tr('Only the tarcsweb desktop app can do this')));
 }
 
 // Last known answer, so desktopOn() can read it synchronously; refreshed by notifyPermission.

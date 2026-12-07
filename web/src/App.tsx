@@ -1,5 +1,6 @@
+import { tr } from './i18n.ts';
 import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
-import { currentSummary, currentViewRoot, onCommander, sessionOrder, setPalette, useStore } from './store.ts';
+import { currentSummary, currentViewRoot, displayNotice, onCommander, practiceShown, sessionOrder, setPalette, useStore } from './store.ts';
 import { WorkRootChip } from './WorkRootChip.tsx';
 import { openSession, send } from './socket.ts';
 import { closeByKey, renameSession } from './actions.ts';
@@ -57,6 +58,7 @@ const CallHost = lazy(() => import('./CallPanel.tsx'));
 const CommanderBar = lazy(() => import('./Commander.tsx'));
 const ConfirmDialog = lazy(() => import('./ConfirmDialog.tsx'));
 const CommanderActivity = lazy(() => import('./Commander.tsx').then((m) => ({ default: m.CommanderActivity })));
+const Practice = lazy(() => import('./Practice.tsx'));
 
 // Mounts its child the first time `on` is true and keeps it, so its close animation still plays.
 function Later({ on, children }: { on: boolean; children: ReactNode }) {
@@ -90,6 +92,12 @@ function ReplayMount() {
   return <Later on={on}><ReplayViewer /></Later>;
 }
 
+// Practice mode covers the conversation column; unmounting on leave hands focus back to the opener.
+function PracticeMount() {
+  const on = useStore(practiceShown);
+  return on ? <ChunkGuard><Suspense fallback={null}><Practice /></Suspense></ChunkGuard> : null;
+}
+
 // The commander's Activity card; under 1024px its notes are rows of the conversation instead (store.ts, notesAside).
 function ActivityMount() {
   const on = useStore(onCommander);
@@ -120,12 +128,13 @@ function Title() {
   const summary = useStore(currentSummary);
   const viewRoot = useStore(currentViewRoot);
   const selected = summary?.workRoots?.find((root) => root.path === viewRoot);
-  const branch = selected ? selected.branch ?? 'Detached HEAD' : summary?.branch;
+  const branch = selected ? selected.branch ?? tr('Detached HEAD') : summary?.branch;
   const connected = useStore((s) => s.connected);
   // Errors from dock actions; the palette shows its own.
   const notice = useStore((s) => (s.palette ? null : s.notice));
   const info = useStore((s) => s.noticeInfo);
-  const name = summary?.name;
+  const noticeLabel = notice && displayNotice(notice);
+  const name = summary?.kind === 'commander' ? tr(summary.name) : summary?.name;
   const folder = summary ? baseName(summary.cwd) : '';
   // A dot in the tab title when any session waits for an answer, so a background tab still says so.
   const waiting = useStore((s) => s.roster.some((r) => r.needsYou));
@@ -140,7 +149,7 @@ function Title() {
   }, [notice]);
 
   useEffect(() => {
-    document.title = `${waiting ? '● ' : ''}${name ? `${name} · ${folder}` : 'agent'}`;
+    document.title = `${waiting ? '● ' : ''}${name ? `${name} · ${folder}` : tr('agent')}`;
   }, [name, folder, waiting]);
 
   return (
@@ -149,11 +158,11 @@ function Title() {
       {/* Its own row only while the voice player sits above it; otherwise display: contents. */}
       <div className="trow">
         {/* The commander keeps its fixed name, as its dock entry does. */}
-        {summary?.kind === 'commander' ? <span className="ttl-b"><b>{summary.name}</b></span> : summary && (editing ? (
+        {summary?.kind === 'commander' ? <span className="ttl-b"><b>{name}</b></span> : summary && (editing ? (
           <RenameInput className="ttl-nm" value={summary.name} onDone={(n) => { if (n) renameSession(summary.id, n); setEditing(false); }} />
         ) : (
           <button
-            type="button" className="ttl-b" title="Rename session"
+            type="button" className="ttl-b" title={tr("Rename session")}
             onClick={() => setEditing(true)} onContextMenu={(e) => { e.preventDefault(); setEditing(true); }}
           >
             <b>{summary.name}</b><PencilIcon />
@@ -169,10 +178,10 @@ function Title() {
         {summary && <RemoteChip />}
         {/* Keyed so a note draft or typed code never carries over to another session's link. */}
         {summary && <LinkChip key={summary.id} />}
-        {!connected && <span className="br">Reconnecting…</span>}
+        {!connected && <span className="br">{tr("Reconnecting…")}</span>}
         {summary?.kind === 'commander' && <ChunkGuard><Suspense fallback={null}><CommanderBar /></Suspense></ChunkGuard>}
       </div>
-      {notice && (info ? <span className="br tn" role="status" title={notice}>{notice}</span> : <span className="br tn bad" role="alert" title={notice}>{notice}</span>)}
+      {noticeLabel && (info ? <span className="br tn" role="status" title={noticeLabel}>{noticeLabel}</span> : <span className="br tn bad" role="alert" title={noticeLabel}>{noticeLabel}</span>)}
     </div>
   );
 }
@@ -293,6 +302,7 @@ function LiveApp() {
       <Title />
       <HeaderActions />
       <Conversation />
+      <PracticeMount />
       <SideCard />
       <ActivityMount />
       <VoiceQueue />

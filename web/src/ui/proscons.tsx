@@ -1,4 +1,5 @@
 import { Card } from './card.tsx';
+import { tr } from '../i18n.ts';
 import { InlineText } from '../InlineText.tsx';
 import { defineUi } from './define.ts';
 import { rise, type Stage } from './motion.ts';
@@ -28,7 +29,7 @@ function Points({ kind, list, label }: { kind: 'pro' | 'con'; list: string[]; la
           ))}
         </ul>
       ) : (
-        <p className="ub-pc-none ub-pc-s">None</p>
+        <p className="ub-pc-none ub-pc-s">{tr('None')}</p>
       )}
     </div>
   );
@@ -37,7 +38,7 @@ function Points({ kind, list, label }: { kind: 'pro' | 'con'; list: string[]; la
 function ProsCons({ b }: { b: Data }) {
   const many = b.items.length > 1;
   return (
-    <Card title={b.title} label={many ? 'Pros and cons' : b.items[0].name || 'Pros and cons'} stage={enter} className="ub-pc">
+    <Card title={b.title} label={many ? tr('Pros and cons') : b.items[0].name || tr('Pros and cons')} stage={enter} className="ub-pc">
       {b.items.map((it, i) => {
         const picked = b.pick !== undefined && it.name === b.pick;
         return (
@@ -45,22 +46,22 @@ function ProsCons({ b }: { b: Data }) {
             {it.name && (many || b.title) && (
               <div className="ub-pc-name ub-pc-s">
                 <span className="ub-nm">{it.name}</span>
-                {picked && <span className="ub-rec">Recommended</span>}
+                {picked && <span className="ub-rec">{tr('Recommended')}</span>}
               </div>
             )}
             <div className="ub-pc-cols">
-              <Points kind="pro" list={it.pros} label="Pros" />
-              <Points kind="con" list={it.cons} label="Cons" />
+              <Points kind="pro" list={it.pros} label={tr('Pros')} />
+              <Points kind="con" list={it.cons} label={tr('Cons')} />
             </div>
             {it.verdict && <p className="ub-pc-v ub-pc-s"><InlineText>{it.verdict}</InlineText></p>}
           </section>
         );
       })}
       {b.verdict && (
-        <p className="ub-pc-final ub-pc-s"><b>Verdict</b><InlineText>{b.verdict}</InlineText></p>
+        <p className="ub-pc-final ub-pc-s"><b>{tr('Verdict')}</b><InlineText>{b.verdict}</InlineText></p>
       )}
     </Card>
   );
 }
 
-export const proscons = defineUi({ schema, Component: ProsCons, label: 'Weighing pros and cons…' });
+export const proscons = defineUi({ schema, Component: ProsCons, label: tr('Weighing pros and cons…') });

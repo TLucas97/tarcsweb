@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useLayoutEffect, useRef, type KeyboardEvent } from 'react';
 import { closeSession, deleteSession, deleteWithWorktree, resumeSession, setArchived, togglePin } from './actions.ts';
 import { ArchiveIcon, BranchIcon, Check, PencilIcon, TrashIcon, XIcon, useArm } from './bits.tsx';
@@ -129,98 +130,98 @@ export function SessionMenu({ target, onClose, onRename }: { target: MenuTarget 
   };
 
   return (
-    <div className="pop mpop ctx" popover="auto" ref={popRef} role="menu" aria-label="Session" data-dock-menu="" onKeyDown={onKeyDown}>
+    <div className="pop mpop ctx" popover="auto" ref={popRef} role="menu" aria-label={tr("Session")} data-dock-menu="" onKeyDown={onKeyDown}>
       {target?.past ? (
         <>
           <button className="mi" role="menuitem" onClick={act(() => resumeSession(id))}>
-            <span className="nm2"><HistIcon />Open</span><small>Picks it up where it stopped</small>
+            <span className="nm2"><HistIcon />{tr("Open")}</span><small>{tr("Picks it up where it stopped")}</small>
           </button>
           <button className="mi" role="menuitem" disabled={widgetsFull} onClick={act(() => widgetFor(id, false))}>
-            <span className="nm2"><WidgetIcon />Open as widget</span>
-            <small>{widgetsFull ? `Up to ${WIDGET_MAX} widgets` : 'Reopens it beside this session'}</small>
+            <span className="nm2"><WidgetIcon />{tr("Open as widget")}</span>
+            <small>{widgetsFull ? tr('Up to {n} widgets', { n: WIDGET_MAX }) : tr('Reopens it beside this session')}</small>
           </button>
         </>
       ) : (
         <>
           {target && <Swatches id={id} onDone={() => popRef.current!.hidePopover()} />}
           <button className={`mi${closeArmed ? ' danger' : ''}`} role="menuitem" onClick={guarded(`close:${id}`, () => closeSession(id))}>
-            <span className="nm2"><XIcon />{closeArmed ? 'Stop and close?' : 'Close'}</span>
-            <small>{closeArmed ? 'Click again. Its turn and agents stop' : 'Stops it here; the history stays'}</small>
+            <span className="nm2"><XIcon />{tr(closeArmed ? 'Stop and close?' : 'Close')}</span>
+            <small>{tr(closeArmed ? 'Click again. Its turn and agents stop' : 'Stops it here; the history stays')}</small>
             <span className="side"><kbd>alt W</kbd></span>
           </button>
           <button className="mi" role="menuitem" onClick={act(() => onRename(id))}>
-            <span className="nm2"><PencilIcon />Rename</span><small>Also renames it in the terminal</small>
+            <span className="nm2"><PencilIcon />{tr("Rename")}</span><small>{tr("Also renames it in the terminal")}</small>
           </button>
           <button className="mi" role="menuitem" onClick={act(() => send({ type: 'retitle', id }))}>
-            <span className="nm2"><RetitleIcon />Regenerate title</span><small>Names it from the whole conversation</small>
+            <span className="nm2"><RetitleIcon />{tr("Regenerate title")}</span><small>{tr("Names it from the whole conversation")}</small>
           </button>
           <button className="mi" role="menuitemcheckbox" aria-checked={pinned} onClick={act(() => togglePin(id))}>
-            <span className="nm2"><PinIcon />{pinned ? 'Unpin' : 'Pin'}</span>
-            <small>{pinned ? 'Back to its place among the tabs' : 'Keeps it first on the dock'}</small>
+            <span className="nm2"><PinIcon />{tr(pinned ? 'Unpin' : 'Pin')}</span>
+            <small>{tr(pinned ? 'Back to its place among the tabs' : 'Keeps it first on the dock')}</small>
           </button>
           {widget ? (
             <button className="mi" role="menuitem" onClick={act(() => removeWidget(id))}>
-              <span className="nm2"><WidgetIcon />Remove widget</span><small>The session keeps running</small>
+              <span className="nm2"><WidgetIcon />{tr("Remove widget")}</span><small>{tr("The session keeps running")}</small>
             </button>
           ) : (
             <button className="mi" role="menuitem" disabled={widgetsFull} onClick={act(() => widgetFor(id, true))}>
-              <span className="nm2"><WidgetIcon />Open as widget</span>
-              <small>{widgetsFull ? `Up to ${WIDGET_MAX} widgets` : isCurrent ? 'Shows up once you switch sessions' : 'Chat with it from any session'}</small>
+              <span className="nm2"><WidgetIcon />{tr("Open as widget")}</span>
+              <small>{widgetsFull ? tr('Up to {n} widgets', { n: WIDGET_MAX }) : tr(isCurrent ? 'Shows up once you switch sessions' : 'Chat with it from any session')}</small>
             </button>
           )}
           <button className="mi" role="menuitem" disabled={busy} onClick={act(() => send({ type: 'reload', sessionId: id }))}>
-            <span className="nm2"><ReloadIcon />Reload</span>
-            <small>{busy ? 'Available once it finishes' : 'Picks up new instructions and settings'}</small>
+            <span className="nm2"><ReloadIcon />{tr("Reload")}</span>
+            <small>{tr(busy ? 'Available once it finishes' : 'Picks up new instructions and settings')}</small>
           </button>
           {canHandoff && (
             <button className="mi" role="menuitem" disabled={working || handing} onClick={act(() => send({ type: 'handoff', sessionId: id }))}>
-              <span className="nm2"><HandoffIcon />Hand off now</span>
-              <small>{handing ? 'A handoff is running' : working ? 'Available once it finishes' : 'Writes a handoff, then compacts'}</small>
+              <span className="nm2"><HandoffIcon />{tr("Hand off now")}</span>
+              <small>{tr(handing ? 'A handoff is running' : working ? 'Available once it finishes' : 'Writes a handoff, then compacts')}</small>
             </button>
           )}
           <button className="mi" role="menuitem" onClick={act(() => setPalette('folder', null, id))}>
-            <span className="nm2"><HandoffIcon />Take to a new session…</span>
-            <small>Pick a folder and focus for its handoff</small>
+            <span className="nm2"><HandoffIcon />{tr("Take to a new session…")}</span>
+            <small>{tr("Pick a folder and focus for its handoff")}</small>
           </button>
           {canRemote && (
             <button className="mi" role="menuitemcheckbox" aria-checked={remoteOn} onClick={act(() => toggleRemote(id, !remoteOn))}>
-              <span className="nm2"><PhoneIcon />Remote Control</span>
-              <small>{remote?.state === 'connecting' ? 'Connecting… click to turn off' : remoteOn ? 'On. Click to turn off' : 'Continue it from your phone'}</small>
+              <span className="nm2"><PhoneIcon />{tr("Remote Control")}</span>
+              <small>{tr(remote?.state === 'connecting' ? 'Connecting… click to turn off' : remoteOn ? 'On. Click to turn off' : 'Continue it from your phone')}</small>
               <span className="side"><span className="ck"><Check /></span></span>
             </button>
           )}
           <button className="mi" role="menuitem" onClick={act(() => openLink(id))}>
-            <span className="nm2"><LinkIcon />Link with someone</span>
-            <small>See each other's sessions live</small>
+            <span className="nm2"><LinkIcon />{tr("Link with someone")}</span>
+            <small>{tr("See each other's sessions live")}</small>
           </button>
           {moveFrom.map((m) => (
             <button key={m.from} className="mi" role="menuitem" onClick={act(() => send({ type: 'link-move', sessionId: id, from: m.from }))}>
-              <span className="nm2"><LinkIcon />Move link here</span>
+              <span className="nm2"><LinkIcon />{tr("Move link here")}</span>
               <span className="side lk-mv">{m.peer}</span>
             </button>
           ))}
           {parent && (
             <button className="mi" role="menuitem" onClick={act(() => resumeSession(parent.id))}>
-              <span className="nm2"><BranchIcon />Branched from</span><small>{parent.name}</small>
+              <span className="nm2"><BranchIcon />{tr("Branched from")}</span><small>{parent.name}</small>
             </button>
           )}
           {group && (
-            <div role="group" aria-label="Session group">
-              <div className="pg" role="presentation"><span>Group</span></div>
+            <div role="group" aria-label={tr("Session group")}>
+              <div className="pg" role="presentation"><span>{tr("Group")}</span></div>
               <button className="mi" role="menuitem" onClick={act(() => readGroupSummary(id))}>
-                <span className="nm2"><HandoffIcon />Read shared summary</span>
+                <span className="nm2"><HandoffIcon />{tr("Read shared summary")}</span>
                 {/* unread is the main session's cursor, so a sub-session shows no count. */}
-                <small>{group.main.id === id && group.unread ? `${group.unread} new since you last read it` : 'Decisions shared by its sessions'}</small>
+                <small>{group.main.id === id && group.unread ? tr('{n} new since you last read it', { n: group.unread }) : tr('Decisions shared by its sessions')}</small>
               </button>
               <button className={`mi${groupArmed ? ' danger' : ''}`} role="menuitem" onClick={onDeleteGroup}>
-                <span className="nm2"><TrashIcon />{groupArmed ? 'Delete the group?' : 'Delete group'}</span>
-                <small>{groupArmed ? 'Click again. Its sessions keep running' : 'Removes the group and its shared summary'}</small>
+                <span className="nm2"><TrashIcon />{tr(groupArmed ? 'Delete the group?' : 'Delete group')}</span>
+                <small>{tr(groupArmed ? 'Click again. Its sessions keep running' : 'Removes the group and its shared summary')}</small>
               </button>
             </div>
           )}
           {!!branches?.length && (
-            <div role="group" aria-label="Branches">
-              <div className="pg" role="presentation"><span>Branches</span></div>
+            <div role="group" aria-label={tr("Branches")}>
+              <div className="pg" role="presentation"><span>{tr("Branches")}</span></div>
               {branches.map((b) => (
                 <button key={b.id} className="mi" role="menuitem" onClick={act(() => resumeSession(b.id))}>
                   <span className="nm2"><BranchIcon /><span className="bn" title={b.name}>{b.name}</span></span>
@@ -231,18 +232,18 @@ export function SessionMenu({ target, onClose, onRename }: { target: MenuTarget 
         </>
       )}
       <button className={`mi${archiveArmed ? ' danger' : ''}`} role="menuitem" onClick={guarded(`archive:${id}`, () => setArchived(id, true))}>
-        <span className="nm2"><ArchiveIcon />{archiveArmed ? 'Stop and archive?' : 'Archive'}</span>
-        <small>{archiveArmed ? 'Click again. Its turn and agents stop' : 'Closes it and hides it from the list'}</small>
+        <span className="nm2"><ArchiveIcon />{tr(archiveArmed ? 'Stop and archive?' : 'Archive')}</span>
+        <small>{tr(archiveArmed ? 'Click again. Its turn and agents stop' : 'Closes it and hides it from the list')}</small>
       </button>
       <div className="sep"></div>
       <button className={`mi${isArmed ? ' danger' : ''}`} role="menuitem" onClick={onDelete}>
-        <span className="nm2"><TrashIcon />{isArmed ? 'Delete forever?' : 'Delete'}</span>
-        <small>{isArmed ? 'Click again. It also disappears from claude --resume' : worktree ? 'Removes the transcript for good; its worktree stays' : 'Removes the transcript for good'}</small>
+        <span className="nm2"><TrashIcon />{tr(isArmed ? 'Delete forever?' : 'Delete')}</span>
+        <small>{tr(isArmed ? 'Click again. It also disappears from claude --resume' : worktree ? 'Removes the transcript for good; its worktree stays' : 'Removes the transcript for good')}</small>
       </button>
       {worktree && (
         <button className={`mi${wtArmed ? ' danger' : ''}`} role="menuitem" title={worktree} onClick={onDeleteWorktree}>
-          <span className="nm2"><TrashIcon />{wtArmed ? 'Delete it and its worktree?' : 'Delete with its worktree'}</span>
-          <small>{wtArmed ? 'Click again. Kept if it has uncommitted changes' : 'Also removes the worktree folder; its git branch stays'}</small>
+          <span className="nm2"><TrashIcon />{tr(wtArmed ? 'Delete it and its worktree?' : 'Delete with its worktree')}</span>
+          <small>{tr(wtArmed ? 'Click again. Kept if it has uncommitted changes' : 'Also removes the worktree folder; its git branch stays')}</small>
         </button>
       )}
     </div>

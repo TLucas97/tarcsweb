@@ -1,4 +1,5 @@
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tr } from './i18n.ts';
 import { join, sep } from 'node:path';
 import type { SessionMessage } from '@anthropic-ai/claude-agent-sdk';
 import { projectsDir, transcriptPath } from './watch.ts';
@@ -41,18 +42,18 @@ export function forkPoint(all: SessionMessage[], item: string, running: boolean)
     if (head.startsWith('msg_')) i = list.findLastIndex((m) => m.type === 'assistant' && (m.message as { id?: unknown } | null)?.id === head && hasText(m));
     else if (UUID.test(head)) i = list.findIndex((m) => m.type === 'assistant' && m.uuid === head);
   }
-  if (i < 0) throw new Error('That message is not in the saved transcript yet, or it is from before a compaction.');
-  if (running && !list.some((_, j) => j > i && opensTurn(list, j))) throw new Error('Its turn is still running. Branch from it once the turn ends.');
+  if (i < 0) throw new Error(tr('That message is not in the saved transcript yet, or it is from before a compaction.'));
+  if (running && !list.some((_, j) => j > i && opensTurn(list, j))) throw new Error(tr('Its turn is still running. Branch from it once the turn ends.'));
   return list[i].uuid;
 }
 
 // The fork lands in the source's project folder. A worktree branch moves to the worktree's, with each entry's cwd
 // rewritten, so the session list, a restart and `claude --resume` there all see the worktree as its folder.
-export async function moveTranscript(id: string, from: string, to: string) {
-  if (!canMoveTranscript(to)) throw new Error('The worktree path is too long for Claude Code to find the branch there.');
+export async function moveTranscript(id: string, from: string, to: string, accountId = 'main') {
+  if (!canMoveTranscript(to)) throw new Error(tr('The worktree path is too long for Claude Code to find the branch there.'));
   const name = to.replace(/[^a-zA-Z0-9]/g, '-');
-  const src = await transcriptPath(from, id);
-  if (!src) throw new Error('The forked transcript was not found.');
+  const src = await transcriptPath(from, id, accountId);
+  if (!src) throw new Error(tr('The forked transcript was not found.'));
   const remap = (cwd: unknown) => (cwd === from ? to : typeof cwd === 'string' && (cwd.startsWith(from + sep) || cwd.startsWith(from + '/')) ? to + cwd.slice(from.length) : null);
   const lines = (await readFile(src, 'utf8')).split('\n').map((line) => {
     if (!line.includes('"cwd"')) return line;
@@ -63,7 +64,7 @@ export async function moveTranscript(id: string, from: string, to: string) {
     } catch {}
     return line;
   });
-  const dir = join(projectsDir(), name);
+  const dir = join(projectsDir(accountId), name);
   const dest = join(dir, `${id}.jsonl`);
   await mkdir(dir, { recursive: true });
   await writeFile(dest, lines.join('\n'));

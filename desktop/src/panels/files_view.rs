@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::{
     protocol::{ClientMessage, ServerMessage, ServerMessageTree, ServerMessageTreeFound, TreeFile},
     shell::Desktop,
@@ -223,8 +224,8 @@ impl Desktop {
             self.read_file(path, line, cx);
         }
         let desktop = cx.entity();
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Go to file"));
-        let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find in file"));
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Go to file")));
+        let find = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Find in file")));
         let code = cx.new(|cx| DiffState::new([], cx).with_context_lines(None));
         let view = cx.new(|cx: &mut Context<FilesView>| {
             cx.observe(&desktop, |_, _, cx| cx.notify()).detach();
@@ -284,7 +285,7 @@ impl Desktop {
         let render_view = view.clone();
         open_focus(
             FocusOverlay::new(title, self.palette, FocusMode::Fill, move |_, _, _| render_view.clone())
-                .footer(|_, _| div().child("Read only"))
+                .footer(|_, _| div().child(tr("Read only")))
                 .on_cancel(move |window, cx| {
                     cancel_view.update(cx, |view, cx| view.cancel_reader_layer(window, cx))
                 })
@@ -326,7 +327,7 @@ impl Desktop {
         } else if let Some(browse) = &mut self.panel_ui.file_browse {
             browse.pending_dirs.remove(&path);
             browse.dirs.insert(path.clone(), ServerMessageTree::Error {
-                session_id, path, view_root, error: "Not connected to the server".to_owned(),
+                session_id, path, view_root, error: tr("Not connected to the server").to_owned(),
             });
         }
     }
@@ -368,7 +369,7 @@ impl Desktop {
                 size: 0.,
                 binary: false,
                 too_large: false,
-                error: Some("Not connected to the server".to_owned()),
+                error: Some(tr("Not connected to the server").to_owned()),
             }));
         }
         cx.notify();
@@ -404,7 +405,7 @@ impl Desktop {
                         })
                         && let Some(browse) = &mut app.panel_ui.file_browse
                     {
-                        browse.found = Some((query, Err("Not connected to the server".to_owned())));
+                        browse.found = Some((query, Err(tr("Not connected to the server").to_owned())));
                         cx.notify();
                     }
                 });
@@ -737,14 +738,14 @@ impl FilesView {
                 let path = menu_path.clone();
                 menu.label(mention.clone())
                     .item(
-                        PopupMenuItem::new("Send to chat").on_click(move |_, window, cx| {
+                        PopupMenuItem::new(tr("Send to chat")).on_click(move |_, window, cx| {
                             close_focus(window, cx);
                             let _ = desktop.update(cx, |app, cx| {
                                 app.append_panel_draft(&text, window, cx);
                             });
                         }),
                     )
-                    .item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
+                    .item(PopupMenuItem::new(tr("Copy path")).on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
                     }))
             })
@@ -788,14 +789,14 @@ impl FilesView {
                     rows.push(TreeRow::note(
                         depth,
                         if entries.is_empty() {
-                            "Empty folder"
+                            tr("Empty folder")
                         } else {
-                            "Only hidden files"
+                            tr("Only hidden files")
                         },
                     ));
                 }
                 if *more > 0. {
-                    rows.push(TreeRow::note(depth, format!("{more} more not shown")));
+                    rows.push(TreeRow::note(depth, trf("{n} more not shown", &[("n", &more)])));
                 }
             }
             Some(ServerMessageTree::Error { error, .. }) => {
@@ -900,7 +901,7 @@ impl Render for FilesView {
                 .as_ref()
                 .is_none_or(|(query, _)| query != &browse.query)
             {
-                rows.push(TreeRow::note(0, "Searching…"));
+                rows.push(TreeRow::note(0, tr("Searching…")));
             }
             if let Some((query, result)) = &browse.found {
                 match result {
@@ -915,10 +916,10 @@ impl Render for FilesView {
                             show_parent: true,
                         }));
                         if query == &browse.query && paths.is_empty() {
-                            rows.push(TreeRow::note(0, "No matching files"));
+                            rows.push(TreeRow::note(0, tr("No matching files")));
                         }
                         if *more {
-                            rows.push(TreeRow::note(0, "Type more to narrow it down"));
+                            rows.push(TreeRow::note(0, tr("Type more to narrow it down")));
                         }
                     }
                     Err(error) if query == &browse.query => {
@@ -985,12 +986,12 @@ impl Render for FilesView {
                         Button::new("tree-hidden").cursor_pointer()
                             .ghost()
                             .small()
-                            .accessibility_label("Hidden")
-                            .child(div().text_size(px(13.)).child("Hidden"))
+                            .accessibility_label(tr("Hidden"))
+                            .child(div().text_size(px(13.)).child(tr("Hidden")))
                             .text_color(if hidden { p.on_fill } else { p.muted })
                             .when(hidden, |button| button.bg(p.fill))
                             .selected(hidden)
-                            .tooltip("Show dotfiles, .git and node_modules")
+                            .tooltip(tr("Show dotfiles, .git and node_modules"))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.desktop.update(cx, |app, cx| {
                                     if let Some(browse) = &mut app.panel_ui.file_browse {
@@ -1004,10 +1005,10 @@ impl Render for FilesView {
                         Button::new("tree-collapse").cursor_pointer()
                             .ghost()
                             .small()
-                            .accessibility_label("Collapse")
+                            .accessibility_label(tr("Collapse"))
                             .text_color(p.muted)
-                            .child(div().text_size(px(13.)).child("Collapse"))
-                            .tooltip("Collapse all folders")
+                            .child(div().text_size(px(13.)).child(tr("Collapse")))
+                            .tooltip(tr("Collapse all folders"))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.desktop.update(cx, |app, cx| {
                                     if let Some(browse) = &mut app.panel_ui.file_browse {
@@ -1034,7 +1035,7 @@ impl Render for FilesView {
                 div()
                     .id("file-tree-rows")
                     .role(Role::Region)
-                    .aria_label("Project files")
+                    .aria_label(tr("Project files"))
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -1099,7 +1100,7 @@ impl Render for FilesView {
                                         "{}{}",
                                         size(file.size),
                                         if text.is_some() && !within_color_limit {
-                                            " · too big to color"
+                                            tr(" · too big to color")
                                         } else {
                                             ""
                                         }
@@ -1111,14 +1112,14 @@ impl Render for FilesView {
                         Button::new("file-find").cursor_pointer()
                             .ghost()
                             .small()
-                            .label("Find")
+                            .label(tr("Find"))
                             .on_click(cx.listener(|view, _, window, cx| view.open_find(window, cx)))
                     }))
                     .children(text.as_ref().map(|_| {
                         Button::new("file-line-numbers").cursor_pointer()
                             .ghost()
                             .small()
-                            .label("Line numbers")
+                            .label(tr("Line numbers"))
                             .selected(self.line_numbers)
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.line_numbers = !view.line_numbers;
@@ -1129,7 +1130,7 @@ impl Render for FilesView {
                         Button::new("file-fullscreen").cursor_pointer()
                             .ghost()
                             .small()
-                            .accessibility_label(if self.reader_only { "Restore file tree" } else { "Full screen file" })
+                            .accessibility_label(if self.reader_only { tr("Restore file tree") } else { tr("Full screen file") })
                             .icon(if self.reader_only { IconName::Minimize } else { IconName::Maximize })
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.reader_only = !view.reader_only;
@@ -1143,8 +1144,8 @@ impl Render for FilesView {
                             .small()
                             .text_size(px(13.))
                             .text_color(p.muted)
-                            .label("Reload")
-                            .tooltip("Read the file again")
+                            .label(tr("Reload"))
+                            .tooltip(tr("Read the file again"))
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.desktop.update(cx, |app, cx| {
                                     app.read_file(reload_path.clone(), line, cx)
@@ -1158,8 +1159,8 @@ impl Render for FilesView {
                             .text_size(px(13.))
                             .text_color(p.muted)
                             .icon(IconName::Copy)
-                            .label("Copy")
-                            .tooltip("Copy file")
+                            .label(tr("Copy"))
+                            .tooltip(tr("Copy file"))
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
                             })
@@ -1170,14 +1171,14 @@ impl Render for FilesView {
                 let result = if self.find.read(cx).value().is_empty() {
                     String::new()
                 } else if count == 0 {
-                    "No matching lines".to_owned()
+                    tr("No matching lines").to_owned()
                 } else {
-                    format!("{} of {count} matching lines", self.selected_match + 1)
+                    trf("{index} of {count} matching lines", &[("index", &(self.selected_match + 1)), ("count", &count)])
                 };
                 viewer = viewer.child(
                     bar(p)
                         .child(div().min_w_0().flex_1().child(
-                            Input::new(&self.find).small().cleanable(true).aria_label("Find in file"),
+                            Input::new(&self.find).small().cleanable(true).aria_label(tr("Find in file")),
                         ))
                         .child(
                             div().id("file-find-result").role(Role::Status)
@@ -1188,7 +1189,7 @@ impl Render for FilesView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::ChevronUp)
-                                .accessibility_label("Previous matching line")
+                                .accessibility_label(tr("Previous matching line"))
                                 .on_click(cx.listener(|view, _, _, cx| view.move_match(-1, cx))),
                         )
                         .child(
@@ -1196,7 +1197,7 @@ impl Render for FilesView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::ChevronDown)
-                                .accessibility_label("Next matching line")
+                                .accessibility_label(tr("Next matching line"))
                                 .on_click(cx.listener(|view, _, _, cx| view.move_match(1, cx))),
                         )
                         .child(
@@ -1204,7 +1205,7 @@ impl Render for FilesView {
                                 .ghost()
                                 .small()
                                 .icon(IconName::Close)
-                                .accessibility_label("Close Find in file")
+                                .accessibility_label(tr("Close Find in file"))
                                 .on_click(cx.listener(|view, _, window, cx| view.close_find(window, cx))),
                         ),
                 );
@@ -1212,7 +1213,7 @@ impl Render for FilesView {
             let content = match (file.as_deref(), format, self.image.as_ref()) {
                 (None, _, _) => {
                     let line = self.desktop.read(cx).text_scale.reading_size(TypeRole::Ui) * 1.6;
-                    div().id("file-loading").role(Role::Status).aria_label("Loading file")
+                    div().id("file-loading").role(Role::Status).aria_label(tr("Loading file"))
                         .flex().flex_col().size_full().overflow_hidden().px(px(16.)).py(px(8.))
                         .when(show_file_placeholder, |body| body.children(
                             [44., 41., 0., 56., 49., 25., 22., 44., 55., 51., 18., 8., 5.]
@@ -1262,16 +1263,16 @@ impl Render for FilesView {
                         })
                         .into_any_element()
                 }
-                (_, Some(_), Some(Err(()))) => blank(p, "This image could not be opened."),
-                (_, Some(_), None) => blank(p, "Loading image…"),
+                (_, Some(_), Some(Err(()))) => blank(p, tr("This image could not be opened.")),
+                (_, Some(_), None) => blank(p, tr("Loading image…")),
                 (Some(file), _, _) if file.binary => {
-                    blank(p, format!("Binary file, {}. Not shown.", size(file.size)))
+                    blank(p, trf("Binary file, {size}. Not shown.", &[("size", &size(file.size))]))
                 }
                 (Some(file), _, _) if file.too_large => blank(
                     p,
-                    format!(
-                        "Too large to show ({}). Files up to 1 MB open here.",
-                        size(file.size)
+                    trf(
+                        "Too large to show ({size}). Files up to 1 MB open here.",
+                        &[("size", &size(file.size))],
                     ),
                 ),
                 _ => {
@@ -1343,7 +1344,7 @@ impl Render for FilesView {
             };
             viewer = viewer.child(div().flex_1().min_h_0().overflow_hidden().child(content));
         } else {
-            viewer = viewer.child(blank(p, "Pick a file to read it here"));
+            viewer = viewer.child(blank(p, tr("Pick a file to read it here")));
         }
         root.child(
             div()

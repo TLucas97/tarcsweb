@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { tr } from '../i18n.ts';
 import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { CACHE_DIR } from '../config.ts';
@@ -159,16 +160,16 @@ class BoardJobs {
 
   submit(body: SubmitBody): string {
     const adapter = this.adapter(body.provider);
-    if (!adapter?.capabilities.elements) throw new JobError(400, 'Unknown provider');
-    if (generating(body) && !body.prompt) throw new JobError(400, 'The selection is empty; describe what to draw there');
+    if (!adapter?.capabilities.elements) throw new JobError(400, tr('Unknown provider'));
+    if (generating(body) && !body.prompt) throw new JobError(400, tr('The selection is empty; describe what to draw there'));
     const asset = this.assets.get(body.image);
-    if (!asset) throw new JobError(404, 'The region image expired; try again');
+    if (!asset) throw new JobError(404, tr('The region image expired; try again'));
     const ov = body.context?.overview, overview = ov ? this.assets.get(ov.image) : null;
-    if (ov && (!overview || ov.image === body.image)) throw new JobError(404, 'The overview image expired; try again');
-    if (overview && Math.max(overview.w, overview.h) > OVERVIEW_PX_MAX) throw new JobError(400, `Expected an overview up to ${OVERVIEW_PX_MAX} px per side`);
+    if (ov && (!overview || ov.image === body.image)) throw new JobError(404, tr('The overview image expired; try again'));
+    if (overview && Math.max(overview.w, overview.h) > OVERVIEW_PX_MAX) throw new JobError(400, tr('Expected an overview up to {max} px per side', { max: OVERVIEW_PX_MAX }));
     let running = 0;
     for (const j of this.jobs.values()) if (j.busy) running++;
-    if (running >= tuning().boardJobs) throw new JobError(429, 'Another refine is still running');
+    if (running >= tuning().boardJobs) throw new JobError(429, tr('Another refine is still running'));
     this.sweep();
     for (const id of [body.image, ...(ov ? [ov.image] : [])]) {
       clearTimeout(this.assets.get(id)!.timer);
@@ -182,7 +183,7 @@ class BoardJobs {
     this.trim();
     const ms = tuning().boardJobMs;
     job.timer = setTimeout(() => {
-      this.finish(job, 'failed', { type: 'failed', error: `No answer after ${Math.round(ms / 1000)} s; try again` });
+      this.finish(job, 'failed', { type: 'failed', error: tr('No answer after {seconds} s; try again', { seconds: Math.round(ms / 1000) }) });
       job.ctrl.abort();
     }, ms).unref();
     const input: JobInput = {
@@ -198,9 +199,9 @@ class BoardJobs {
     };
     adapter.submit(input, emit, job.ctrl.signal).then(
       ({ json }) => {
-        if (typeof json !== 'string') return this.finish(job, 'failed', { type: 'failed', error: 'The model returned no elements' });
+        if (typeof json !== 'string') return this.finish(job, 'failed', { type: 'failed', error: tr('The model returned no elements') });
         const payload = jsonPayload(json);
-        if (Buffer.byteLength(payload) > RESULT_BYTES_MAX) return this.finish(job, 'failed', { type: 'failed', error: 'The model returned too much to place' });
+        if (Buffer.byteLength(payload) > RESULT_BYTES_MAX) return this.finish(job, 'failed', { type: 'failed', error: tr('The model returned too much to place') });
         this.finish(job, 'done', { type: 'done', json: payload, revision: body.revision, ms: Date.now() - t0 });
       },
       (err: unknown) => {
@@ -229,7 +230,7 @@ class BoardJobs {
       fn(job.end, true);
       return () => {};
     }
-    if (job.listeners.size >= SUBS_MAX) throw new JobError(429, 'Too many streams for this job');
+    if (job.listeners.size >= SUBS_MAX) throw new JobError(429, tr('Too many streams for this job'));
     if (job.last) fn(job.last, false);
     job.listeners.add(fn);
     return () => void job.listeners.delete(fn);
