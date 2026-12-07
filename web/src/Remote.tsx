@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useRef, useState } from 'react';
 import { currentSummary, useStore } from './store.ts';
 import { send } from './socket.ts';
@@ -17,7 +18,7 @@ const HEAD: Record<RemoteState['state'], string> = { connecting: 'Connecting to 
 
 // A small mark on the dock tab while Remote Control is on.
 export function TabPhone({ state }: { state: RemoteState['state'] }) {
-  return <span className={`rc-tab ${state}`} title={`Remote Control: ${state === 'on' ? 'on' : state === 'connecting' ? 'connecting' : 'failed'}`}><PhoneIcon size={11} /></span>;
+  return <span className={`rc-tab ${state}`} title={tr(state === 'on' ? 'Remote Control: on' : state === 'connecting' ? 'Remote Control: connecting' : 'Remote Control: failed')}><PhoneIcon size={11} /></span>;
 }
 
 // Title bar chip for the current session; it opens the link with Copy, Open and Turn off.
@@ -58,17 +59,17 @@ export function RemoteChip() {
     <>
       <button
         ref={btn} type="button" className={`rc-chip ${remote.state}`} aria-haspopup="dialog" aria-expanded={open} aria-busy={remote.state === 'connecting'}
-        title="Remote Control" onClick={toggle}
+        title={tr("Remote Control")} onClick={toggle}
       >
         <PhoneIcon />
-        <span>{LABEL[remote.state]}</span>
+        <span>{tr(LABEL[remote.state])}</span>
       </button>
-      <div className="pop rc-pop" popover="auto" ref={pop} role="dialog" aria-label="Remote Control">
-        <div className={`rc-head ${remote.state}`} role="status"><i aria-hidden="true"></i>{HEAD[remote.state]}</div>
+      <div className="pop rc-pop" popover="auto" ref={pop} role="dialog" aria-label={tr("Remote Control")}>
+        <div className={`rc-head ${remote.state}`} role="status"><i aria-hidden="true"></i>{tr(HEAD[remote.state])}</div>
         {remote.state === 'error' ? (
-          <p className="rc-sub bad">{remote.error ?? 'The connection to claude.ai failed.'}</p>
+          <p className="rc-sub bad">{remote.error ?? tr('The connection to claude.ai failed.')}</p>
         ) : (
-          <p className="rc-sub">Continue this session in the Claude app or at claude.ai/code. It stays on while this session is open.</p>
+          <p className="rc-sub">{tr("Continue this session in the Claude app or at claude.ai/code. It stays on while this session is open.")}</p>
         )}
         {remote.url ? (
           <div className="rc-url">
@@ -76,14 +77,14 @@ export function RemoteChip() {
             <CopyBtn text={remote.url} what="link" />
           </div>
         ) : remote.state === 'connecting' ? (
-          <div className="rc-url wait"><span>The link shows up once it connects</span></div>
+          <div className="rc-url wait"><span>{tr("The link shows up once it connects")}</span></div>
         ) : null}
         <div className="rc-acts">
-          <button type="button" className="rc-off" onClick={() => (close(), toggleRemote(id, false))}>{remote.state === 'error' ? 'Dismiss' : 'Turn off'}</button>
+          <button type="button" className="rc-off" onClick={() => (close(), toggleRemote(id, false))}>{tr(remote.state === 'error' ? 'Dismiss' : 'Turn off')}</button>
           {remote.state === 'error' ? (
-            <button type="button" className="rc-go" onClick={() => toggleRemote(id, true)}>Try again</button>
+            <button type="button" className="rc-go" onClick={() => toggleRemote(id, true)}>{tr("Try again")}</button>
           ) : remote.url ? (
-            <a className="rc-go" href={remote.url} target="_blank" rel="noreferrer" onClick={close}>Open</a>
+            <a className="rc-go" href={remote.url} target="_blank" rel="noreferrer" onClick={close}>{tr("Open")}</a>
           ) : null}
         </div>
       </div>

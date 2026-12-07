@@ -1,4 +1,5 @@
 import { firstLine } from '../connect.ts';
+import { tr } from '../i18n.ts';
 import type { CodexLimitWindow, CodexLoginFlow, CodexLoginState, CodexModel, CodexStatus } from '../protocol.ts';
 import { codex, CodexMissing, TESTED_VERSION } from './client.ts';
 import type { AccountLoginCompletedNotification, Model, ModelListResponse, RateLimitSnapshot, RateLimitWindow } from './types.ts';
@@ -84,7 +85,7 @@ class CodexAccount {
       else if (r.type === 'chatgptDeviceCode') this.setLogin({ state: 'waiting', url: r.verificationUrl, code: r.userCode });
       else return this.endLogin(null);
       this.loginId = loginId;
-      this.timer = setTimeout(() => this.cancelLogin('Sign-in timed out. Try again.'), LOGIN_MS);
+      this.timer = setTimeout(() => this.cancelLogin(tr('Sign-in timed out. Try again.')), LOGIN_MS);
     } catch (e) {
       this.endLogin(e instanceof CodexMissing ? e.message : `Could not start sign-in: ${errText(e)}`);
     }
@@ -104,7 +105,7 @@ class CodexAccount {
     try {
       await codex.request('account/logout', undefined);
     } catch (e) {
-      error = `Could not sign out: ${errText(e)}`;
+      error = tr('Could not sign out: {error}', { error: errText(e) });
     }
     this.accountChanged();
     await this.recheck();
@@ -203,7 +204,7 @@ class CodexAccount {
       case 'account/login/completed': {
         const p = params as AccountLoginCompletedNotification;
         if (this.login.state !== 'waiting' || (p.loginId && p.loginId !== this.loginId)) return;
-        this.endLogin(p.success ? null : p.error || 'Sign-in failed');
+        this.endLogin(p.success ? null : p.error || tr('Sign-in failed'));
         if (p.success) {
           this.accountChanged();
           void this.recheck();

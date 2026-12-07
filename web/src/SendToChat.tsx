@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { IMAGE_MIMES, type TextLink } from '../../server/protocol.ts';
 import { readFiles, type Pending } from './attach.ts';
@@ -13,9 +14,9 @@ export function setComposerSink(fn: Sink | null, owner: string | null = null) {
 
 export async function attachFeedback(owner: string | null, files: File[]) {
   const { ok, skipped } = await readFiles(files);
-  if (skipped.length) return 'Could not read the attachments';
-  if (!owner || !sink || sinkOwner !== owner) return 'Open the session that owns this Browser panel to attach feedback';
-  return sink(ok) ? null : 'The composer is still loading or full (10 files maximum)';
+  if (skipped.length) return tr('Could not read the attachments');
+  if (!owner || !sink || sinkOwner !== owner) return tr('Open the session that owns this Browser panel to attach feedback');
+  return sink(ok) ? null : tr('The composer is still loading or full (10 files maximum)');
 }
 
 type TextSink = (text: string, note?: string) => void;
@@ -83,26 +84,26 @@ const fileName = (name: string, mime: string) => `${(name.split('/').pop() || 'I
 
 // Attaches the picture at src to the composer like a pasted image; returns an error to show, or null.
 export async function sendImage(src: string, name: string): Promise<string | null> {
-  if (!sink) return 'No composer open';
+  if (!sink) return tr('No composer open');
   let blob: Blob;
   try {
     const r = await fetch(src);
     if (!r.ok) throw new Error(String(r.status));
     blob = await r.blob();
   } catch {
-    return "Couldn't load the image";
+    return tr("Couldn't load the image");
   }
   if (!IMAGE_MIMES.includes(blob.type)) {
-    if (!blob.type.startsWith('image/')) return 'Not an image';
+    if (!blob.type.startsWith('image/')) return tr('Not an image');
     try {
       blob = await rasterize(blob);
     } catch {
-      return "Couldn't read the image";
+      return tr("Couldn't read the image");
     }
   }
   const { ok } = await readFiles([new File([blob], fileName(name, blob.type), { type: blob.type })]);
-  if (!ok.length) return "Couldn't read the image";
-  return sink(ok) ? null : 'The composer is full';
+  if (!ok.length) return tr("Couldn't read the image");
+  return sink(ok) ? null : tr('The composer is full');
 }
 
 export const SendIcon = () => (
@@ -119,7 +120,7 @@ const DoneIcon = () => (
 
 const ADDED_MS = 1200;
 const ERROR_MS = 2600;
-const RETRY = "Couldn't add. Click to try again";
+const RETRY = tr("Couldn't add. Click to try again");
 
 // The label itself reports the result: Added, or the error for a moment.
 // icon: the label is for screen readers only, Added shows as a check, and an error still shows as text.
@@ -148,7 +149,7 @@ function SendBtn({ className, title, job, onAdded, icon }: { className?: string;
       onClick={go}
     >
       {!error && (icon && state === 'added' ? <DoneIcon /> : <SendIcon />)}
-      <span aria-live="polite">{error ?? (state === 'added' ? 'Added' : 'Send to chat')}</span>
+      <span aria-live="polite">{error ?? tr(state === 'added' ? 'Added' : 'Send to chat')}</span>
     </button>
   );
 }
@@ -163,9 +164,9 @@ export function SendImageBtn({ src, name, className, onAdded, icon }: {
 }) {
   const job = async () => {
     const url = typeof src === 'string' ? src : await src();
-    return url ? await sendImage(url, name) : "Couldn't load the image";
+    return url ? await sendImage(url, name) : tr("Couldn't load the image");
   };
-  return <SendBtn className={className} title="Attach this image to your message" job={job} onAdded={onAdded} icon={icon} />;
+  return <SendBtn className={className} title={tr('Attach this image to your message')} job={job} onAdded={onAdded} icon={icon} />;
 }
 
 // One-click "Send to chat" for text: read on click, so a card never builds it per render; lands in the tray as a text attachment.
@@ -178,10 +179,10 @@ export function SendTextBtn({ text, what, className = 'btnx stc-txt', icon }: {
 }) {
   const job = async () => {
     const s = typeof text === 'string' ? text : await text();
-    if (!s?.trim()) return 'Nothing to send';
-    return attachText(s) ? null : 'No composer open';
+    if (!s?.trim()) return tr('Nothing to send');
+    return attachText(s) ? null : tr('No composer open');
   };
-  return <SendBtn className={className} title={`Attach ${what} to your message`} job={job} icon={icon} />;
+  return <SendBtn className={className} title={tr('Attach {content} to your message', { content: what })} job={job} icon={icon} />;
 }
 
 // A fence longer than any backtick run in the body, so code holding ``` stays one block.

@@ -1,8 +1,9 @@
 // First-run view engine chooser (`--choose-engine`): saves the pick on the server, then becomes the
 // native client or asks the server to open the other engine and exits.
 use crate::{
+    i18n::{tr, trf},
     panels::NativePreferences,
-    protocol::{ClientMessage, EngineInfo, OpenMode, ServerMessage, SettingsPatch},
+    protocol::{ClientMessage, ConfigLanguage, EngineInfo, OpenMode, ServerMessage, SettingsPatch},
     server::{self, Incoming, ServerRuntime},
     theme::{Palette, TypeRole, UI_FONT},
 };
@@ -22,20 +23,20 @@ use std::sync::{Arc, atomic::Ordering};
 
 pub(crate) fn label(mode: &OpenMode) -> &'static str {
     match mode {
-        OpenMode::Desktop => "Desktop window",
-        OpenMode::ChromeApp => "Browser app window",
-        OpenMode::ChromeTab => "Browser tab",
-        OpenMode::Native => "Native (Rust)",
-        OpenMode::Unknown(_) => "Unknown",
+        OpenMode::Desktop => tr("Desktop window"),
+        OpenMode::ChromeApp => tr("Browser app window"),
+        OpenMode::ChromeTab => tr("Browser tab"),
+        OpenMode::Native => tr("Native (Rust)"),
+        OpenMode::Unknown(_) => tr("Unknown"),
     }
 }
 
 fn description(mode: &OpenMode) -> &'static str {
     match mode {
-        OpenMode::Desktop => "A window of its own, outside the browser.",
-        OpenMode::ChromeApp => "A Chrome window with no tabs or address bar.",
-        OpenMode::ChromeTab => "A tab in your browser.",
-        OpenMode::Native => "A window drawn by the Rust client, without a browser engine.",
+        OpenMode::Desktop => tr("A window of its own, outside the browser."),
+        OpenMode::ChromeApp => tr("A Chrome window with no tabs or address bar."),
+        OpenMode::ChromeTab => tr("A tab in your browser."),
+        OpenMode::Native => tr("A window drawn by the Rust client, without a browser engine."),
         OpenMode::Unknown(_) => "",
     }
 }
@@ -75,7 +76,7 @@ pub(crate) fn open_chooser(runtime: Arc<ServerRuntime>, cx: &mut App) {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("Choose a view engine".into()),
+                title: Some(tr("Choose a view engine").into()),
                 ..Default::default()
             }),
             app_id: Some(crate::APP_ID.into()),
@@ -140,13 +141,14 @@ impl Chooser {
                 return;
             }
             Incoming::Closed => {
-                self.step = Step::Failed("Can't reach the local server.".into());
+                self.step = Step::Failed(tr("Can't reach the local server.").into());
                 return;
             }
             Incoming::Message(message) => *message,
         };
         match message {
             ServerMessage::Settings { settings, reply } => {
+                crate::i18n::set_pt_br(settings.language == ConfigLanguage::PtBr);
                 if let Some(reply) = reply
                     && let Step::Saving(id) = &self.step
                     && &reply.id == id
@@ -169,7 +171,7 @@ impl Chooser {
                         .and_then(|mode| self.engines.iter().position(|e| e.mode == mode))
                         .unwrap_or(0);
                     self.step = if self.engines.is_empty() {
-                        Step::Failed("This server does not list any view engine.".into())
+                        Step::Failed(tr("This server does not list any view engine.").into())
                     } else {
                         Step::Ready
                     };
@@ -253,7 +255,7 @@ impl Chooser {
             })
         };
         self.step = match (sent, mode == OpenMode::Native) {
-            (false, _) => Step::Failed("Can't reach the local server.".into()),
+            (false, _) => Step::Failed(tr("Can't reach the local server.").into()),
             (true, true) => Step::Saving(id),
             (true, false) => Step::Opening(id),
         };
@@ -307,12 +309,12 @@ impl Render for Chooser {
         let accent = p.appearance.color("--accent-solid").unwrap_or(p.accent);
         let on_accent = p.appearance.color("--on-accent").unwrap_or(p.surface);
         let status: Option<(SharedString, bool)> = match &self.step {
-            Step::Connecting => Some(("Connecting to the local server…".into(), false)),
-            Step::Saving(_) | Step::Opening(_) => Some(("Opening…".into(), false)),
+            Step::Connecting => Some((tr("Connecting to the local server…").into(), false)),
+            Step::Saving(_) | Step::Opening(_) => Some((tr("Opening…").into(), false)),
             Step::Failed(error) => Some((error.clone().into(), true)),
-            Step::Later => Some(("Saved. It opens the next time you start the desktop app.".into(), false)),
+            Step::Later => Some((tr("Saved. It opens the next time you start the desktop app.").into(), false)),
             Step::KeepOpen(mode) => Some((
-                format!("Opened in {}. Keep this window open: on Windows it runs the server.", label(mode)).into(),
+                trf("Opened in {engine}. Keep this window open: on Windows it runs the server.", &[("engine", &label(mode))]).into(),
                 false,
             )),
             Step::Ready => None,
@@ -387,7 +389,7 @@ impl Render for Chooser {
         div()
             .id("engine-chooser")
             .role(Role::Dialog)
-            .aria_label("Choose a view engine")
+            .aria_label(tr("Choose a view engine"))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .size_full()
@@ -407,21 +409,21 @@ impl Render for Chooser {
                         div()
                             .text_size(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Choose a view engine"),
+                            .child(tr("Choose a view engine")),
                     )
                     .child(
                         div()
                             .text_size(meta)
                             .line_height(px(19.))
                             .text_color(p.muted)
-                            .child("How tarcsweb opens on this computer. You can change it later in Settings › General."),
+                            .child(tr("How tarcsweb opens on this computer. You can change it later in Settings › General.")),
                     ),
             )
             .child(
                 div()
                     .id("engines")
                     .role(Role::RadioGroup)
-                    .aria_label("View engine")
+                    .aria_label(tr("View engine"))
                     .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -429,7 +431,7 @@ impl Render for Chooser {
             )
             .child(
                 Checkbox::new("remember-engine")
-                    .label("Remember my choice")
+                    .label(tr("Remember my choice"))
                     .checked(self.remember)
                     .disabled(busy)
                     .when(!busy, |el| el.cursor_pointer())
@@ -460,7 +462,7 @@ impl Render for Chooser {
                         Button::new("open-engine")
                             .cursor_pointer()
                             .primary()
-                            .label(if matches!(self.step, Step::Later) { "Close" } else { "Open" })
+                            .label(tr(if matches!(self.step, Step::Later) { "Close" } else { "Open" }))
                             .disabled(busy || self.engines.is_empty() || matches!(self.step, Step::KeepOpen(_)))
                             .on_click(cx.listener(|chooser, _, _, cx| chooser.submit(cx))),
                     ),

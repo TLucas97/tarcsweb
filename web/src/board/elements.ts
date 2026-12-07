@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 // Board elements JSON, documented for models in server/board/schema.ts (BOARD_SCHEMA); keep the two in step.
 import { z } from 'zod';
 import { bboxOf, round2, simplify } from './geom.ts';
@@ -102,7 +103,7 @@ function inBounds(d: { w: number; h: number; elements: (ElementJson | ImageJson)
     const p = reach(j);
     for (let k = 0; k < p.length; k += 2) {
       if (p[k] < -m || p[k] > d.w + m || p[k + 1] < -m || p[k + 1] > d.h + m) {
-        ctx.addIssue({ code: 'custom', path: ['elements', i], message: `Element reaches (${p[k]}, ${p[k + 1]}), far outside the ${d.w}x${d.h} document` });
+        ctx.addIssue({ code: 'custom', path: ['elements', i], message: tr("Element reaches ({x}, {y}), far outside the {width}x{height} document", { x: p[k], y: p[k + 1], width: d.w, height: d.h }) });
         return;
       }
     }
@@ -123,7 +124,7 @@ export type Exported = { ok: true; json: ExportJson } | { ok: false; error: stri
 export function toJSON(region: Region): Exported {
   const json = build(region);
   const r = ExportJson.safeParse(json);
-  return r.success ? { ok: true, json } : { ok: false, error: `Cannot export this selection: ${z.prettifyError(r.error)}` };
+  return r.success ? { ok: true, json } : { ok: false, error: tr("Cannot export this selection: {error}", { error: z.prettifyError(r.error) }) };
 }
 
 const pairsOf = (pts: readonly number[], X: (v: number) => number, Y: (v: number) => number) => {
@@ -191,19 +192,19 @@ export function fromJSON(input: unknown, target: Box, nextZ: () => number): Pars
     try {
       data = JSON.parse(input);
     } catch (e) {
-      return { ok: false, error: `Not valid JSON: ${(e as Error).message}` };
+      return { ok: false, error: tr("Not valid JSON: {error}", { error: (e as Error).message }) };
     }
   }
   const r = BoardJson.safeParse(data);
   if (!r.success) return { ok: false, error: z.prettifyError(r.error) };
   const { w, h, elements } = r.data;
   const tw = target.x1 - target.x0, th = target.y1 - target.y0;
-  if (!(tw > 0 && th > 0)) return { ok: false, error: 'Target box is empty' };
+  if (!(tw > 0 && th > 0)) return { ok: false, error: tr("Target box is empty") };
   const k = Math.min(tw / w, th / h);
   const ox = target.x0 + (tw - w * k) / 2, oy = target.y0 + (th - h * k) / 2;
   const X = (v: number) => round2(ox + v * k), Y = (v: number) => round2(oy + v * k), L = (v: number) => Math.max(MIN_FIT, round2(v * k));
   const fonts: number[] = [];
-  const tooLong = (t: string) => ({ ok: false as const, error: `Text "${t.slice(0, 40).replace(/\s+/g, ' ')}" is too long for the ${w}x${h} region` });
+  const tooLong = (t: string) => ({ ok: false as const, error: tr("Text \"{text}\" is too long for the {width}x{height} region", { text: t.slice(0, 40).replace(/\s+/g, ' '), width: w, height: h }) });
   for (const [i, j] of elements.entries()) {
     if (j.kind === 'text') {
       const f = fitText(j, w, h);

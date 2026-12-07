@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { locale, tr } from '../i18n.ts';
 import { InlineText } from '../InlineText.tsx';
 import { Card } from './card.tsx';
 import { defineUi } from './define.ts';
@@ -13,7 +14,7 @@ const MARKS: Record<string, Mark> = {
   ok: 'ok', okay: 'ok', partial: 'ok', some: 'ok', mixed: 'ok', fair: 'ok', '~': 'ok', '±': 'ok',
   bad: 'bad', no: 'bad', n: 'bad', false: 'bad', fail: 'bad', poor: 'bad', '✗': 'bad', '✕': 'bad', '❌': 'bad', '-': 'bad',
 };
-const MARK_TEXT: Record<Mark, string> = { good: 'Good', ok: 'Partial', bad: 'Poor' };
+const MARK_TEXT: Record<Mark, string> = { good: tr('Good'), ok: tr('Partial'), bad: tr('Poor') };
 const MARK_VALUE: Record<Mark, number> = { good: 1, ok: 0.5, bad: 0 };
 const NUM = /^\s*(-?\d+(?:\.\d+)?)\s*(?:\/\s*\d+(?:\.\d+)?)?\s*$/;
 
@@ -35,7 +36,7 @@ const scaleOf = (b: Data, cells: Cell[][]) => {
   return [1, 3, 5, 10, 100].find((s) => hi <= s) ?? hi;
 };
 
-const fmt = (v: number) => v.toLocaleString('en-US', { maximumFractionDigits: 1, minimumFractionDigits: v % 1 ? 1 : 0 });
+const fmt = (v: number) => v.toLocaleString(locale, { maximumFractionDigits: 1, minimumFractionDigits: v % 1 ? 1 : 0 });
 
 const CHECK = <path d="M2.5 6.2 5 8.5l4.5-5" />;
 const TILDE = <path d="M2.5 6.5c1.2-1.6 2.3-1.6 3.5 0s2.3 1.6 3.5 0" />;
@@ -60,10 +61,10 @@ function Meter({ v, max, top, label, total }: { v: number; max: number; top: boo
         <b className="ub-mx-n ub-mx-tot">
           <span className="ub-ghost" aria-hidden="true">{label}</span>
           <span className="ub-mx-cnt" aria-hidden="true">{label}</span>
-          <span className="ub-sr">{label.endsWith('%') ? label : `${label} of ${max}`}</span>
+          <span className="ub-sr">{label.endsWith('%') ? label : tr('{value} of {max}', { value: label, max })}</span>
         </b>
       ) : (
-        <span className="ub-mx-n">{label}<span className="ub-sr"> of {max}</span></span>
+        <span className="ub-mx-n">{label}<span className="ub-sr">{tr(' of {max}', { max })}</span></span>
       )}
     </span>
   );
@@ -119,7 +120,7 @@ function Matrix({ b }: { b: Data }) {
   const rowTop = crits.map((_, i) => Math.max(...cells.map((r) => (r[i]?.kind === 'num' ? r[i].v : -Infinity))));
   const pk = (j: number) => (j === best ? 'ub-pk' : undefined);
   return (
-    <Card title={b.title} label="Scores" stage={enter} className="ub-mx" head={weighted ? <span className="ub-unit">weighted</span> : undefined}>
+    <Card title={b.title} label={tr('Scores')} stage={enter} className="ub-mx" head={weighted ? <span className="ub-unit">{tr('weighted')}</span> : undefined}>
       <div className="ub-scroll">
         <table>
           <thead>
@@ -130,7 +131,7 @@ function Matrix({ b }: { b: Data }) {
                   <span className="ub-nm">{o.name}</span>
                   {(o.tag || j === best) && (
                     <span className="ub-chips">
-                      {j === best && <span className="ub-rec ub-mx-best">{b.pick !== undefined ? 'Recommended' : 'Top score'}</span>}
+                      {j === best && <span className="ub-rec ub-mx-best">{tr(b.pick !== undefined ? 'Recommended' : 'Top score')}</span>}
                       {o.tag && <span className="ub-tag">{o.tag}</span>}
                     </span>
                   )}
@@ -143,7 +144,7 @@ function Matrix({ b }: { b: Data }) {
               <tr key={i} data-r={i}>
                 <th scope="row" className="ub-k">
                   {c.name}
-                  {weighted && <span className="ub-mx-w" title="Weight"><span className="ub-sr">, weight </span>×{fmt(w(i))}</span>}
+                  {weighted && <span className="ub-mx-w" title={tr('Weight')}><span className="ub-sr">{tr(', weight ')}</span>×{fmt(w(i))}</span>}
                 </th>
                 {cells.map((row, j) => {
                   const x = row[i];
@@ -160,7 +161,7 @@ function Matrix({ b }: { b: Data }) {
             ))}
             {showTotal && (
               <tr className="ub-mx-total" data-r={crits.length}>
-                <th scope="row" className="ub-k">{weighted ? 'Weighted score' : marksOnly ? 'Overall' : 'Average'}</th>
+                <th scope="row" className="ub-k">{tr(weighted ? 'Weighted score' : marksOnly ? 'Overall' : 'Average')}</th>
                 {totals.map((t, j) => (
                   <td key={j} data-c={j} className={pk(j)}>
                     {t === null ? <span className="ub-none">—</span> : <Meter v={t} max={max} top={j === lead} label={totalLabel(t)} total />}
@@ -175,4 +176,4 @@ function Matrix({ b }: { b: Data }) {
   );
 }
 
-export const matrix = defineUi({ schema, Component: Matrix, label: 'Scoring options…' });
+export const matrix = defineUi({ schema, Component: Matrix, label: tr('Scoring options…') });

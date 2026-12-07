@@ -1,6 +1,8 @@
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
+import { accountEnv } from '../claudeAccounts.ts';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { say } from '../modelText.ts';
 import { resolveToolPath } from './tools.ts';
 
 export type HookEvent = 'PreToolUse' | 'PermissionRequest' | 'PostToolUse';
@@ -90,13 +92,13 @@ async function addPluginHooks(
     });
     const roots = [...new Set(installs.map((item) => item!.installPath as string))];
     if (roots.length !== 1) {
-      settings.gaps.push('Code Mode could not resolve hooks for plugin ' + name + '.');
+      settings.gaps.push(say('Code Mode could not resolve hooks for plugin ', 'O Code Mode não conseguiu resolver os hooks do plugin ') + name + '.');
       return;
     }
     const [root] = roots;
     const source = 'plugin:' + name;
     if (!await realpath(root).catch(() => undefined)) {
-      settings.gaps.push('Code Mode could not locate plugin ' + name + '.');
+      settings.gaps.push(say('Code Mode could not locate plugin ', 'O Code Mode não conseguiu localizar o plugin ') + name + '.');
       return;
     }
     const [manifest, hooks] = await Promise.all([
@@ -105,7 +107,7 @@ async function addPluginHooks(
     ]);
     addHooks(settings, hooks?.hooks, source, root);
     if (manifest?.hooks !== undefined || manifest?.mods !== undefined) {
-      settings.gaps.push('Code Mode cannot evaluate custom hook sources for plugin ' + name + '.');
+      settings.gaps.push(say('Code Mode cannot evaluate custom hook sources for plugin ', 'O Code Mode não consegue avaliar as fontes de hooks próprias do plugin ') + name + '.');
     }
   }));
 }
@@ -210,13 +212,14 @@ async function load(cwd: string, configDir: string, globalConfig: string): Promi
     }
   }
   if (!disabled) await addPluginHooks(settings, cwd, configDir, enabled, invalid);
-  if (invalid.length) settings.gaps.push('Code Mode skipped unreadable settings or hook files.');
+  if (invalid.length) settings.gaps.push(say('Code Mode skipped unreadable settings or hook files.', 'O Code Mode pulou arquivos de configuração ou de hooks ilegíveis.'));
   return settings;
 }
 
-export function settingsFor(cwd: string): Promise<Settings> {
-  const configDir = resolve(process.env.CLAUDE_CONFIG_DIR || resolve(homedir(), '.claude'));
-  const globalConfig = resolve(process.env.CLAUDE_CONFIG_DIR || homedir(), '.claude.json');
+export function settingsFor(cwd: string, accountId = 'main'): Promise<Settings> {
+  const dir = accountEnv(accountId).CLAUDE_CONFIG_DIR;
+  const configDir = resolve(dir || resolve(homedir(), '.claude'));
+  const globalConfig = resolve(dir || homedir(), '.claude.json');
   const key = JSON.stringify([cwd, configDir, globalConfig]);
   const now = Date.now();
   const hit = cache.get(key);

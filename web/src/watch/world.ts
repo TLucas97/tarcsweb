@@ -1,3 +1,5 @@
+import { tr, locale } from '../i18n.ts';
+import { toolLabel } from '../agentActivity.ts';
 import { clamp, eio, eo, fit, hash } from '../robot.tsx';
 import { activityOf } from '../led.tsx';
 import { actionPhrase, cardSlots, packCards, type AgentEnd, type CheckAt, type Row, type Say, type Station, type WatchModel } from './model.ts';
@@ -18,7 +20,7 @@ const GLY = '░▒/\\<>+=*#%&0123456789ABCDEFX';
 const MONO = '"CaskaydiaCove Nerd Font Mono","Intel One Mono",ui-monospace,monospace';
 const pad2 = (i: number) => String(i).padStart(2, '0');
 const lerp = (a: number, b: number, u: number) => a + (b - a) * u;
-const PHASE: Record<string, string> = { explore: 'EXPLORE', build: 'BUILD', check: 'CHECK' };
+const PHASE: Record<string, string> = { explore: tr("EXPLORE"), build: tr("BUILD"), check: tr("CHECK") };
 
 type Pal = {
   amber: string; ink: string; soft: string; muted: string; faint: string; red: string; green: string; morph: string; line: string; hot: string;
@@ -82,10 +84,22 @@ const FACE_P = 30;
 // A lane robot's dot pitch: its three slabs side by side.
 const MINI_P = BOT_H * 0.3;
 
-const CHECK_WORD: Record<CheckKind, string> = { types: 'types', tests: 'tests', build: 'build', lint: 'lint' };
+const CHECK_WORD: Record<CheckKind, string> = { types: tr("types"), tests: tr("tests"), build: tr("build##check"), lint: 'lint' };
 // A check's short name: "tsc" when the command says so, else its kind.
 export const checkName = (kind: CheckKind, text: string) => (kind === 'types' && /\btsc\b/.test(text) ? 'tsc' : CHECK_WORD[kind]);
-export const checkText = (c: { kind: CheckKind; label: string; state: CheckAt['state'] }) => `${checkName(c.kind, c.label)} ${c.state}`;
+export const checkText = (c: { kind: CheckKind; label: string; state: CheckAt['state'] }) => tr("{name} {status}", { name: checkName(c.kind, c.label), status: tr(c.state === 'running' ? "running" : c.state === 'failed' ? "failed" : "ok") });
+
+const ANSWERS: Record<string, string> = {
+  'Sent back': tr('Sent back'),
+  Approved: tr('Approved'),
+  Declined: tr('Declined'),
+  Answered: tr('Answered'),
+  Allowed: tr('Allowed'),
+  Denied: tr('Denied'),
+  Recovered: tr('Recovered'),
+};
+export const answerLabel = (answer: string) => ANSWERS[answer] ?? answer;
+
 // The newest result of each kind of check, oldest kind first.
 export function latestChecks(list: readonly CheckAt[]) {
   const by = new Map<CheckKind, CheckAt>();
@@ -519,7 +533,7 @@ export class World {
     g.font = `600 10px ${MONO}`;
     g.fillStyle = !here ? P.padText : busy ? P.amber : P.padTextDone;
     g.textBaseline = 'middle';
-    g.fillText(st.kind === 'step' ? pad2(st.num + 1) : PHASE[st.phase ?? ''] ?? 'WORK', xa + 8, y + FT / 2 + 1);
+    g.fillText(st.kind === 'step' ? pad2(st.num + 1) : PHASE[st.phase ?? ''] ?? tr("WORK"), xa + 8, y + FT / 2 + 1);
     g.textBaseline = 'alphabetic';
   }
   private plug(g: G2, x: number, y: number, col: string) {
@@ -628,12 +642,12 @@ export class World {
     // Title: a faint promise ahead of him, written properly once he is there.
     const sx = xs - 170, sy = G - 290;
     g.font = this.font(18, 500, false);
-    const lines = this.wrap(g, st.label || 'Working', 330).slice(0, 3);
+    const lines = this.wrap(g, st.label || tr("Working"), 330).slice(0, 3);
     const ta = here && this.live ? this.age(st.arr) : 9, rev = here ? fit(ta, 0.05, 0.5, 0, 1, eo) : 1;
     g.globalAlpha = ap * (here ? 1 : 0.55);
     g.font = this.font(13, 600);
-    const tag = st.kind === 'step' ? pad2(st.num + 1) : PHASE[st.phase ?? ''] ?? 'WORK';
-    const sTxt = `${tag}  ${done ? '✓ DONE' : here ? '● NOW' : 'NEXT'}`;
+    const tag = st.kind === 'step' ? pad2(st.num + 1) : PHASE[st.phase ?? ''] ?? tr("WORK");
+    const sTxt = `${tag}  ${tr(done ? "✓ DONE" : here ? "● NOW" : "NEXT")}`;
     this.txt(g, sTxt, sx + 12, sy, here ? P.amber : P.faint, done ? st.done : here ? st.arr : null);
     let tx0 = sx + 24 + this.tw(g, sTxt);
     if (done && here && !st.past) {
@@ -692,7 +706,7 @@ export class World {
     this.txt(g, line, x, y, this.P.muted);
     g.textBaseline = 'alphabetic';
     g.globalAlpha = 1;
-    this.hit(x, y - 10, Math.min(maxW, this.tw(g, line)), 20, `say|${st.id}`, () => ({ k: 'SAID', title: say.s, rows: [['At', st.past ? 'before watch opened' : clockOf(say.w)], ['In', st.label || 'Working']] }));
+    this.hit(x, y - 10, Math.min(maxW, this.tw(g, line)), 20, `say|${st.id}`, () => ({ k: tr("SAID"), title: say.s, rows: [[tr("At"), st.past ? tr("before watch opened") : clockOf(say.w)], [tr("In"), st.label || tr("Working")]] }));
   }
 
   // Check results as small pills on the title's tag line: green ok, red failed, amber running; y is that line's baseline.
@@ -807,12 +821,12 @@ export class World {
     const c = this.matBox(g, x, y, w, h, r.t + 0.15, stroke, fill, open ? 1.8 : 1.3);
     if (!c) return;
     g.globalAlpha = c;
-    const head = open ? (isNeeds ? 'Needs you' : 'Error') : r.ans || (isNeeds ? 'Answered' : 'Recovered');
+    const head = open ? tr(isNeeds ? "Needs you" : "Error") : answerLabel(r.ans) || tr(isNeeds ? "Answered" : "Recovered");
     g.font = this.font(14, 600, false);
     this.txt(g, head, x + 14, y + 25, open ? (isNeeds ? P.amber : P.red) : good || !isNeeds ? P.green : P.muted, open ? null : r.res);
     const w1 = open ? this.wall(T) : r.w1 ?? this.wall(r.res!);
     const span = dur(Math.max(0, w1 - r.w0));
-    const when = isNeeds ? `${open ? 'waiting' : 'waited'} ${span}` : open ? span : `after ${span}`;
+    const when = isNeeds ? tr(open ? "waiting {duration}" : "waited {duration}", { duration: span }) : open ? span : tr("after {duration}", { duration: span });
     g.font = this.font(12);
     g.textAlign = 'right';
     this.txt(g, when, x + w - 14, y + 25, open ? P.muted : P.faint, open ? null : r.res);
@@ -981,7 +995,7 @@ export class World {
       const p = q.p, r = p.lane.row, thin = p.fade >= 1, { lx, ly } = at(p);
       g.globalAlpha = q.grow * (thin ? 0.75 : 1);
       // A faded lane's name stays within its own line, so a later lane at this height has room.
-      const name = this.fit1(g, p.e.p?.name || r.label || 'Agent', thin ? clamp(p.mx - p.lane.bx - 40, 60, 300 * c) : 300 * c);
+      const name = this.fit1(g, p.e.p?.name || r.label || tr("Agent"), thin ? clamp(p.mx - p.lane.bx - 40, 60, 300 * c) : 300 * c);
       this.txt(g, name, lx, thin ? ly : ly - 17 * ts * c, thin ? P.faint : P.ink, r.t);
       q.w = this.tw(g, name);
     }
@@ -990,10 +1004,10 @@ export class World {
       const p = q.p, r = p.lane.row, run = p.s === 'running', bad = p.s === 'failed', { lx, ly } = at(p);
       if (p.fade < 1) {
         // "12 actions · Reading store.ts  3/5" while it runs; the count stays beside the outcome.
-        const did = p.count ? `${p.count} action${p.count === 1 ? '' : 's'}` : '';
-        const doing = p.act ? actionPhrase(p.act) : p.note?.s || (p.e.fin === 'running' ? 'Starting' : 'Working');
+        const did = p.count ? tr(p.count === 1 ? "{n} action" : "{n} actions", { n: p.count }) : '';
+        const doing = p.act ? actionPhrase(p.act) : p.note?.s || (tr(p.e.fin === 'running' ? "Starting" : "Working"));
         const tag = run ? `${did ? `${did} · ` : ''}${doing}${p.n ? `  ${Math.min(p.k, p.n)}/${p.n}` : ''}`
-          : bad ? `failed ✕${did ? ` · ${did}` : ''}  ${p.e.p?.said ?? ''}` : p.s === 'stopped' ? `stopped${did ? ` · ${did}` : ''}` : `returned ✓${did ? ` · ${did}` : ''}  ${p.e.p?.said ?? ''}`;
+          : bad ? tr("failed ✕") + (did ? ` · ${did}` : '') + `  ${p.e.p?.said ?? ''}` : p.s === 'stopped' ? tr("stopped") + (did ? ` · ${did}` : '') : tr("returned ✓") + (did ? ` · ${did}` : '') + `  ${p.e.p?.said ?? ''}`;
         const line = this.fit1(g, tag.trim(), 300 * c);
         g.globalAlpha = q.grow * (1 - p.fade);
         // A new action or step scrambles in as it lands.
@@ -1088,7 +1102,7 @@ export class World {
     g.globalAlpha = c;
     g.font = this.font(12, 600);
     g.fillStyle = P.faint;
-    g.fillText('YOU ASKED', x + 16, y + 24);
+    g.fillText(tr("YOU ASKED"), x + 16, y + 24);
     g.textAlign = 'right';
     if (!st.past) g.fillText(clockOf(this.wall(st.t0)), x + w - 16, y + 24);
     g.textAlign = 'left';
@@ -1097,7 +1111,7 @@ export class World {
     lines.forEach((l, i) => g.fillText(l, x + 16, y + 50 + i * lh));
     g.globalAlpha = 1;
     this.beam(g, st.arr, st.x, x, y, w, h, 91 + st.id);
-    this.hit(x, y, w, h, `ask|${st.id}`, () => ({ k: 'YOU ASKED', title: st.label, rows: st.past ? [['From', 'before watch opened']] : [['At', clockOf(this.wall(st.t0))]] }));
+    this.hit(x, y, w, h, `ask|${st.id}`, () => ({ k: tr("YOU ASKED"), title: st.label, rows: st.past ? [[tr("From"), tr("before watch opened")]] : [[tr("At"), clockOf(this.wall(st.t0))]] }));
   }
 
   // The Overview's large sculpture of a station at T: settled, no flashes or scramble. Returns its top and width.
@@ -1227,7 +1241,7 @@ export class World {
       g.fillStyle = P.faint;
       g.textBaseline = 'middle';
       g.strokeStyle = P.line; g.beginPath(); g.moveTo(x, y0); g.lineTo(x + 9, y0); g.stroke();
-      g.fillText(`+${earlier} earlier`, x + 16, y0 + 1);
+      g.fillText(tr("+{n} earlier", { n: earlier }), x + 16, y0 + 1);
       g.textBaseline = 'alphabetic';
       j = 1;
     }
@@ -1246,26 +1260,26 @@ export class World {
         name = r.label.slice(r.label.lastIndexOf('/') + 1) || r.label;
         col = r.mode === 'read' ? P.soft : P.ink;
         tMeta = r.tLast;
-        if (r.mode === 'read') meta.push(['read', P.faint]);
+        if (r.mode === 'read') meta.push([tr("read"), P.faint]);
         else {
           meta.push([`+${r.add}`, P.green], [`−${r.rm}`, P.red]);
-          if (r.created) meta.push(['new', P.amber]);
+          if (r.created) meta.push([tr("new"), P.amber]);
         }
-        if (r.err && r.res != null && T >= r.res) meta.push(['failed', P.red]);
+        if (r.err && r.res != null && T >= r.res) meta.push([tr("failed"), P.red]);
       } else if (r.kind === 'run') {
-        if (r.res != null && T >= r.res) (meta.push([r.err ? 'failed' : 'ok', r.err ? P.red : P.green]), (tMeta = r.res));
-        else meta.push(['running', P.amber]);
+        if (r.res != null && T >= r.res) (meta.push([tr(r.err ? "failed" : "ok"), r.err ? P.red : P.green]), (tMeta = r.res));
+        else meta.push([tr("running"), P.amber]);
       } else if (r.kind === 'search') (col = P.soft), meta.push(['search', P.faint]);
       else if (r.kind === 'needs') {
-        if (r.res != null && T >= r.res) (meta.push([r.ans.toLowerCase() || 'answered', r.err ? P.faint : P.green]), (tMeta = r.res), (col = P.soft));
-        else meta.push(['asked you', P.amber]);
+        if (r.res != null && T >= r.res) (meta.push([answerLabel(r.ans).toLowerCase() || tr("answered"), r.err ? P.faint : P.green]), (tMeta = r.res), (col = P.soft));
+        else meta.push([tr("asked you"), P.amber]);
       } else if (r.kind === 'fault') {
         const fixed = r.res != null && T >= r.res;
         col = fixed ? P.faint : P.red;
         if (fixed) (meta.push(['recovered', P.green]), (tMeta = r.res!));
       } else if (r.kind === 'agent') {
         const a = this.agentAt(r), s = a.state;
-        meta.push([s === 'running' ? 'agent' : s === 'done' ? 'returned' : s, s === 'failed' ? P.red : s === 'done' ? P.green : P.faint]);
+        meta.push([tr(s === 'running' ? "agent" : s === 'done' ? "returned" : s === 'failed' ? "failed" : "stopped"), s === 'failed' ? P.red : s === 'done' ? P.green : P.faint]);
         if (s !== 'running') tMeta = a.end!;
       }
       g.font = this.font(size);
@@ -1443,7 +1457,7 @@ export class World {
         ink = P.faint;
         // Files past the visit's share (or on the ceiling run) only count here.
         const k = n.hid.filter((h) => h.t <= T).length;
-        if (k) meta.push([`+${k} file${k === 1 ? '' : 's'}`, P.faint]);
+        if (k) meta.push([tr(k === 1 ? "+{n} file" : "+{n} files", { n: k }), P.faint]);
         break;
       }
       case 'file': {
@@ -1453,9 +1467,9 @@ export class World {
           g.fillStyle = c; g.beginPath(); g.arc(0, 0, 5.2, 0, 7); g.fill();
           ink = P.ink;
           meta.push([`+${f.add}`, P.green], [`−${f.rm}`, P.red]);
-          if (f.created) meta.push(['new', P.amber]);
+          if (f.created) meta.push([tr("new"), P.amber]);
         } else ring(f.bad ? P.red : c);
-        if (f.bad) meta.push(['failed', P.red]);
+        if (f.bad) meta.push([tr("failed"), P.red]);
         break;
       }
       case 'run': {
@@ -1466,9 +1480,9 @@ export class World {
         if (done) (g.fillStyle = a.err ? P.red : c), g.fill();
         else (g.fillStyle = P.hole), g.fill(), (g.strokeStyle = col), (g.lineWidth = 1.5), g.stroke();
         g.globalAlpha = 1;
-        if (a.check) meta.push([`${checkName(a.check, a.cmd || a.label)} ${!done ? 'running' : a.err ? 'failed' : 'ok'}`, col]);
-        else if (!done) meta.push(['running', P.amber]);
-        else if (a.err) meta.push(['failed', P.red]);
+        if (a.check) meta.push([checkText({ kind: a.check, label: a.cmd || a.label, state: !done ? 'running' : a.err ? 'failed' : 'ok' }), col]);
+        else if (!done) meta.push([tr("running"), P.amber]);
+        else if (a.err) meta.push([tr("failed"), P.red]);
         break;
       }
       case 'search':
@@ -1491,7 +1505,7 @@ export class World {
         g.fillText('?', 0, 0.5);
         g.textAlign = 'left'; g.textBaseline = 'alphabetic';
         ink = done ? P.soft : P.ink;
-        meta.push(done ? [r.ans.toLowerCase() || 'answered', r.err ? P.faint : P.green] : ['asked you', P.amber]);
+        meta.push(done ? [answerLabel(r.ans).toLowerCase() || tr("answered"), r.err ? P.faint : P.green] : [tr("asked you"), P.amber]);
         break;
       }
       case 'fault': {
@@ -1507,7 +1521,7 @@ export class World {
         const k = n.hid.filter((h) => h.t <= T).length;
         g.fillStyle = P.faint;
         for (let i = -1; i <= 1; i++) (g.beginPath(), g.arc(i * 4, 0, 1.3, 0, 7), g.fill());
-        label = `+${k} more`;
+        label = tr("+{n} more", { n: k });
         ink = P.faint;
         break;
       }
@@ -1520,8 +1534,8 @@ export class World {
         g.globalAlpha = 1;
         label = one ? one.label : k.what;
         ink = one ? P.muted : P.soft;
-        if (k.bad) meta.push([`${k.bad} failed`, P.red]);
-        if (k.busy) meta.push(['running', P.amber]);
+        if (k.bad) meta.push([tr(k.bad === 1 ? "{n} failed##singular" : "{n} failed", { n: k.bad }), P.red]);
+        if (k.busy) meta.push([tr("running"), P.amber]);
         break;
       }
       default:
@@ -1599,13 +1613,13 @@ export class World {
     g.globalAlpha = q;
     const lx = bx + BOX_HALF + 8, maxW = Math.min(LABEL_W, X + wallOf(s, r.aid) - 6 - lx);
     g.font = this.font(13.5, 600, false);
-    const name = this.fit1(g, e.p?.name || r.label || 'Agent', maxW);
+    const name = this.fit1(g, e.p?.name || r.label || tr("Agent"), maxW);
     g.textBaseline = 'middle';
     this.txt(g, name, lx, top + 10, P.ink, b.t + CABLE);
     const nw = this.tw(g, name);
     const { act, count } = m.actionAt(r.aid, Math.min(T, e.end ?? Infinity));
-    const did = count ? `${count} action${count === 1 ? '' : 's'}` : '';
-    const line = gone ? 'moved on →' : wait ? 'needs you' : run ? (act ? actionPhrase(act) : 'Starting') : e.state === 'done' ? `returned ✓${did ? ` · ${did}` : ''}` : e.state === 'failed' ? `failed ✕${did ? ` · ${did}` : ''}` : `stopped${did ? ` · ${did}` : ''}`;
+    const did = count ? tr(count === 1 ? "{n} action" : "{n} actions", { n: count }) : '';
+    const line = gone ? tr("moved on →") : wait ? tr("needs you") : run ? (act ? actionPhrase(act) : tr("Starting")) : e.state === 'done' ? tr("returned ✓") + (did ? ` · ${did}` : '') : e.state === 'failed' ? tr("failed ✕") + (did ? ` · ${did}` : '') : tr("stopped") + (did ? ` · ${did}` : '');
     g.font = this.font(12);
     const sl = this.fit1(g, line, maxW);
     this.txt(g, sl, lx, top + 27, run && !wait ? P.muted : on, gone ? b.left : run ? (act?.t ?? r.t) : e.end);
@@ -1655,25 +1669,25 @@ export class World {
   }
 
   private whoName(m: WatchModel, who: string) {
-    if (who === 'main') return 'Main';
+    if (who === 'main') return tr("Main");
     const l = m.laneOf(who);
-    return l ? m.agentEnd(l.row).p?.name || l.row.label || 'Agent' : 'Agent';
+    return l ? m.agentEnd(l.row).p?.name || l.row.label || tr("Agent") : tr("Agent");
   }
 
   private infoNode(m: WatchModel, st: Station, n: Node): Info {
-    const T = this.T, at = (t: number) => (st.past ? 'before watch opened' : clockOf(this.wall(t)));
+    const T = this.T, at = (t: number) => (st.past ? tr("before watch opened") : clockOf(this.wall(t)));
     const who = this.whoName(m, n.who);
     if (n.kind === 'fork') {
       const all = [...n.kids, ...n.hid].filter((x) => x.t <= T), hid = n.hid.filter((h) => h.t <= T);
       let read = 0, edited = 0;
       for (const x of all) fileAt(x, T).edit ? edited++ : read++;
-      const rows: [string, string, string?][] = [['Entered by', who], ['Files', `${read} read, ${edited} edited`]];
-      if (hid.length) rows.push(['Counted', hid.slice(0, 6).map((h) => baseOf(h.path)).join(', ') + (hid.length > 6 ? '…' : '')]);
-      return { k: 'FOLDER', title: n.path, rows };
+      const rows: [string, string, string?][] = [[tr("Entered by"), who], [tr("Files"), tr("{read} read, {edited} edited", { read, edited })]];
+      if (hid.length) rows.push([tr("Counted"), hid.slice(0, 6).map((h) => baseOf(h.path)).join(', ') + (hid.length > 6 ? '…' : '')]);
+      return { k: tr("FOLDER"), title: n.path, rows };
     }
     if (n.kind === 'more') {
       const hid = n.hid.filter((h) => h.t <= T);
-      return { k: 'MORE', title: `${hid.length} more by ${who}`, rows: [['Latest', hid.slice(-6).map((h) => baseOf(h.path)).join(', ')]] };
+      return { k: tr("MORE"), title: tr("{n} more by {name}", { n: hid.length, name: who }), rows: [[tr("Latest"), hid.slice(-6).map((h) => baseOf(h.path)).join(', ')]] };
     }
     if (n.kind === 'file') {
       const f = fileAt(n, T);
@@ -1685,10 +1699,10 @@ export class World {
         by.set(x.who, { edit: o.edit || fx.edit, add: o.add + fx.add, rm: o.rm + fx.rm });
       };
       for (const x of st.story.nodes) (scan(x), x.hid.forEach(scan));
-      const rows: [string, string, string?][] = [...by].map(([w, o]) => [this.whoName(m, w), o.edit ? `edited +${o.add} −${o.rm}` : 'read'] as [string, string]);
-      rows.push(['First', at(n.acts[0]?.t ?? n.t)], ['In', st.label || 'Working']);
-      if (f.bad) rows.push(['Result', 'edit failed', 'r']);
-      return { k: f.created ? 'FILE · CREATED' : f.edit ? 'FILE · EDITED' : 'FILE · READ', title: baseOf(n.path), path: n.path, rows };
+      const rows: [string, string, string?][] = [...by].map(([w, o]) => [this.whoName(m, w), o.edit ? tr("edited +{add} −{removed}", { add: o.add, removed: o.rm }) : tr("read")] as [string, string]);
+      rows.push([tr("First"), at(n.acts[0]?.t ?? n.t)], [tr("In"), st.label || tr("Working")]);
+      if (f.bad) rows.push([tr("Result"), tr("edit failed"), 'r']);
+      return { k: f.created ? tr("FILE · CREATED") : f.edit ? tr("FILE · EDITED") : tr("FILE · READ"), title: baseOf(n.path), path: n.path, rows };
     }
     if ((n.kind === 'needs' || n.kind === 'fault') && n.row) return this.infoCall(st, n.row);
     if (n.kind === 'calls') {
@@ -1696,21 +1710,21 @@ export class World {
       const k = callsAt(n, T), seen = n.acts.filter((a) => a.t <= T);
       const rows = seen.slice(-12).map((a): [string, string, string?] => {
         const out = a.res !== null && T >= a.res;
-        return [a.verb === 'background' ? 'run' : a.verb, a.err && out ? `${a.label} · failed${a.why ? `: ${a.why}` : ''}` : out || !a.cmd ? a.label : `${a.label} · running`, a.err && out ? 'r' : ''];
+        return [toolLabel(a.verb === 'background' ? 'run' : a.verb), a.err && out ? tr("{name} · failed", { name: a.label }) + (a.why ? `: ${a.why}` : '') : out || !a.cmd ? a.label : tr("{name} · running", { name: a.label }), a.err && out ? 'r' : ''];
       });
-      if (seen.length > 12) rows.unshift(['…', `${seen.length - 12} earlier`]);
-      return { k: `CALLS · ${who.toUpperCase()}`, tone: k.bad ? 'red' : '', title: `${k.what}${k.bad ? ` · ${k.bad} failed` : ''}`, rows };
+      if (seen.length > 12) rows.unshift(['…', tr("{n} earlier", { n: seen.length - 12 })]);
+      return { k: tr("CALLS · {name}", { name: who.toUpperCase() }), tone: k.bad ? 'red' : '', title: `${k.what}${k.bad ? ' · ' + tr(k.bad === 1 ? "{n} failed##singular" : "{n} failed", { n: k.bad }) : ''}`, rows };
     }
     const a = n.acts[0];
     if (n.kind === 'run' && a) {
       const out = a.res !== null && T >= a.res;
-      const rows: [string, string, string?][] = [['By', who], ['Started', at(a.t)], ['Result', out ? (a.err ? 'failed' : 'ok') : 'running', out ? (a.err ? 'r' : 'g') : 'a']];
-      if (out && a.why) rows.push(['Why', a.why, 'r']);
-      if (out && !st.past && a.w1 !== null) rows.push(['Took', dur(a.w1 - a.w0)]);
-      return { k: a.check ? `CHECK · ${checkName(a.check, a.cmd || a.label).toUpperCase()}` : 'COMMAND', tone: out ? (a.err ? 'red' : 'green') : '', title: a.label, path: a.cmd && a.cmd !== a.label ? `$ ${a.cmd}` : undefined, rows };
+      const rows: [string, string, string?][] = [[tr("By"), who], [tr("Started"), at(a.t)], [tr("Result"), tr(out ? a.err ? "failed" : "ok" : "running"), out ? (a.err ? 'r' : 'g') : 'a']];
+      if (out && a.why) rows.push([tr("Why"), a.why, 'r']);
+      if (out && !st.past && a.w1 !== null) rows.push([tr("Took"), dur(a.w1 - a.w0)]);
+      return { k: a.check ? tr("CHECK · {name}", { name: checkName(a.check, a.cmd || a.label).toUpperCase() }) : tr("COMMAND"), tone: out ? (a.err ? 'red' : 'green') : '', title: a.label, path: a.cmd && a.cmd !== a.label ? `$ ${a.cmd}` : undefined, rows };
     }
-    const k = n.kind === 'search' ? 'SEARCH' : n.kind === 'agent' ? 'AGENT' : 'TOOL';
-    return { k, title: n.path, rows: [['By', who], ['At', at(n.t)], ['In', st.label || 'Working']] };
+    const k = n.kind === 'search' ? tr("SEARCH") : n.kind === 'agent' ? tr("AGENT") : tr("TOOL");
+    return { k, title: n.path, rows: [[tr("By"), who], [tr("At"), at(n.t)], [tr("In"), st.label || tr("Working")]] };
   }
 
   // ---- Hover card content ----
@@ -1724,62 +1738,62 @@ export class World {
       else if (r.kind === 'run') runs++;
       else if (r.kind === 'search') searches++;
     }
-    const head = st.kind === 'step' ? `STEP ${st.num + 1}${st.plan ? ` OF ${st.plan.texts.length}` : ''}` : `${PHASE[st.phase ?? ''] ?? 'WORK'} PHASE`;
+    const head = st.kind === 'step' ? st.plan ? tr("STEP {current} OF {total}", { current: st.num + 1, total: st.plan.texts.length }) : tr("STEP {n}", { n: st.num + 1 }) : tr("{name} PHASE", { name: PHASE[st.phase ?? ''] ?? tr("WORK") });
     const rows: [string, string, string?][] = [];
-    if (here && !st.past) rows.push(['Arrived', `${clockOf(this.wall(st.arr))} · ${st.legs.map((l) => l.g).join(' + ')}`]);
-    if (done && here && !st.past) rows.push(['Finished', `${clockOf(this.wall(st.done))} · ${dur(this.wall(st.done) - this.wall(st.arr))}`]);
-    if (st.past) rows.push(['From', 'before watch opened']);
-    if (here) rows.push(['Files', `${read} read, ${edited} edited`]);
-    if (edited) rows.push(['Lines', `+${add} −${rm}`]);
-    if (searches || runs) rows.push(['Calls', `${searches} search, ${runs} run`]);
+    if (here && !st.past) rows.push([tr("Arrived"), `${clockOf(this.wall(st.arr))} · ${st.legs.map((l) => l.g).join(' + ')}`]);
+    if (done && here && !st.past) rows.push([tr("Finished"), `${clockOf(this.wall(st.done))} · ${dur(this.wall(st.done) - this.wall(st.arr))}`]);
+    if (st.past) rows.push([tr("From"), tr("before watch opened")]);
+    if (here) rows.push([tr("Files"), tr("{read} read, {edited} edited", { read, edited })]);
+    if (edited) rows.push([tr("Lines"), `+${add} −${rm}`]);
+    if (searches || runs) rows.push([tr("Calls"), tr("{search} search, {run} run", { search: searches, run: runs })]);
     const checks = here ? latestChecks(m.checksAt(st, T)) : [];
     if (checks.length) {
       const tone = checks.some((c) => c.state === 'failed') ? 'r' : checks.some((c) => c.state === 'running') ? 'a' : 'g';
-      rows.push(['Checks', checks.map(checkText).join(' · '), tone]);
+      rows.push([tr("Checks"), checks.map(checkText).join(' · '), tone]);
     }
-    if (st.plan) rows.push(['Plan', st.plan.title || 'Plan']);
-    return { k: `${head} · ${done ? 'DONE' : here ? 'IN PROGRESS' : 'NEXT'}`, title: st.label || 'Working', rows };
+    if (st.plan) rows.push([tr("Plan"), st.plan.title || tr("Plan")]);
+    return { k: `${head} · ${tr(done ? "DONE" : here ? "IN PROGRESS" : "NEXT")}`, title: st.label || tr("Working"), rows };
   }
   private infoRow(st: Station, r: Row): Info {
-    const T = this.T, at = st.past ? 'before watch opened' : clockOf(r.w0);
+    const T = this.T, at = st.past ? tr("before watch opened") : clockOf(r.w0);
     if (r.kind === 'file') {
       return {
-        k: r.created ? 'FILE · CREATED' : r.mode === 'edited' ? 'FILE · EDITED' : 'FILE · READ', title: r.label.slice(r.label.lastIndexOf('/') + 1), path: r.label,
-        rows: [['In', st.label], r.mode === 'edited' ? ['Lines here', `+${r.add} −${r.rm}`] : ['First read', at], ['Calls', String(r.n)]],
+        k: r.created ? tr("FILE · CREATED") : r.mode === 'edited' ? tr("FILE · EDITED") : tr("FILE · READ"), title: r.label.slice(r.label.lastIndexOf('/') + 1), path: r.label,
+        rows: [[tr("In"), st.label], r.mode === 'edited' ? [tr("Lines here"), `+${r.add} −${r.rm}`] : [tr("First read"), at], [tr("Calls"), String(r.n)]],
       };
     }
     if (r.kind === 'run') {
       const out = r.res != null && T >= r.res;
       const cmd = r.cmd && r.cmd !== r.label ? { title: r.label, path: `$ ${r.cmd}` } : { title: `$ ${r.cmd || r.label}` };
-      const rows: [string, string, string?][] = [['Started', at], ['Result', out ? (r.err ? 'failed' : 'ok') : 'running', out ? (r.err ? 'r' : 'g') : 'a']];
-      if (out && r.why) rows.push(['Why', r.why, 'r']);
-      if (out && !st.past) rows.push(['Took', dur(this.took(r))]);
-      return { k: 'COMMAND', tone: out ? (r.err ? 'red' : 'green') : '', ...cmd, rows };
+      const rows: [string, string, string?][] = [[tr("Started"), at], [tr("Result"), tr(out ? r.err ? "failed" : "ok" : "running"), out ? (r.err ? 'r' : 'g') : 'a']];
+      if (out && r.why) rows.push([tr("Why"), r.why, 'r']);
+      if (out && !st.past) rows.push([tr("Took"), dur(this.took(r))]);
+      return { k: tr("COMMAND"), tone: out ? (r.err ? 'red' : 'green') : '', ...cmd, rows };
     }
     if (r.kind === 'needs' || r.kind === 'fault') return this.infoCall(st, r);
     if (r.kind === 'agent') return this.infoAgent(st, r);
-    const k = { search: 'SEARCH', agent: 'AGENT', rich: 'CARD', other: 'TOOL' }[r.kind as string] ?? 'TOOL';
-    return { k, title: r.label, rows: [['At', at], ['In', st.label]] };
+    const k = { search: tr("SEARCH"), agent: tr("AGENT"), rich: tr("CARD"), other: tr("TOOL") }[r.kind as string] ?? tr("TOOL");
+    return { k, title: r.label, rows: [[tr("At"), at], [tr("In"), st.label]] };
   }
   private infoAgent(st: Station, r: Row): Info {
-    const e = this.agentAt(r), s = e.state, p = e.p, at = st.past ? 'before watch opened' : clockOf(r.w0);
-    const rows: [string, string, string?][] = [['Started', at], ['In', st.label || 'Working']];
-    if (s === 'running') rows.push(['Running for', dur(this.wall(this.T) - r.w0), 'a']);
-    else if (!st.past) rows.push([s === 'done' ? 'Returned' : s === 'failed' ? 'Failed' : 'Stopped', `${clockOf(this.wall(e.end!))} · after ${dur(this.wall(e.end!) - r.w0)}`, s === 'done' ? 'g' : s === 'failed' ? 'r' : '']);
-    if (p?.model) rows.push(['Model', p.model]);
-    if (p?.steps?.task) rows.push(['Task', p.steps.task]);
-    if (s === 'running' && e.fin === 'running' && p?.now) rows.push(['Now', p.now]);
-    if (s !== 'running' && p?.said) rows.push(['Said', p.said, s === 'failed' ? 'r' : '']);
-    const k = s === 'running' ? 'AGENT · RUNNING' : s === 'done' ? 'AGENT · RETURNED' : s === 'failed' ? 'AGENT · FAILED' : 'AGENT · STOPPED';
+    const e = this.agentAt(r), s = e.state, p = e.p, at = st.past ? tr("before watch opened") : clockOf(r.w0);
+    const rows: [string, string, string?][] = [[tr("Started"), at], [tr("In"), st.label || tr("Working")]];
+    if (s === 'running') rows.push([tr("Running for"), dur(this.wall(this.T) - r.w0), 'a']);
+    else if (!st.past) rows.push([tr(s === 'done' ? "Returned" : s === 'failed' ? "Failed" : "Stopped"), tr("{time} · after {duration}", { time: clockOf(this.wall(e.end!)), duration: dur(this.wall(e.end!) - r.w0) }), s === 'done' ? 'g' : s === 'failed' ? 'r' : '']);
+    if (p?.model) rows.push([tr("Model"), p.model]);
+    if (p?.steps?.task) rows.push([tr("Task"), p.steps.task]);
+    if (s === 'running' && e.fin === 'running' && p?.now) rows.push([tr("Now"), p.now]);
+    if (s !== 'running' && p?.said) rows.push([tr("Said"), p.said, s === 'failed' ? 'r' : '']);
+    const k = tr(s === 'running' ? "AGENT · RUNNING" : s === 'done' ? "AGENT · RETURNED" : s === 'failed' ? "AGENT · FAILED" : "AGENT · STOPPED");
     return { k, tone: s === 'failed' ? 'red' : s === 'done' ? 'green' : '', title: p?.name || r.label, rows };
   }
   private infoCall(st: Station, r: Row): Info {
     const T = this.T, open = r.res === null || T < r.res, isNeeds = r.kind === 'needs';
-    const at = st.past ? 'before watch opened' : clockOf(r.w0);
-    const rows: [string, string, string?][] = [[isNeeds ? 'Asked' : 'At', at], ['In', st.label || 'Working']];
-    if (open) rows.push([isNeeds ? 'Waiting' : 'Since', dur(this.wall(T) - r.w0), isNeeds ? 'a' : 'r']);
-    else if (!st.past) rows.push([isNeeds ? r.ans || 'Answered' : 'Recovered', `after ${dur(this.took(r))}`, isNeeds && r.err ? '' : 'g']);
-    return { k: isNeeds ? (open ? 'NEEDS YOU' : 'QUESTION') : open ? 'ERROR' : 'ERROR · RECOVERED', tone: isNeeds ? (open ? '' : 'green') : open ? 'red' : 'green', title: r.label, rows };
+    const at = st.past ? tr("before watch opened") : clockOf(r.w0);
+    const rows: [string, string, string?][] = [[tr(isNeeds ? "Asked##watch" : "At"), at], [tr("In"), st.label || tr("Working")]];
+    if (open) rows.push([tr(isNeeds ? "Waiting" : "Since"), dur(this.wall(T) - r.w0), isNeeds ? 'a' : 'r']);
+    else if (!st.past) rows.push([isNeeds ? answerLabel(r.ans) || tr("Answered") : tr("Recovered"), tr("after {duration}", { duration: dur(this.took(r)) }), isNeeds && r.err ? '' : 'g']);
+    return { k: tr(isNeeds ? (open ? "NEEDS YOU" : "QUESTION") : open ? "ERROR" : "ERROR · RECOVERED"), tone: isNeeds ? (open ? '' : 'green') : open ? 'red' : 'green', title: r.label, rows };
   }
   // Real time from a row to its outcome, cut idle included.
   private took(r: Row) {
@@ -1806,8 +1820,7 @@ function callsAt(n: Node, T: number) {
     else if (a.err) bad++;
     last = Math.max(last, a.t);
   }
-  const k = (v: number, one: string, many: string) => (v ? `${v} ${v === 1 ? one : many}` : '');
-  const what = [k(runs, 'command', 'commands'), k(finds, 'search', 'searches'), k(tools, 'tool', 'tools')].filter(Boolean).join(', ');
+  const what = [runs && tr(runs === 1 ? "{n} command" : "{n} commands", { n: runs }), finds && tr(finds === 1 ? "{n} search" : "{n} searches", { n: finds }), tools && tr(tools === 1 ? "{n} tool" : "{n} tools", { n: tools })].filter(Boolean).join(', ');
   return { n: runs + finds + tools, bad, busy, last, next, what };
 }
 
@@ -1860,9 +1873,9 @@ export const clockOf = (wall: number) => {
   if (s !== undefined) return s;
   const d = new Date(k * 1000), p = (v: number) => String(v).padStart(2, '0');
   const time = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-  s = d.toDateString() === new Date().toDateString() ? time : `${MONTHS[d.getMonth()]} ${d.getDate()} ${time}`;
+  s = d.toDateString() === new Date().toDateString() ? time : `${shortDate.format(d)} ${time}`;
   if (clocks.size > 256) clocks.clear();
   clocks.set(k, s);
   return s;
 };
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const shortDate = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' });

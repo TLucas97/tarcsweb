@@ -1,5 +1,6 @@
 import { useId, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
 import { Card } from './card.tsx';
+import { tr } from '../i18n.ts';
 import { schema, type Data } from './chart.schema.ts';
 import { defineUi } from './define.ts';
 import { draw, fade, grow, pop, type Stage } from './motion.ts';
@@ -18,7 +19,7 @@ const PAD = 16;
 const range = (n: number) => Array.from({ length: n }, (_, i) => i);
 
 const colorOf = (b: Data, s: number) => (b.series.length === 1 ? INK : PALETTE[s]);
-const nameOf = (b: Data, s: number) => b.series[s]?.name || (b.series.length === 1 ? '' : `Series ${s + 1}`);
+const nameOf = (b: Data, s: number) => b.series[s]?.name || (b.series.length === 1 ? '' : tr('Series {n}', { n: s + 1 }));
 const count = (b: Data) => Math.max(b.labels.length, ...b.series.map((s) => s.values.length));
 const stackedOf = (b: Data) => !!b.stacked && b.series.length > 1 && (b.kind === 'bar' || b.kind === 'column');
 const sumAt = (b: Data, i: number, sign: 1 | -1 | 0 = 0) =>
@@ -29,7 +30,7 @@ function rowsAt(b: Data, i: number): TipRow[] {
     const v = s.values[i];
     return v === undefined ? [] : [{ color: colorOf(b, j), name: nameOf(b, j), value: withUnit(exact(v), b.unit) }];
   });
-  return stackedOf(b) ? [...rows, { color: 'transparent', name: 'Total', value: withUnit(exact(sumAt(b, i)), b.unit) }] : rows;
+  return stackedOf(b) ? [...rows, { color: 'transparent', name: tr('Total'), value: withUnit(exact(sumAt(b, i)), b.unit) }] : rows;
 }
 
 // Focusable plot: pointer or arrow keys pick a point, the tooltip reads it out.
@@ -48,7 +49,7 @@ function Plot({ b, active, setActive, at, children }: { b: Data; active: number 
   return (
     <div
       className="ub-plot" tabIndex={0} role="group"
-      aria-label={`${b.title || 'Chart'}, ${stackedOf(b) ? 'stacked ' : ''}${b.kind} chart. Arrow keys read the values.`}
+      aria-label={tr(stackedOf(b) ? '{title}, stacked {kind} chart. Arrow keys read the values.' : '{title}, {kind} chart. Arrow keys read the values.', { title: b.title || tr('Chart'), kind: tr(b.kind === 'line' ? 'line##chart' : b.kind === 'bar' ? 'bar##chart' : b.kind === 'area' ? 'area##chart' : 'column##chart') })}
       onKeyDown={onKey}
       onFocus={(e) => e.currentTarget.matches(':focus-visible') && active === null && setActive(b.kind === 'bar' || b.kind === 'column' ? 0 : n - 1)}
       onBlur={() => setActive(null)}
@@ -400,7 +401,7 @@ function Legend({ b }: { b: Data }) {
 function DataTable({ b }: { b: Data }) {
   return (
     <div className="ub-sr"><table>
-      <thead><tr><th>Label</th>{b.series.map((_, j) => <th key={j}>{nameOf(b, j) || 'Value'}</th>)}{stackedOf(b) && <th>Total</th>}</tr></thead>
+      <thead><tr><th>{tr('Label')}</th>{b.series.map((_, j) => <th key={j}>{nameOf(b, j) || tr('Value')}</th>)}{stackedOf(b) && <th>{tr('Total')}</th>}</tr></thead>
       <tbody>
         {range(count(b)).map((i) => (
           <tr key={i}>
@@ -446,7 +447,7 @@ function Chart({ b }: { b: Data }) {
   const [ref, w] = useWidth();
   return (
     <Card
-      title={b.title} label="Chart" stage={enter} className={`ub-chart ub-${b.kind}`}
+      title={b.title} label={tr('Chart')} stage={enter} className={`ub-chart ub-${b.kind}`}
       head={<>
         <Legend b={b} />
         {b.unit && !inline(b.unit) && <span className="ub-unit">{b.unit}</span>}
@@ -460,4 +461,4 @@ function Chart({ b }: { b: Data }) {
   );
 }
 
-export const chart = defineUi({ schema, Component: Chart, label: 'Building chart…' });
+export const chart = defineUi({ schema, Component: Chart, label: tr('Building chart…') });

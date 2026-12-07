@@ -65,40 +65,42 @@ function take(o: Line, sink: Sink) {
   }
 }
 
-export const claude: Source = {
-  name: 'claude',
+export function claudeSource(name = 'claude', root = ROOT): Source {
+  return {
+    name,
 
-  async list() {
-    let dirs;
-    try {
-      dirs = await readdir(ROOT, { withFileTypes: true });
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
-      throw e;
-    }
-    const out: SourceFile[] = [];
-    for (const d of dirs) {
-      if (!d.isDirectory()) continue;
-      const dir = join(ROOT, d.name);
-      for (const name of await readdir(dir).catch(() => [] as string[])) {
-        if (!TRANSCRIPT.test(name)) continue;
-        const path = join(dir, name);
-        const st = await stat(path).catch(() => null);
-        if (st?.isFile()) out.push({ path, sid: name.slice(0, -6), mtime: st.mtimeMs, size: st.size });
-      }
-    }
-    return out;
-  },
-
-  read(file, offset, sink) {
-    return eachLine(file.path, offset, file.size, wanted, (line) => {
-      let o: Line;
+    async list() {
+      let dirs;
       try {
-        o = JSON.parse(line.toString('utf8')) as Line;
-      } catch {
-        return;
+        dirs = await readdir(root, { withFileTypes: true });
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        throw e;
       }
-      take(o, sink);
-    });
-  },
-};
+      const out: SourceFile[] = [];
+      for (const d of dirs) {
+        if (!d.isDirectory()) continue;
+        const dir = join(root, d.name);
+        for (const name of await readdir(dir).catch(() => [] as string[])) {
+          if (!TRANSCRIPT.test(name)) continue;
+          const path = join(dir, name);
+          const st = await stat(path).catch(() => null);
+          if (st?.isFile()) out.push({ path, sid: name.slice(0, -6), mtime: st.mtimeMs, size: st.size });
+        }
+      }
+      return out;
+    },
+
+    read(file, offset, sink) {
+      return eachLine(file.path, offset, file.size, wanted, (line) => {
+        let o: Line;
+        try {
+          o = JSON.parse(line.toString('utf8')) as Line;
+        } catch {
+          return;
+        }
+        take(o, sink);
+      });
+    },
+  };
+}

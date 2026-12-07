@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, type ReactNode, type RefCallback } from 'react';
 import { flushSync } from 'react-dom';
 import { create } from 'zustand';
@@ -182,7 +183,7 @@ export function openElement(node: HTMLElement, label: string, stage?: Stage) {
 export function openText(source: ReadSource, from: Element) {
   if (fx || closing || !surface) return;
   const edit = source.edit;
-  show({ mode: 'text', label: source.paste !== undefined ? source.label ?? 'Pasted text' : 'Reading', source }, from.getBoundingClientRect(), {
+  show({ mode: 'text', label: source.paste !== undefined ? source.label ?? tr('Pasted text') : tr('Reading'), source }, from.getBoundingClientRect(), {
     target: () => (from.isConnected ? from : null),
     save: edit && (() => {
       const ta = surface?.querySelector<HTMLTextAreaElement>('.rd-edit');
@@ -274,7 +275,7 @@ const EXPAND = (
 export function FxBtn({ label, float, stage }: { label: string; float?: boolean; stage?: Stage }) {
   return (
     <button
-      type="button" className={`fx-btn${float ? ' float' : ''}`} aria-label={`Open ${label} full screen`} title="Full screen"
+      type="button" className={`fx-btn${float ? ' float' : ''}`} aria-label={tr('Open {label} full screen', { label })} title={tr("Full screen")}
       onClick={(e) => {
         e.stopPropagation();
         const node = e.currentTarget.closest<HTMLElement>('.frame,.plan');
@@ -290,7 +291,7 @@ export function FxBtn({ label, float, stage }: { label: string; float?: boolean;
 export function ReadBtn({ source }: { source: ReadSource }) {
   return (
     <button
-      type="button" className="fx-btn sx" aria-label="Open in reader" title="Read full screen"
+      type="button" className="fx-btn sx" aria-label={tr("Open in reader")} title={tr("Read full screen")}
       onClick={(e) => {
         e.stopPropagation();
         openText(source, e.currentTarget.closest('.say') ?? e.currentTarget);
@@ -308,7 +309,7 @@ const XICON = (
 );
 
 export function CloseBtn({ onClose }: { onClose: () => void }) {
-  return <button type="button" className="fv-ic fx-x" aria-label="Close" title="Close (Esc)" onClick={() => onClose()}>{XICON}</button>;
+  return <button type="button" className="fv-ic fx-x" aria-label={tr("Close")} title={tr("Close (Esc)")} onClick={() => onClose()}>{XICON}</button>;
 }
 
 // The stage layout's floating chrome: a title chip top left, actions top right, an optional bar at the bottom.
@@ -327,7 +328,7 @@ export function ViewerChrome({ kind, label, onClose, extra, tools, acts, foot, b
           <span className="fv-t" title={label}>{label}</span>
           <span className="fv-extra">{extra}</span>
         </div>
-        <div className="fv-bar" role="group" aria-label="Actions">
+        <div className="fv-bar" role="group" aria-label={tr("Actions")}>
           <span className="fv-tools">{tools}</span>
           <span className="fv-acts">{acts}</span>
           <CloseBtn onClose={onClose} />
@@ -403,9 +404,9 @@ export function FocusView() {
 
   const close = <CloseBtn onClose={closeFocus} />;
   const staged = view?.mode === 'el' && view.stage;
-  const foot = view?.mode === 'log' ? 'Output keeps streaming while it runs' : view?.mode === 'panel' ? view.foot : undefined;
+  const foot = view?.mode === 'log' ? tr('Output keeps streaming while it runs') : view?.mode === 'panel' ? view.foot : undefined;
   return (
-    <div className={`focus${view?.mode === 'text' ? ' text' : view?.mode === 'diff' ? ' dv-focus' : staged ? ' fv' : ''}`} popover="manual" ref={ref} role="dialog" aria-label={view?.label ?? 'Focused view'}>
+    <div className={`focus${view?.mode === 'text' ? ' text' : view?.mode === 'diff' ? ' dv-focus' : staged ? ' fv' : ''}`} popover="manual" ref={ref} role="dialog" aria-label={view?.label ?? tr('Focused view')}>
       {view?.mode === 'text' || view?.mode === 'diff' ? (
         <ChunkGuard fallback={<div className="fx-top"><span className="sp"></span>{close}</div>}><Suspense fallback={null}><FocusBody view={view} close={close} /></Suspense></ChunkGuard>
       ) : staged ? (

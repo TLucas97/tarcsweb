@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use super::pickers::{Picker, SkillRef};
 use crate::{
     protocol::{
@@ -133,7 +134,7 @@ impl gpui::RenderOnce for SkillOverflow {
         });
         div().id("composer-skill-overflow")
             .track_focus(&focus)
-            .aria_label(format!("{count} more skills"))
+            .aria_label(trf("{count} more skills", &[("count", &count)]))
             .relative().flex().items_center().h(px(22.)).px(px(7.))
             .rounded(px(6.)).border_1().border_color(p.line)
             .focus_visible(|badge| badge.border_color(p.accent))
@@ -160,7 +161,7 @@ fn mcp_source(group: &McpGroup) -> &str {
 
 fn reset_note(at: Option<f64>) -> String {
     let Some(at) = at else {
-        return "No data yet".into();
+        return tr("No data yet").into();
     };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -168,12 +169,12 @@ fn reset_note(at: Option<f64>) -> String {
         .as_millis() as f64;
     let mins = ((at - now) / 60_000.).round().max(0.) as u64;
     if mins < 60 {
-        format!("Resets in {mins}m")
+        trf("Resets in {m}m", &[("m", &mins)])
     } else if mins < 1440 {
-        format!("Resets in {}h {}m", mins / 60, mins % 60)
+        trf("Resets in {h}h {m}m", &[("h", &(mins / 60)), ("m", &(mins % 60))])
     } else {
         crate::conversation::local_time::weekday_time(at)
-            .map_or_else(|| "No data yet".into(), |time| format!("Resets {time}"))
+            .map_or_else(|| tr("No data yet").into(), |time| trf("Resets {time}", &[("time", &time)]))
     }
 }
 
@@ -365,17 +366,17 @@ impl Desktop {
                 .copied().unwrap_or(row.on);
             let staged = checked != row.on;
             let state = if staged || row.pending.is_some() {
-                "Pending".into()
+                tr("Pending").into()
             } else {
                 match &row.state {
                     Some(McpRowState::Case1(McpRowStateCase1::Connected)) => row
                         .tools
-                        .map_or_else(|| "Connected".into(), |n| format!("{n:.0} tools")),
+                        .map_or_else(|| tr("Connected").into(), |n| trf("{n} tools", &[("n", &format_args!("{n:.0}"))])),
                     Some(McpRowState::Case1(McpRowStateCase1::Failed)) => "Failed".into(),
-                    Some(McpRowState::Case1(McpRowStateCase1::NeedsAuth)) => "Needs sign-in".into(),
-                    Some(McpRowState::Case1(McpRowStateCase1::Pending)) => "Connecting".into(),
-                    _ if checked => "Not loaded".into(),
-                    _ => "Off".into(),
+                    Some(McpRowState::Case1(McpRowStateCase1::NeedsAuth)) => tr("Needs sign-in").into(),
+                    Some(McpRowState::Case1(McpRowStateCase1::Pending)) => tr("Connecting").into(),
+                    _ if checked => tr("Not loaded").into(),
+                    _ => tr("Off").into(),
                 }
             };
             let key = row.key.clone();
@@ -447,7 +448,7 @@ impl Desktop {
                     .child(
                         Switch::new(("mcp-toggle", count))
                             .color(self.palette.accent)
-                            .accessibility_label(format!("Enable {name}"))
+                            .accessibility_label(trf("Enable {name}", &[("name", &name)]))
                             .checked(checked)
                             .disabled(!editable)
                             .when(editable, |el| el.cursor_pointer())
@@ -471,23 +472,23 @@ impl Desktop {
                     (false, false) => "Available",
                 };
                 std::iter::once(div().px(px(10.)).pt(px(if index == 0 { 4. } else { 9. })).pb(px(3.))
-                    .text_color(p.faint).text_size(px(11.)).child(label).into_any_element())
+                    .text_color(p.faint).text_size(px(11.)).child(tr(label)).into_any_element())
                     .chain(rows)
             }));
         let status = if widgets.mcp_loading {
-            Some("Loading MCP servers…")
+            Some(tr("Loading MCP servers…"))
         } else {
             match widgets.mcp_phase {
                 Some(McpPhase::Waiting) => {
-                    Some("Waiting for this reply to end")
+                    Some(tr("Waiting for this reply to end"))
                 }
-                Some(McpPhase::Restarting) => Some("Restarting Claude Code…"),
-                Some(McpPhase::Starting) => Some("Starting Claude Code…"),
-                _ if !widgets.mcp_applying.is_empty() => Some("Applying…"),
-                _ if count == 0 && query.is_empty() => Some("No servers"),
-                _ if count == 0 => Some("No server matches"),
-                _ if widgets.mcp_applied => Some("Applied"),
-                _ if !widgets.mcp_live => Some("Claude Code isn’t running here yet."),
+                Some(McpPhase::Restarting) => Some(tr("Restarting Claude Code…")),
+                Some(McpPhase::Starting) => Some(tr("Starting Claude Code…")),
+                _ if !widgets.mcp_applying.is_empty() => Some(tr("Applying…")),
+                _ if count == 0 && query.is_empty() => Some(tr("No servers")),
+                _ if count == 0 => Some(tr("No server matches")),
+                _ if widgets.mcp_applied => Some(tr("Applied")),
+                _ if !widgets.mcp_live => Some(tr("Claude Code isn’t running here yet.")),
                 _ => None,
             }
         };
@@ -515,16 +516,16 @@ impl Desktop {
                     .text_size(px(12.))
                     .text_color(p.muted)
                     .child(if pending == 0 {
-                        "No unapplied changes".into()
+                        tr("No unapplied changes").into()
                     } else {
                         let noun = if pending == 1 { "change" } else { "changes" };
-                        format!("{pending} {noun} ready to apply")
+                        trf("{pending} {noun} ready to apply", &[("pending", &pending), ("noun", &tr(noun))])
                     }))
                 .child(
                 div().flex().flex_wrap().gap(px(4.)).children(
                     [
-                        (false, "Apply to this session"),
-                        (true, "Apply and keep as default"),
+                        (false, tr("Apply to this session")),
+                        (true, tr("Apply and keep as default")),
                     ]
                     .into_iter()
                     .enumerate()
@@ -561,7 +562,7 @@ impl Desktop {
                 .small()
                 .ghost()
                 .label(label.to_owned())
-                .accessibility_label(format!("{label} to {key}"))
+                .accessibility_label(trf("{label} to {server}", &[("label", &label), ("server", &key)]))
                 .disabled(disabled)
                 .on_click(cx.listener({
                     let key = key.clone();
@@ -586,11 +587,11 @@ impl Desktop {
         match self.composer_ui.widgets.mcp_auth.get(server) {
             Some(AuthState::Opening) => div()
                 .text_size(px(12.))
-                .child("Opening…")
+                .child(tr("Opening…"))
                 .into_any_element(),
             Some(AuthState::Checking) => div()
                 .text_size(px(12.))
-                .child("Checking…")
+                .child(tr("Checking…"))
                 .into_any_element(),
             Some(AuthState::Error(error)) => div()
                 .flex()
@@ -601,7 +602,7 @@ impl Desktop {
                         .text_color(self.palette.red)
                         .child(error.clone()),
                 )
-                .child(sign_in("Try again"))
+                .child(sign_in(tr("Try again")))
                 .into_any_element(),
             Some(AuthState::Ready { url, manual }) => {
                 let url = url.clone();
@@ -612,7 +613,7 @@ impl Desktop {
                         Button::new(ElementId::Name(format!("mcp-open-{key}").into())).cursor_pointer()
                             .small()
                             .ghost()
-                            .label(if *manual { "Connect" } else { "Open sign-in" })
+                            .label(tr(if *manual { "Connect" } else { "Open sign-in" }))
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
                                 cx.open_url(&url);
@@ -622,8 +623,8 @@ impl Desktop {
                         Button::new(ElementId::Name(format!("mcp-check-{key}").into())).cursor_pointer()
                             .small()
                             .ghost()
-                            .label("Check")
-                            .accessibility_label(format!("Check sign-in for {key}"))
+                            .label(tr("Check"))
+                            .accessibility_label(trf("Check sign-in for {key}", &[("key", &key)]))
                             .disabled(disabled)
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 cx.stop_propagation();
@@ -644,7 +645,7 @@ impl Desktop {
                     )
                     .into_any_element()
             }
-            None => sign_in("Sign in").into_any_element(),
+            None => sign_in(tr("Sign in")).into_any_element(),
         }
     }
 
@@ -660,9 +661,9 @@ impl Desktop {
             .as_ref()
             .or(skill.path.as_ref())
             .cloned()
-            .unwrap_or_else(|| "No description".into());
+            .unwrap_or_else(|| tr("No description").into());
         let tooltip = if skill.lost.is_some() {
-            format!("{tooltip}\nDropped by the last compaction.")
+            format!("{tooltip}\n{}", tr("Dropped by the last compaction."))
         } else {
             tooltip
         };
@@ -684,7 +685,7 @@ impl Desktop {
                     .text_size(self.text_scale.reading_size(TypeRole::Caption))
                     .when(skill.lost.is_some(), |name| name.text_color(p.faint).line_through())
                     .child(skill.name.clone()))
-                .accessibility_label(format!("Active skills, {}", skill.name))
+                .accessibility_label(trf("Active skills, {name}", &[("name", &skill.name)]))
                 .tooltip(tooltip)
                 .on_click(cx.listener(move |app, _, window, cx| {
                     if let Some(skill) = to_attach.clone() {
@@ -710,7 +711,7 @@ impl Desktop {
             .filter(|(id, _)| self.is_selected(id))
             .and_then(|(_, usage)| usage.ctx.as_ref())
             .map(|ctx| ctx.pct);
-        let limits = self.panel_ui.limits.as_ref().map(|limits| &limits.windows);
+        let limits = self.current_limits().map(|limits| &limits.windows);
         let rate = limits.and_then(|windows| {
             windows
                 .get(&LimitKey::FiveHour)
@@ -724,12 +725,12 @@ impl Desktop {
                 })
         });
         let context = ctx.map_or_else(
-            || "context unknown".to_owned(),
-            |pct| format!("context {pct:.0}%"),
+            || tr("context unknown").to_owned(),
+            |pct| trf("context {pct}%", &[("pct", &format_args!("{pct:.0}"))]),
         );
         rate.map_or_else(
             || context.clone(),
-            |(name, pct)| format!("{context}, {name} {pct:.0}%"),
+            |(name, pct)| format!("{context}, {} {pct:.0}%", tr(name)),
         )
     }
 
@@ -762,7 +763,7 @@ impl Desktop {
             .ghost()
             .compact()
             .w(px(29.))
-            .accessibility_label(format!("Usage: {}", self.composer_usage_label()))
+            .accessibility_label(trf("Usage: {summary}", &[("summary", &self.composer_usage_label())]))
             .child(dots)
             .on_hover(cx.listener(|app, inside, window, cx| {
                 app.hover_composer_usage(*inside, window, cx);
@@ -854,13 +855,13 @@ impl Desktop {
             .flex()
             .flex_col()
             .child(self.usage_context(context, cx));
-        let windows = self.panel_ui.limits.as_ref().map(|limits| &limits.windows);
+        let windows = self.current_limits().map(|limits| &limits.windows);
         for (key, label) in [
-            (LimitKey::FiveHour, "5-hour session"),
-            (LimitKey::SevenDay, "Week"),
-            (LimitKey::SevenDayOpus, "Week · Opus"),
-            (LimitKey::SevenDaySonnet, "Week · Sonnet"),
-            (LimitKey::SevenDayOverageIncluded, "Week · Fable"),
+            (LimitKey::FiveHour, tr("5-hour session")),
+            (LimitKey::SevenDay, tr("Week")),
+            (LimitKey::SevenDayOpus, tr("Week · Opus")),
+            (LimitKey::SevenDaySonnet, tr("Week · Sonnet")),
+            (LimitKey::SevenDayOverageIncluded, tr("Week · Fable")),
         ] {
             let limit = windows.and_then(|windows| windows.get(&key));
             let visible = match key {
@@ -881,17 +882,17 @@ impl Desktop {
                 );
             }
         }
-        let estimate = "An estimate for this session; not billed on your subscription";
+        let estimate = tr("An estimate for this session; not billed on your subscription");
         let note = usage
             .and_then(|usage| usage.tokens)
             .filter(|&tokens| tokens > 0.)
             .map_or_else(
                 || estimate.to_owned(),
-                |tokens| format!("{} tokens · {estimate}", token_count(tokens)),
+                |tokens| trf("{n} tokens · {estimate}", &[("n", &token_count(tokens)), ("estimate", &estimate)]),
             );
         card = card.child(
             self.usage_section(
-                "API-equivalent cost",
+                tr("API-equivalent cost"),
                 cost(usage.and_then(|u| u.cost)),
                 self.palette.ink,
                 true,
@@ -900,22 +901,21 @@ impl Desktop {
         );
         if let Some(advisor) = usage.and_then(|u| u.advisor.as_ref()) {
             let reviews = if advisor.calls == 1. {
-                "review"
+                "{n} review · {tokens} tokens · included in the cost above"
             } else {
-                "reviews"
+                "{n} reviews · {tokens} tokens · included in the cost above"
             };
             card = card.child(
                 self.usage_section(
-                    "Fable advisor",
+                    tr("Fable advisor"),
                     cost(Some(advisor.cost)),
                     self.palette.ink,
                     true,
                 )
-                .child(self.usage_note("usage-advisor-caption", format!(
-                    "{:.0} {reviews} · {} tokens · included in the cost above",
-                    advisor.calls,
-                    token_count(advisor.tokens)
-                ))),
+                .child(self.usage_note("usage-advisor-caption", trf(reviews, &[
+                    ("n", &format_args!("{:.0}", advisor.calls)),
+                    ("tokens", &token_count(advisor.tokens)),
+                ]))),
             );
         }
         card.into_any_element()
@@ -928,24 +928,24 @@ impl Desktop {
     ) -> gpui::Div {
         let pct = context.map(|context| context.pct);
         let empty =
-            || self.usage_section("Context", usage_percent(pct), self.usage_level(pct), false);
+            || self.usage_section(tr("Context"), usage_percent(pct), self.usage_level(pct), false);
         let Some(context) = context else {
             return empty()
                 .child(self.usage_meter(None, None, []))
-                .child(self.usage_note("usage-context-note", "Shows after the first reply".into()));
+                .child(self.usage_note("usage-context-note", tr("Shows after the first reply").into()));
         };
-        let note = format!(
-            "{} of {} tokens",
-            token_count(context.used),
-            token_count(context.max)
+        let note = trf(
+            "{used} of {max} tokens",
+            &[("used", &token_count(context.used)),
+              ("max", &token_count(context.max))],
         );
         let note = context.handoff_at.filter(|&at| at > 0.).map_or_else(
             || note.clone(),
             |at| {
-                format!(
-                    "{note} · handoff at {}, {} to go",
-                    token_count(at),
-                    token_count((at - context.used).max(0.))
+                trf(
+                    "{note} · handoff at {at}, {remaining} to go",
+                    &[("note", &note), ("at", &token_count(at)),
+                      ("remaining", &token_count((at - context.used).max(0.)))],
                 )
             },
         );
@@ -965,7 +965,7 @@ impl Desktop {
             Some(ContextBreakdown::Case1 { categories, at, .. }) if !categories.is_empty() => (
                 categories.as_slice(),
                 *at,
-                "Estimated usage by category".to_owned(),
+                tr("Estimated usage by category").to_owned(),
             ),
             Some(ContextBreakdown::Case2 {
                 input,
@@ -976,10 +976,10 @@ impl Desktop {
                 ..
             }) => {
                 categories = [
-                    ("input", "Input (uncached)", input - cached_input),
-                    ("cached_input", "Cached input", *cached_input),
-                    ("output", "Output (non-reasoning)", output - reasoning),
-                    ("reasoning", "Reasoning", *reasoning),
+                    ("input", tr("Input (uncached)"), input - cached_input),
+                    ("cached_input", tr("Cached input"), *cached_input),
+                    ("output", tr("Output (non-reasoning)"), output - reasoning),
+                    ("reasoning", tr("Reasoning"), *reasoning),
                 ]
                 .map(|(id, name, tokens)| ContextCategory {
                     id: Some(id.into()),
@@ -988,9 +988,9 @@ impl Desktop {
                     kind: ContextCategoryKind::Used,
                     more: None,
                 });
-                let mut caption = "By token type, from the latest response".to_owned();
+                let mut caption = tr("By token type, from the latest response").to_owned();
                 if let Some(count) = cache_write_input.filter(|&count| count > 0.) {
-                    caption.push_str(&format!(" · {} cache writes", token_count(count)));
+                    caption.push_str(&trf(" · {n} cache writes", &[("n", &token_count(count))]));
                 }
                 (&categories[..], 0., caption)
             }
@@ -1158,7 +1158,7 @@ impl Desktop {
                 .id(ElementId::Name(format!("context-label-{}", category.name).into()))
                 .role(gpui::Role::Label)
                 .aria_value(category.name.clone())
-                .aria_description(format!("{tokens} tokens"))
+                .aria_description(trf("{n} tokens", &[("n", &tokens)]))
                 .into_any_element();
         };
         let detail = self
@@ -1173,7 +1173,7 @@ impl Desktop {
                 row.id(ElementId::Name(format!("context-{id}").into()))
                     .role(gpui::Role::Button)
                     .aria_label(category.name.clone())
-                    .aria_description(format!("{tokens} tokens"))
+                    .aria_description(trf("{n} tokens", &[("n", &tokens)]))
                     .aria_expanded(open)
                     .focusable()
                     .tab_stop(true)
@@ -1200,13 +1200,13 @@ impl Desktop {
                         self.render_context_items(items, id, cx).into_any_element()
                     }
                     Some((_, _, UsageDetail::Ready(None))) => self
-                        .usage_note(ElementId::Name(format!("context-detail-{id}").into()), "No details available".into())
+                        .usage_note(ElementId::Name(format!("context-detail-{id}").into()), tr("No details available").into())
                         .ml(px(14.))
                         .mt(px(2.))
                         .mb(px(5.))
                         .into_any_element(),
                     _ => self
-                        .usage_note(ElementId::Name(format!("context-detail-{id}").into()), "Loading…".into())
+                        .usage_note(ElementId::Name(format!("context-detail-{id}").into()), tr("Loading…").into())
                         .ml(px(14.))
                         .mt(px(2.))
                         .mb(px(5.))
@@ -1261,7 +1261,7 @@ impl Desktop {
                         .id(ElementId::Name(format!("context-item-{key}").into()))
                         .role(gpui::Role::Label)
                         .aria_value(item.name.clone())
-                        .aria_description(format!("{tokens} tokens"))
+                        .aria_description(trf("{n} tokens", &[("n", &tokens)]))
                         .into_any_element();
                 };
                 let nested = open.then(|| self.render_context_items(children, &key, cx));
@@ -1270,7 +1270,7 @@ impl Desktop {
                         row.id(ElementId::Name(format!("context-item-{key}").into()))
                             .role(gpui::Role::Button)
                             .aria_label(item.name.clone())
-                            .aria_description(format!("{tokens} tokens"))
+                            .aria_description(trf("{n} tokens", &[("n", &tokens)]))
                             .aria_expanded(open)
                             .focusable()
                             .tab_stop(true)

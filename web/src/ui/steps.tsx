@@ -1,13 +1,19 @@
 import { Card } from './card.tsx';
+import { tr } from '../i18n.ts';
 import { InlineText } from '../InlineText.tsx';
 import { defineUi } from './define.ts';
-import { SAY, type Status } from './loose.ts';
+import type { SAY, Status } from './loose.ts';
 import { draw, grow, pop, rise, type Stage } from './motion.ts';
 import { useWidth } from './size.ts';
 import { schema, type Data } from './steps.schema.ts';
 
+export const STEP_STATUS: Record<keyof typeof SAY, string> = { done: tr('done'), now: tr('current'), next: tr('upcoming'), blocked: tr('blocked') };
+
 const MIN_COL = 140; // narrowest column a horizontal step gets before the list turns vertical
 const MAX_ROW = 5;
+// Longer text squeezes into unreadable columns, so such steps stay vertical (native matches).
+const WORDY_TITLE = 32;
+const WORDY_DETAIL = 64;
 
 // Per-item states win; otherwise `current` (1-based, or a step title) marks earlier steps done and later ones next.
 function states(b: Data): Status[] {
@@ -42,9 +48,10 @@ function Steps({ b }: { b: Data }) {
   const [ref, w] = useWidth<HTMLOListElement>();
   const n = b.items.length;
   const st = states(b);
-  const horiz = n <= MAX_ROW && n > 1 && w >= n * MIN_COL;
+  const wordy = b.items.some((s) => [...s.title].length > WORDY_TITLE || [...(s.detail ?? '')].length > WORDY_DETAIL);
+  const horiz = !wordy && n <= MAX_ROW && n > 1 && w >= n * MIN_COL;
   return (
-    <Card title={b.title} label="Steps" stage={enter} className={`ub-sp ub-sn${Math.min(n, MAX_ROW + 1)}`}>
+    <Card title={b.title} label={tr('Steps')} stage={enter} className={wordy ? 'ub-sp' : `ub-sp ub-sn${Math.min(n, MAX_ROW + 1)}`}>
       <ol ref={ref} className={`ub-sp-l ${horiz ? 'h' : 'v'}`}>
         {b.items.map((it, i) => {
           const s = st[i];
@@ -57,9 +64,9 @@ function Steps({ b }: { b: Data }) {
               </span>
               <div className="ub-sp-c">
                 <span className="ub-sp-t">
-                  <span className="ub-sr">Step {i + 1}: </span>
+                  <span className="ub-sr">{tr('Step {n}: ', { n: i + 1 })}</span>
                   {it.title}
-                  {s && <span className="ub-sr">, {SAY[s]}</span>}
+                  {s && <span className="ub-sr">, {STEP_STATUS[s]}</span>}
                 </span>
                 {it.detail && <span className="ub-sp-x"><InlineText>{it.detail}</InlineText></span>}
               </div>
@@ -71,4 +78,4 @@ function Steps({ b }: { b: Data }) {
   );
 }
 
-export const steps = defineUi({ schema, Component: Steps, label: 'Building steps…' });
+export const steps = defineUi({ schema, Component: Steps, label: tr('Building steps…') });

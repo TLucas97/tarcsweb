@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import {
   checkOf, firstSentence, goalOf,
   type AgentRow, type AgentState, type CheckKind, type PlanSpec, type WatchEntry, type WatchSub, type WatchSubsMessage, type WatchTimelineMessage,
@@ -151,7 +152,7 @@ const dirOf = (p: string) => {
 };
 const firstWords = (cmd: string) => cmd.replace(/^(cd [^&;]+(&&|;)\s*)+/, '').split(/\s+/).slice(0, 2).join(' ').slice(0, 26);
 const overlap = (a: string[], b: string[]) => a.filter((x) => b.includes(x)).length;
-const NAMES: Record<string, string> = { chart: 'Chart', table: 'Table', visual: 'Visual', replay: 'Replay', image: 'Image' };
+const NAMES: Record<string, string> = { chart: tr("Chart"), table: tr("Table"), visual: tr("Visual"), replay: tr("Replay"), image: tr("Image") };
 // Calls that ask the user: their permission card is the row, so the call itself is not one.
 const ASKS = new Set(['AskUserQuestion', 'ExitPlanMode']);
 const flat = (s: string) => s.replace(/\s+/g, ' ').trim();
@@ -169,11 +170,11 @@ const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1) || p;
 // An action as a present-tense line: "Reading store.ts", a command's description, "Agent: Fix the build".
 export function actionPhrase(a: Action) {
   switch (a.verb) {
-    case 'read': return `Reading ${baseName(a.path)}`;
-    case 'edit': return `Editing ${baseName(a.path)}`;
-    case 'write': return `Writing ${baseName(a.path)}`;
-    case 'search': return `Searching ${a.label}`;
-    case 'agent': return `Agent: ${a.label}`;
+    case 'read': return tr("Reading {path}", { path: baseName(a.path) });
+    case 'edit': return tr("Editing {path}", { path: baseName(a.path) });
+    case 'write': return tr("Writing {path}", { path: baseName(a.path) });
+    case 'search': return tr("Searching {name}", { name: a.label });
+    case 'agent': return tr("Agent: {name}", { name: a.label });
     default: return a.label;
   }
 }
@@ -755,9 +756,9 @@ export class WatchModel {
         if (d.kind === 'round') return { k: 'permission', id: it.id, w, s: d.round.title || d.round.questions[0]?.title || '', verb: 'ask', live: true };
         if (d.kind === 'prototype') return { k: 'permission', id: it.id, w, s: d.title || d.question, verb: 'ask', live: true };
         if (d.kind === 'checklist') return { k: 'permission', id: it.id, w, s: d.checklist.title || d.checklist.items[0]?.label || '', verb: 'ask', live: true };
-        if (d.kind === 'visual-mode') return { k: 'permission', id: it.id, w, s: d.mode.title || 'Where to build', verb: 'ask', live: true };
+        if (d.kind === 'visual-mode') return { k: 'permission', id: it.id, w, s: d.mode.title || tr("Where to build"), verb: 'ask', live: true };
         const title = 'title' in d ? d.title : d.kind === 'chart' ? d.chart.title : d.kind === 'table' ? d.table.title : d.kind === 'image' ? d.prompt : '';
-        return { k: 'rich', id: key, w, s: `${NAMES[d.kind] ?? 'Card'}${title ? ` · ${title}` : ''}`, live: true };
+        return { k: 'rich', id: key, w, s: `${NAMES[d.kind] ?? tr("Card")}${title ? ` · ${title}` : ''}`, live: true };
       }
       case 'agent':
         return { k: 'text', id: key, w, live: true };
@@ -857,7 +858,7 @@ export class WatchModel {
         return;
       case 'rich':
         this.recover(t);
-        this.addRow(this.work(t, null), { kind: 'rich', label: e.s ?? 'Card', key: e.id }, t);
+        this.addRow(this.work(t, null), { kind: 'rich', label: e.s ?? tr("Card"), key: e.id }, t);
         this.mark(t, 'think');
         return;
       case 'tool':
@@ -883,7 +884,7 @@ export class WatchModel {
       }
       case 'permission': {
         const st = this.work(t, null);
-        const row = (e.row = this.addRow(st, { kind: 'needs', label: e.s || 'Permission' }, t));
+        const row = (e.row = this.addRow(st, { kind: 'needs', label: e.s || tr("Permission") }, t));
         this.mark(row.t, 'needs');
         this.call(st, row);
         this.grew(st, addCard(st.story, row));
@@ -892,7 +893,7 @@ export class WatchModel {
       }
       case 'error': {
         const st = this.work(t, null);
-        const row = (e.row = this.addRow(st, { kind: 'fault', label: e.s || 'Error', err: true }, t));
+        const row = (e.row = this.addRow(st, { kind: 'fault', label: e.s || tr("Error"), err: true }, t));
         this.mark(row.t, 'fault', row);
         this.call(st, row);
         this.grew(st, addCard(st.story, row));
@@ -1608,10 +1609,10 @@ const lastOutcome = (st: Station) => {
 function phaseLabel(st: Station) {
   if (st.phase === 'check') {
     const uniq = [...new Set(st.cmds)];
-    return uniq.length === 1 ? `Running ${uniq[0]}` : uniq.length ? 'Running checks' : 'Running';
+    return uniq.length === 1 ? tr("Running {name}", { name: uniq[0] }) : tr(uniq.length ? "Running checks" : "Running");
   }
   let best = '', n = 0;
   for (const [d, c] of st.dirs) if (c > n) (best = d), (n = c);
-  const where = best || 'files';
-  return st.phase === 'build' ? `Editing ${where}` : st.phase === 'explore' ? `Exploring ${where}` : `Working in ${where}`;
+  const where = best || tr("files");
+  return tr(st.phase === 'build' ? "Editing {path}" : st.phase === 'explore' ? "Exploring {path}" : "Working in {path}", { path: where });
 }

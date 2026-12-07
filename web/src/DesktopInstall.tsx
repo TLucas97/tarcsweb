@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useState, type CSSProperties } from 'react';
 import { create } from 'zustand';
 import type { ClientMessage, DesktopInstallState, DesktopPart, DesktopShellBuild, DesktopShellMessage, DesktopShellStatus, ServerMessage } from '../../server/protocol.ts';
@@ -84,12 +85,12 @@ const buttonStyle: CSSProperties = { width: 200, maxWidth: '100%', fontVariantNu
 function InstallButton({ state, notice = false }: { state: DesktopInstallState; notice?: boolean }) {
   const pending = state.phase === 'checking' || state.phase === 'downloading' || state.phase === 'opening';
   const label = state.phase === 'checking' ? 'Checking release…'
-    : state.phase === 'downloading' ? `Downloading… ${state.progress ?? 0}%`
+    : state.phase === 'downloading' ? tr('Downloading… {n}%', { n: state.progress ?? 0 })
       : state.phase === 'opening' ? 'Opening installer…'
         : state.phase === 'done' ? 'Installer opened'
           : state.phase === 'failed' ? 'Try again'
             : notice ? 'Install' : 'Install desktop app';
-  return <button type="button" className="set-btn" style={buttonStyle} disabled={pending || state.phase === 'done'} aria-busy={pending} onClick={start}>{label}</button>;
+  return <button type="button" className="set-btn" style={buttonStyle} disabled={pending || state.phase === 'done'} aria-busy={pending} onClick={start}>{tr(label)}</button>;
 }
 
 function InstallFeedback({ state }: { state: DesktopInstallState }) {
@@ -98,7 +99,7 @@ function InstallFeedback({ state }: { state: DesktopInstallState }) {
     : state.platform === 'wsl' ? 'Follow the installer, then open tarcsweb from the Start menu.'
       : 'Open tarcsweb from the app launcher.';
   return <p className={state.phase === 'failed' ? 'set-err' : 'set-hint'} style={{ marginTop: 8 }}>
-    {state.message || (state.phase === 'done' ? next : state.phase === 'unavailable' ? 'The latest release has no desktop installer for this platform.' : 'Could not install the desktop app. Try again.')}
+    {tr(state.message || (state.phase === 'done' ? next : state.phase === 'unavailable' ? 'The latest release has no desktop installer for this platform.' : 'Could not install the desktop app. Try again.'))}
   </p>;
 }
 
@@ -107,20 +108,20 @@ const parts: [DesktopPart, string][] = [['server', 'Server'], ['web', 'Web'], ['
 function DesktopVersions({ build }: { build: ShellBuild }) {
   // Older servers send only commit/dirty; current ones (and Tauri's desktop_info) send parts.
   if (!('parts' in build && build.parts) && 'commit' in build) return <p className="set-hint">
-    {build.commit ? <code title={build.commit}>{build.commit.slice(0, 12)}</code> : 'Commit unavailable'}{build.dirty && ' · Modified'}
+    {build.commit ? <code title={build.commit}>{build.commit.slice(0, 12)}</code> : tr('Commit unavailable')}{build.dirty && <> · {tr('Modified')}</>}
   </p>;
   const versions: DesktopShellBuild['parts'] = build.parts ?? {};
   const records = Object.values(versions);
   const mismatch = records.some((part) => part.commit !== records[0].commit || part.dirty !== records[0].dirty);
   return <div className="set-desktop-versions">
-    {mismatch && <p className="set-err">Versions differ</p>}
-    <table aria-label="Component versions">
-      <thead><tr><th scope="col">Component</th><th scope="col">Commit</th><th scope="col">Built (UTC)</th></tr></thead>
+    {mismatch && <p className="set-err">{tr("Versions differ")}</p>}
+    <table aria-label={tr("Component versions")}>
+      <thead><tr><th scope="col">{tr("Component")}</th><th scope="col">Commit</th><th scope="col">{tr("Built (UTC)")}</th></tr></thead>
       <tbody>{parts.map(([id, name]) => {
         const part = versions[id];
         return <tr key={id}>
-          <th scope="row">{name}</th>
-          <td>{part ? <><code title={part.commit}>{part.commit.slice(0, 12)}</code>{part.dirty && ' · Modified'}</> : 'Unknown'}</td>
+          <th scope="row">{tr(name)}</th>
+          <td>{part ? <><code title={part.commit}>{part.commit.slice(0, 12)}</code>{part.dirty && <> · {tr('Modified')}</>}</> : tr('Unknown')}</td>
           <td>{part && <time dateTime={part.builtAt}>{part.builtAt.slice(0, 16).replace('T', ' ')}</time>}</td>
         </tr>;
       })}</tbody>
@@ -138,25 +139,25 @@ function DesktopUpdateSection({ build, status, connected, run }: {
   const action = source ? 'rebuild' : status.phase === 'available' ? 'install-update' : 'check-update';
   const label = status.phase === 'checking' ? 'Checking…'
     : status.phase === 'building' ? 'Rebuilding…'
-      : status.phase === 'downloading' ? `Downloading…${status.progress == null ? '' : ` ${status.progress}%`}`
+      : status.phase === 'downloading' ? status.progress == null ? tr('Downloading…') : tr('Downloading… {n}%', { n: status.progress })
         : status.phase === 'installing' ? 'Installing…'
           : status.phase === 'restarting' ? 'Restarting…'
             : status.phase === 'available' ? 'Update and restart'
               : status.phase === 'failed' ? 'Try again'
                 : source ? 'Rebuild from source' : 'Check for updates';
   const feedback = !connected && status.phase !== 'restarting' ? 'Disconnected'
-    : status.phase === 'available' ? `Version ${status.version} available`
+    : status.phase === 'available' ? tr('Version {version} available', { version: status.version ?? '' })
       : status.phase === 'latest' ? 'Up to date'
         : status.phase === 'failed' ? status.message || (source ? 'Rebuild failed' : 'Update failed') : undefined;
   return <div className="set-f">
     <div className="set-card">
-      <p className="set-hint">{build.version ? `Version ${build.version}` : 'Desktop app'}</p>
+      <p className="set-hint">{build.version ? tr('Version {version}', { version: build.version }) : tr('Desktop app')}</p>
       {(source ? build.canRebuild : build.kind === 'release') && <button
         type="button" className="set-btn" style={buttonStyle} disabled={pending || !connected} aria-busy={pending}
         onClick={() => run(action)}
-      >{label}</button>}
+      >{tr(label)}</button>}
       <div role="status" hidden={!feedback} className={status.phase === 'failed' || !connected ? 'set-err' : 'set-hint'}>
-        {feedback}
+        {feedback && tr(feedback)}
       </div>
       <DesktopVersions build={build} />
     </div>
@@ -185,7 +186,7 @@ function AttachedDesktopUpdateSection() {
       });
     return () => { active = false; unlisten?.(); };
   }, []);
-  if (!build) return <p className="set-hint" role="status">{status.phase === 'failed' ? 'Desktop information unavailable' : 'Loading…'}</p>;
+  if (!build) return <p className="set-hint" role="status">{tr(status.phase === 'failed' ? 'Desktop information unavailable' : 'Loading…')}</p>;
   const run = (action: DesktopAction) => {
     setStatus({ phase: action === 'rebuild' ? 'building' : action === 'install-update' ? 'downloading' : 'checking' });
     const request = action === 'install-update' ? installDesktopUpdate() : invoke(action === 'rebuild' ? 'rebuild' : 'check_update');
@@ -200,7 +201,7 @@ export function DesktopInstallSection() {
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: `desktop-shell-${action}` } satisfies ClientMessage));
   }} />;
   if (inTauri() && attached) return <AttachedDesktopUpdateSection />;
-  if (inTauri()) return <p className="set-hint" role="status">{state.phase === 'failed' ? 'Disconnected' : 'Loading…'}</p>;
+  if (inTauri()) return <p className="set-hint" role="status">{tr(state.phase === 'failed' ? 'Disconnected' : 'Loading…')}</p>;
   return <div className="set-f" data-desktop-install={state.phase}>
     <div className="set-card" aria-live="polite" aria-atomic="true">
       {state.phase !== 'unavailable' && <InstallButton state={state} />}
@@ -219,7 +220,7 @@ export function DesktopInstallNotice() {
   }, [state.phase, dismissed]);
   const visible = !inTauri() && !dismissed && offered && !updateVisible;
   if (!visible) return null;
-  return <aside ref={notice} className="stale" aria-label="Desktop app" data-desktop-notice onKeyDown={(event) => {
+  return <aside ref={notice} className="stale" aria-label={tr("Desktop app")} data-desktop-notice onKeyDown={(event) => {
     if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing) return;
     event.preventDefault();
     event.stopPropagation();
@@ -228,10 +229,10 @@ export function DesktopInstallNotice() {
     left: 'auto', top: 'auto', right: 20, bottom: 'calc(var(--ch,54px) + var(--gap) * 2 + 40px)', transform: 'none', zIndex: 2,
     width: 360, maxWidth: 'calc(100vw - 40px)', alignItems: 'stretch', flexDirection: 'column', padding: 14,
   }}>
-    <p style={{ margin: 0 }}>Install tarcsweb as a desktop app. It stays available in Settings.</p>
+    <p style={{ margin: 0 }}>{tr("Install tarcsweb as a desktop app. It stays available in Settings.")}</p>
     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }} aria-live="polite" aria-atomic="true">
       {state.phase !== 'unavailable' && <InstallButton state={state} notice />}
-      <button type="button" disabled={dismissing} onClick={dismiss}>{dismissing ? 'Saving…' : 'Not now'}</button>
+      <button type="button" disabled={dismissing} onClick={dismiss}>{tr(dismissing ? 'Saving…' : 'Not now')}</button>
       <InstallFeedback state={state} />
     </div>
   </aside>;

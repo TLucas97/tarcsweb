@@ -150,7 +150,7 @@ function fit(){{
   style?.setProperty('--frame-scroll-y',1/y+'px');
 }}
 fit();frame.addEventListener('load',fit);addEventListener('resize',fit);
-addEventListener('message',e=>{{if(e.source===window&&e.data?.fxTheme)frame.contentWindow.postMessage(e.data,'*')}});
+addEventListener('message',e=>{{if(e.source===window&&(e.data?.fxTheme||e.data?.practice===1))frame.contentWindow.postMessage(e.data,'*')}});
 </script>"#)
 }
 

@@ -1,9 +1,13 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { pinThread, threadAccount } from '../threadAccounts.ts';
 import type { Mode } from '../protocol.ts';
+import { say } from '../modelText.ts';
+import { tr } from '../i18n.ts';
 import { opencode, OpencodeError, type FormAnswer, type FormInfo, type ModelRef, type OpencodeEvent, type PermissionRequest, type PromptRequest, type Ruleset, type SessionInfo } from './client.ts';
 import { OPENCODE_PREFIX } from './types.ts';
 
 export type ThreadOptions = {
+  accountId?: string;
   cwd: string; model: string; effort?: string; mode: Mode; instructions?: string;
   // name is the allow-rule prefix; servers, when given, are registered instead of {name, url} and must start with `${name}_`.
   mcp?: { name: string; url: string; authorization: string; servers?: { name: string; url: string }[] }; subagents?: boolean;
@@ -180,6 +184,7 @@ export class OpencodeThread {
     let thread: OpencodeThread | undefined;
     try {
       const { data } = await opencode.createSession({ location: { directory: options.cwd }, model, agent: options.mode === 'plan' ? 'plan' : 'build', permissions: opencodeRules(options.mode, options.subagents, options.mcp?.name), ...(options.metadata ? { metadata: options.metadata } : {}) });
+      pinThread(data.id, options.accountId);
       thread = new OpencodeThread(data, options);
       roots.set(thread.id, thread);
       owners.set(thread.id, thread);
@@ -193,13 +198,15 @@ export class OpencodeThread {
   }
 
   static async resume(sessionID: string, options?: Partial<ThreadOptions>) {
+    const owner = threadAccount(sessionID);
+    if (options?.accountId && options.accountId !== owner) throw new Error(tr('The target session is unavailable in this Claude account.'));
     const { data } = await opencode.getSession(sessionID);
-    if (owners.has(sessionID)) throw new Error('This OpenCode session is already open');
+    if (owners.has(sessionID)) throw new Error(tr('This OpenCode session is already open'));
     const model = options?.model ?? (data.model ? `${OPENCODE_PREFIX}${data.model.providerID}/${data.model.id}` : null);
-    if (!model) throw new Error('The saved OpenCode session has no selected model');
+    if (!model) throw new Error(tr('The saved OpenCode session has no selected model'));
     const mode = options?.mode ?? (data.agent === 'plan' ? 'plan' : data.permissions?.some(r => r.action === '*' && r.effect === 'allow') ? 'bypassPermissions' : data.permissions?.some(r => r.action === 'edit' && r.effect === 'allow') ? 'acceptEdits' : 'default');
-    const opts: ThreadOptions = { ...options, cwd: options?.cwd ?? data.location.directory, model, effort: options?.effort ?? data.model?.variant, mode, subagents: options?.subagents ?? (data.permissions?.findLast(rule => rule.action === 'subagent')?.effect === 'allow') };
-    if (opts.cwd !== data.location.directory) throw new Error('Resume must use the saved session directory');
+    const opts: ThreadOptions = { ...options, accountId: owner, cwd: options?.cwd ?? data.location.directory, model, effort: options?.effort ?? data.model?.variant, mode, subagents: options?.subagents ?? (data.permissions?.findLast(rule => rule.action === 'subagent')?.effect === 'allow') };
+    if (opts.cwd !== data.location.directory) throw new Error(tr('Resume must use the saved session directory'));
     modelRef(model, opts.effort);
     await acquireStream();
     const thread = new OpencodeThread(data, opts);
@@ -293,7 +300,7 @@ export class OpencodeThread {
     }
   }
 
-  private assertOpen() { if (this.closed) throw new Error('This OpenCode thread is closed'); }
+  private assertOpen() { if (this.closed) throw new Error(tr('This OpenCode thread is closed')); }
 
   private async configure() {
     if (this.options.instructions !== undefined) await opencode.putInstruction(this.id, 'tarcsweb', this.options.instructions);
@@ -323,6 +330,7 @@ export class OpencodeThread {
       const finished = [...this.children].find(child => !this.executions.has(child));
       if (finished) { this.children.delete(finished); owners.delete(finished); this.executionRevisions.delete(finished); }
     }
+    pinThread(id, this.options.accountId);
     this.children.add(id);
     owners.set(id, this);
     this.emit({ type: 'child-started', sessionID: id, parentID, turnId: '' });
@@ -395,7 +403,7 @@ export class OpencodeThread {
       await opencode.replyPermission(request.sessionID, request.id, reply.decision, reply.message);
     } catch (error) {
       if (!ctl.signal.aborted) {
-        await opencode.replyPermission(request.sessionID, request.id, 'reject', 'The approval handler failed.');
+        await opencode.replyPermission(request.sessionID, request.id, 'reject', say('The approval handler failed.', 'O tratamento da aprovação falhou.'));
         throw error;
       }
     } finally { if (this.asks.get(key) === ctl) this.asks.delete(key); }
@@ -411,7 +419,8 @@ export class OpencodeThread {
     this.forms.set(key, ctl);
     try {
       if (!supported || !this.formHandler) {
-        await opencode.cancelForm(form.sessionID, form.id, supported ? 'No form handler is available. Continue without an answer.' : 'This form contains unsupported fields. Continue without an answer.');
+        await opencode.cancelForm(form.sessionID, form.id, supported ? say('No form handler is available. Continue without an answer.', 'Nada aqui consegue mostrar o formulário. Siga sem resposta.')
+          : say('This form contains unsupported fields. Continue without an answer.', 'Este formulário tem campos que não são aceitos. Siga sem resposta.'));
         return;
       }
       const answer = await Promise.race([
@@ -420,10 +429,10 @@ export class OpencodeThread {
       ]);
       if (ctl.signal.aborted) return;
       if (answer) await opencode.replyForm(form.sessionID, form.id, answer);
-      else await opencode.cancelForm(form.sessionID, form.id, 'The user dismissed this form. Continue without an answer.');
+      else await opencode.cancelForm(form.sessionID, form.id, say('The user dismissed this form. Continue without an answer.', 'O usuário dispensou este formulário. Siga sem resposta.'));
     } catch (error) {
       if (!ctl.signal.aborted) {
-        await opencode.cancelForm(form.sessionID, form.id, 'The form handler failed. Continue without an answer.');
+        await opencode.cancelForm(form.sessionID, form.id, say('The form handler failed. Continue without an answer.', 'O tratamento do formulário falhou. Siga sem resposta.'));
         throw error;
       }
     } finally { if (this.forms.get(key) === ctl) this.forms.delete(key); }

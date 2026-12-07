@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 // Decoded pictures by key, with the load number that made each. Elements carry only the key, so moves,
 // undo entries and copies share one bitmap.
 const bitmaps = new Map<string, { bmp: ImageBitmap; n: number }>();
@@ -41,7 +42,7 @@ function measure(file: Blob) {
   const im = new Image();
   return new Promise<{ w: number; h: number }>((done, fail) => {
     im.onload = () => done({ w: im.naturalWidth, h: im.naturalHeight });
-    im.onerror = () => fail(new Error('Could not read that image'));
+    im.onerror = () => fail(new Error(tr("Could not read that image")));
     im.src = url;
   }).finally(() => {
     im.onload = im.onerror = null;
@@ -51,23 +52,23 @@ function measure(file: Blob) {
 }
 
 async function decode(file: Blob, keep: ReadonlySet<string> | (() => ReadonlySet<string>), since: number) {
-  if (file.size > FILE_BYTES_MAX) throw new Error('That image is too large (40 MB at most)');
+  if (file.size > FILE_BYTES_MAX) throw new Error(tr("That image is too large (40 MB at most)"));
   const { w, h } = await measure(file);
-  if (!w || !h) throw new Error('Could not read that image');
-  if (w * h > SOURCE_PX_MAX) throw new Error('That image has too many pixels (50 megapixels at most)');
+  if (!w || !h) throw new Error(tr("Could not read that image"));
+  if (w * h > SOURCE_PX_MAX) throw new Error(tr("That image has too many pixels (50 megapixels at most)"));
   const k = Math.min(1, IMAGE_PX_MAX / Math.max(w, h));
   const rw = Math.max(1, Math.round(w * k)), rh = Math.max(1, Math.round(h * k));
   let bmp: ImageBitmap | null = null;
   try {
     bmp = await createImageBitmap(file, k < 1 ? { resizeWidth: rw, resizeHeight: rh, resizeQuality: 'high' } : {});
   } catch {
-    throw new Error('Could not read that image');
+    throw new Error(tr("Could not read that image"));
   }
   try {
     prune(typeof keep === 'function' ? keep() : keep, since);
     let total = bytes(bmp);
     for (const e of bitmaps.values()) total += bytes(e.bmp);
-    if (total > BITMAP_BYTES_MAX) throw new Error('The board holds too many images; delete some first');
+    if (total > BITMAP_BYTES_MAX) throw new Error(tr("The board holds too many images; delete some first"));
     const n = ++seq, src = `img${PAGE}-${n}`;
     bitmaps.set(src, { bmp, n });
     if (k >= 1) sources.set(src, file);
@@ -81,7 +82,7 @@ async function decode(file: Blob, keep: ReadonlySet<string> | (() => ReadonlySet
 // Decodes an image file, scaled down to IMAGE_PX_MAX. `keep` lists the keys still in use (a function is read right
 // before pruning); loads run one after another, so an overlapping paste never closes the one before it.
 export function loadImage(file: Blob, keep: ReadonlySet<string> | (() => ReadonlySet<string>)): Promise<{ src: string; w: number; h: number }> {
-  if (waiting >= QUEUE_MAX) return Promise.reject(new Error('Still loading the last images'));
+  if (waiting >= QUEUE_MAX) return Promise.reject(new Error(tr("Still loading the last images")));
   const since = seq;
   waiting++;
   const run = queue.then(() => decode(file, keep, since)).finally(() => void waiting--);

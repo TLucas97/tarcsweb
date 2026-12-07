@@ -1,4 +1,5 @@
 import { Card } from './card.tsx';
+import { tr } from '../i18n.ts';
 import { InlineText } from '../InlineText.tsx';
 import { schema, type Data } from './compare.schema.ts';
 import { defineUi } from './define.ts';
@@ -19,7 +20,7 @@ function Compare({ b }: { b: Data }) {
   const notes = b.items.some((it) => it.note);
   const pk = (name: string) => (b.pick !== undefined && name === b.pick ? 'ub-pk' : undefined);
   return (
-    <Card title={b.title} label="Comparison" stage={enter} className="ub-cmp">
+    <Card title={b.title} label={tr('Comparison')} stage={enter} className="ub-cmp">
       <div className="ub-scroll">
         <table>
           <thead>
@@ -30,7 +31,7 @@ function Compare({ b }: { b: Data }) {
                   <span className="ub-nm">{it.name}</span>
                   {(it.tag || pk(it.name)) && (
                     <span className="ub-chips">
-                      {pk(it.name) && <span className="ub-rec">Recommended</span>}
+                      {pk(it.name) && <span className="ub-rec">{tr('Recommended')}</span>}
                       {it.tag && <span className="ub-tag">{it.tag}</span>}
                     </span>
                   )}
@@ -61,4 +62,4 @@ function Compare({ b }: { b: Data }) {
   );
 }
 
-export const compare = defineUi({ schema, Component: Compare, label: 'Building comparison…' });
+export const compare = defineUi({ schema, Component: Compare, label: tr('Building comparison…') });

@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use super::*;
 use crate::protocol::{
     BrowserDefault, ClaimChecker, CodexSpeed, Effort, Mode, Provider, Settings,
@@ -10,27 +11,27 @@ use gpui_component::Selectable as _;
 impl Pane {
     pub(super) fn subtitle(self) -> Option<&'static str> {
         Some(match self {
-            Self::Appearance => "How tarcsweb looks on this desktop.",
-            Self::Account => "The Claude, Codex and OpenCode accounts used on this computer.",
+            Self::Appearance => tr("How tarcsweb looks on this desktop."),
+            Self::Account => tr("The Claude, Codex and OpenCode accounts used on this computer."),
             Self::Language => {
-                "Generated text, recaps read aloud, and the voice of calls."
+                tr("The app's language, recaps read aloud, voice input, and the voice of calls.")
             }
             Self::NewSessions => {
-                "What a new session starts with. Each tab can still change its own."
+                tr("What a new session starts with. Each tab can still change its own.")
             }
-            Self::Context => "When a long session hands off and compacts, and who watches it.",
+            Self::Context => tr("When a long session hands off and compacts, and who watches it."),
             Self::Notifications => {
-                "Sounds and desktop notices in this app, and pushes to your phone through ntfy."
+                tr("Sounds and desktop notices in this app, and pushes to your phone through ntfy.")
             }
             Self::Terminal => {
-                "Follow claude sessions you run in a terminal, and answer their permission asks here."
+                tr("Follow claude sessions you run in a terminal, and answer their permission asks here.")
             }
             Self::FolderMenu => {
-                "Right-click a folder in your file manager to start a session there, or continue the last one."
+                tr("Right-click a folder in your file manager to start a session there, or continue the last one.")
             }
-            Self::Tour => "Short clips that show what you can do here.",
-            Self::General => "How tarcsweb opens and behaves on this computer.",
-            Self::Usage => "Context, cost and plan limits for the open session.",
+            Self::Tour => tr("Short clips that show what you can do here."),
+            Self::General => tr("How tarcsweb opens and behaves on this computer."),
+            Self::Usage => tr("Context, cost and plan limits for the open session."),
         })
     }
 }
@@ -201,9 +202,9 @@ fn menu(
                                     } else {
                                         IconName::Play
                                     })
-                                    .accessibility_label(format!(
-                                        "{} {label} preview",
-                                        if active { "Stop" } else { "Play" }
+                                    .accessibility_label(trf(
+                                        if active { "Stop {voice} preview" } else { "Play {voice} preview" },
+                                        &[("voice", &label)],
                                     ))
                                     .disabled(!enabled)
                                     .on_click(move |_, _, cx| {
@@ -234,8 +235,8 @@ impl SettingsDialog {
     fn claim_checkers(&self, app: &Desktop, rows: Option<&[ClaimChecker]>, enabled: bool) -> Div {
         let panel = card(app).child(field(
             app,
-            "Claim checkers",
-            "Choose up to four models to check Claude replies.",
+            tr("Claim checkers"),
+            tr("Choose up to four models to check Claude replies."),
         ));
         let Some(rows) = rows else {
             return panel.child(skeleton(app, 240., 36.));
@@ -306,7 +307,7 @@ impl SettingsDialog {
                 .collect();
             card(app)
                 .child(
-                    field(app, format!("Checker {} provider", i + 1), "").child(menu(
+                    field(app, trf("Checker {n} provider", &[("n", &(i + 1))]), "").child(menu(
                         app,
                         ("checker-provider", i),
                         provider_label(&row.provider),
@@ -336,7 +337,7 @@ impl SettingsDialog {
                     )),
                 )
                 .child(
-                    field(app, format!("Checker {} model", i + 1), "").child(menu(
+                    field(app, trf("Checker {n} model", &[("n", &(i + 1))]), "").child(menu(
                         app,
                         ("checker-model", i),
                         model_label,
@@ -360,8 +361,8 @@ impl SettingsDialog {
                         Button::new(("remove-checker", i)).cursor_pointer()
                             .primary()
                             .h(px(34.))
-                            .label("Remove")
-                            .accessibility_label(format!("Remove checker {}", i + 1))
+                            .label(tr("Remove"))
+                            .accessibility_label(trf("Remove checker {n}", &[("n", &(i + 1))]))
                             .disabled(!enabled || rows.len() <= 1)
                             .on_click({
                                 let rows = rows.to_vec();
@@ -390,7 +391,7 @@ impl SettingsDialog {
                     Button::new("add-claim-checker").cursor_pointer()
                         .primary()
                         .h(px(34.))
-                        .label("Add checker")
+                        .label(tr("Add checker"))
                         .disabled(!enabled || add.is_none())
                         .on_click({
                             let rows = rows.to_vec();
@@ -478,7 +479,7 @@ impl SettingsDialog {
             ),
         ];
         div().flex().flex_col().gap(px(18.)).children(
-            [("The essentials", ESSENTIALS), ("More", MORE)]
+            [(tr("The essentials"), ESSENTIALS), (tr("More"), MORE)]
                 .into_iter()
                 .enumerate()
                 .map(|(group, (label, clips))| {
@@ -501,7 +502,7 @@ impl SettingsDialog {
                                     .disabled(url.is_none())
                                     .track_focus(&self.tour_focus[index])
                                     .child(self.in_view(&self.tour_focus[index]))
-                                    .accessibility_label(title)
+                                    .accessibility_label(tr(title))
                                     .child(
                                         div().flex_1().min_w_0()
                                             .flex()
@@ -521,9 +522,9 @@ impl SettingsDialog {
                                                         div()
                                                             .text_size(px(14.))
                                                             .font_weight(FontWeight::MEDIUM)
-                                                            .child(title),
+                                                            .child(tr(title)),
                                                     )
-                                                    .child(hint(app, blurb)),
+                                                    .child(hint(app, tr(blurb))),
                                             ),
                                     )
                                     .on_key_down(move |event, window, cx| {
@@ -554,7 +555,7 @@ impl SettingsDialog {
             .px(px(14.))
             .bg(app.palette.fill)
             .text_color(app.palette.on_fill)
-            .label("Start tour")
+            .label(tr("Start tour"))
             .disabled(url.is_none())
             .on_click(move |_, _, cx| {
                 if let Some(url) = &url {
@@ -565,23 +566,23 @@ impl SettingsDialog {
 
     pub(super) fn footer(&self, app: &Desktop) -> Div {
         let (label, detail) = match self.pane {
-            Pane::Appearance => (Some("Saved on this desktop only"), None),
-            Pane::Tour => (Some("Arrow keys move between clips"), None),
-            Pane::FolderMenu => (Some("Needs tarcsweb running when you click"), None),
+            Pane::Appearance => (Some(tr("Saved on this desktop only")), None),
+            Pane::Tour => (Some(tr("Arrow keys move between clips")), None),
+            Pane::FolderMenu => (Some(tr("Needs tarcsweb running when you click")), None),
             Pane::Account => app.panel_ui.connect.as_ref().map_or((None, None), |status| {
                 let version = status.cli.as_ref().and_then(|cli| cli.version.as_deref());
-                (Some("Shared with the claude CLI"), version.map(|version| format!("· claude {version}")))
+                (Some(tr("Shared with the claude CLI")), version.map(|version| format!("· claude {version}")))
             }),
             Pane::Terminal => app
                 .panel_ui
                 .integrations
                 .hook_path()
-                .map_or((None, None), |path| (Some("Hooks live in"), Some(tilde(app, path)))),
+                .map_or((None, None), |path| (Some(tr("Hooks live in")), Some(tilde(app, path)))),
             _ => app
                 .store
                 .settings
                 .as_ref()
-                .map_or((None, None), |s| (Some("Saved to"), Some(tilde(app, &s.path)))),
+                .map_or((None, None), |s| (Some(tr("Saved to")), Some(tilde(app, &s.path)))),
         };
         div()
             .h(px(40.))
@@ -662,18 +663,18 @@ impl SettingsDialog {
             ))
         };
         div().flex().flex_col().gap(px(18.))
-            .child(field(app, "Generated text", "Summaries, recaps and notifications. The interface stays in English.")
+            .child(field(app, tr("Language"), "")
                 .child(self.setting_segments(app, "language", json!(settings.map_or(&ConfigLanguage::En, |s| &s.language)),
-                    choices(&[("English", "en"), ("Português (Brasil)", "pt-BR")]), enabled)))
-            .child(field(app, "Voice call", "The voice Codex speaks in on a voice call. Applies to the next call.")
+                    choices(&[(tr("English"), "en"), ("Português (Brasil)", "pt-BR")]), enabled)))
+            .child(field(app, tr("Voice call"), tr("The voice Codex speaks in on a voice call. Applies to the next call."))
                 .child(voice_picker("callVoice", false)))
-            .child(field(app, "Recap voice", "The voice used by Listen on replies and replays. Local voice is the default and fallback.")
+            .child(field(app, tr("Recap voice"), tr("The voice used by Listen on replies and replays. Local voice is the default and fallback."))
                 .child(self.setting_segments(app, "recapRenderer", json!(if recap { "codex" } else { "kokoro" }),
-                    choices(&[("Local", "kokoro"), ("Codex", "codex")]), enabled)))
-            .when(recap, |pane| pane.child(field(app, "Codex recap voice",
-                "Uses your signed-in Codex account. Separate from the voice of calls.").child(voice_picker("recapVoice", true))))
-            .child(card(app).child(self.appearance_switch(app, "Listen button on replies",
-                if app.lite_mode() { "Off in Lite" } else { "Reads a summary of the reply." },
+                    choices(&[(tr("Local"), "kokoro"), ("Codex", "codex")]), enabled)))
+            .when(recap, |pane| pane.child(field(app, tr("Codex recap voice"),
+                tr("Uses your signed-in Codex account. Separate from the voice of calls.")).child(voice_picker("recapVoice", true))))
+            .child(card(app).child(self.appearance_switch(app, tr("Listen button on replies"),
+                if app.lite_mode() { tr("Off in Lite") } else { tr("Reads a summary of the reply.") },
                 app.store.voice_on, enabled && !app.lite_mode(),
                 |app, on, _| { app.request(ClientMessage::VoiceSet { on }); })))
 
@@ -700,10 +701,10 @@ impl SettingsDialog {
             .into_iter()
             .map(|n| (token_label(n), json!(n as u64)))
             .collect();
-        options.push(("Off".into(), json!(false)));
+        options.push((tr("Off").into(), json!(false)));
         let summary = at.map_or_else(
-            || "No handoff. Claude Code's own auto-compact runs when the context is nearly full.".into(),
-            |at| format!("When a turn ends past {} tokens, Claude writes a handoff note and the session compacts with it. Models with a smaller context window use their own auto-compact.", token_label(at)),
+            || tr("No handoff. Claude Code's own auto-compact runs when the context is nearly full.").into(),
+            |at| trf("When a turn ends past {count} tokens, Claude writes a handoff note and the session compacts with it. Models with a smaller context window use their own auto-compact.", &[("count", &token_label(at))]),
         );
         let toggle = |label, key, copy, on| {
             self.appearance_switch(app, label, copy, on, enabled, move |app, on, cx| {
@@ -712,28 +713,28 @@ impl SettingsDialog {
         };
         let code = s.and_then(|s| s.code_mode).unwrap_or(false);
         div().flex().flex_col().gap(px(18.))
-            .child(card(app).child(toggle("Clean up inactive session groups", "groupAutoCleanup",
-                "Remove group summaries after 30 days of inactivity. A notice appears after 23 days. Conversations and worktrees are kept.", s.is_none_or(|s| s.group_auto_cleanup))))
-            .child(field(app, "Handoff and compact at", summary).child(self.setting_segments(app,
+            .child(card(app).child(toggle(tr("Clean up inactive session groups"), "groupAutoCleanup",
+                tr("Remove group summaries after 30 days of inactivity. A notice appears after 23 days. Conversations and worktrees are kept."), s.is_none_or(|s| s.group_auto_cleanup))))
+            .child(field(app, tr("Handoff and compact at"), summary).child(self.setting_segments(app,
                 "handoffAt", at.map_or(json!(false), |n| json!(n as u64)), options, enabled)))
             .child(card(app)
-                .child(toggle("Hand off idle sessions", "idleHandoff",
-                    "Applies to Claude sessions over 200k tokens with a 1-hour prompt cache. The handoff runs shortly before the cache expires and uses some of your plan's usage.",
+                .child(toggle(tr("Hand off idle sessions"), "idleHandoff",
+                    tr("Applies to Claude sessions over 200k tokens with a 1-hour prompt cache. The handoff runs shortly before the cache expires and uses some of your plan's usage."),
                     s.and_then(|s| s.idle_handoff).unwrap_or(true)))
                 .child(toggle("Code Mode", "codeMode",
-                    "Claude writes one JavaScript program that runs several shell, read and search calls in a single step, so fewer rounds re-read the conversation. Every call inside still goes through your hooks and permission rules. Grep and Glob are off. In Bypass, Bash only starts background processes; in other modes, commands that need your approval run through Bash as usual. Applies to new sessions, or after Reload on a tab.", code))
-                .when(code, |c| c.child(toggle("Let hooks swap commands in Code Mode", "codeHookRewrites",
-                    "Some hooks run a different command in place of the one Claude wrote, for example to shorten its output. Inside Code Mode programs that can change the output a program reads. Turn this off to run commands as written there; hooks can still block them, and Bash outside Code Mode is not affected.",
+                    tr("Claude writes one JavaScript program that runs several shell, read and search calls in a single step, so fewer rounds re-read the conversation. Every call inside still goes through your hooks and permission rules. Grep and Glob are off. In Bypass, Bash only starts background processes; in other modes, commands that need your approval run through Bash as usual. Applies to new sessions, or after Reload on a tab."), code))
+                .when(code, |c| c.child(toggle(tr("Let hooks swap commands in Code Mode"), "codeHookRewrites",
+                    tr("Some hooks run a different command in place of the one Claude wrote, for example to shorten its output. Inside Code Mode programs that can change the output a program reads. Turn this off to run commands as written there; hooks can still block them, and Bash outside Code Mode is not affected."),
                     s.and_then(|s| s.code_hook_rewrites).unwrap_or(true))))
-                .child(toggle("Show Claude's reasoning", "showReasoning",
-                    "Show Claude’s reasoning summaries in the conversation. Claude starts or stops requesting summaries in new sessions or after Reload on a tab.",
+                .child(toggle(tr("Show Claude's reasoning"), "showReasoning",
+                    tr("Show Claude’s reasoning summaries in the conversation. Claude starts or stops requesting summaries in new sessions or after Reload on a tab."),
                     s.and_then(|s| s.show_reasoning).unwrap_or(true)))
-                .child(toggle("Tutor", "tutor", "", s.and_then(|s| s.tutor).unwrap_or(true))))
+                .child(toggle(tr("Tutor"), "tutor", "", s.and_then(|s| s.tutor).unwrap_or(true))))
             .child(card(app)
-                .child(toggle("Side notes (You should know)", "youShouldKnow",
-                    "A side agent reads the session and adds heads-up notes about things you or Claude might miss. It uses your plan's usage. Applies to new sessions, or after Reload on a tab.", s.is_none_or(|s| s.you_should_know)))
-                .child(toggle("Suspicion alerts after each reply", "claimAutoCheck",
-                    "Flag Claude claims that appear unsupported. Confirm runs the checkers. Alerts are off in Lite.", s.and_then(|s| s.claim_auto_check.or(s.claim_check)).unwrap_or(false))))
+                .child(toggle(tr("Side notes (You should know)"), "youShouldKnow",
+                    tr("A side agent reads the session and adds heads-up notes about things you or Claude might miss. It uses your plan's usage. Applies to new sessions, or after Reload on a tab."), s.is_none_or(|s| s.you_should_know)))
+                .child(toggle(tr("Suspicion alerts after each reply"), "claimAutoCheck",
+                    tr("Flag Claude claims that appear unsupported. Confirm runs the checkers. Alerts are off in Lite."), s.and_then(|s| s.claim_auto_check.or(s.claim_check)).unwrap_or(false))))
             .child(self.claim_checkers(app, s.and_then(|s| s.claim_checkers.as_deref()), enabled))
     }
 }
@@ -887,7 +888,7 @@ impl SettingsDialog {
                 .flex()
                 .flex_col()
                 .gap(px(18.))
-                .child(field(app, "Provider", "").child(segmented(
+                .child(field(app, tr("Provider"), "").child(segmented(
                     app,
                     "settings-provider",
                     provider,
@@ -916,18 +917,18 @@ impl SettingsDialog {
             let current = catalog.iter().find(|m| m.matches(&defaults.model));
             let active_model = current.map_or(defaults.model.as_str(), |m| m.id.as_str());
             let modes = [
-                (Mode::Default, "Ask", "Asks before edits and commands"),
+                (Mode::Default, "Ask", tr("Asks before edits and commands")),
                 (
                     Mode::AcceptEdits,
                     "Accept edits",
-                    "Edits go through, commands ask",
+                    tr("Edits go through, commands ask"),
                 ),
-                (Mode::Plan, "Plan", "Reads and plans, changes nothing"),
-                (Mode::Auto, "Auto", "A classifier decides each call"),
+                (Mode::Plan, "Plan", tr("Reads and plans, changes nothing")),
+                (Mode::Auto, "Auto", tr("A classifier decides each call")),
                 (
                     Mode::BypassPermissions,
                     "Bypass",
-                    "Every new session runs all tools without asking. Each tab can still switch to another mode.",
+                    tr("Every new session runs all tools without asking. Each tab can still switch to another mode."),
                 ),
             ];
             let palette = app.palette;
@@ -939,7 +940,7 @@ impl SettingsDialog {
                         .update(cx, |app, cx| app.set_provider_defaults(&provider, next, cx));
                 }
             };
-            pane = pane.child(field(app, "Permission mode", modes.iter().find(|(mode, _, _)| *mode == defaults.mode)
+            pane = pane.child(field(app, tr("Permission mode"), modes.iter().find(|(mode, _, _)| *mode == defaults.mode)
                 .map_or("", |(_, _, hint)| *hint))
                 .child(segmented(app, "settings-mode", &defaults.mode, modes.into_iter().map(|(value, label, _)| (value, label)),
                     enabled, { let save = save.clone(); let defaults = defaults.clone();
@@ -954,9 +955,9 @@ impl SettingsDialog {
                         let (save, defaults) = (save.clone(), defaults.clone());
                         kit::confirm(
                             window, cx, palette,
-                            "Use Bypass for new sessions?",
-                            Some("Every new session runs all tools without asking. Each tab can still switch to another mode.".into()),
-                            "Use Bypass",
+                            tr("Use Bypass for new sessions?"),
+                            Some(tr("Every new session runs all tools without asking. Each tab can still switch to another mode.").into()),
+                            tr("Use Bypass"),
                             false,
                             move |_, cx| save(Settings { mode: Mode::BypassPermissions, ..defaults.clone() }, cx),
                         );
@@ -966,16 +967,16 @@ impl SettingsDialog {
                 .map(|m| (m.id.clone(), m.name.clone()))
                 .collect();
             if *provider == Provider::Codex {
-                models.insert(0, (String::new(), "Provider default".to_owned()));
+                models.insert(0, (String::new(), tr("Provider default").to_owned()));
             }
             if *provider == Provider::Opencode && !models.is_empty() {
-                models.insert(0, ("opencode:".to_owned(), "Provider default".to_owned()));
+                models.insert(0, ("opencode:".to_owned(), tr("Provider default").to_owned()));
             }
             if !models.iter().any(|(id, _)| id == active_model) {
                 models.push((active_model.to_owned(), active_model.to_owned()));
             }
             let label = if matches!(active_model, "" | "opencode:") {
-                "Provider default"
+                tr("Provider default")
             } else {
                 current.map_or_else(
                     || match active_model {
@@ -1003,7 +1004,7 @@ impl SettingsDialog {
                     }
                 });
             pane = pane.child(
-                field(app, "Model", current.map_or("", |m| &m.desc)).child(menu(
+                field(app, tr("Model"), current.map_or("", |m| &m.desc)).child(menu(
                     app,
                     "settings-model",
                     label,
@@ -1031,15 +1032,15 @@ impl SettingsDialog {
             );
             if !efforts.is_empty() {
                 let effort_hint = match defaults.effort {
-                    Effort::Low => "Quick answers",
-                    Effort::Medium => "Balanced",
-                    Effort::High => "Thinks it through",
-                    Effort::Xhigh => "Very thorough, slower",
-                    Effort::Max => "Everything it has",
-                    Effort::Ultra => "Deepest, hands parts to helper agents",
+                    Effort::Low => tr("Quick answers"),
+                    Effort::Medium => tr("Balanced"),
+                    Effort::High => tr("Thinks it through"),
+                    Effort::Xhigh => tr("Very thorough, slower"),
+                    Effort::Max => tr("Everything it has"),
+                    Effort::Ultra => tr("Deepest, hands parts to helper agents"),
                     _ => "",
                 };
-                pane = pane.child(field(app, "Effort", effort_hint).child(segmented(
+                pane = pane.child(field(app, tr("Effort"), effort_hint).child(segmented(
                     app,
                     "settings-effort",
                     &defaults.effort,
@@ -1080,18 +1081,18 @@ impl SettingsDialog {
                     })
                     .is_some_and(fast);
                 let current = defaults.speed.as_ref().unwrap_or(&CodexSpeed::Standard);
-                let mut options = vec![(CodexSpeed::Standard, "Standard")];
+                let mut options = vec![(CodexSpeed::Standard, tr("Standard"))];
                 if available {
-                    options.push((CodexSpeed::Fast, "Fast"));
+                    options.push((CodexSpeed::Fast, tr("Fast")));
                 }
                 if !available && *current == CodexSpeed::Fast {
-                    options.push((CodexSpeed::Fast, "Fast unavailable"));
+                    options.push((CodexSpeed::Fast, tr("Fast unavailable")));
                 }
                 pane = pane.child(
                     field(
                         app,
-                        "Speed",
-                        "Fast increases usage. Applies to new Codex sessions.",
+                        tr("Speed"),
+                        tr("Fast increases usage. Applies to new Codex sessions."),
                     )
                     .child(segmented(
                         app,
@@ -1134,13 +1135,13 @@ impl SettingsDialog {
                 pane = pane.child(
                     field(
                         app,
-                        "Codex agents speed",
+                        tr("Codex agents speed"),
                         if available {
-                            "Fast uses more of your Codex plan."
+                            tr("Fast uses more of your Codex plan.")
                         } else if app.panel_ui.codex_agent_fast.is_some() {
-                            "Fast is unavailable for the default Codex agent model."
+                            tr("Fast is unavailable for the default Codex agent model.")
                         } else {
-                            "Checking Fast availability…"
+                            tr("Checking Fast availability…")
                         },
                     )
                     .child(segmented(
@@ -1148,8 +1149,8 @@ impl SettingsDialog {
                         "settings-agent-speed",
                         current,
                         [
-                            (CodexSpeed::Standard, "Standard"),
-                            (CodexSpeed::Fast, "Fast"),
+                            (CodexSpeed::Standard, tr("Standard")),
+                            (CodexSpeed::Fast, tr("Fast")),
                         ],
                         enabled,
                         {
@@ -1171,26 +1172,26 @@ impl SettingsDialog {
             }
         } else {
             pane = pane.child(if state.is_some() {
-                hint(app, "Restart tarcsweb to edit these here.")
+                hint(app, tr("Restart tarcsweb to edit these here."))
             } else {
                 skeleton(app, 320., 140.)
             });
         }
         if let Some(browser) = state.and_then(|s| s.browser_default.as_ref()) {
             let copy = match browser {
-                BrowserDefault::Background => "The Browser panel, with no window",
-                BrowserDefault::Chrome => "Your Chrome, through Claude in Chrome",
-                _ => "The first browser task asks",
+                BrowserDefault::Background => tr("The Browser panel, with no window"),
+                BrowserDefault::Chrome => tr("Your Chrome, through Claude in Chrome"),
+                _ => tr("The first browser task asks"),
             };
             pane = pane.child(
-                field(app, "Browser for agents", copy).child(self.setting_segments(
+                field(app, tr("Browser for agents"), copy).child(self.setting_segments(
                     app,
                     "browserDefault",
                     json!(browser),
                     choices(&[
-                        ("Ask", "ask"),
-                        ("Always background", "background"),
-                        ("Always my Chrome", "chrome"),
+                        (tr("Ask"), "ask"),
+                        (tr("Always background"), "background"),
+                        (tr("Always my Chrome"), "chrome"),
                     ]),
                     enabled,
                 )),
@@ -1199,32 +1200,32 @@ impl SettingsDialog {
         if let Some(visual) = state.and_then(|s| s.visual_build.as_ref()) {
             let copy = match visual {
                 VisualBuild::Here => {
-                    "Claude builds them in its own turn, so the chat waits. Applies to every session at once."
+                    tr("Claude builds them in its own turn, so the chat waits. Applies to every session at once.")
                 }
                 VisualBuild::Background => {
-                    "A subagent builds them and the chat stays free; they take a bit longer. Applies to every session at once."
+                    tr("A subagent builds them and the chat stays free; they take a bit longer. Applies to every session at once.")
                 }
                 _ => {
-                    "Pictures, prototypes and replays ask first. Applies to every session at once."
+                    tr("Pictures, prototypes and replays ask first. Applies to every session at once.")
                 }
             };
             pane = pane.child(
-                field(app, "Build visuals", copy).child(self.setting_segments(
+                field(app, tr("Build visuals"), copy).child(self.setting_segments(
                     app,
                     "visualBuild",
                     json!(visual),
                     choices(&[
-                        ("Ask every time", "ask"),
-                        ("In the conversation", "here"),
-                        ("In the background", "background"),
+                        (tr("Ask every time"), "ask"),
+                        (tr("In the conversation"), "here"),
+                        (tr("In the background"), "background"),
                     ]),
                     enabled,
                 )),
             );
         }
         if let Some(commander) = state.and_then(|s| s.commander) {
-            pane = pane.child(card(app).child(self.appearance_switch(app, "Commander",
-                "On: one session that reads your other sessions, sends them messages, opens new ones and gets their reports. It works in its own folder, outside your projects. Off: it stops and closes, and reports from other sessions are ignored until you turn it on. Its conversation stays saved.",
+            pane = pane.child(card(app).child(self.appearance_switch(app, tr("Commander"),
+                tr("On: one session that reads your other sessions, sends them messages, opens new ones and gets their reports. It works in its own folder, outside your projects. Off: it stops and closes, and reports from other sessions are ignored until you turn it on. Its conversation stays saved."),
                 commander, enabled, |app, on, cx| app.set_server_setting("commander", json!(on), cx))));
         }
         pane

@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { tr } from '../i18n.ts';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -64,7 +65,7 @@ async function pngImage(file: { path: string; w: number; h: number }) {
   const png = await readFile(file.path);
   if (png.length <= IMAGE_MAX) return { data: png.toString('base64'), w: file.w, h: file.h };
   const small = await shrinkPng(png, IMAGE_MAX);
-  if (!small) throw new Error('The selection image is too large for Claude; select a smaller region');
+  if (!small) throw new Error(tr('The selection image is too large for Claude; select a smaller region'));
   return { data: small.png.toString('base64'), w: small.w, h: small.h };
 }
 
@@ -105,7 +106,7 @@ export const claudeAdapter: BoardAdapter = {
     const marks: Record<string, number> = {};
     const mark = (k: string) => void (marks[k] ??= Date.now() - t0);
     emit({ step: 1, of: STEPS, text: 'Starting Claude' });
-    if (connect.status?.loggedIn === false) throw new Error('Claude is not signed in; sign in from Settings > Account');
+    if (connect.status?.loggedIn === false) throw new Error(tr('Claude is not signed in; sign in from Settings > Account'));
     const { model, effort } = pick(input);
     const fresh = generating(input);
     // An empty region's PNG is blank, so it is left out, as for Codex.
@@ -172,10 +173,10 @@ export const claudeAdapter: BoardAdapter = {
           const u = m.usage;
           usage = ` · in ${u.input_tokens} (cache read ${u.cache_read_input_tokens}, write ${u.cache_creation_input_tokens}) out ${u.output_tokens} tok`;
           if (m.subtype === 'success' && !m.is_error && m.result.trim()) return { json: m.result };
-          throw new Error(`Claude gave no answer${m.subtype === 'success' ? (m.is_error ? `: ${m.result}` : '') : `: ${m.errors[0] ?? m.subtype}`}`);
+          throw new Error(tr('Claude gave no answer{detail}', { detail: m.subtype === 'success' ? (m.is_error ? `: ${m.result}` : '') : `: ${m.errors[0] ?? m.subtype}` }));
         }
       }
-      throw signal.aborted ? cancelled() : new Error('Claude gave no answer');
+      throw signal.aborted ? cancelled() : new Error(tr('Claude gave no answer'));
     } catch (e) {
       const err = signal.aborted ? cancelled() : e instanceof Error ? e : new Error(String(e));
       outcome = signal.aborted ? 'cancelled' : `failed (${err.message})`;

@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent } from 'react';
 import type { SessionSummary } from '../../../server/protocol.ts';
 import { ExpandIcon, Glyph, XIcon, baseName, reduceMotion, springEasing } from '../bits.tsx';
@@ -294,12 +295,12 @@ const Feed = memo(function Feed({ sid, working }: { sid: string; working: boolea
     <div className="wg-feed wg-fade">
       <div className="wg-scroll" ref={scroller} onScroll={onScroll} onWheel={byReader} onPointerDown={byReader} onTouchMove={byReader} onKeyDown={byReader}>
         <div className="wg-col" ref={col}>
-          {!order ? <p className="wg-empty">Loading…</p> : !order.length ? <p className="wg-empty">No messages yet</p> : order.map((id) => <Row key={id} sid={sid} id={id} live={working && id === streaming} />)}
+          {!order ? <p className="wg-empty">{tr("Loading…")}</p> : !order.length ? <p className="wg-empty">{tr("No messages yet")}</p> : order.map((id) => <Row key={id} sid={sid} id={id} live={working && id === streaming} />)}
           <OutRows sid={sid} />
-          {working && <p className="wg-work"><Led size="sm" pattern="think" />Working…</p>}
+          {working && <p className="wg-work"><Led size="sm" pattern="think" />{tr("Working…")}</p>}
         </div>
       </div>
-      {away && <button type="button" className="wg-latest" onClick={toLatest}><DownIcon />Latest</button>}
+      {away && <button type="button" className="wg-latest" onClick={toLatest}><DownIcon />{tr("Latest")}</button>}
     </div>
   );
 });
@@ -319,8 +320,8 @@ function OutRow({ o }: { o: Outgoing }) {
       {note && (
         <small className="wg-out">
           {note}
-          {o.state === 'failed' && !o.missing?.length && <button type="button" onClick={() => resend(o.msg.id)}>Send again</button>}
-          <button type="button" onClick={() => discard(o.msg.id)}>Discard</button>
+          {o.state === 'failed' && !o.missing?.length && <button type="button" onClick={() => resend(o.msg.id)}>{tr("Send again")}</button>}
+          <button type="button" onClick={() => discard(o.msg.id)}>{tr("Discard")}</button>
         </small>
       )}
     </div>
@@ -372,11 +373,11 @@ function Input({ sid, working }: { sid: string; working: boolean }) {
 
   return (
     <form className="wg-ft wg-fade" onSubmit={submit}>
-      <textarea ref={ref} rows={1} defaultValue={drafts.get(sid) ?? ''} placeholder="Reply…" aria-label="Reply" onInput={onInput} onKeyDown={onKeyDown} />
+      <textarea ref={ref} rows={1} defaultValue={drafts.get(sid) ?? ''} placeholder={tr("Reply…")} aria-label={tr("Reply##verb")} onInput={onInput} onKeyDown={onKeyDown} />
       {working && !has ? (
-        <button type="button" className="wg-send stop" title="Stop" aria-label="Stop" onClick={() => send({ type: 'interrupt', sessionId: sid })}><StopIcon /></button>
+        <button type="button" className="wg-send stop" title={tr("Stop")} aria-label={tr("Stop")} onClick={() => send({ type: 'interrupt', sessionId: sid })}><StopIcon /></button>
       ) : (
-        <button type="submit" className="wg-send" title="Send" aria-label="Send" disabled={!has}><SendIcon /></button>
+        <button type="submit" className="wg-send" title={tr("Send")} aria-label={tr("Send")} disabled={!has}><SendIcon /></button>
       )}
     </form>
   );
@@ -433,16 +434,16 @@ function BubbleMenu({ at, onClose }: { at: MenuAt | null; onClose: () => void })
   const id = at?.id ?? '';
 
   return (
-    <div className="pop ctx wg-menu" popover="auto" ref={ref} role="menu" aria-label="Widget" onKeyDown={onKeyDown}>
+    <div className="pop ctx wg-menu" popover="auto" ref={ref} role="menu" aria-label={tr("Widget")} onKeyDown={onKeyDown}>
       <button className="mi" role="menuitem" onClick={act(() => at?.expand())}>
-        <span className="nm2"><ExpandIcon out={false} />Expand</span><small>Chat with it right here</small>
+        <span className="nm2"><ExpandIcon out={false} />{tr("Expand")}</span><small>{tr("Chat with it right here")}</small>
       </button>
       <button className="mi" role="menuitem" onClick={act(() => openSession(id))}>
-        <span className="nm2"><OpenIcon />Open the session</span><small>The widget comes back when you leave</small>
+        <span className="nm2"><OpenIcon />{tr("Open the session")}</span><small>{tr("The widget comes back when you leave")}</small>
       </button>
       <div className="sep"></div>
       <button className="mi" role="menuitem" onClick={act(() => close(id))}>
-        <span className="nm2"><XIcon />Close widget</span><small>The session keeps running</small>
+        <span className="nm2"><XIcon />{tr("Close widget")}</span><small>{tr("The session keeps running")}</small>
       </button>
     </div>
   );
@@ -532,7 +533,7 @@ const WidgetView = memo(function WidgetView({ w, b, z, s, onMenu }: { w: Widget;
   const grab = { onPointerDown: onDown, onPointerMove: onMove, onPointerUp: onUp, onPointerCancel: onUp };
 
   return (
-    <section ref={root} className={`wg${w.open ? ' open' : ''}`} style={{ transform: translate(box.x, box.y), zIndex: z }} aria-label={`${s.name} widget`} onPointerDownCapture={() => toFront(w.id)}>
+    <section ref={root} className={`wg${w.open ? ' open' : ''}`} style={{ transform: translate(box.x, box.y), zIndex: z }} aria-label={tr("{name} widget", { name: s.name })} onPointerDownCapture={() => toFront(w.id)}>
       <div className="wg-tilt" ref={tilt}>
         {/* Keyed, so the bubble never reuses the panel's shadow node and the animations left on it. */}
         {w.open ? (
@@ -544,9 +545,9 @@ const WidgetView = memo(function WidgetView({ w, b, z, s, onMenu }: { w: Widget;
                 <b className="wg-nm" title={s.name}>{s.name}</b>
                 <span className="wg-dir">{baseName(s.cwd)}</span>
                 <span className="wg-hb">
-                  <button type="button" title="Open the session" aria-label="Open the session" onClick={() => openSession(w.id)}><OpenIcon /></button>
-                  <button type="button" title="Minimize" aria-label="Minimize" onClick={collapse}><MinIcon /></button>
-                  <button type="button" title="Close widget" aria-label="Close widget" onClick={() => close(w.id)}><XIcon /></button>
+                  <button type="button" title={tr("Open the session")} aria-label={tr("Open the session")} onClick={() => openSession(w.id)}><OpenIcon /></button>
+                  <button type="button" title={tr("Minimize")} aria-label={tr("Minimize")} onClick={collapse}><MinIcon /></button>
+                  <button type="button" title={tr("Close widget")} aria-label={tr("Close widget")} onClick={() => close(w.id)}><XIcon /></button>
                 </span>
               </header>
               <Feed sid={w.id} working={working} />
@@ -560,7 +561,7 @@ const WidgetView = memo(function WidgetView({ w, b, z, s, onMenu }: { w: Widget;
         ) : (
           <div
             key="bubble" className={`wg-bub${asks ? ' needs' : ''}${tipLeft ? ' tl' : ''}`} role="button" tabIndex={0}
-            aria-label={`Open ${s.name}${asks ? `, ${asks} waiting for you` : ''}`} aria-haspopup="menu" {...grab}
+            aria-label={tr("Open {name}", { name: s.name }) + (asks ? tr(asks === 1 ? ", {n} waiting for you##singular" : ", {n} waiting for you", { n: asks }) : '')} aria-haspopup="menu" {...grab}
             onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget && (e.preventDefault(), expand())}
             onContextMenu={(e) => {
               e.preventDefault();

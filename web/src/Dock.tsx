@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { commanderRow, folderTabs, setPalette, useStore } from './store.ts';
@@ -62,8 +63,8 @@ const TERM_MAX = 3;
 
 // A top tab shows its state only by the robot, so screen readers get it as text.
 function TabState({ x }: { x: SessionSummary }) {
-  const st = needsYou(x) ? 'needs you' : x.state === 'working' ? 'working' : x.state === 'done' ? 'finished' : null;
-  const notes = x.linkUnread ? `${x.linkUnread} new link ${x.linkUnread > 1 ? 'notes' : 'note'}` : null;
+  const st = needsYou(x) ? tr('needs you') : x.state === 'working' ? tr('working') : x.state === 'done' ? tr('finished##session') : null;
+  const notes = x.linkUnread ? tr(x.linkUnread > 1 ? '{n} new link notes' : '{n} new link note', { n: x.linkUnread }) : null;
   const all = [st, notes].filter(Boolean).join(', ');
   return all && <span className="sr">, {all}</span>;
 }
@@ -349,13 +350,13 @@ function SessionsSheet({ open, past, current, onPick, onNew, onAll, onMenu }: Sh
     ref.current?.querySelector<HTMLElement>('.ss-row[aria-current], .ss-row')?.focus({ preventScroll: true });
   }, []);
   return (
-    <section className="ssheet" ref={ref} role="dialog" aria-label="Sessions">
+    <section className="ssheet" ref={ref} role="dialog" aria-label={tr("Sessions")}>
       <div className="ss-top">
-        <b>Sessions</b>
-        <button type="button" className="ss-new" onClick={onNew}><PlusIcon />New</button>
+        <b>{tr("Sessions")}</b>
+        <button type="button" className="ss-new" onClick={onNew}><PlusIcon />{tr("New")}</button>
       </div>
       <div className="ss-list">
-        {open.length > 0 && <div className="ss-sec">Open</div>}
+        {open.length > 0 && <div className="ss-sec">{tr('Open##sessions')}</div>}
         {open.map((r) => {
           const need = r.needsYou || r.state === 'waiting';
           return (
@@ -366,11 +367,11 @@ function SessionsSheet({ open, past, current, onPick, onNew, onAll, onMenu }: Sh
               <SessionTile id={r.id} state={r.state} needsYou={r.needsYou} background={r.background} />
               <span className="ss-n">{r.name}</span>
               <ProviderTag p={r.provider} />
-              <span className={`ss-st${need ? ' need' : ''}`}>{need ? 'needs you' : r.state === 'working' ? 'working' : ago(r.lastActive)}</span>
+              <span className={`ss-st${need ? ' need' : ''}`}>{tr(need ? 'needs you' : r.state === 'working' ? 'working' : ago(r.lastActive))}</span>
             </button>
           );
         })}
-        {past.length > 0 && <div className="ss-sec">Recent</div>}
+        {past.length > 0 && <div className="ss-sec">{tr("Recent")}</div>}
         {past.map((p) => (
           <button key={p.id} type="button" className="ss-row" title={p.name} onClick={() => onPick(p.id, true)} onContextMenu={(e) => onMenu(e, p.id, true)}>
             <span className="ss-ic"><HistIcon /></span>
@@ -381,7 +382,7 @@ function SessionsSheet({ open, past, current, onPick, onNew, onAll, onMenu }: Sh
         ))}
         <button type="button" className="ss-row ss-all" onClick={onAll}>
           <span className="ss-ic"><ListIcon /></span>
-          <span className="ss-n">All sessions…</span>
+          <span className="ss-n">{tr("All sessions…")}</span>
         </button>
       </div>
     </section>
@@ -640,20 +641,20 @@ export function Dock() {
   const tipRow = tip ? byId.get(tip) : undefined;
   const tipPast = tip && !tipRow ? pastShown.find((p) => p.id === tip) : undefined;
   const tipTerm = tip?.startsWith('t:') ? termShown.find((t) => `t:${t.id}` === tip) : undefined;
-  const inFolder = folder ? `In ${baseName(folder)}` : undefined;
+  const inFolder = folder ? tr('In {folder}', { folder: baseName(folder) }) : undefined;
   const tipFixed: Record<string, [string, string?]> = {
     fchip: [folder ? baseName(folder) : 'Folders', 'Switch folder or session'], all: ['All sessions', inFolder], new: ['New session', inFolder],
     xp: ['Expand', 'Tab details and sub-sessions'], mode: ['Tabs on top'],
     cmdr: ['Commander', commander ? subLabel(commander) : 'Oversees your other sessions'],
   };
   const commanderBusy = !!commander && (commander.state === 'working' || commander.background);
-  const commanderLabel = commander ? `Commander, ${subLabel(commander)}` : 'Open the commander session';
+  const commanderLabel = commander ? tr('Commander, {state}', { state: tr(subLabel(commander)) }) : tr('Open the commander session');
   const tipText = tip ? tipFixed[tip] : undefined;
   const tone = (r: SessionSummary) => (needsYou(r) ? ' needs' : r.state === 'done' ? ' done' : '');
   // A main session's sub-sessions, open or closed; the rail shows only their count.
   const kidsOf = new Map(groups.map((g) => [g.main.id, g.children.length]));
   const kids = (r: SessionSummary) => kidsOf.get(r.id) ?? 0;
-  const subs = (n: number) => `${n} sub-session${n > 1 ? 's' : ''}`;
+  const subs = (n: number) => tr(n > 1 ? '{n} sub-sessions' : '{n} sub-session', { n });
   const tipKids = tipRow ? kids(tipRow) : 0;
   const renamed = (id: string, name: string | null) => {
     if (name) renameSession(id, name);
@@ -665,9 +666,9 @@ export function Dock() {
   return (
     <>
       <i className={`dock-room${side ? ' rail' : ''}`} ref={roomEl} aria-hidden="true"></i>
-      {onCmdr && <button type="button" className="cmd-back" aria-label="Back to sessions" title="Back to sessions" onClick={leaveCommander}><ChevLeft /></button>}
+      {onCmdr && <button type="button" className="cmd-back" aria-label={tr("Back to sessions")} title={tr("Back to sessions")} onClick={leaveCommander}><ChevLeft /></button>}
       {side && (large || live) && (
-        <nav className="dpanel" ref={panelEl} aria-label="Sessions">
+        <nav className="dpanel" ref={panelEl} aria-label={tr("Sessions")}>
           <i className="dock-shell s3" aria-hidden="true"><b className="m"></b><b className="l"></b><b className="r"></b></i>
           <div className="dp-head">
             {folder && panelChip && <FolderChip folder={folder} displayFolder={panelFolder ?? folder} />}
@@ -677,11 +678,11 @@ export function Dock() {
                 {panelFolder !== folder && <span className="dp-wt">worktree</span>}<Chev />
               </span>
             )}
-            {!folder && <b className="dp-title">Sessions</b>}
+            {!folder && <b className="dp-title">{tr("Sessions")}</b>}
             <span className="dp-hacts">
               {!commanderOff && (
                 <button
-                  type="button" className="dp-ib cmdr" data-k="cmdr" aria-label={commanderLabel} title="Commander" aria-current={commander?.id === current ? 'page' : undefined}
+                  type="button" className="dp-ib cmdr" data-k="cmdr" aria-label={commanderLabel} title={tr("Commander")} aria-current={commander?.id === current ? 'page' : undefined}
                   data-busy={commanderBusy ? '' : undefined} aria-busy={pending === COMMANDER_KEY || undefined} onClick={openCommander}
                 >
                   {pending === COMMANDER_KEY ? <span className="g spin"></span> : <CommanderIcon />}
@@ -689,7 +690,7 @@ export function Dock() {
                 </button>
               )}
               <button
-                type="button" className="dp-ib" data-k="new" aria-label={folder ? `New session in ${baseName(folder)}` : 'New session'} title="New session"
+                type="button" className="dp-ib" data-k="new" aria-label={folder ? tr('New session in {folder}', { folder: baseName(folder) }) : tr('New session')} title={tr("New session")}
                 aria-busy={newPending || undefined} onClick={newSession}
               >
                 {newPending ? <span className="g spin"></span> : <PlusIcon />}
@@ -707,11 +708,11 @@ export function Dock() {
           </ChunkGuard>
           <div className="dp-foot">
             <button
-              type="button" className="dp-ib" data-k="all" aria-haspopup="dialog" aria-label={folder ? `All sessions in ${baseName(folder)}` : 'All sessions'} title="All sessions"
+              type="button" className="dp-ib" data-k="all" aria-haspopup="dialog" aria-label={folder ? tr('All sessions in {folder}', { folder: baseName(folder) }) : tr('All sessions')} title={tr("All sessions")}
               onClick={() => setPalette('switch', folder)}
             ><ListIcon /></button>
-            <button type="button" className="dp-ib" data-k="mode" aria-label="Show tabs on top" title="Tabs on top" onClick={toggleMode}><ModeIcon side /></button>
-            <button type="button" className="dp-ib dp-col" data-k="col" aria-expanded="true" aria-label="Collapse sidebar" title="Collapse sidebar" onClick={(e) => toggleSize('rail', e)}>
+            <button type="button" className="dp-ib" data-k="mode" aria-label={tr("Show tabs on top")} title={tr("Tabs on top")} onClick={toggleMode}><ModeIcon side /></button>
+            <button type="button" className="dp-ib dp-col" data-k="col" aria-expanded="true" aria-label={tr("Collapse sidebar")} title={tr("Collapse sidebar")} onClick={(e) => toggleSize('rail', e)}>
               <SideChev open />
             </button>
           </div>
@@ -719,7 +720,7 @@ export function Dock() {
         </nav>
       )}
       <nav
-        className={`tabs rise${side ? ' rail' : ''}${railGone ? ' gone' : ''}`} ref={ref} aria-label="Sessions"
+        className={`tabs rise${side ? ' rail' : ''}${railGone ? ' gone' : ''}`} ref={ref} aria-label={tr("Sessions")}
         style={nameMax < NAME_MAX ? ({ '--nm': `${nameMax}px` } as CSSProperties) : undefined} onPointerEnter={side ? preloadPanel : undefined}
       >
         <i className="dock-shell s3" aria-hidden="true"><b className="m"></b><b className="l"></b><b className="r"></b></i>
@@ -729,17 +730,17 @@ export function Dock() {
           <FolderChip folder={folder} side={side} />
         )}
         {!commanderOff && <button
-          className="tab cmdr" data-k="cmdr" aria-label={commanderLabel} title={side ? undefined : 'Commander'} aria-current={commander?.id === current ? 'page' : undefined}
+          className="tab cmdr" data-k="cmdr" aria-label={commanderLabel} title={side ? undefined : tr('Commander')} aria-current={commander?.id === current ? 'page' : undefined}
           data-busy={commanderBusy ? '' : undefined} data-arm={commander && armed === commander.id ? '' : undefined} aria-busy={pending === COMMANDER_KEY || undefined}
           onClick={openCommander} onAuxClick={commander ? (e) => onAux(e, commander.id) : undefined} onMouseDown={(e) => e.button === 1 && e.preventDefault()}
         >
           {pending === COMMANDER_KEY ? <span className="g spin"></span> : <CommanderIcon />}
-          <span className="nm">Commander</span>
+          <span className="nm">{tr("Commander")}</span>
           {commander && needsYou(commander) && <i className="flag"></i>}
-          {commander && armed === commander.id && <span className="arm-tip" role="status">Stop and close? Click again</span>}
+          {commander && armed === commander.id && <span className="arm-tip" role="status">{tr("Stop and close? Click again")}</span>}
           {commander && (
             <span
-              className="tx" aria-hidden="true" title={armed === commander.id ? 'Click again to stop it and close' : 'Close'}
+              className="tx" aria-hidden="true" title={tr(armed === commander.id ? 'Click again to stop it and close' : 'Close')}
               onClick={(e) => { e.stopPropagation(); tryClose(commander.id); }}
             ><XIcon /></span>
           )}
@@ -770,14 +771,14 @@ export function Dock() {
                   >{kids(x)}</span>
                 </>
               )}
-              {armed === x.id && <span className="arm-tip" role="status">Stop and close? Click again</span>}
+              {armed === x.id && <span className="arm-tip" role="status">{tr("Stop and close? Click again")}</span>}
               <ProviderTag p={x.provider} />
               {x.remote && <TabPhone state={x.remote.state} />}
               {narrow && x.id === current && (
                 <svg className="dchev" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2.5 6.2 5 3.7l2.5 2.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
               )}
               <span
-                className="tx" aria-hidden="true" title={armed === x.id ? 'Click again to stop it and close' : 'Close (alt W)'}
+                className="tx" aria-hidden="true" title={tr(armed === x.id ? 'Click again to stop it and close' : 'Close (alt W)')}
                 onClick={(e) => { e.stopPropagation(); tryClose(x.id); }}
               ><XIcon /></span>
             </button>
@@ -799,46 +800,46 @@ export function Dock() {
           return (
             <button
               key={`t:${t.id}`} className="tab past term" data-id={t.id} data-k={`t:${t.id}`}
-              title={side ? undefined : `${name} · ${st} · Click to resume it here`} aria-busy={pending === resumeKey(t.id) || undefined}
+              title={side ? undefined : tr('{name} · {state} · Click to resume it here', { name, state: tr(st) })} aria-busy={pending === resumeKey(t.id) || undefined}
               onClick={() => resumeSession(t.id)}
             >
               {pending === resumeKey(t.id) ? <span className="g spin"></span> : <TermIcon tone={termTone(t)} />}
               <span className="nm" dir="auto">{name}</span>
-              <span className="sr">, {st}</span>
+              <span className="sr">, {tr(st)}</span>
             </button>
           );
         })}
         {side && <i className="dsep" data-k="sep" aria-hidden="true"></i>}
         {more && (
           <button
-            className="tab more" data-k="all" aria-haspopup="dialog" aria-label={folder ? `All sessions in ${baseName(folder)}` : 'All sessions'}
-            title={folder && !side ? `All sessions in ${baseName(folder)}` : undefined} onClick={() => setPalette('switch', folder)}
+            className="tab more" data-k="all" aria-haspopup="dialog" aria-label={folder ? tr('All sessions in {folder}', { folder: baseName(folder) }) : tr('All sessions')}
+            title={folder && !side ? tr('All sessions in {folder}', { folder: baseName(folder) }) : undefined} onClick={() => setPalette('switch', folder)}
           >
             <ListIcon />
-            <span className="nm">All</span>
+            <span className="nm">{tr("All")}</span>
             {hiddenNeedsYou && <i className="flag"></i>}
           </button>
         )}
         <button
-          className={`tab plus${side ? ' rc' : ''}`} ref={newEl} data-k="new" aria-label={folder ? `New session in ${baseName(folder)}` : 'New session'}
-          title={side ? undefined : folder ? `New session in ${baseName(folder)}` : 'New session'} aria-busy={newPending || undefined} onClick={newSession}
+          className={`tab plus${side ? ' rc' : ''}`} ref={newEl} data-k="new" aria-label={folder ? tr('New session in {folder}', { folder: baseName(folder) }) : tr('New session')}
+          title={side ? undefined : folder ? tr('New session in {folder}', { folder: baseName(folder) }) : tr('New session')} aria-busy={newPending || undefined} onClick={newSession}
         >
           {newPending ? <span className="g spin"></span> : <PlusIcon />}
-          <span className="nm">New</span>
+          <span className="nm">{tr("New")}</span>
         </button>
         {side && (
-          <button className="tab rexp" data-k="xp" aria-expanded="false" aria-label="Expand sidebar" onClick={(e) => toggleSize('large', e)}>
+          <button className="tab rexp" data-k="xp" aria-expanded="false" aria-label={tr("Expand sidebar")} onClick={(e) => toggleSize('large', e)}>
             <SideChev open={false} />
-            <span className="nm" aria-hidden="true">Expand</span>
+            <span className="nm" aria-hidden="true">{tr("Expand")}</span>
           </button>
         )}
         {canSide && (
           <button
-            className="tab dmode" data-k="mode" aria-label={side ? 'Show tabs on top' : 'Show tabs in a sidebar'}
-            title={side ? undefined : 'Show tabs in a sidebar'} onClick={toggleMode}
+            className="tab dmode" data-k="mode" aria-label={tr(side ? 'Show tabs on top' : 'Show tabs in a sidebar')}
+            title={side ? undefined : tr('Show tabs in a sidebar')} onClick={toggleMode}
           >
             <ModeIcon side={side} />
-            <span className="nm" aria-hidden="true">{side ? 'Tabs on top' : 'Sidebar'}</span>
+            <span className="nm" aria-hidden="true">{tr(side ? 'Tabs on top' : 'Sidebar')}</span>
           </button>
         )}
         <i className="hl"></i>
@@ -846,25 +847,25 @@ export function Dock() {
           <div className="rail-tip" aria-hidden="true">
             {tipRow ? (
               <>
-                <div className="rt1"><span className="rtn">{tipRow.name}</span>{tipRow.id === current && <span className="rtnow">viewing</span>}</div>
+                <div className="rt1"><span className="rtn">{tipRow.name}</span>{tipRow.id === current && <span className="rtnow">{tr("viewing")}</span>}</div>
                 <div className="rt2">
-                  <ColorDot id={tipRow.id} />{baseName(tipRow.cwd)} · <span className={`rts${tone(tipRow)}`}>{subLabel(tipRow)}</span>{tipKids > 0 && ` · ${subs(tipKids)}`}
+                  <ColorDot id={tipRow.id} />{baseName(tipRow.cwd)} · <span className={`rts${tone(tipRow)}`}>{tr(subLabel(tipRow))}</span>{tipKids > 0 && ` · ${subs(tipKids)}`}
                 </div>
               </>
             ) : tipPast ? (
               <>
                 <div className="rt1"><span className="rtn">{tipPast.name}</span></div>
-                <div className="rt2">Closed · {ago(tipPast.lastModified)}</div>
+                <div className="rt2">{tr('Closed · {time}', { time: ago(tipPast.lastModified) })}</div>
               </>
             ) : tipTerm ? (
               <>
                 <div className="rt1"><span className="rtn">{terminalName(tipTerm, past)}</span></div>
-                <div className="rt2">{baseName(tipTerm.cwd)} · <span className={`rts${termTone(tipTerm)}`}>{termState(tipTerm)}</span> · click to resume here</div>
+                <div className="rt2">{baseName(tipTerm.cwd)} · <span className={`rts${termTone(tipTerm)}`}>{tr(termState(tipTerm))}</span> · {tr('click to resume here')}</div>
               </>
             ) : tipText ? (
               <>
-                <div className="rt1">{tipText[0]}</div>
-                {tipText[1] && <div className="rt2">{tipText[1]}</div>}
+                <div className="rt1">{folder && tip === 'fchip' ? tipText[0] : tr(tipText[0])}</div>
+                {tipText[1] && <div className="rt2">{tr(tipText[1])}</div>}
               </>
             ) : null}
           </div>

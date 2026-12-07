@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { tr } from '../i18n.ts';
 import { FileIcon } from '../FileTree.tsx';
 import { Card } from './card.tsx';
 import { defineUi } from './define.ts';
@@ -91,7 +92,7 @@ function Tree({ b }: { b: Data }) {
     if (opening) setFresh((s) => new Set(s).add(id));
   };
   return (
-    <Card title={b.title} label="Tree" stage={enter} className="ub-tr">
+    <Card title={b.title} label={tr('Tree')} stage={enter} className="ub-tr">
       <div className="ub-tr-wrap">
         <Level list={b.nodes} icons={filey(b.nodes)} closed={closed} fresh={fresh} flip={flip} />
       </div>
@@ -99,4 +100,4 @@ function Tree({ b }: { b: Data }) {
   );
 }
 
-export const tree = defineUi({ schema, Component: Tree, label: 'Building tree…' });
+export const tree = defineUi({ schema, Component: Tree, label: tr('Building tree…') });

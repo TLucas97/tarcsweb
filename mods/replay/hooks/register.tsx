@@ -34,6 +34,18 @@ const CANVAS = { width: 880, height: 800 }
 // Rendered at this many pixels per CSS px, so a big pane stays sharp.
 const SCALE = 1.5
 
+// tarcsweb's language setting picks the text: pt-BR, or English for anything else.
+let isPt = false
+async function loadLanguage($: EngineInterface) {
+  try {
+    const home = (await $.env.get('HOME')) ?? ''
+    isPt = JSON.parse(await $.fs.read(`${home}/.config/tarcsweb/config.json`)).language === 'pt-BR'
+  } catch {
+    isPt = false
+  }
+}
+const tr = (en: string, pt: string) => (isPt ? pt : en)
+
 const DESCRIPTION = `Open a visual replay of a change in a pane the person pages through with the keyboard (n next, p previous, r replay animation, o open in browser, q close).
 
 Load the \`replay:replay\` skill first: it says how to pick a format and write the pages. This tool only shows pages that already exist.
@@ -55,19 +67,39 @@ Load the \`replay\` skill first: it says how to pick a format and write the page
 
 \`page\` (1-based) opens at that page, for when the person asks about one (P3 = 3).`
 
-const INPUT_SCHEMA = {
+const DESCRIPTION_PT = `Abre um replay visual de uma mudança em um painel que a pessoa percorre pelo teclado (n próxima, p anterior, r repete a animação, o abre no navegador, q fecha).
+
+Carregue antes a skill \`replay\`: ela diz como escolher um formato e escrever as páginas. Esta ferramenta só mostra páginas que já existem.
+
+\`path\` é o caminho absoluto de um manifesto replay.json: { "title": string, "pages": [{ "id": "P1", "title": string, "file": "p1.html", "duration_ms"?: number }] }. Os arquivos de página são relativos ao manifesto. Toda página é montada em um canvas fixo de 880x800 px CSS (\`width\`/\`height\` do manifesto mudam isso por página) e escalada para caber no painel, então desenhe para esse canvas (a skill diz como). O resultado lista o caminho do PNG de cada página e os problemas: erros de console, requisições que falharam e linhas \`layout:\` para conteúdo que transborda a página ou uma caixa que corta.
+
+\`check: true\` renderiza e relata sem mostrar o replay; use para validar (abra com Read os PNGs de que duvida, corrija, confira de novo) e depois chame uma vez sem \`check\` para mostrar. Toda chamada sem \`check\` mostra o replay à pessoa de novo, então faça essa chamada uma vez por replay.
+
+\`page\` (a partir de 1) abre naquela página, para quando a pessoa pergunta sobre uma (P3 = 3).`
+
+const WEB_DESCRIPTION_PT = `Abre um replay visual de uma mudança: um visualizador com páginas dentro da conversa.
+
+Carregue antes a skill \`replay\`: ela diz como escolher um formato e escrever as páginas. Esta ferramenta só mostra páginas que já existem.
+
+\`path\` é o caminho absoluto de um manifesto replay.json: { "title": string, "theme"?: "auto", "pages": [{ "id": "P1", "title": string, "file": "p1.html", "duration_ms"?: number }] }. Os arquivos de página são relativos ao manifesto. Toda página é montada em um canvas fixo de 880x800 px CSS (\`width\`/\`height\` do manifesto mudam isso por página) e escalada para caber no visualizador, então desenhe para esse canvas (a skill diz como). Com \`"theme": "auto"\` as páginas seguem o tema claro ou escuro do app e os PNGs mostram o escuro, então toda cor vem das variáveis CSS da folha de estilo (a skill as lista); sem isso elas ficam claras. O resultado lista o caminho do PNG de cada página e os problemas: erros de console, requisições que falharam e linhas \`layout:\` para conteúdo que transborda a página ou uma caixa que corta.
+
+\`check: true\` renderiza e relata sem mostrar o replay; use para validar (abra com Read os PNGs de que duvida, corrija, confira de novo) e depois chame uma vez sem \`check\` para mostrar. Toda chamada sem \`check\` mostra o replay à pessoa de novo, então faça essa chamada uma vez por replay.
+
+\`page\` (a partir de 1) abre naquela página, para quando a pessoa pergunta sobre uma (P3 = 3).`
+
+const inputSchema = () => ({
   type: 'object',
   properties: {
-    path: { type: 'string', description: 'Absolute path of the replay.json manifest.' },
-    page: { type: 'integer', minimum: 1, description: 'Page to open at, 1-based. Default 1.' },
+    path: { type: 'string', description: tr('Absolute path of the replay.json manifest.', 'Caminho absoluto do manifesto replay.json.') },
+    page: { type: 'integer', minimum: 1, description: tr('Page to open at, 1-based. Default 1.', 'Página em que abrir, a partir de 1. Padrão 1.') },
     check: {
       type: 'boolean',
-      description: 'Render and report without showing the replay; use it to validate, then call once without check to show it.',
+      description: tr('Render and report without showing the replay; use it to validate, then call once without check to show it.', 'Renderiza e relata sem mostrar o replay; use para validar e depois chame uma vez sem check para mostrar.'),
     },
   },
   required: ['path'],
   additionalProperties: false,
-}
+})
 
 let replay: Replay | undefined
 let index = 0
@@ -101,8 +133,8 @@ async function webProblems($: EngineInterface, source: string): Promise<string[]
       if (!WEB_SERVED.has(ext)) {
         problems.add(
           ext === ''
-            ? `web: file://${path} looks built at runtime; the web viewer rewrites only full literal file:// paths`
-            : `web: file://${path} is a ${ext} file, which the web viewer does not serve; inline it`,
+            ? tr(`web: file://${path} looks built at runtime; the web viewer rewrites only full literal file:// paths`, `web: file://${path} parece montado em tempo de execução; o visualizador web só reescreve caminhos file:// literais e completos`)
+            : tr(`web: file://${path} is a ${ext} file, which the web viewer does not serve; inline it`, `web: file://${path} é um arquivo ${ext}, que o visualizador web não serve; ponha inline`),
         )
       } else if (depth === 0 && (ext === '.css' || ext === '.js' || ext === '.mjs')) {
         const text = await $.fs.read(path).catch(() => '')
@@ -147,7 +179,7 @@ async function pump($: EngineInterface, options: Options, resolve: (socket: stri
         end = pending.indexOf('\n')
       }
     }
-    reject(new Error('the visual helper exited before it was ready'))
+    reject(new Error(tr('the visual helper exited before it was ready', 'o helper visual saiu antes de ficar pronto')))
   } catch (error) {
     reject(error instanceof Error ? error : new Error(String(error)))
   } finally {
@@ -193,11 +225,11 @@ async function post($: EngineInterface, socket: string, path: string, body: unkn
 
 async function loadManifest($: EngineInterface, manifest: string): Promise<Replay> {
   const raw = JSON.parse(await $.fs.read(manifest)) as { title?: unknown; pages?: unknown; theme?: unknown }
-  if (!Array.isArray(raw.pages) || raw.pages.length === 0) throw new Error('the manifest has no pages')
+  if (!Array.isArray(raw.pages) || raw.pages.length === 0) throw new Error(tr('the manifest has no pages', 'o manifesto não tem páginas'))
   const base = dirOf(manifest)
   const pages: Page[] = []
   for (const [i, entry] of (raw.pages as ManifestPage[]).entries()) {
-    if (typeof entry.file !== 'string') throw new Error(`page ${i + 1} has no "file"`)
+    if (typeof entry.file !== 'string') throw new Error(tr(`page ${i + 1} has no "file"`, `a página ${i + 1} não tem "file"`))
     const id = typeof entry.id === 'string' && entry.id !== '' ? entry.id : `P${i + 1}`
     const fixed =
       entry.width === undefined && entry.height === undefined
@@ -263,7 +295,7 @@ async function play($: EngineInterface, options: Options) {
   } catch (error) {
     playing = undefined
     $.ui.invalidate('ui.render')
-    $.ui.toast(`replay: could not play (${String(error)})`)
+    $.ui.toast(tr(`replay: could not play (${String(error)})`, `replay: não deu para tocar (${String(error)})`))
   }
 }
 
@@ -294,7 +326,7 @@ async function browse($: EngineInterface, html: string) {
   const result = await $.process
     .run(['sh', '-c', OPEN_CMD, 'sh', html], { timeoutMs: 5000 })
     .catch(() => undefined)
-  if (result?.exitCode !== 0) $.ui.toast(`replay: could not open ${html}`)
+  if (result?.exitCode !== 0) $.ui.toast(tr(`replay: could not open ${html}`, `replay: não abriu ${html}`))
 }
 
 export const register: Register = (on, options) => {
@@ -303,8 +335,9 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     const web = (await $.env.get('TARCSWEB')) === '1'
-    await $.tool.register({ name: 'open', description: web ? WEB_DESCRIPTION : DESCRIPTION, inputSchema: INPUT_SCHEMA, isDeferred: false })
-    await $.command.register({ name: 'replay', description: 'Reopen the last replay (/replay 3 opens at page 3)' })
+    await loadLanguage($)
+    await $.tool.register({ name: 'open', description: web ? tr(WEB_DESCRIPTION, WEB_DESCRIPTION_PT) : tr(DESCRIPTION, DESCRIPTION_PT), inputSchema: inputSchema(), isDeferred: false })
+    await $.command.register({ name: 'replay', description: tr('Reopen the last replay (/replay 3 opens at page 3)', 'Reabre o último replay (/replay 3 abre na página 3)') })
     return next(e)
   })
 
@@ -319,16 +352,20 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: TOOL }, async ($, e) => {
     const input = e as unknown as Record<string, unknown>
     const path = typeof input.path === 'string' ? input.path.trim() : ''
-    if (!path.startsWith('/')) return { deny: 'replay needs `path`, the absolute path of a replay.json manifest.' }
+    if (!path.startsWith('/')) return { deny: tr('replay needs `path`, the absolute path of a replay.json manifest.', 'replay precisa de `path`, o caminho absoluto de um manifesto replay.json.') }
     const web = (await $.env.get('TARCSWEB')) === '1'
-    const size = (r: Replay) => `Canvas ${CANVAS.width}x${CANVAS.height} CSS px, PNGs at ${SCALE}x${web && r.themed ? ', in the dark theme' : ''}.`
+    const size = (r: Replay) =>
+      tr(
+        `Canvas ${CANVAS.width}x${CANVAS.height} CSS px, PNGs at ${SCALE}x${web && r.themed ? ', in the dark theme' : ''}.`,
+        `Canvas de ${CANVAS.width}x${CANVAS.height} px CSS, PNGs em ${SCALE}x${web && r.themed ? ', no tema escuro' : ''}.`,
+      )
     try {
       // A check leaves the shown replay, its page and the last-manifest record alone.
       if (input.check === true) {
         const checked = await loadManifest($, path)
         const report = await renderPages($, options, checked, 0)
-        const next = 'Not shown. Fix the problems and the PNGs that look wrong, check again, then call once without check to show it.'
-        return { result: [`Checked ${checked.pages.length} pages. ${size(checked)} ${next}`, ...report].join('\n') }
+        const next = tr('Not shown. Fix the problems and the PNGs that look wrong, check again, then call once without check to show it.', 'Não mostrado. Corrija os problemas e os PNGs que parecem errados, confira de novo e depois chame uma vez sem check para mostrar.')
+        return { result: [`${tr(`Checked ${checked.pages.length} pages.`, `${checked.pages.length} páginas conferidas.`)} ${size(checked)} ${next}`, ...report].join('\n') }
       }
       replay = await loadManifest($, path)
       index = clamp(input.page, 1, replay.pages.length, 1) - 1
@@ -337,26 +374,26 @@ export const register: Register = (on, options) => {
       const opened = await show($, options, index)
       // tarcsweb draws the replay as a card in the chat, so there is no pane to place.
       const where = web
-        ? 'The replay is open in the chat.'
+        ? tr('The replay is open in the chat.', 'O replay está aberto no chat.')
         : opened.isPlaced
-          ? 'The pane is open.'
-          : 'The pane could not be placed yet; tell the person to type /replay to open it.'
-      return { result: [`Rendered ${replay.pages.length} pages. ${size(replay)} ${where}`, ...report].join('\n') }
+          ? tr('The pane is open.', 'O painel está aberto.')
+          : tr('The pane could not be placed yet; tell the person to type /replay to open it.', 'O painel ainda não pôde ser posicionado; diga à pessoa para digitar /replay para abri-lo.')
+      return { result: [`${tr(`Rendered ${replay.pages.length} pages.`, `${replay.pages.length} páginas renderizadas.`)} ${size(replay)} ${where}`, ...report].join('\n') }
     } catch (error) {
-      return { deny: `replay failed: ${String(error)}` }
+      return { deny: tr(`replay failed: ${String(error)}`, `replay falhou: ${String(error)}`) }
     }
-  }).catch(() => ({ deny: 'replay failed inside the replay mod; see the debug log.' }))
+  }).catch(() => ({ deny: tr('replay failed inside the replay mod; see the debug log.', 'replay falhou dentro do mod replay; veja o log de debug.') }))
 
   on('command.run', { command: 'replay' }, async ($, e) => {
     const page = Number.parseInt(e.args.trim(), 10)
     if (!replay) {
       const last = await $.store.get(LAST)
-      if (typeof last !== 'string') return { text: 'No replay yet. Ask the agent for one.' }
+      if (typeof last !== 'string') return { text: tr('No replay yet. Ask the agent for one.', 'Nenhum replay ainda. Peça um ao agente.') }
       try {
         replay = await loadManifest($, last)
         await renderPages($, options, replay)
       } catch (error) {
-        return { text: `Could not reopen ${last}: ${String(error)}` }
+        return { text: tr(`Could not reopen ${last}: ${String(error)}`, `Não deu para reabrir ${last}: ${String(error)}`) }
       }
     }
     await show($, options, Number.isFinite(page) ? page - 1 : index)
@@ -371,8 +408,8 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'Pane', requestId: PANE }, ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
     const page = current()
-    if (!replay || !page) return <Text dimColor>No replay open.</Text>
-    if (e.surface !== 'terminal') return <Text dimColor>The replay only renders in the terminal.</Text>
+    if (!replay || !page) return <Text dimColor>{tr('No replay open.', 'Nenhum replay aberto.')}</Text>
+    if (e.surface !== 'terminal') return <Text dimColor>{tr('The replay only draws in the terminal.', 'O replay só desenha no terminal.')}</Text>
     const { Button, Image } = $.ui.resolve(e)
 
     const bodyRows = e.props.scroll?.bodyRows
@@ -406,18 +443,18 @@ export const register: Register = (on, options) => {
         {shot ? (
           <Image key={shot.shot} source={{ file: shot.png, format: 'png' }} columns={columns} rows={rows} alt={`[${page.id}] ${page.title}`} />
         ) : (
-          <Text dimColor>Rendering {page.id}…</Text>
+          <Text dimColor>{tr('Rendering', 'Renderizando')} {page.id}…</Text>
         )}
         <Box flexGrow={1} />
         <Box flexDirection="row" flexWrap="wrap" justifyContent="center">
           <Box flexDirection="row" gap={2}>
-            <Button key="prev" plain hotkey="p" label="previous" dimColor={index === 0} onPress={() => go($, options, index - 1)} />
-            <Button key="next" plain hotkey="n" label="next" dimColor={index === last} onPress={() => go($, options, index + 1)} />
+            <Button key="prev" plain hotkey="p" label={tr('previous', 'anterior')} dimColor={index === 0} onPress={() => go($, options, index - 1)} />
+            <Button key="next" plain hotkey="n" label={tr('next', 'próxima')} dimColor={index === last} onPress={() => go($, options, index + 1)} />
             {page.durationMs > 0 && (
-              <Button key="play" plain hotkey="r" label={isPlaying ? 'playing…' : 'play again'} onPress={() => void play($, options)} />
+              <Button key="play" plain hotkey="r" label={isPlaying ? tr('playing…', 'tocando…') : tr('play again', 'tocar de novo')} onPress={() => void play($, options)} />
             )}
-            {shot && <Button key="open" plain hotkey="o" label="open in browser" onPress={() => void browse($, shot.html)} />}
-            <Button key="close" plain hotkey="q" label="close" onPress={() => void $.ui.close({ id: PANE })} />
+            {shot && <Button key="open" plain hotkey="o" label={tr('open in browser', 'abrir no browser')} onPress={() => void browse($, shot.html)} />}
+            <Button key="close" plain hotkey="q" label={tr('close', 'fechar')} onPress={() => void $.ui.close({ id: PANE })} />
           </Box>
         </Box>
       </Box>

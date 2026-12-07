@@ -1,4 +1,5 @@
 import type { McpServerConfig, Query } from '@anthropic-ai/claude-agent-sdk';
+import { tr } from '../i18n.ts';
 import type { McpAuthReply, McpGroup, McpPack, McpPhase, McpRow, ServerEvent, ServerMessage } from '../protocol.ts';
 import { MODS, browserOf, catalog, defaultOn, groupOf, isPanelPack, mcpPacks, packOf, rememberSeen, saveChoices, saveMcp, savedChoices, seenServers, serversFor, toolServerOf, type Catalog, type PanelTool } from '../mcp.ts';
 import { oneLine } from '../text.ts';
@@ -11,6 +12,7 @@ const LIVE_MAX = 200;
 const AUTH_WAIT_MS = 5 * 60_000;
 
 export type McpHost = {
+  accountId: string;
   id: string;
   cwd: string;
   q: () => Query | null;
@@ -177,7 +179,7 @@ export class McpMenu {
         this.changed();
         return;
       }
-      this.host.toast('MCP default saved for new sessions');
+      this.host.toast(tr('MCP default saved for new sessions'));
     }
     this.error = null;
     this.packs = known.filter((k) => keys.includes(k));
@@ -208,12 +210,12 @@ export class McpMenu {
     const app = this.host.appMcp();
     if (!q || !app) return;
     try {
-      const res = await q.setMcpServers({ app, ...serversFor(this.packs) });
+      const res = await q.setMcpServers({ ...serversFor(this.packs, this.host.accountId), app });
       this.cliPacks = new Set(this.packs);
       for (const [name, error] of Object.entries(res.errors)) {
         const k = packOf(name);
         if (k) this.state[k] = { state: 'failed', error };
-        this.host.toast(`${k ?? name} did not connect: ${oneLine(error, 90)}`);
+        this.host.toast(tr('{name} did not connect: {error}', { name: k ?? name, error: oneLine(error, 90) }));
       }
     } catch (err) {
       this.host.push({ type: 'error', message: `MCP change failed: ${err instanceof Error ? err.message : String(err)}` });
@@ -231,7 +233,7 @@ export class McpMenu {
     const app = this.host.appMcp();
     if (!q || !app || !this.packs.some(isPanelPack)) return;
     try {
-      await q.setMcpServers({ app, ...serversFor(this.packs) });
+      await q.setMcpServers({ ...serversFor(this.packs, this.host.accountId), app });
     } catch (err) {
       this.host.push({ type: 'error', message: `MCP change failed: ${err instanceof Error ? err.message : String(err)}` });
     }
@@ -282,8 +284,8 @@ export class McpMenu {
   // Starts a server's sign-in. mcpAuthenticate is on the SDK's Query class but not in its types yet.
   async auth(name: string): Promise<McpAuthReply> {
     const q = this.host.q() as (Query & { mcpAuthenticate?: (server: string) => Promise<{ authUrl?: string; callbackExpected?: boolean } | undefined> }) | null;
-    if (!q) return { error: "Claude Code isn't running for this session" };
-    if (typeof q.mcpAuthenticate !== 'function') return { error: "This Claude Code version can't sign in from here" };
+    if (!q) return { error: tr('Claude Code isn\'t running for this session') };
+    if (typeof q.mcpAuthenticate !== 'function') return { error: tr('This Claude Code version can\'t sign in from here') };
     try {
       const r = await q.mcpAuthenticate(name);
       const url = r?.authUrl && /^https?:\/\//.test(r.authUrl) ? r.authUrl : undefined;
@@ -303,7 +305,7 @@ export class McpMenu {
   // claude.ai connectors finish on claude.ai, so the CLI only sees the sign-in after a reconnect.
   async reconnect(name: string): Promise<McpAuthReply> {
     const q = this.host.q();
-    if (!q) return { checked: true, error: "Claude Code isn't running for this session" };
+    if (!q) return { checked: true, error: tr('Claude Code isn\'t running for this session') };
     try {
       await q.reconnectMcpServer(name);
     } catch {}

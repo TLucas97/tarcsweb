@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { create } from 'zustand';
 import { onSkills, send } from '../socket.ts';
@@ -47,7 +48,7 @@ onSkills((m) => {
 
 function startOrganize(sessionId: string | null, total: number) {
   setOrg({ ...ORG_IDLE, phase: 'running', total });
-  if (!send({ type: 'skills-organize', ...(sessionId ? { sessionId } : {}) })) setOrg({ phase: 'error', error: 'Not connected to the server' });
+  if (!send({ type: 'skills-organize', ...(sessionId ? { sessionId } : {}) })) setOrg({ phase: 'error', error: tr("Not connected to the server") });
 }
 
 function stopOrganize() {
@@ -55,18 +56,18 @@ function stopOrganize() {
   setOrg(ORG_IDLE);
 }
 
-const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
+
 
 // Confirm, then a determinate bar while batches run (the total is known), then a result line.
 function OrganizePanel({ org, pending, sessionId, account }: { org: Org; pending: number; sessionId: string | null; account: string }) {
-  const close = <button type="button" className="sk-x" aria-label="Dismiss" title="Dismiss" onClick={() => setOrg(ORG_IDLE)}>×</button>;
+  const close = <button type="button" className="sk-x" aria-label={tr("Dismiss")} title={tr("Dismiss")} onClick={() => setOrg(ORG_IDLE)}>×</button>;
   if (org.phase === 'confirm') {
     return (
-      <section className="sk-orgp" aria-label="Organize skills">
-        <p>Reads your skills with your {account} account to find who wrote them and sort them by theme. No skill file is changed; tarcsweb only saves what it finds for itself.</p>
+      <section className="sk-orgp" aria-label={tr("Organize skills")}>
+        <p>{tr("Reads your skills with your {account} account to find who wrote them and sort them by theme. No skill file is changed; tarcsweb only saves what it finds for itself.", { account })}</p>
         <div className="sk-orgacts">
-          <button type="button" className="sk-link" onClick={() => setOrg(ORG_IDLE)}>Cancel</button>
-          <button type="button" className="sk-add wide" onClick={() => startOrganize(sessionId, pending)}>Organize</button>
+          <button type="button" className="sk-link" onClick={() => setOrg(ORG_IDLE)}>{tr("Cancel")}</button>
+          <button type="button" className="sk-add wide" onClick={() => startOrganize(sessionId, pending)}>{tr("Organize")}</button>
         </div>
       </section>
     );
@@ -74,12 +75,12 @@ function OrganizePanel({ org, pending, sessionId, account }: { org: Org; pending
   if (org.phase === 'running') {
     const total = org.total || pending;
     return (
-      <section className="sk-orgp" aria-label="Organize skills" aria-busy="true">
+      <section className="sk-orgp" aria-label={tr("Organize skills")} aria-busy="true">
         <div className="sk-busy" role="status">
-          <span>Organizing {Math.min(org.done, total)} of {total}…</span>
-          <button type="button" className="sk-link" onClick={stopOrganize}>Stop</button>
+          <span>{tr("Organizing {current} of {total}…", { current: Math.min(org.done, total), total })}</span>
+          <button type="button" className="sk-link" onClick={stopOrganize}>{tr("Stop")}</button>
         </div>
-        <div className="sk-bar" role="progressbar" aria-label="Organize progress" aria-valuemin={0} aria-valuemax={total} aria-valuenow={org.done}>
+        <div className="sk-bar" role="progressbar" aria-label={tr("Organize progress")} aria-valuemin={0} aria-valuemax={total} aria-valuenow={org.done}>
           <i style={{ transform: `scaleX(${total ? Math.min(1, org.done / total) : 0})` }} />
         </div>
       </section>
@@ -87,19 +88,19 @@ function OrganizePanel({ org, pending, sessionId, account }: { org: Org; pending
   }
   if (org.phase === 'error') {
     return (
-      <section className="sk-orgp" aria-label="Organize skills">
-        <div className="sk-err" role="alert">{org.error}<button type="button" className="sk-link" onClick={() => startOrganize(sessionId, pending)}>Try again</button>{close}</div>
+      <section className="sk-orgp" aria-label={tr("Organize skills")}>
+        <div className="sk-err" role="alert">{org.error}<button type="button" className="sk-link" onClick={() => startOrganize(sessionId, pending)}>{tr("Try again")}</button>{close}</div>
       </section>
     );
   }
   if (org.phase === 'done') {
     return (
-      <section className="sk-orgp" aria-label="Organize skills">
+      <section className="sk-orgp" aria-label={tr("Organize skills")}>
         <div className="sk-busy" role="status">
           <span>{[
-            org.checked ? (org.found ? `Found authors for ${plural(org.found, 'skill')}` : `No authors named in the ${plural(org.checked, 'skill')} read`) : '',
-            org.sorted ? `sorted ${plural(org.sorted, 'skill')} by theme` : '',
-          ].filter(Boolean).join(' · ') || 'Nothing left to organize'}</span>
+            org.checked ? (org.found ? tr(org.found === 1 ? "Found authors for {n} skill" : "Found authors for {n} skills", { n: org.found }) : tr(org.checked === 1 ? "No authors named in the {n} skill read" : "No authors named in the {n} skills read", { n: org.checked })) : '',
+            org.sorted ? tr(org.sorted === 1 ? "sorted {n} skill by theme" : "sorted {n} skills by theme", { n: org.sorted }) : '',
+          ].filter(Boolean).join(' · ') || tr("Nothing left to organize")}</span>
           <span className="sk-push">{close}</span>
         </div>
       </section>
@@ -109,13 +110,30 @@ function OrganizePanel({ org, pending, sessionId, account }: { org: Org; pending
 }
 
 const SUB: Record<SkillOriginKind, string> = {
-  user: '~/.claude/skills', project: '.claude/skills in this folder', plugin: 'Claude Code plugin',
-  synced: 'Synced from claude.ai', codex: '~/.codex/skills', 'codex-plugin': 'Codex plugin',
+  user: '~/.claude/skills', project: tr(".claude/skills in this folder"), plugin: tr("Claude Code plugin"),
+  synced: tr("Synced from claude.ai"), codex: '~/.codex/skills', 'codex-plugin': tr("Codex plugin"),
 };
-const tagOf = (o: SkillOrigin | undefined) => (!o ? '' : o.kind === 'codex-plugin' ? `${o.label} · Codex` : o.label);
+const originLabel = (o: SkillOrigin) => o.kind === 'user' ? tr('My skills') : o.kind === 'project' ? tr('This project') : o.kind === 'codex' ? tr('Codex skills') : o.label;
+const tagOf = (o: SkillOrigin | undefined) => (!o ? '' : o.kind === 'codex-plugin' ? `${o.label} · Codex` : originLabel(o));
+
+const THEME_LABEL: Record<(typeof SKILL_THEMES)[number], string> = {
+  'Animation & motion': tr('Animation & motion'),
+  'UI & design': tr('UI & design'),
+  'Frontend & mobile': tr('Frontend & mobile'),
+  'Video & media': tr('Video & media'),
+  'Illustration & 3D': tr('Illustration & 3D'),
+  'Writing & voice': tr('Writing & voice'),
+  'Review & verify': tr('Review & verify'),
+  'Planning & workflow': tr('Planning & workflow'),
+  'APIs & integrations': tr('APIs & integrations'),
+  Auth: tr('Auth'),
+  'Docs & office files': tr('Docs & office files'),
+  'Browser & automation': tr('Browser & automation'),
+  Other: tr('Other'),
+};
 
 type Group = PrefValue<'skillsGroup'>;
-const GROUPS: [Group, string][] = [['source', 'Source'], ['author', 'Author'], ['theme', 'Theme']];
+const GROUPS: [Group, string][] = [['source', tr("Source")], ['author', tr("Author")], ['theme', tr("Theme")]];
 // A first-level folder; key is the group's letter and the value ("s:<origin>", "a:<author>", "t:<theme>"), empty when unknown.
 type Bucket = { key: string; label: string; sub?: string };
 type Level = { families: { prefix: string; skills: SkillInfo[] }[]; singles: SkillInfo[]; total: number };
@@ -163,11 +181,11 @@ function treeOf(c: SkillCatalog): Tree {
   // Authors by size, then themes in list order; the unknown folder goes last in both.
   const authors = [...lists.keys()].filter((k) => k.startsWith('a:') && k !== 'a:').sort((a, b) => size(b) - size(a) || a.localeCompare(b));
   const buckets: Record<Group, Bucket[]> = {
-    source: c.origins.map((o) => ({ key: `s:${o.key}`, label: o.label, sub: SUB[o.kind] })),
-    author: [...authors.map((k) => ({ key: k, label: k.slice(2) })), ...(lists.has('a:') ? [{ key: 'a:', label: 'Unknown author', ...(c.authorsPending ? { sub: 'Organize can look for more' } : {}) }] : [])],
+    source: c.origins.map((o) => ({ key: `s:${o.key}`, label: originLabel(o), sub: SUB[o.kind] })),
+    author: [...authors.map((k) => ({ key: k, label: k.slice(2) })), ...(lists.has('a:') ? [{ key: 'a:', label: tr("Unknown author"), ...(c.authorsPending ? { sub: tr("Organize can look for more") } : {}) }] : [])],
     theme: [
-      ...SKILL_THEMES.filter((t) => lists.has(`t:${t}`)).map((t) => ({ key: `t:${t}`, label: t })),
-      ...(lists.has('t:') ? [{ key: 't:', label: 'Not sorted yet', sub: 'Organize sorts them by theme' }] : []),
+      ...SKILL_THEMES.filter((t) => lists.has(`t:${t}`)).map((t) => ({ key: `t:${t}`, label: THEME_LABEL[t] })),
+      ...(lists.has('t:') ? [{ key: 't:', label: tr("Not sorted yet"), sub: tr("Organize sorts them by theme") }] : []),
     ],
   };
   const names = new Map<string, SkillInfo | null>();
@@ -205,11 +223,11 @@ const RECENT_MAX = 5;
 
 function ago(at: number, now: number) {
   const m = Math.round((now - at) / 60_000);
-  if (m < 60) return m < 1 ? 'just now' : `${m}m ago`;
+  if (m < 60) return m < 1 ? tr("just now") : tr("{n}m ago", { n: m });
   const h = Math.round(m / 60);
-  if (h < 24) return `${h}h ago`;
+  if (h < 24) return tr("{n}h ago", { n: h });
   const d = Math.round(h / 24);
-  return d === 1 ? 'yesterday' : d < 7 ? `${d} days ago` : d < 14 ? 'last week' : `${Math.round(d / 7)} weeks ago`;
+  return d === 1 ? tr("yesterday") : d < 7 ? tr("{n} days ago", { n: d }) : d < 14 ? tr("last week") : tr("{n} weeks ago", { n: Math.round(d / 7) });
 }
 
 // Every word must appear in the name, key, author or description; name matches rank first.
@@ -267,11 +285,11 @@ const SHAPE = shapeMemory('skills');
 const SAMPLE = (
   <>
     <nav className="sk-crumbs">
-      <span className="sk-cur">All skills</span>
-      <span className="sk-push"><Seg small label="Group skills by" value="source" options={GROUPS} onPick={noop} /></span>
+      <span className="sk-cur">{tr("All skills")}</span>
+      <span className="sk-push"><Seg small label={tr("Group skills by")} value="source" options={GROUPS} onPick={noop} /></span>
     </nav>
     <div className="sk-view">
-      {(['user', 'project', 'plugin', 'synced', 'codex'] as const).map((k, i) => <FolderRow key={k} label={['Personal', 'This project', 'Plugins', 'Synced', 'Codex'][i]} sub={SUB[k]} count={12} onOpen={noop} />)}
+      {(['user', 'project', 'plugin', 'synced', 'codex'] as const).map((k, i) => <FolderRow key={k} label={[tr("Personal"), tr("This project"), tr("Plugins"), tr("Synced"), 'Codex'][i]} sub={SUB[k]} count={12} onOpen={noop} />)}
     </div>
   </>
 );
@@ -283,9 +301,9 @@ function SkillRow({ s, tag, why, kids, onOpen, children }: { s: SkillInfo; tag?:
         <span className="sk-nm">
           {s.name}
           {tag && <span className="sk-tag">{tag}</span>}
-          {kids > 0 && <span className="sk-tag">{kids} sub-skills</span>}
+          {kids > 0 && <span className="sk-tag">{tr(kids === 1 ? "{n} sub-skills##singular" : "{n} sub-skills", { n: kids })}</span>}
         </span>
-        <small>{why || s.desc || 'No description'}</small>
+        <small>{why || s.desc || tr("No description")}</small>
         {!children && <Next />}
       </button>
       {children}
@@ -297,13 +315,13 @@ function AddBtn({ s, added, onToggle, wide }: { s: SkillInfo; added: boolean; on
   return (
     <button
       type="button" className={`sk-add${added ? ' on' : ''}${wide ? ' wide' : ''}`} aria-pressed={added}
-      title={added ? 'Remove it from your message' : 'Add it to your message as a chip; the agent gets its file path when you send'}
+      title={tr(added ? "Remove it from your message" : "Add it to your message as a chip; the agent gets its file path when you send")}
       onClick={() => onToggle({ name: s.name, path: s.path })}
     >
       {added ? (
-        <><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m2.5 6.2 2.3 2.3 4.7-5" /></svg>Added</>
+        <><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m2.5 6.2 2.3 2.3 4.7-5" /></svg>{tr("Added##skill")}</>
       ) : (
-        'Add to message'
+        tr("Add to message")
       )}
     </button>
   );
@@ -319,23 +337,23 @@ function BusyLine({ count, onStop }: { count: number; onStop: () => void }) {
   return (
     <div className="sk-busy" role="status">
       <span className="sk-dots" aria-hidden="true"><i /><i /><i /></span>
-      <span>{slow ? 'Still reading, this can take up to half a minute…' : `Reading this chat and ${count} skills…`}</span>
-      <button type="button" className="sk-link" onClick={onStop}>Stop</button>
+      <span>{slow ? tr("Still reading, this can take up to half a minute…") : tr(count === 1 ? "Reading this chat and {n} skills…##singular" : "Reading this chat and {n} skills…", { n: count })}</span>
+      <button type="button" className="sk-link" onClick={onStop}>{tr("Stop")}</button>
     </div>
   );
 }
 
 // A deep search takes tens of seconds, so it names the step that runs and keeps the finished ones visible.
-const DEEP_STEPS = ['Reading this chat', 'Shortlisting from {n} skills', 'Opening the best candidates', 'Ranking the best fits'];
+const deepSteps = (n: number) => [tr("Reading this chat"), tr(n === 1 ? "Shortlisting from {n} skills##singular" : "Shortlisting from {n} skills", { n }), tr("Opening the best candidates"), tr("Ranking the best fits")];
 function DeepSteps({ step, count, onStop }: { step: number; count: number; onStop: () => void }) {
   return (
     <>
-      <div className="sk-gh"><span>Deep search</span><button type="button" className="sk-link" onClick={onStop}>Stop</button></div>
+      <div className="sk-gh"><span>{tr("Deep search")}</span><button type="button" className="sk-link" onClick={onStop}>{tr("Stop")}</button></div>
       <ol className="sk-steps" role="status">
-        {DEEP_STEPS.map((s, i) => (
+        {deepSteps(count).map((s, i) => (
           <li key={i} className={i < step ? 'done' : i === step ? 'now' : undefined}>
             <i aria-hidden="true">{i < step && <svg width="9" height="9" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m2.5 6.2 2.3 2.3 4.7-5" /></svg>}</i>
-            {s.replace('{n}', String(count))}{i === step && '…'}
+            {s}{i === step && '…'}
           </li>
         ))}
       </ol>
@@ -353,7 +371,7 @@ function DeepSwitch({ k, label }: { k: 'skillsDeepRecent' | 'skillsDeepSummary';
   );
 }
 
-const usedLine = (d: SkillDeep) => ['your note', d.recent && 'recent messages', d.summary && 'session summary'].filter(Boolean).join(' · ');
+const usedLine = (d: SkillDeep) => [tr("your note"), d.recent && tr("recent messages"), d.summary && tr("session summary")].filter(Boolean).join(' · ');
 
 type Props = { sessionId: string | null; open: boolean; chips: SkillRef[]; onToggle: (r: SkillRef) => void; draft: () => string; slashOn: boolean };
 
@@ -419,7 +437,7 @@ export default function Library({ sessionId, open, chips, onToggle, draft, slash
     if (!sessionId || busy) return;
     editQuery('');
     putSug(sessionId, { busy: true, picks: null, error: null, ...(deep ? { deep: { ...deep, step: 0 } } : {}) });
-    if (!send({ type: 'skills-suggest', sessionId, draft: draft(), ...(deep ? { deep } : {}) })) putSug(sessionId, { busy: false, picks: null, error: 'Not connected to the server' });
+    if (!send({ type: 'skills-suggest', sessionId, draft: draft(), ...(deep ? { deep } : {}) })) putSug(sessionId, { busy: false, picks: null, error: tr("Not connected to the server") });
   };
   const searchDeep = (e?: FormEvent) => {
     e?.preventDefault();
@@ -466,7 +484,7 @@ export default function Library({ sessionId, open, chips, onToggle, draft, slash
 
   const crumbLabel = (n: Nav) => (n.kind === 'bucket' ? Object.values(tree?.buckets ?? {}).flat().find((b) => b.key === n.key)?.label : n.kind === 'family' ? n.prefix : tree?.byKey.get(n.key)?.name) ?? '';
   const unsorted = (catalog?.authorsPending ?? 0) + (catalog?.themesPending ?? 0);
-  const rootLabel = searching ? `Results for “${query.trim()}”` : 'All skills';
+  const rootLabel = searching ? tr("Results for “{query}”", { query: query.trim() }) : tr("All skills");
   const last = stack[stack.length - 1];
 
   let body: ReactNode;
@@ -475,7 +493,7 @@ export default function Library({ sessionId, open, chips, onToggle, draft, slash
     body = results.length ? (
       results.map((s) => <SkillRow key={s.key} s={s} tag={tagOf(tree.origins.get(s.origin))} kids={kidsOf(s)} onOpen={() => openFound(s.key)} />)
     ) : (
-      <div className="sk-empty">No skill matches “{query.trim()}”</div>
+      <div className="sk-empty">{tr("No skill matches “{query}”", { query: query.trim() })}</div>
     );
   } else if (!last) {
     body = catalog.origins.length ? (
@@ -483,15 +501,15 @@ export default function Library({ sessionId, open, chips, onToggle, draft, slash
         {tree.buckets[group].map((b) => <FolderRow key={b.key} label={b.label} sub={b.sub} count={tree.levels.get(b.key)?.total ?? 0} onOpen={() => go([{ kind: 'bucket', key: b.key }], 'in')} />)}
         {unsorted > 0 && org.phase === 'idle' && (
           <div className="sk-orgrow">
-            <button type="button" className="sk-suggest" onClick={() => setOrg({ ...ORG_IDLE, phase: 'confirm' })}>Organize skills</button>
+            <button type="button" className="sk-suggest" onClick={() => setOrg({ ...ORG_IDLE, phase: 'confirm' })}>{tr("Organize skills")}</button>
             <span className="sk-note">
-              {[catalog.authorsPending && `${plural(catalog.authorsPending, 'skill')} without an author`, catalog.themesPending && `${catalog.themesPending} without a theme`].filter(Boolean).join(' · ')}
+              {[catalog.authorsPending && tr(catalog.authorsPending === 1 ? "{n} skill without an author" : "{n} skills without an author", { n: catalog.authorsPending }), catalog.themesPending && tr("{n} without a theme", { n: catalog.themesPending })].filter(Boolean).join(' · ')}
             </span>
           </div>
         )}
       </>
     ) : (
-      <div className="sk-empty">No skills found in ~/.claude/skills, plugins or ~/.codex/skills</div>
+      <div className="sk-empty">{tr("No skills found in ~/.claude/skills, plugins or ~/.codex/skills")}</div>
     );
   } else if (last.kind === 'bucket') {
     const level = tree.levels.get(last.key)!;
@@ -513,18 +531,18 @@ export default function Library({ sessionId, open, chips, onToggle, draft, slash
           <h3>{s.name}</h3>
           <AddBtn s={s} added={added(s)} onToggle={onToggle} wide />
         </div>
-        <p className={`sk-desc${s.desc ? '' : ' none'}`}>{s.desc || 'This skill has no description.'}</p>
+        <p className={`sk-desc${s.desc ? '' : ' none'}`}>{s.desc || tr("This skill has no description.")}</p>
         <dl className="sk-meta">
-          <dt>From</dt><dd>{tagOf(tree.origins.get(s.origin))}{s.parent && <> · inside {tree.byKey.get(s.parent)?.name}</>}</dd>
-          {s.author && <><dt>Author</dt><dd>{s.author}{s.authorInferred && <span className="sk-inf" title="Found by Organize in the skill's own text"> · inferred</span>}</dd></>}
-          {s.theme && <><dt>Theme</dt><dd>{s.theme}</dd></>}
-          <dt>File</dt><dd className="sk-path"><span className="mono">{s.path}</span><CopyBtn text={s.path} what="path" label={false} /></dd>
-          {s.link && <><dt>Source</dt><dd><a href={s.link} target="_blank" rel="noreferrer noopener">{shortUrl(s.link)}</a></dd></>}
-          {slashOn && s.cmd && <><dt>Command</dt><dd className="mono">/{s.cmd}</dd></>}
+          <dt>{tr("From")}</dt><dd>{tagOf(tree.origins.get(s.origin))}{s.parent && tr(" · inside {name}", { name: tree.byKey.get(s.parent)?.name ?? '' })}</dd>
+          {s.author && <><dt>{tr("Author")}</dt><dd>{s.author}{s.authorInferred && <span className="sk-inf" title={tr("Found by Organize in the skill's own text")}>{" "}{tr("· inferred")}</span>}</dd></>}
+          {s.theme && <><dt>{tr("Theme")}</dt><dd>{THEME_LABEL[s.theme as keyof typeof THEME_LABEL] ?? s.theme}</dd></>}
+          <dt>{tr("File")}</dt><dd className="sk-path"><span className="mono">{s.path}</span><CopyBtn text={s.path} what={tr("path")} label={false} /></dd>
+          {s.link && <><dt>{tr("Source")}</dt><dd><a href={s.link} target="_blank" rel="noreferrer noopener">{shortUrl(s.link)}</a></dd></>}
+          {slashOn && s.cmd && <><dt>{tr("Command")}</dt><dd className="mono">/{s.cmd}</dd></>}
         </dl>
         {kids.length > 0 && (
           <>
-            <div className="sk-gh">Sub-skills</div>
+            <div className="sk-gh">{tr("Sub-skills")}</div>
             {kids.map((k) => <SkillRow key={k.key} s={k} kids={0} onOpen={() => go([...stack, { kind: 'skill', key: k.key }], 'in')} />)}
           </>
         )}
@@ -548,56 +566,55 @@ export default function Library({ sessionId, open, chips, onToggle, draft, slash
         <label className="sk-search">
           <SearchIcon />
           <input
-            ref={searchRef} value={query} placeholder="Search skills" aria-label="Search skills" autoComplete="off" spellCheck={false}
+            ref={searchRef} value={query} placeholder={tr("Search skills")} aria-label={tr("Search skills")} autoComplete="off" spellCheck={false}
             onChange={(e) => editQuery(e.currentTarget.value)} onKeyDown={onSearchKey}
           />
-          {query && <button type="button" className="sk-x" aria-label="Clear search" title="Clear" onClick={() => { editQuery(''); searchRef.current?.focus(); }}>×</button>}
+          {query && <button type="button" className="sk-x" aria-label={tr("Clear search")} title={tr("Clear")} onClick={() => { editQuery(''); searchRef.current?.focus(); }}>×</button>}
         </label>
         <div className="sk-sugrow">
           <button type="button" className="sk-suggest" onClick={() => suggest()} disabled={!sessionId} aria-disabled={busy} aria-busy={busy && !sug?.deep}>
-            <SparkIcon />{busy && !sug?.deep ? 'Suggesting…' : 'Suggest skills'}
+            <SparkIcon />{tr(busy && !sug?.deep ? "Suggesting…" : "Suggest skills")}
           </button>
           <button type="button" className="sk-suggest" onClick={toggleDeep} disabled={!sessionId} aria-expanded={deepOpen} aria-controls={deepId}>
-            <DeepIcon />Describe and search deeper
-          </button>
-          <span className="sk-note">{sessionId ? 'Reads your draft and this chat' : 'Open a session to get suggestions'}</span>
+            <DeepIcon />{tr("Describe and search deeper")}</button>
+          <span className="sk-note">{tr(sessionId ? "Reads your draft and this chat" : "Open a session to get suggestions")}</span>
         </div>
         {deepOpen && sessionId && (
           <form className="sk-deep" id={deepId} onSubmit={searchDeep}>
             <textarea
-              ref={noteRef} value={note} rows={3} aria-label="What you want to do" placeholder="What are you trying to do? E.g. a settings panel with toggles that feels native on phones"
+              ref={noteRef} value={note} rows={3} aria-label={tr("What you want to do")} placeholder={tr("What are you trying to do? E.g. a settings panel with toggles that feels native on phones")}
               onChange={(e) => setNote(e.currentTarget.value)}
               onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) searchDeep(e); }}
             />
             <div className="sk-drow">
-              <DeepSwitch k="skillsDeepRecent" label="Recent messages" />
-              <DeepSwitch k="skillsDeepSummary" label="Session summary" />
-              <button type="submit" className="sk-add wide sk-push" disabled={!note.trim()} aria-disabled={busy}>Search deeper</button>
+              <DeepSwitch k="skillsDeepRecent" label={tr("Recent messages")} />
+              <DeepSwitch k="skillsDeepSummary" label={tr("Session summary")} />
+              <button type="submit" className="sk-add wide sk-push" disabled={!note.trim()} aria-disabled={busy}>{tr("Search deeper")}</button>
             </div>
-            <div className="sk-note">Reads the full description of every skill, then opens the best candidates. It can take a minute.</div>
+            <div className="sk-note">{tr("Reads the full description of every skill, then opens the best candidates. It can take a minute.")}</div>
           </form>
         )}
       </div>
       <div className="sk-scroll" ref={scrollRef}>
-        <Reveal ready={!!tree} shape={SHAPE} label="Loading skills…" done="Skills loaded" sample={SAMPLE}>
+        <Reveal ready={!!tree} shape={SHAPE} label={tr("Loading skills…")} done={tr("Skills loaded")} sample={SAMPLE}>
           <OrganizePanel org={org} pending={unsorted} sessionId={sessionId} account={account} />
           {showSug && (
-            <section className="sk-sug" aria-label="Suggested skills">
+            <section className="sk-sug" aria-label={tr("Suggested skills")}>
               {busy && sug.deep ? (
                 <DeepSteps step={sug.deep.step} count={catalog?.skills.length ?? 0} onStop={stop} />
               ) : (
                 <>
                   <div className="sk-gh">
-                    <span>{sug.deep ? 'Best fits for what you described' : 'Suggested for this chat'}</span>
-                    {!busy && <button type="button" className="sk-x" aria-label="Dismiss suggestions" title="Dismiss" onClick={() => sessionId && putSug(sessionId, { busy: false, picks: null, error: null })}>×</button>}
+                    <span>{tr(sug.deep ? "Best fits for what you described" : "Suggested for this chat")}</span>
+                    {!busy && <button type="button" className="sk-x" aria-label={tr("Dismiss suggestions")} title={tr("Dismiss")} onClick={() => sessionId && putSug(sessionId, { busy: false, picks: null, error: null })}>×</button>}
                   </div>
-                  {sug.deep && !busy && !sug.error && <div className="sk-used">Used: {usedLine(sug.deep)}</div>}
+                  {sug.deep && !busy && !sug.error && <div className="sk-used">{tr("Used:")}{" "}{usedLine(sug.deep)}</div>}
                 </>
               )}
               {busy ? (
                 !sug.deep && <BusyLine count={catalog?.skills.length ?? 0} onStop={stop} />
               ) : sug.error ? (
-                <div className="sk-err" role="alert">{sug.error}<button type="button" className="sk-link" onClick={() => suggest(sug.deep)}>Try again</button></div>
+                <div className="sk-err" role="alert">{sug.error}<button type="button" className="sk-link" onClick={() => suggest(sug.deep)}>{tr("Try again")}</button></div>
               ) : picks?.length ? (
                 picks.map((p) => {
                   const s = tree!.byKey.get(p.key)!;
@@ -608,29 +625,29 @@ export default function Library({ sessionId, open, chips, onToggle, draft, slash
                   );
                 })
               ) : (
-                <div className="sk-empty">{sug.deep ? 'No skill fits what you described.' : 'No skill stands out for this chat.'}</div>
+                <div className="sk-empty">{tr(sug.deep ? "No skill fits what you described." : "No skill stands out for this chat.")}</div>
               )}
             </section>
           )}
           {recent.length > 0 && (
-            <section className="sk-recent" aria-label="Recent skills">
-              <div className="sk-gh"><span>Recent</span></div>
+            <section className="sk-recent" aria-label={tr("Recent skills")}>
+              <div className="sk-gh"><span>{tr("Recent")}</span></div>
               {recent.map(({ u, s }) => (
                 <div key={u.id} className="sk-item sk-rec">
                   <button type="button" className="sk-row" onClick={() => openSkill(s.key)}>
                     <span className="sk-nm">{s.name}</span>
-                    <small>{s.desc || 'No description'}</small>
+                    <small>{s.desc || tr("No description")}</small>
                     <span className="sk-when">{ago(u.last, now)}</span>
                   </button>
-                  <button type="button" className="sk-x" aria-label={`Remove ${s.name} from Recent`} title="Remove from Recent" onClick={() => forget(s, u.id)}>×</button>
+                  <button type="button" className="sk-x" aria-label={tr("Remove {name} from Recent", { name: s.name })} title={tr("Remove from Recent")} onClick={() => forget(s, u.id)}>×</button>
                 </div>
               ))}
             </section>
           )}
           {!results && tree && (
-            <nav className="sk-crumbs" aria-label="Skill folders">
+            <nav className="sk-crumbs" aria-label={tr("Skill folders")}>
               {stack.length > 0 && (
-                <button type="button" className="sk-back" aria-label="Back" title="Back" onClick={() => go(stack.slice(0, -1), 'back')}><Chev /></button>
+                <button type="button" className="sk-back" aria-label={tr("Back")} title={tr("Back")} onClick={() => go(stack.slice(0, -1), 'back')}><Chev /></button>
               )}
               {[null, ...stack].map((n, i) =>
                 i === stack.length ? (
@@ -642,7 +659,7 @@ export default function Library({ sessionId, open, chips, onToggle, draft, slash
                   </span>
                 ),
               )}
-              {atRoot && <span className="sk-push"><Seg small label="Group skills by" value={group} options={GROUPS} onPick={pickGroup} /></span>}
+              {atRoot && <span className="sk-push"><Seg small label={tr("Group skills by")} value={group} options={GROUPS} onPick={pickGroup} /></span>}
             </nav>
           )}
           <div className="sk-view" key={results ? 'search' : (searching ? 'found>' : '') + stack.map((n) => (n.kind === 'family' ? n.prefix : n.key)).join('>')} data-dir={results ? 'none' : dir}>

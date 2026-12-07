@@ -1,13 +1,13 @@
-use super::{Endpoint, ServerError, explicit_port, identifies, serves_web, websocket};
+use super::{Endpoint, ServerError, Socket, explicit_port, identifies, serves_web, websocket};
 use crate::protocol::ClientMessage;
-use async_channel::Receiver;
+use async_channel::{Receiver, Sender};
 use std::{
     env,
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{Ipv4Addr, TcpListener},
     path::{self, Path, PathBuf},
     process::Command,
     sync::{
-        Mutex,
+        Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -27,9 +27,22 @@ const PROBE_PORTS: [u16; 2] = [24817, 24816];
 pub struct ServerRuntime {
     owned: Mutex<Option<OwnedServer>>,
     stopping: AtomicBool,
+    pub(super) admission: Mutex<()>,
 }
 
 impl ServerRuntime {
+    pub(crate) fn try_send(
+        &self,
+        outgoing: &Sender<ClientMessage>,
+        request: ClientMessage,
+    ) -> bool {
+        let _admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        outgoing.try_send(request).is_ok()
+    }
+
     #[cfg(windows)]
     pub(crate) fn spawn_browser_job(
         command: &Command,
@@ -44,7 +57,7 @@ impl ServerRuntime {
     pub(super) fn connect(
         &self,
         receiver: &Receiver<ClientMessage>,
-    ) -> Result<(Endpoint, WebSocket<TcpStream>), ServerError> {
+    ) -> Result<(Endpoint, WebSocket<Socket>), ServerError> {
         let mut owned = self
             .owned
             .lock()
@@ -126,7 +139,7 @@ impl ServerRuntime {
     }
 }
 
-fn attach(port: u16, owned: bool) -> Result<(Endpoint, WebSocket<TcpStream>), ServerError> {
+fn attach(port: u16, owned: bool) -> Result<(Endpoint, WebSocket<Socket>), ServerError> {
     identifies(port)?;
     let socket = websocket(port, port).or_else(|error| {
         if port == 24817 {

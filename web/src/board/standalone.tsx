@@ -1,6 +1,7 @@
-import { createRoot } from 'react-dom/client';
-import Board from './Board.tsx';
+import { tr, loadCatalog } from '../i18n.ts';
 import '../styles.css';
 
-// Dev-only page (web/board.html): the board alone, full window, without the app or its socket.
-createRoot(document.getElementById('root')!).render(<Board />);
+void loadCatalog().then(() => {
+  document.title = tr('board##document');
+  return import('./standaloneEntry.tsx');
+});

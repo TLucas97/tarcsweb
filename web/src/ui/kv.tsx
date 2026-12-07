@@ -1,4 +1,5 @@
 import { useId } from 'react';
+import { tr } from '../i18n.ts';
 import { InlineText } from '../InlineText.tsx';
 import { Card } from './card.tsx';
 import { defineUi } from './define.ts';
@@ -23,7 +24,7 @@ function Kv({ b }: { b: Data }) {
   const id = useId();
   const groups = [...(b.items?.length ? [{ title: undefined, items: b.items }] : []), ...(b.groups ?? []).filter((g) => g.items.length)];
   return (
-    <Card title={b.title} label="Facts" stage={enter} className="ub-kv">
+    <Card title={b.title} label={tr('Facts')} stage={enter} className="ub-kv">
       <div className="ub-kv-w">
         {groups.map((g, gi) => (
           <div key={gi} className="ub-kv-g" role={g.title ? 'group' : undefined} aria-labelledby={g.title ? `${id}-${gi}` : undefined}>
@@ -46,4 +47,4 @@ function Kv({ b }: { b: Data }) {
   );
 }
 
-export const kv = defineUi({ schema, Component: Kv, label: 'Building facts…' });
+export const kv = defineUi({ schema, Component: Kv, label: tr('Building facts…') });

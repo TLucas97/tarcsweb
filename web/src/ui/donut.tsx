@@ -1,4 +1,5 @@
 import { useState, type KeyboardEvent } from 'react';
+import { tr } from '../i18n.ts';
 import { Card } from './card.tsx';
 import { PALETTE } from './chart.tsx';
 import { defineUi } from './define.ts';
@@ -98,10 +99,10 @@ function Donut({ b }: { b: Data }) {
     setActive(((active ?? (step! > 0 ? -1 : n)) + step! + n) % n);
   };
   return (
-    <Card title={b.title} label="Share" stage={enter} className="ub-dnf" head={b.unit && !inline(b.unit) ? <span className="ub-unit">{b.unit}</span> : undefined}>
+    <Card title={b.title} label={tr('Share##portion')} stage={enter} className="ub-dnf" head={b.unit && !inline(b.unit) ? <span className="ub-unit">{b.unit}</span> : undefined}>
       <div
         className="ub-dn ub-plot" tabIndex={0} role="group" data-on={active === null ? undefined : ''}
-        aria-label={`${b.title || 'Share'}, donut chart. Arrow keys read the slices.`}
+        aria-label={tr('{title}, donut chart. Arrow keys read the slices.', { title: b.title || tr('Share##portion') })}
         onKeyDown={onKey}
         onFocus={(e) => e.currentTarget.matches(':focus-visible') && active === null && setActive(0)}
         onBlur={() => setActive(null)}
@@ -120,7 +121,7 @@ function Donut({ b }: { b: Data }) {
           {/* Both readouts share one cell, so swapping them on hover never moves anything. */}
           <div className="ub-dn-mid" aria-hidden="true">
             <div className="ub-dn-fig" hidden={on !== null}>
-              <b className="ub-num"><span className="ub-ghost">{b.total ?? val(total)}</span><span className="ub-dn-cnt ub-cnt">{b.total ?? val(total)}</span></b>
+              <b className="ub-num"><span className="ub-ghost">{b.total ?? val(total)}</span><span className="ub-dn-cnt ub-cnt" data-formatted={b.total == null ? '' : undefined}>{b.total ?? val(total)}</span></b>
               <small className="ub-dn-cap">{b.center ?? 'Total'}</small>
             </div>
             {on && (
@@ -143,7 +144,7 @@ function Donut({ b }: { b: Data }) {
         </ul>
       </div>
       <div className="ub-sr"><table>
-        <thead><tr><th>Label</th><th>Value</th><th>Share</th></tr></thead>
+        <thead><tr><th>{tr('Label')}</th><th>{tr('Value')}</th><th>{tr('Share##portion')}</th></tr></thead>
         <tbody>
           {b.items.map((it, i) => <tr key={i}><th>{it.label}</th><td>{withUnit(exact(it.value), b.unit)}</td><td>{pct(it.value, total)}</td></tr>)}
           <tr><th>{b.center ?? 'Total'}</th><td>{b.total ?? withUnit(exact(total), b.unit)}</td><td>100%</td></tr>
@@ -153,4 +154,4 @@ function Donut({ b }: { b: Data }) {
   );
 }
 
-export const donut = defineUi({ schema, Component: Donut, label: 'Building donut…' });
+export const donut = defineUi({ schema, Component: Donut, label: tr('Building donut…') });

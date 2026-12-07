@@ -5,7 +5,7 @@ import { HOST_ARGS_TOO_LARGE, MAX_HOST_ARGS_BYTES } from './prelude.ts';
 import type { HostReply, WorkerMessage, WorkerStart } from './sandboxWorker.ts';
 import type { HostCall, RunLimits, RunResult } from './types.ts';
 
-export { GUEST_API } from './prelude.ts';
+export { GUEST_API, GUEST_API_PT } from './prelude.ts';
 
 const MAX_HOST_RESULT_BYTES = 2 * 1024 * 1024;
 

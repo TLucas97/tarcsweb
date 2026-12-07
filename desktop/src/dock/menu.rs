@@ -1,5 +1,6 @@
 use super::{ChromeMenu, basename, chrome_icon};
 use crate::{
+    i18n::{tr, trf},
     protocol::{ClientMessage, DockState, HandoffPhase, PastSession, Provider, RemoteStateState, SessionKind, SessionSummary, WorkRoot},
     shell::Desktop,
     theme::dialog::KitDisabled as _,
@@ -88,7 +89,7 @@ impl RenderOnce for RenameField {
                 }
             })
             .child(Input::new(&input)
-                .aria_label("Session name")
+                .aria_label(tr("Session name"))
                 .xsmall()
                 .appearance(false)
                 .w_full()
@@ -159,7 +160,7 @@ impl RenderOnce for SessionTitle {
             .child(heading)
             .child(super::path_icon(14, "M9.2 2.8l2 2L5 11H3v-2zM8 4l2 2")
                 .size(px(12.)).text_color(palette.faint))
-            .accessibility_label("Rename session")
+            .accessibility_label(tr("Rename session"))
             .on_click(move |_, window, cx| {
                 let _ = desktop.update(cx, |app, cx| {
                     app.start_inline_rename(id.clone(), RenameSpot::Title, window, cx);
@@ -180,11 +181,11 @@ fn recent_menu_item(
             .child(
                 div().flex().items_center().gap(px(9.)).text_size(px(15.)).line_height(px(22.))
                     .child(icon.clone().size(px(14.)).text_color(palette.muted))
-                    .child(label),
+                    .child(tr(label)),
             )
             .child(
                 div().pl(px(23.)).text_size(px(13.)).line_height(px(17.))
-                    .text_color(palette.muted).child(description),
+                    .text_color(palette.muted).child(tr(description)),
             )
     })
 }
@@ -214,12 +215,12 @@ impl Desktop {
         viewport: Pixels, cx: &Context<Self>,
     ) -> AnyElement {
         let root_label = |root: &WorkRoot| {
-            format!("{} · {}", basename(&root.path), root.branch.as_deref().unwrap_or("Detached HEAD"))
+            format!("{} · {}", basename(&root.path), root.branch.as_deref().unwrap_or(tr("Detached HEAD")))
         };
         let root = selected.unwrap_or(&roots[0]);
         let original = session.branch.as_ref().map_or_else(|| basename(&session.cwd).to_owned(),
             |branch| format!("{} · {branch}", basename(&session.cwd)));
-        let title = "Choose panel folder";
+        let title = tr("Choose panel folder");
         let label = selected.map_or_else(|| root_label(root), |_| basename(&session.cwd).to_owned());
         let chip = Button::new("work-root").ghost().xsmall().cursor_pointer()
             .h(px(22.)).px(px(8.)).rounded(px(6.))
@@ -252,7 +253,7 @@ impl Desktop {
             let desktop = desktop.clone();
             let session_id = id.clone();
             let view_root = destination.clone();
-            menu.separator().item(PopupMenuItem::new("Continue in worktree").disabled(!can_continue).on_click(move |_, _, cx| {
+            menu.separator().item(PopupMenuItem::new(tr("Continue in worktree")).disabled(!can_continue).on_click(move |_, _, cx| {
                 let _ = desktop.update(cx, |app, _| {
                     app.request(ClientMessage::ContinueInWorktree { session_id: session_id.clone(), view_root: view_root.clone() });
                 });
@@ -400,7 +401,7 @@ impl Desktop {
         div()
             .id("conversation-title")
             .role(Role::Group)
-            .aria_label("Current session")
+            .aria_label(tr("Current session"))
             .flex()
             .flex_none()
             .items_center()
@@ -418,7 +419,7 @@ impl Desktop {
                 let roots = session.work_roots.as_deref().unwrap_or_default();
                 let active = self.store.view_root(&id);
                 let selected = roots.iter().find(|root| Some(root.path.as_str()) == active);
-                let branch = selected.map(|root| root.branch.as_deref().unwrap_or("Detached HEAD"))
+                let branch = selected.map(|root| root.branch.as_deref().unwrap_or(tr("Detached HEAD")))
                     .or(session.branch.as_deref());
                 let editing = self.dock_motion.rename.as_ref()
                     .filter(|rename| rename.id == id && rename.spot == RenameSpot::Title)
@@ -452,7 +453,7 @@ impl Desktop {
                             .when(self.dock_motion.menu_open(&ChromeMenu::App), |button| {
                                 button.bg(self.palette.soft)
                             })
-                            .accessibility_label("Session tools")
+                            .accessibility_label(tr("Session tools"))
                             .on_click(cx.listener(|app, event: &gpui::ClickEvent, window, cx| {
                                 let at = app.dock_motion.app_menu_anchor.get()
                                     .unwrap_or_else(|| point(event.position().x, event.position().y + px(18.)));
@@ -502,6 +503,7 @@ impl Desktop {
                             ),
                             _ => ("Connecting…", p.muted, p.soft),
                         };
+                        let label = tr(label);
                         let bounds = self.dock_motion.remote_bounds.clone();
                         let opening = !matches!(remote.state, RemoteStateState::On | RemoteStateState::Error);
                         div().id("remote-control-trigger").relative().flex_none()
@@ -521,8 +523,8 @@ impl Desktop {
                                 animate: opening && !self.lite_mode(),
                             })
                             .child(label)
-                            .tooltip("Remote Control")
-                            .accessibility_label(format!("Remote Control, {label}"))
+                            .tooltip(tr("Remote Control"))
+                            .accessibility_label(format!("{}, {label}", tr("Remote Control")))
                             .on_click(cx.listener(|app, event: &gpui::ClickEvent, window, cx| {
                                 app.toggle_chrome_menu(ChromeMenu::Remote, event.position(), window, cx);
                             })))
@@ -551,7 +553,7 @@ impl Desktop {
         let action = |label, on| {
             let session_id = session_id.clone();
             Button::new(label).cursor_pointer().ghost().small().h(px(28.)).rounded(px(7.))
-                .label(label).disabled(!self.can_write())
+                .label(tr(label)).disabled(!self.can_write())
                 .on_click(cx.listener(move |app, _, window, cx| {
                     if app.can_write() && app.request(ClientMessage::RemoteControl { session_id: session_id.clone(), on }) && !on {
                         app.close_chrome_menu(window, cx);
@@ -564,10 +566,10 @@ impl Desktop {
                     body: div().size(px(7.)).rounded_full().bg(dot).into_any_element(),
                     animate: connecting && !self.lite_mode(),
                 })
-                .child(div().font_weight(gpui::FontWeight::BOLD).child(heading)))
+                .child(div().font_weight(gpui::FontWeight::BOLD).child(tr(heading))))
             .children(failed.then(|| {
                 div().text_size(px(13.)).whitespace_normal().text_color(p.red)
-                    .child(remote.error.clone().unwrap_or_else(|| "The connection to claude.ai failed.".to_owned()))
+                    .child(remote.error.clone().unwrap_or_else(|| tr("The connection to claude.ai failed.").to_owned()))
             }))
             .children(remote.url.as_ref().map(|url| {
                 let copy = url.clone();
@@ -579,7 +581,7 @@ impl Desktop {
                         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
                         .child(url.trim_start_matches("https://").to_owned()))
                     .child(Button::new("copy-remote-address").cursor_pointer().ghost().small().size(px(26.))
-                        .icon(IconName::Copy).tooltip("Copy link").accessibility_label("Copy link")
+                        .icon(IconName::Copy).tooltip(tr("Copy link")).accessibility_label(tr("Copy link"))
                         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))
             }))
             .child(div().flex().justify_end().gap(px(6.))
@@ -588,7 +590,7 @@ impl Desktop {
                 .children(remote.url.as_ref().filter(|_| !failed).map(|url| {
                     let url = url.clone();
                     Button::new("open-remote").cursor_pointer().ghost().small().h(px(28.)).rounded(px(7.))
-                        .bg(p.fill).text_color(p.on_fill).label("Open")
+                        .bg(p.fill).text_color(p.on_fill).label(tr("Open"))
                         .on_click(cx.listener(move |app, _, window, cx| {
                             cx.open_url(&url);
                             app.close_chrome_menu(window, cx);
@@ -652,7 +654,7 @@ impl Desktop {
             let on = self.dock_motion.menu_armed.as_deref() == Some(key.as_str());
             self.chrome_menu_item(
                 label.into(),
-                if on { armed_label } else { label }.into(),
+                tr(if on { armed_label } else { label }).into(),
                 icon,
                 Some(if on { armed_detail } else { detail }),
                 side,
@@ -825,7 +827,7 @@ impl Desktop {
                     let from = source.id.clone();
                     let session_id = id.clone();
                     Some(self.chrome_menu_item(
-                        format!("link-move-{from}").into(), "Move link here".into(), IconName::ExternalLink,
+                        format!("link-move-{from}").into(), tr("Move link here").into(), IconName::ExternalLink,
                         None, Some(&peer.name), enabled, None, cx,
                     ).on_click(cx.listener(move |app, _, window, cx| {
                         app.close_chrome_menu(window, cx);
@@ -835,11 +837,9 @@ impl Desktop {
             ))
             .children(session.parent.as_ref().map(|parent| {
                 let parent_id = parent.id.clone();
-                self.chrome_menu_row(
-                    format!("Branched from {}", parent.name),
+                self.chrome_menu_text_row(
+                    trf("Branched from {name}", &[("name", &parent.name)]),
                     IconName::GitBranch,
-                    None,
-                    None,
                     enabled,
                     cx,
                     move |app, window, cx| app.open_session(parent_id.clone(), window, cx),
@@ -887,11 +887,9 @@ impl Desktop {
             }))
             .children(session.branches.iter().flatten().map(|branch| {
                 let branch_id = branch.id.clone();
-                self.chrome_menu_row(
+                self.chrome_menu_text_row(
                     branch.name.clone(),
                     IconName::GitBranch,
-                    None,
-                    None,
                     enabled,
                     cx,
                     move |app, window, cx| app.open_session(branch_id.clone(), window, cx),
@@ -965,14 +963,14 @@ impl Desktop {
                     .and_then(|session| session.group.as_ref())
                     .and_then(|link| app.store.groups.iter().find(|group| group.id == link.id));
                 match app.store.group_summaries.get(&id) {
-                    None => "Loading shared summary…".to_owned(),
-                    Some(text) if text.trim().is_empty() => "The shared summary is empty.".to_owned(),
+                    None => tr("Loading shared summary…").to_owned(),
+                    Some(text) if text.trim().is_empty() => tr("The shared summary is empty.").to_owned(),
                     Some(text) => text.lines().map(|line| {
                         let member = line.strip_prefix('[').and_then(|line| line.split_once("] "));
                         if let (Some(group), Some((id, note))) = (group, member) {
                             let name = std::iter::once(&group.main).chain(&group.children)
                                 .find(|member| member.id == id || member.saved_id.as_deref() == Some(id))
-                                .map_or("Former session", |member| member.name.as_str());
+                                .map_or(tr("Former session"), |member| member.name.as_str());
                             format!("{name}: {note}")
                         } else {
                             line.to_owned()
@@ -981,8 +979,8 @@ impl Desktop {
                 }
             }).unwrap_or_default();
             kit::compact_frame(dialog, 760., p, window)
-                .child(kit::titled_body("Shared group summary", p)
-                    .child(div().id("dock-group-summary").role(Role::Document).aria_label("Shared group summary")
+                .child(kit::titled_body(tr("Shared group summary"), p)
+                    .child(div().id("dock-group-summary").role(Role::Document).aria_label(tr("Shared group summary"))
                         .max_h((window.viewport_size().height - px(160.)).max(px(100.)))
                         .overflow_y_scroll().whitespace_normal().child(body)))
         });
@@ -1030,17 +1028,16 @@ impl Desktop {
                 Some(false) => "Closes this desktop window. tarcsweb was already running when this app opened, so it keeps running with its sessions.",
                 None => "Closes this desktop window. If this app started tarcsweb, quitting also shuts it down.",
             };
-            let count = |n: f64, one: &str| match n as u64 {
+            let count = |n: f64, one: &'static str, many: &'static str| match n as u64 {
                 0 => String::new(),
-                1 => format!("1 {one}"),
-                n => format!("{n} {one}s"),
+                n => trf(if n == 1 { one } else { many }, &[("n", &n)]),
             };
             let session_rows = work.iter().flat_map(|work| &work.sessions).map(|session| {
                 let line = [
-                    if session.turn { "reply in progress".to_owned() } else { String::new() },
-                    count(session.agents, "agent"),
-                    count(session.codex, "Codex agent"),
-                    count(session.procs, "background command"),
+                    if session.turn { tr("reply in progress").to_owned() } else { String::new() },
+                    count(session.agents, "{n} agent", "{n} agents"),
+                    count(session.codex, "{n} Codex agent", "{n} Codex agents"),
+                    count(session.procs, "{n} background command", "{n} background commands"),
                 ]
                 .into_iter()
                 .filter(|part| !part.is_empty())
@@ -1049,7 +1046,7 @@ impl Desktop {
                 (session.name.clone(), line)
             });
             let run_rows = work.iter().flat_map(|work| &work.runs).map(|run| {
-                (run.label.clone(), format!("Project command · {}", basename(&run.folder)))
+                (run.label.clone(), trf("Project command · {folder}", &[("folder", &basename(&run.folder))]))
             });
             // Detached project commands outlive the server's SIGTERM, so an owned quit stops only sessions.
             let (stops, keeps): (Vec<_>, Vec<_>) = if owned == Some(true) {
@@ -1057,7 +1054,7 @@ impl Desktop {
             } else {
                 (Vec::new(), session_rows.chain(run_rows).collect())
             };
-            let note = |text: &'static str| div().text_size(px(14.)).line_height(px(21.)).text_color(p.ink).child(text);
+            let note = |text: &'static str| div().text_size(px(14.)).line_height(px(21.)).text_color(p.ink).child(tr(text));
             let list = |label: &'static str, rows: Vec<(String, String)>| {
                 div().flex().flex_col().gap(px(8.)).child(note(label)).child(
                     div()
@@ -1120,7 +1117,7 @@ impl Desktop {
                                 .text_size(px(16.))
                                 .line_height(px(24.))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("Quit tarcsweb?"),
+                                .child(tr("Quit tarcsweb?")),
                         )
                         .child(
                             div()
@@ -1128,7 +1125,7 @@ impl Desktop {
                                 .text_size(px(13.))
                                 .line_height(px(18.85))
                                 .text_color(p.muted)
-                                .child(hint),
+                                .child(tr(hint)),
                         )
                         .when(checking && work.is_none(), |body| body.child(note("Checking what is running…")))
                         .when(owned.is_some() && !checking, |body| {
@@ -1145,12 +1142,12 @@ impl Desktop {
                                 .gap(px(8.))
                                 // Real buttons, so Tab reaches them, the focus ring shows and Enter or Space acts.
                                 .child(
-                                    crate::theme::dialog::secondary_button("quit-cancel", "Cancel", p)
+                                    crate::theme::dialog::secondary_button("quit-cancel", tr("Cancel"), p)
                                         .track_focus(&cancel_focus)
                                         .on_click(|_, window, cx| window.close_dialog(cx)),
                                 )
                                 .child(
-                                    crate::theme::dialog::primary_button("quit-confirm", "Quit tarcsweb", p, cx)
+                                    crate::theme::dialog::primary_button("quit-confirm", tr("Quit tarcsweb"), p, cx)
                                         .track_focus(&quit_focus)
                                         .kit_disabled(!can_quit)
                                         .on_click(|_, window, _| window.remove_window()),
@@ -1340,7 +1337,7 @@ impl Desktop {
             _ => ("Confirm", false),
         };
         let desktop = cx.weak_entity();
-        crate::theme::dialog::confirm(window, cx, self.palette, title, Some(description.into()), action, danger, move |_, cx| {
+        crate::theme::dialog::confirm(window, cx, self.palette, tr(title), Some(tr(description).into()), tr(action), danger, move |_, cx| {
             let _ = desktop.update(cx, |app, cx| {
                 if app.stress.is_none() {
                     app.request(message.clone());

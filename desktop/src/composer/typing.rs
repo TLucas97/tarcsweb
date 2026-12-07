@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use crate::{
     dock::led::{Led, LedPattern},
     protocol::{ClientMessage, ServerEvent, ServerMessage, SttState},
@@ -11,6 +12,7 @@ use gpui::{
 };
 use gpui_component::input::{InputEditsEvent, RopeExt as _};
 use std::{
+    cell::Cell,
     ops::Range,
     time::{Duration, Instant},
 };
@@ -19,6 +21,15 @@ use std::{
 pub(super) struct Typing {
     history: Option<(Vec<String>, usize)>,
     warmed: Option<(String, Instant)>,
+    spared: Option<(String, Instant)>,
+    // Set while the app itself moves focus into the composer, so only the user's focus counts as intent.
+    app_focus: Cell<bool>,
+}
+
+impl Typing {
+    pub(super) fn app_focus(&self) {
+        self.app_focus.set(true);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,9 +104,9 @@ impl Desktop {
     }
 
     pub(super) fn mic_title(&self) -> SharedString {
-        self.composer_ui.dictation.unavailable.clone().unwrap_or_else(|| {
-            if self.pointer_dictation() { "Click to stop and transcribe".into() }
-            else { "Voice: click to dictate, or hold Space while typing".into() }
+        self.composer_ui.dictation.unavailable.clone().map(|text| if text.as_ref() == "Voice input is unavailable" { tr("Voice input is unavailable").into() } else { text }).unwrap_or_else(|| {
+            if self.pointer_dictation() { tr("Click to stop and transcribe").into() }
+            else { tr("Voice: click to dictate, or hold Space while typing").into() }
         })
     }
 
@@ -232,7 +243,7 @@ impl Desktop {
             self.request(ClientMessage::SttCancel { take: id.into() });
             if starting && !cancel {
                 self.store.notice =
-                    Some("Voice input is still starting. Hold again in a moment.".into());
+                    Some(tr("Voice input is still starting. Hold again in a moment.").into());
             }
         } else {
             self.request(ClientMessage::SttStop { take: id.into() });
@@ -281,6 +292,21 @@ impl Desktop {
         else {
             return false;
         };
+        // The server took this take (a refused one answers with an error), so its session may boot now.
+        if let Some(id) = take
+            && error.is_none()
+            && cancelled.is_none()
+            && matches!(state, SttState::Starting | SttState::Recording)
+            && let Some(session) = self
+                .composer_ui
+                .dictation
+                .active
+                .as_ref()
+                .filter(|active| f64::from(active.id) == *id)
+                .map(|active| active.session.clone())
+        {
+            self.warm_spare(session);
+        }
         let dictation = &mut self.composer_ui.dictation;
         let Some(id) = take else {
             dictation.ready = *state == SttState::Ready;
@@ -381,7 +407,7 @@ impl Desktop {
                         .enqueue(take.session, saved, cx);
                 }
             } else if let Some(error) = error {
-                self.store.notice = Some(error.clone().into());
+                self.store.notice = Some(if error == "No speech detected" { tr("No speech detected").into() } else { error.clone().into() });
             }
         }
         cx.notify();
@@ -396,9 +422,9 @@ impl Desktop {
     ) -> Option<impl gpui::IntoElement + use<>> {
         let take = self.composer_ui.dictation.active.as_ref()?;
         let (text, pattern) = match take.phase {
-            DictationPhase::Starting => ("Starting voice…", LedPattern::Calm),
-            DictationPhase::Listening => ("Listening…", LedPattern::Listen),
-            DictationPhase::Transcribing => ("Transcribing…", LedPattern::Edit),
+            DictationPhase::Starting => (tr("Starting voice…"), LedPattern::Calm),
+            DictationPhase::Listening => (tr("Listening…"), LedPattern::Listen),
+            DictationPhase::Transcribing => (tr("Transcribing…"), LedPattern::Edit),
         };
         let listening = take.phase == DictationPhase::Listening;
         let color = if listening {
@@ -439,7 +465,7 @@ impl Desktop {
                         div()
                             .text_size(self.text_scale.reading_size(TypeRole::Caption))
                             .text_color(self.palette.faint)
-                            .child(if self.pointer_dictation() { "click the mic to stop" } else { "release Space to stop" }),
+                            .child(if self.pointer_dictation() { tr("click the mic to stop") } else { tr("release Space to stop") }),
                     )
                 }),
         )
@@ -461,8 +487,44 @@ impl Desktop {
         if self.request(ClientMessage::Warm {
             session_id: session_id.clone(),
             style: None,
+            spare: None,
         }) {
             self.composer_ui.typing.warmed = Some((session_id, Instant::now()));
+        }
+    }
+
+    // A guessed intent (focus, a restored draft, dictation): the server boots only into a free idle slot, never in Lite.
+    // Its own throttle, so typing right after still sends the plain warm.
+    pub(super) fn warm_spare(&mut self, session_id: String) {
+        if std::env::var_os("TARCSWEB_GPUI_CAPTURE_COMPOSER").is_some()
+            || self
+                .composer_ui
+                .typing
+                .spared
+                .as_ref()
+                .is_some_and(|(id, at)| *id == session_id && at.elapsed() < Duration::from_secs(20))
+        {
+            return;
+        }
+        if self.request(ClientMessage::Warm {
+            session_id: session_id.clone(),
+            style: None,
+            spare: Some(true),
+        }) {
+            self.composer_ui.typing.spared = Some((session_id, Instant::now()));
+        }
+    }
+
+    pub(super) fn warm_current_spare(&mut self) {
+        if let Some(session_id) = self.store.current.clone().filter(|_| self.can_write()) {
+            self.warm_spare(session_id);
+        }
+    }
+
+    pub(super) fn composer_focus_changed(&mut self, focused: bool) {
+        let by_app = self.composer_ui.typing.app_focus.replace(false);
+        if focused && !by_app {
+            self.warm_current_spare();
         }
     }
 

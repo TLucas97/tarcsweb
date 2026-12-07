@@ -1,4 +1,5 @@
 use super::Desktop;
+use crate::i18n::trf;
 use crate::protocol::{AgentRow, AgentState, SessionSummary};
 use gpui::{Context, Window};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -67,7 +68,7 @@ impl DesktopNotices {
                 watch.spell.insert(agent.id.clone());
             }
             if show && !first && agent.state == AgentState::Failed && previous != Some(&AgentState::Failed) {
-                notices.push((NoticeTag::Agent(agent.id.clone()), format!("Agent failed: {}", agent.name)));
+                notices.push((NoticeTag::Agent(agent.id.clone()), trf("Agent failed: {name}", &[("name", &agent.name)])));
             }
             states.insert(agent.id.clone(), agent.state.clone());
         }
@@ -82,10 +83,9 @@ impl DesktopNotices {
             }
             watch.spell.clear();
             if show && count > 0 {
-                let noun = if count == 1 { "agent" } else { "agents" };
-                let mut body = format!("{count} {noun} finished");
+                let mut body = trf(if count == 1 { "{n} agent finished" } else { "{n} agents finished" }, &[("n", &count)]);
                 if failed > 0 {
-                    body.push_str(&format!(" · {failed} failed"));
+                    body = trf("{done} · {n} failed", &[("done", &body), ("n", &failed)]);
                 }
                 notices.push((NoticeTag::Batch, body));
             }
@@ -160,7 +160,7 @@ async fn wait_for_notice(
         .body(body)
         .timeout(6000);
     #[cfg(target_os = "macos")]
-    notice.action("open", "Open session");
+    notice.action("open", crate::i18n::tr("Open session"));
     let (send, response) = async_channel::bounded(1);
     std::thread::spawn(move || {
         if let Ok(handle) = notice.show() {

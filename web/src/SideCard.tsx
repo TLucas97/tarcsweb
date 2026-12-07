@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { flushSync } from 'react-dom';
 import { folderTabs, onCommander, useGh, useStore } from './store.ts';
@@ -31,7 +32,6 @@ const NAMES: Record<SideTab, string> = { tasks: 'Tasks', agents: 'Agents', procs
 export function SideCard() {
   const sessionId = useStore((s) => s.current);
   const viewRoot = useStore((s) => s.current ? s.viewRoots[s.current] : undefined);
-  const started = useStore((s) => s.order.length > 0);
   const side = useSide();
   const { tab, min, full, files } = side;
   // On the commander's tab, Tasks and Agents also cover the other sessions: those with agents going, and those with a
@@ -64,14 +64,14 @@ export function SideCard() {
   const delegating = groups.some((g) => !g.main && g.live);
   const stepsDone = groups.reduce((done, g) => done + g.done, all.done);
   const stepsTotal = groups.reduce((total, g) => total + g.total, all.total);
-  const work = stepsTotal ? `${stepsDone} of ${stepsTotal}` : '';
+  const work = stepsTotal ? tr('{at} of {total}', { at: stepsDone, total: stepsTotal }) : '';
   const tasksDone = stepsTotal > 0 && stepsDone === stepsTotal;
   const agents = side.agents + all.live;
   const agentState = all.running || side.agentState === 'running' ? 'running' : all.live ? 'waiting' : side.agentState;
   const call = useCallMark();
   const tabs: SideTab[] = call ? ['tasks', 'agents', 'procs', 'files', 'call', 'github'] : ['tasks', 'agents', 'procs', 'files', 'github'];
   const procs = side.procs;
-  const procLabel = `Processes · ${procs ? `${procs} running` : 'Idle'}`;
+  const procLabel = tr('Processes · {status}', { status: procs ? tr('{n} running', { n: procs }) : tr('Idle') });
   // Failing checks on the branch's pull request, known once the GitHub pane has loaded in this session.
   const ghFail = useGh((s) => (sessionId ? s.by[sessionId]?.fail ?? 0 : 0));
   // A tab whose source went away hands the card back to the last saved tab.
@@ -86,26 +86,26 @@ export function SideCard() {
     if (shown === 'github') setGhSeen(true);
   }, [shown]);
   // The commander's panes: a header over every session, and the other sessions under its own, built for the open tab only.
-  const tasksHead = commander ? `All sessions · ${work ? `${work} steps` : 'no tasks yet'}` : undefined;
-  const agentsHead = commander ? `All sessions · ${agents} active ${agents === 1 ? 'agent' : 'agents'}` : undefined;
+  const tasksHead = commander ? tr('All sessions · {status}', { status: work ? tr('{progress} steps', { progress: work }) : tr('no tasks yet') }) : undefined;
+  const agentsHead = commander ? tr(agents === 1 ? 'All sessions · {n} active agent' : 'All sessions · {n} active agents', { n: agents }) : undefined;
   const others = (t: 'tasks' | 'agents') =>
     commander && shown === t ? <ChunkGuard><Suspense fallback={null}><CommanderWork tab={t} rows={all.rows} /></Suspense></ChunkGuard> : undefined;
   // On the Call tab the card's own full screen is the call's.
   const callFull = shown === 'call' && !full;
   const tasksRunning = working || delegating;
   const busy = tasksRunning || agentState === 'running';
-  const taskStatus = working ? 'Working' : delegating ? 'Delegating' : tasksDone ? 'Done' : 'Idle';
-  const agentStatus = agentState === 'running' ? (agents ? `${agents} active` : 'Running')
-    : agentState === 'waiting' ? (agents ? `${agents} waiting` : 'Waiting')
-    : agentState === 'failed' ? 'Failed' : agentState === 'done' ? 'Done' : 'Idle';
+  const taskStatus = tr(working ? 'Working' : delegating ? 'Delegating' : tasksDone ? 'Done' : 'Idle');
+  const agentStatus = agentState === 'running' ? (agents ? tr('{n} active', { n: agents }) : tr('Running'))
+    : agentState === 'waiting' ? (agents ? tr('{n} waiting', { n: agents }) : tr('Waiting'))
+    : tr(agentState === 'failed' ? 'Failed' : agentState === 'done' ? 'Done' : 'Idle');
   const narrow = usePills();
   const cardRef = useRef<HTMLElement>(null);
   const miniRef = useRef<HTMLButtonElement>(null);
   const cardEl = useLayoutVars(cardRef);
   const miniEl = useLayoutVars(miniRef);
-  // A call keeps the card up anywhere, Start screen included, so its tab stays reachable.
-  // The commander's card lists other sessions, so it shows before its own conversation has anything.
-  const visible = (!!sessionId && (started || commander)) || call !== null;
+  // Up in every open session, empty ones too, so GitHub is reachable before the first message.
+  // A call keeps it up anywhere, Start screen included.
+  const visible = !!sessionId || call !== null;
 
   // Narrow, the open card is a sheet over the text, so it starts minimized there without saving that.
   useLayoutEffect(() => {
@@ -147,37 +147,37 @@ export function SideCard() {
     pickTab(next);
     cardRef.current?.querySelector<HTMLElement>(`#sc-t-${next}`)?.focus();
   };
-  const taskLabel = `Tasks · ${taskStatus}${work ? ` · ${work} steps` : ''}`;
+  const taskLabel = tr('Tasks · {status}', { status: taskStatus }) + (work ? ' · ' + tr('{progress} steps', { progress: work }) : '');
   const ghPanel = <section className="ghp" id="sc-github" role="tabpanel" aria-labelledby="sc-t-github" aria-busy={shown === 'github'} hidden={shown !== 'github'} />;
-  const ghLabel = ghFail ?`GitHub · ${ghFail} ${ghFail === 1 ? 'check' : 'checks'} failing` : 'GitHub';
+  const ghLabel = ghFail ?tr(ghFail === 1 ? 'GitHub · {n} check failing' : 'GitHub · {n} checks failing', { n: ghFail }) : 'GitHub';
 
   return (
     <>
-      <aside ref={cardEl} className={`scard${min ? ' tucked' : ''}${full ? ' full' : ''}`} aria-label={call ? 'Tasks, agents, processes, files, call and GitHub' : 'Tasks, agents, processes, files and GitHub'} hidden={!visible} inert={min}>
+      <aside ref={cardEl} className={`scard${min ? ' tucked' : ''}${full ? ' full' : ''}`} aria-label={tr(call ? 'Tasks, agents, processes, files, call and GitHub' : 'Tasks, agents, processes, files and GitHub')} hidden={!visible} inert={min}>
         <i className="sc-edge" aria-hidden="true" onPointerDown={cardEdgeDown} onDoubleClick={cardEdgeReset} />
-        <nav className="sc-rail sc-tabs" role="tablist" aria-label="Panels" aria-orientation={narrow ? 'horizontal' : 'vertical'} onKeyDown={onRailKey}>
+        <nav className="sc-rail sc-tabs" role="tablist" aria-label={tr("Panels")} aria-orientation={narrow ? 'horizontal' : 'vertical'} onKeyDown={onRailKey}>
           <button type="button" role="tab" id="sc-t-tasks" aria-controls="sc-tasks" aria-selected={shown === 'tasks'} tabIndex={shown === 'tasks' ? 0 : -1} aria-label={taskLabel} data-state={tasksRunning ? 'running' : tasksDone ? 'done' : 'idle'} title={taskLabel} onClick={() => pickTab('tasks')}>
             {/* A running item shows its LED in the icon's place, as the minimized button does. */}
             <span className="sc-ri">{tasksRunning ? <Led size="sm" pattern={working ? 'calm' : 'delegating'} /> : <WorkIcon />}{work && <span className="sc-tab-status" aria-hidden="true">{work.replace(' of ', '/')}</span>}</span>
-            <span className="sc-tab-name" aria-hidden="true">Tasks</span>
+            <span className="sc-tab-name" aria-hidden="true">{tr("Tasks")}</span>
           </button>
-          <button type="button" role="tab" id="sc-t-agents" aria-controls="sc-agents" aria-selected={shown === 'agents'} tabIndex={shown === 'agents' ? 0 : -1} aria-label={`Agents · ${agentStatus}`} data-state={agentState} title={`Agents · ${agentStatus}`} onClick={() => pickTab('agents')}>
+          <button type="button" role="tab" id="sc-t-agents" aria-controls="sc-agents" aria-selected={shown === 'agents'} tabIndex={shown === 'agents' ? 0 : -1} aria-label={tr('Agents · {status}', { status: agentStatus })} data-state={agentState} title={tr('Agents · {status}', { status: agentStatus })} onClick={() => pickTab('agents')}>
             <span className="sc-ri">{agentState === 'running' ? <Led size="sm" pattern="calm" /> : <AgentsIcon />}{agentState === 'failed' && !agents ? <span className="sc-call-dot sc-fail-dot" aria-hidden="true" />
               : (agentState !== 'idle' && agentState !== 'running') || agents > 0 ? <span className="sc-tab-status" aria-hidden="true">{agentState === 'waiting' ? 'Ⅱ' : agentState === 'done' ? <Check /> : null}{agents > 0 ? agents : null}</span> : null}</span>
-            <span className="sc-tab-name" aria-hidden="true">Agents</span>
+            <span className="sc-tab-name" aria-hidden="true">{tr("Agents")}</span>
           </button>
           <button type="button" role="tab" id="sc-t-procs" aria-controls="sc-procs" aria-selected={shown === 'procs'} tabIndex={shown === 'procs' ? 0 : -1} aria-label={procLabel} data-state={procs ? 'running' : 'idle'} title={procLabel} onClick={() => pickTab('procs')}>
             <span className="sc-ri"><ProcsIcon />{procs > 0 && <span className="sc-tab-status" aria-hidden="true">{procs}</span>}</span>
-            <span className="sc-tab-name" aria-hidden="true">Processes</span>
+            <span className="sc-tab-name" aria-hidden="true">{tr("Processes")}</span>
           </button>
-          <button type="button" role="tab" id="sc-t-files" aria-controls="sc-files" aria-selected={shown === 'files'} tabIndex={shown === 'files' ? 0 : -1} aria-label={`Files · ${files} changed this session`} title={`${files} files changed this session`} onClick={() => pickTab('files')}>
+          <button type="button" role="tab" id="sc-t-files" aria-controls="sc-files" aria-selected={shown === 'files'} tabIndex={shown === 'files' ? 0 : -1} aria-label={tr('Files · {n} changed this session', { n: files })} title={tr('{n} files changed this session', { n: files })} onClick={() => pickTab('files')}>
             <span className="sc-ri"><FilesIcon />{files > 0 && <span className="sc-tab-status" aria-hidden="true">{files}</span>}</span>
-            <span className="sc-tab-name" aria-hidden="true">Files</span>
+            <span className="sc-tab-name" aria-hidden="true">{tr("Files")}</span>
           </button>
           {call && (
-            <button type="button" role="tab" id="sc-t-call" aria-controls="sc-call" aria-selected={shown === 'call'} tabIndex={shown === 'call' ? 0 : -1} aria-label={`Call · ${CALL_STATUS[call]}`} data-call={call} title={`Call · ${CALL_STATUS[call]}`} onClick={() => pickTab('call')}>
+            <button type="button" role="tab" id="sc-t-call" aria-controls="sc-call" aria-selected={shown === 'call'} tabIndex={shown === 'call' ? 0 : -1} aria-label={tr('Call · {status}', { status: tr(CALL_STATUS[call]) })} data-call={call} title={tr('Call · {status}', { status: tr(CALL_STATUS[call]) })} onClick={() => pickTab('call')}>
               <span className="sc-ri">{call === 'working' ? <Led size="sm" pattern="calm" /> : <><CallIcon /><i className="sc-call-dot" aria-hidden="true" /></>}</span>
-              <span className="sc-tab-name" aria-hidden="true">Call</span>
+              <span className="sc-tab-name" aria-hidden="true">{tr("Call")}</span>
             </button>
           )}
           <hr className="sc-rail-sep" aria-hidden="true" />
@@ -187,16 +187,16 @@ export function SideCard() {
           </button>
         </nav>
         <div className="sc-head">
-          <b className="sc-title">{NAMES[shown]}</b>
+          <b className="sc-title">{tr(NAMES[shown])}</b>
           {/* The open tab's own tools (Agents: search, Stop all) render here through a portal. */}
           <span className="sc-hx" ref={setHslot}></span>
           <button
-            className="min expand" aria-pressed={full} aria-label={full ? 'Exit full screen' : callFull ? 'Show the call full screen' : 'Full screen'}
-            title={full ? 'Exit full screen (esc)' : callFull ? 'Show the call full screen' : 'Full screen'} onClick={() => (callFull ? setCallFull(true) : setFull(!full))}
+            className="min expand" aria-pressed={full} aria-label={tr(full ? 'Exit full screen' : callFull ? 'Show the call full screen' : 'Full screen')}
+            title={tr(full ? 'Exit full screen (esc)' : callFull ? 'Show the call full screen' : 'Full screen')} onClick={() => (callFull ? setCallFull(true) : setFull(!full))}
           >
             <ExpandIcon out={full} />
           </button>
-          <button className="min sc-fold" aria-label="Minimize the side panel" title="Minimize" onClick={close}>
+          <button className="min sc-fold" aria-label={tr("Minimize the side panel")} title={tr("Minimize")} onClick={close}>
             <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" /></svg>
           </button>
         </div>
@@ -212,10 +212,10 @@ export function SideCard() {
       <div className="scrim sc-scrim" aria-hidden="true" onClick={() => (full ? setFull(false) : close())} />
       <button
         ref={miniEl} type="button" className={`sc-mini${min ? ' on' : ''}`} hidden={!visible} inert={!min}
-        aria-label="Open the side panel" title={`Tasks · ${taskStatus}; Agents · ${agentStatus}; ${files} files changed${call ? `; Call · ${CALL_STATUS[call]}` : ''}${ghFail ? `; ${ghLabel}` : ''}`} onClick={open}
+        aria-label={tr("Open the side panel")} title={[tr('Tasks · {status}', { status: taskStatus }), tr('Agents · {status}', { status: agentStatus }), tr('{n} files changed', { n: files }), call ? tr('Call · {status}', { status: tr(CALL_STATUS[call]) }) : '', ghFail ? ghLabel : ''].filter(Boolean).join('; ')} onClick={open}
       >
         {busy ? <span className="sm-led"><Led size="sm" pattern={working ? 'calm' : 'delegating'} /></span> : <WorkIcon />}
-        <b>Work</b>
+        <b>{tr("Work")}</b>
         {work && <em>{work}</em>}
         {agents > 0 && <span className="sc-ag"><AgentsIcon />{agents}</span>}
         {call && <span className="sc-callmk" data-call={call}><CallIcon /></span>}

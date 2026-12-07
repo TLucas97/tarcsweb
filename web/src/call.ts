@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useSyncExternalStore } from 'react';
 import type { CallActivity, CallMessage, CallReport, CallRtEvent, CallState, CallUsage, HelperMedia } from '../../server/protocol.ts';
 import { CallHelper, helperEligible } from './callHelper.ts';
@@ -183,10 +184,10 @@ export function callLevels(): [number, number] {
 
 function micError(e: unknown) {
   const name = e instanceof DOMException ? e.name : '';
-  if (name === 'NotAllowedError' || name === 'SecurityError') return 'Microphone access is blocked. Allow it for this page in the browser, then call again.';
-  if (name === 'NotFoundError' || name === 'OverconstrainedError') return 'No microphone found. Connect one, then call again.';
-  if (name === 'NotReadableError') return 'The microphone is busy in another app or could not start.';
-  return `The microphone could not start${e instanceof Error && e.message ? `: ${e.message}` : '.'}`;
+  if (name === 'NotAllowedError' || name === 'SecurityError') return tr("Microphone access is blocked. Allow it for this page in the browser, then call again.");
+  if (name === 'NotFoundError' || name === 'OverconstrainedError') return tr("No microphone found. Connect one, then call again.");
+  if (name === 'NotReadableError') return tr("The microphone is busy in another app or could not start.");
+  return e instanceof Error && e.message ? tr("The microphone could not start: {error}", { error: e.message }) : tr("The microphone could not start.");
 }
 
 function closePeer() {
@@ -289,16 +290,16 @@ async function dial(id: string) {
   try {
     await peer.setLocalDescription(await peer.createOffer());
   } catch (e) {
-    if (peer === pc) fail(`The call link could not start: ${errText(e)}`);
+    if (peer === pc) fail(tr("The call link could not start: {error}", { error: errText(e) }));
     return;
   }
   if (peer !== pc || !view) return;
   if (send({ type: 'call-start', sessionId: view.sessionId, callId: id, sdp: peer.localDescription!.sdp, offer: no })) known = true;
-  else fail('Not connected to tarcsweb. Try again when the connection returns.');
+  else fail(tr("Not connected to tarcsweb. Try again when the connection returns."));
 }
 
 const offer = (id: string) => (offering = offering.then(() => dial(id)).catch((e: unknown) => {
-  if (isCurrent(id)) fail(`The call link could not start: ${errText(e)}`);
+  if (isCurrent(id)) fail(tr("The call link could not start: {error}", { error: errText(e) }));
 }));
 
 // The browser's own link died while the server still has the call live: redial with a fresh offer.
@@ -363,7 +364,7 @@ export async function startCall(sessionId: string, name: string) {
   });
   // Before the mic prompt, so a window that cannot call says so at once.
   if (!canCall()) return patch({ state: 'ended', noRtc: true });
-  if (!navigator.mediaDevices?.getUserMedia) return fail('The microphone needs a secure page: open tarcsweb on localhost or over https.');
+  if (!navigator.mediaDevices?.getUserMedia) return fail(tr("The microphone needs a secure page: open tarcsweb on localhost or over https."));
   // Still inside the click, before the first await; the still orb (Lite, reduced motion) reads no levels.
   if (!ambient()) openMeter();
   let stream: MediaStream;
@@ -404,7 +405,7 @@ export function toggleMute() {
 
 export function makeReport() {
   if (!view?.file || view.report?.state === 'working') return;
-  if (!send({ type: 'call-report', callId: view.id })) return patch({ report: { state: 'failed', error: 'Not connected to tarcsweb. Try again when the connection returns.' } });
+  if (!send({ type: 'call-report', callId: view.id })) return patch({ report: { state: 'failed', error: tr("Not connected to tarcsweb. Try again when the connection returns.") } });
   patch({ report: { state: 'working' } });
 }
 
@@ -434,7 +435,7 @@ function apply(m: CallMessage) {
     const peer = pc;
     if (m.offer !== offerNo || !peer) return;
     void peer.setRemoteDescription({ type: 'answer', sdp: m.sdp }).catch((e: unknown) => {
-      if (peer === pc) fail(`The call could not connect: ${errText(e)}`);
+      if (peer === pc) fail(tr("The call could not connect: {error}", { error: errText(e) }));
     });
     next.liveAt = view.liveAt ?? Date.now();
     next.error = null;
@@ -473,8 +474,8 @@ function socketLost() {
   if (!view) return;
   releaseMedia();
   patch({
-    ...(callActive(view) ? { state: 'error' as const, error: 'The connection to tarcsweb dropped, so the call ended.' } : {}),
-    ending: false, busy: false, file: null, report: view.report?.state === 'working' ? { state: 'failed', error: 'The connection to tarcsweb dropped.' } : view.report,
+    ...(callActive(view) ? { state: 'error' as const, error: tr("The connection to tarcsweb dropped, so the call ended.") } : {}),
+    ending: false, busy: false, file: null, report: view.report?.state === 'working' ? { state: 'failed', error: tr("The connection to tarcsweb dropped.") } : view.report,
   });
 }
 

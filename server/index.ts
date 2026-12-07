@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { tr } from './i18n.ts';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
@@ -13,8 +14,11 @@ import { oneLine, type Session } from './session.ts';
 import { repoRoot } from './changes/git.ts';
 import { LogWatch } from './procLog.ts';
 import { config } from './config.ts';
-import { connect } from './connect.ts';
-import { login } from './login.ts';
+import { connectFor, connect } from './connect.ts';
+import { Login, login } from './login.ts';
+import { accountFolders, claudeAccount, createClaudeAccount, editClaudeAccount, listClaudeAccounts, removeClaudeAccount } from './claudeAccounts.ts';
+import { sharingKeys } from './protocol.ts';
+import { isAbsolute } from 'node:path';
 import { codex } from './codex/client.ts';
 import { codexAccount } from './codex/account.ts';
 import { opencodeAccount } from './opencode/account.ts';
@@ -37,7 +41,7 @@ import { forgetSkillUse, skillUsage } from './skillUsage.ts';
 import { serveTools, setToolBase } from './mcpHost.ts';
 import { setPageTheme, stopHelper } from './modTools.ts';
 import { PEEK_MAX, liteEvent, peekTail } from './peek.ts';
-import { codexInstalled, probeCodex } from './appTools.ts';
+import { PRACTICE_TOPIC_ID, codexInstalled, probeCodex } from './appTools.ts';
 import { OWNED_ENV, terminal } from './terminal.ts';
 import { hooksView, previewHooks, setHooks } from './terminalInstall.ts';
 import { folderOpen } from './folderOpen.ts';
@@ -232,23 +236,49 @@ function peekMessage(sessionId: string, e: SeqEvent) {
 
 const str = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
 const short = (v: unknown, max: number) => str(v) && v.length <= max;
+const accountName = (v: unknown) => typeof v === 'string' && !!v.trim() && v.length <= 100;
+const validFolders = (v: unknown) => Array.isArray(v) && v.length <= 100 && v.every(p => typeof p === 'string' && p.length <= 4096 && isAbsolute(p) && !p.includes('\0'));
+const accountLogins = new Map<string, Login>();
+const accountClients = new WeakSet<WebSocket>();
+function loginFor(id: string) {
+  claudeAccount(id);
+  if (id === 'main') return login;
+  let flow = accountLogins.get(id);
+  if (!flow) {
+    flow = new Login(connectFor(id));
+    flow.subscribe(login => {
+      for (const c of wss.clients) if (accountClients.has(c)) sendTo(c, { type: 'claude-account-login', accountId: id, login });
+    });
+    flow.connection.subscribe(sendAccounts);
+    accountLogins.set(id, flow);
+  }
+  return flow;
+}
+function sendAccounts() {
+  const accounts = listClaudeAccounts().map((account) => {
+    const status = connectFor(account.id).status;
+    return { ...account, loggedIn: status?.loggedIn ?? null, email: status?.email ?? null, plan: status?.plan ?? null };
+  });
+  const msg: ServerMessage = { type: 'claude-accounts', accounts };
+  for (const c of wss.clients) if (accountClients.has(c)) sendTo(c, msg);
+}
 const GH_LISTS = ['prs', 'issues', 'branches', 'changes'];
-const VIEW_ROOT_ERROR = 'This folder is no longer available in this session.';
+const viewRootError = () => tr('This folder is no longer available in this session.');
 const GIT_WORK = {
-  turn: 'The agent is working. Try again when the turn ends.',
-  agents: 'An agent is still running in this session.',
-  busy: 'This session is busy. Try again in a moment.',
+  turn: () => tr('The agent is working. Try again when the turn ends.'),
+  agents: () => tr('An agent is still running in this session.'),
+  busy: () => tr('This session is busy. Try again in a moment.'),
 };
 
 // Why the GitHub pane must not change s's checkout now: its own work, or another open session working in the same repo top folder.
 async function gitBlocked(s: Session): Promise<string | null> {
-  if (s.gitWork) return GIT_WORK[s.gitWork];
+  if (s.gitWork) return GIT_WORK[s.gitWork]();
   const others = [...manager.openSessions()].filter((o) => o !== s && o.gitWork);
   if (!others.length) return null;
   const root = await repoRoot(s.cwd);
   if (!root) return null;
   const roots = await Promise.all(others.map((o) => repoRoot(o.cwd)));
-  return roots.includes(root) ? 'Another session in this folder is working.' : null;
+  return roots.includes(root) ? tr('Another session in this folder is working.') : null;
 }
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const validStyle = (v: unknown) => v === undefined || REPLY_STYLES.includes(v as never);
@@ -303,6 +333,24 @@ function parse(raw: string, helperControls: boolean): ClientMessage | null {
     if (m.viewRoot !== undefined && !short(m.viewRoot, 4096)) return null;
     if (m.type.startsWith('run-')) return validRun(m);
     switch (m.type) {
+      case 'claude-accounts-list':
+        return m;
+      case 'claude-account-create':
+        return accountName(m.name) && validFolders(m.folders) ? m : null;
+      case 'claude-account-edit': {
+        const p = m.patch;
+        if (!short(m.accountId, 36) || !p || Array.isArray(p) || typeof p !== 'object') return null;
+        return Object.entries(p).every(([k, v]) => k === 'name' ? accountName(v) : k === 'folders' ? validFolders(v)
+          : k === 'stayInside' ? typeof v === 'boolean' : k === 'sharing' && v && typeof v === 'object' &&
+            Object.keys(v).length === sharingKeys.length && sharingKeys.every(key => typeof p.sharing[key] === 'boolean')) ? m : null;
+      }
+      case 'claude-account-remove':
+      case 'claude-account-login-start':
+      case 'claude-account-login-cancel':
+      case 'claude-account-logout':
+        return short(m.accountId, 36) ? m : null;
+      case 'claude-account-login-code':
+        return short(m.accountId, 36) && short(m.code, 2048) ? m : null;
       case 'client-diag': {
         if (!IN_TAURI || m.scope !== 'dictation' || Buffer.byteLength(raw) > 8192 || !Array.isArray(m.events) || m.events.length > 20) return null;
         const phases = ['idle', 'waiting', 'listening', 'transcribing'];
@@ -355,9 +403,10 @@ function parse(raw: string, helperControls: boolean): ClientMessage | null {
         return str(m.sessionId) && short(m.itemId, 400) && Number.isInteger(m.index) && m.index >= 0 && m.index < 1000 && short(m.blockType, 60) && short(m.why, 500) ? m : null;
       case 'retry-unsent':
         return str(m.sessionId) && typeof m.id === 'string' && UUID.test(m.id) ? m : null;
+      case 'warm':
+        return str(m.sessionId) && validStyle(m.style) && (m.spare === undefined || typeof m.spare === 'boolean') ? m : null;
       case 'reload':
       case 'resume-turn':
-      case 'warm':
         return str(m.sessionId) && validStyle(m.style) ? m : null;
       case 'interrupt':
       case 'force-stop':
@@ -373,22 +422,29 @@ function parse(raw: string, helperControls: boolean): ClientMessage | null {
       case 'link-join':
         return str(m.sessionId) && short(m.code, 32) ? m : null;
       case 'link-answer':
-        return str(m.sessionId) && typeof m.accept === 'boolean' ? m : null;
+        return str(m.sessionId) && typeof m.accept === 'boolean' && short(m.requestId, 100) ? m : null;
       case 'link-note':
         return str(m.sessionId) && short(m.text, 12_000) && !!m.text.trim() ? m : null;
       case 'link-forward':
         return str(m.sessionId) && short(m.itemId, 100) ? m : null;
       case 'link-seen':
-      case 'link-forward-all':
         return str(m.sessionId) ? m : null;
+      case 'link-forward-all':
+        return str(m.sessionId) && Array.isArray(m.itemIds) && m.itemIds.length <= 50 && m.itemIds.every((i: unknown) => short(i, 100)) ? m : null;
       case 'link-secret':
         return str(m.sessionId) && short(m.name, 100) && short(m.value, 12_000) ? m : null;
       case 'link-wake':
         return str(m.sessionId) && typeof m.on === 'boolean' ? m : null;
+      case 'link-agent':
+        return str(m.sessionId) && ['off', 'tell', 'auto'].includes(m.mode) ? m : null;
       case 'link-move':
         return str(m.sessionId) && short(m.from, 100) ? m : null;
       case 'link-env':
-        return str(m.sessionId) && short(m.itemId, 100) && short(m.path, 4096) ? m : null;
+        return str(m.sessionId) && short(m.itemId, 100) && short(m.path, 4096) && (m.replace === undefined || m.replace === true) ? m : null;
+      case 'link-reveal':
+        return str(m.sessionId) && short(m.itemId, 100) ? m : null;
+      case 'link-draft':
+        return str(m.sessionId) && short(m.itemId, 100) && typeof m.send === 'boolean' ? m : null;
       case 'claims-verify':
         return str(m.sessionId) && (m.claimId === undefined || short(m.claimId, 100)) && Array.isArray(m.agents)
           && m.agents.length > 0 && m.agents.length <= CLAIM_CHECKERS_MAX && m.agents.every((a: unknown) => short(a, 180)) ? m : null;
@@ -471,6 +527,22 @@ function parse(raw: string, helperControls: boolean): ClientMessage | null {
       case 'round-answer':
         return str(m.sessionId) && short(m.id, 200) && Array.isArray(m.answers) && m.answers.length >= 1 && m.answers.length <= 5 && m.answers.every(validPick)
           && (m.extra === undefined || (typeof m.extra === 'string' && m.extra.length <= 4000)) ? m : null;
+      case 'practice-start':
+        return str(m.sessionId) && typeof m.topic === 'string' && PRACTICE_TOPIC_ID.test(m.topic) && short(m.title, 200) && !!m.title.trim()
+          && Number.isInteger(m.questions) && m.questions >= 3 && m.questions <= 6 && typeof m.check === 'boolean' ? m : null;
+      case 'practice-answer':
+        return str(m.sessionId) && short(m.blockId, 200) && short(m.itemId, 100) && Number.isInteger(m.option) && m.option >= 0 && m.option < 4 ? m : null;
+      case 'practice-hint':
+      case 'practice-skip':
+      case 'practice-report':
+        return str(m.sessionId) && short(m.blockId, 200) && short(m.itemId, 100) ? m : null;
+      case 'practice-reason':
+        return str(m.sessionId) && short(m.blockId, 200) && short(m.itemId, 100) && short(m.text, 2000) && !!m.text.trim() ? m : null;
+      case 'practice-next':
+      case 'practice-end':
+        return str(m.sessionId) && short(m.blockId, 200) ? m : null;
+      case 'practice-save':
+        return str(m.sessionId) && short(m.blockId, 200) && typeof m.save === 'boolean' ? m : null;
       case 'page-theme':
         return PAGE_THEMES.includes(m.theme) ? m : null;
       // Values are capped where the tool builds its reply, so an oversized one still reaches the model as named cuts.
@@ -516,7 +588,7 @@ function parse(raw: string, helperControls: boolean): ClientMessage | null {
           || (a.kind === 'create-pr' && typeof a.draft === 'boolean'));
         if (!str(m.sessionId) || !short(m.req, 100)) return null;
         // A malformed action is still answered (refused carries the error), so the pane never waits on it.
-        return ok ? m : { ...m, refused: named ? 'That is not a valid branch name.' : 'That action is not valid.' };
+        return ok ? m : { ...m, refused: named ? tr('That is not a valid branch name.') : tr('That action is not valid.') };
       }
       case 'changes-revert':
         return str(m.sessionId) && short(m.id, 400) && short(m.path, 4096) && short(m.req, 100)
@@ -589,12 +661,13 @@ function parse(raw: string, helperControls: boolean): ClientMessage | null {
       case 'codex-login-cancel':
       case 'codex-logout':
       case 'codex-models':
-      case 'claude-models':
       case 'opencode-check':
       case 'opencode-models':
         return m;
       case 'codex-agent-fast':
         return m.sessionId === null || str(m.sessionId) ? m : null;
+      case 'claude-models':
+        return m.accountId === undefined || short(m.accountId, 36) ? m : null;
       case 'codex-login-start':
         return m.flow === 'browser' || m.flow === 'device' ? m : null;
       case 'stt-start':
@@ -769,19 +842,19 @@ wss.on('connection', (ws, req) => {
   // Cached Codex rows go out at once; a refresh (on intent, or with the app-server already up) sends the list again.
   const sendPast = async (intent = false) => {
     try {
-      sendTo(ws, { type: 'past', ...(await manager.pastSessions()), home: homedir() });
+      sendTo(ws, { type: 'past', ...(await manager.ownerHistory()), home: homedir() });
       const [codexRows, opencodeRows] = await Promise.all([manager.refreshCodex(intent), manager.refreshOpencode()]);
-      if (codexRows || opencodeRows) sendTo(ws, { type: 'past', ...(await manager.pastSessions()), home: homedir() });
+      if (codexRows || opencodeRows) sendTo(ws, { type: 'past', ...(await manager.ownerHistory()), home: homedir() });
     } catch (err) {
-      sendTo(ws, { type: 'notice', message: `Could not list sessions: ${errText(err)}` });
+      sendTo(ws, { type: 'notice', message: tr('Could not list sessions: {error}', { error: errText(err) }) });
     }
   };
   // Session edits are optimistic in the client; the fresh list afterwards settles any mismatch.
-  const mutate = async (what: string, fn: () => Promise<void>) => {
+  const mutate = async (failure: (error: string) => string, fn: () => Promise<void>) => {
     try {
       await fn();
     } catch (err) {
-      sendTo(ws, { type: 'notice', message: `${what} failed: ${errText(err)}` });
+      sendTo(ws, { type: 'notice', message: failure(errText(err)) });
     }
     await sendPast();
   };
@@ -792,9 +865,7 @@ wss.on('connection', (ws, req) => {
   const aiSearch = new AiSearch();
   const skillSuggest = new SkillSuggest();
   const skillOrganize = new SkillOrganize();
-  const offLimits = manager.onLimits((limits) => sendTo(ws, { type: 'limits', limits }));
-  const limits = manager.currentLimits();
-  if (limits) sendTo(ws, { type: 'limits', limits });
+  const offLimits = manager.onLimits((limits, accountId) => sendTo(ws, { type: 'limits', limits, ...(accountId ? { accountId } : {}) }));
   const voiceState = () => {
     sendTo(ws, { type: 'voice-on', on: manager.voice.on, available: manager.voice.availableFor(ws), kokoro: manager.voice.available });
     sendTo(ws, { type: 'voice-preview-status', usable: codexVoice.usable(ws) });
@@ -819,16 +890,56 @@ wss.on('connection', (ws, req) => {
   const onMessage = async (data: RawData) => {
     const msg = parse(data.toString(), IN_TAURI || nativeCall);
     if (!msg) return;
+    if (msg.type.startsWith('claude-account')) accountClients.add(ws);
     if (msg.type !== 'ping') seat?.touch();
     if (msg.type.startsWith('run-')) return runs.handle(msg as Parameters<typeof runs.handle>[0]);
     switch (msg.type) {
+      case 'claude-accounts-list':
+      case 'claude-account-create':
+      case 'claude-account-edit':
+      case 'claude-account-remove': {
+        if (msg.type === 'claude-account-create') createClaudeAccount(msg.name.trim(), await accountFolders(msg.folders));
+        if (msg.type === 'claude-account-edit') {
+          const patch = { ...msg.patch };
+          if (patch.folders) patch.folders = await accountFolders(patch.folders);
+          if (patch.name) patch.name = patch.name.trim();
+          editClaudeAccount(msg.accountId, patch);
+        }
+        if (msg.type === 'claude-account-remove') {
+          if (manager.roster().some(row => row.accountId === msg.accountId)) throw new Error(tr('Close this account’s sessions before removing it.'));
+          const flow = accountLogins.get(msg.accountId);
+          if (flow && flow.state.state !== 'idle') throw new Error(tr('Finish signing in or out before removing this account.'));
+          removeClaudeAccount(msg.accountId);
+          accountLogins.delete(msg.accountId);
+        }
+        sendAccounts();
+        for (const account of listClaudeAccounts()) {
+          const flow = loginFor(account.id);
+          if (flow.state.state !== 'idle') sendTo(ws, { type: 'claude-account-login', accountId: account.id, login: flow.state });
+          // Each check answers through the connection's own push.
+          if (!flow.connection.status) void flow.connection.check();
+        }
+        return;
+      }
+      case 'claude-account-login-start':
+        await loginFor(msg.accountId).start();
+        return;
+      case 'claude-account-login-cancel':
+        loginFor(msg.accountId).cancel();
+        return;
+      case 'claude-account-login-code':
+        loginFor(msg.accountId).code(msg.code);
+        return;
+      case 'claude-account-logout':
+        await loginFor(msg.accountId).logout();
+        return;
       // The dialog closes on submit and the new row appears in the sidebar; no "opened", so the user stays where they are.
       case 'group-open':
         try {
           await manager.wake(msg.sessionId);
           await manager.openSeeded(msg.sessionId, { ...msg, subsession: true }, undefined, 'user');
         } catch (err) {
-          sendTo(ws, { type: 'notice', message: `Can't open the sub-session: ${errText(err)}` });
+          sendTo(ws, { type: 'notice', message: tr('Can\'t open the sub-session: {error}', { error: errText(err) }) });
         }
         return;
       case 'group-message':
@@ -884,6 +995,8 @@ wss.on('connection', (ws, req) => {
         const offCommands = s.subscribeCommands((commands) => sendTo(ws, { type: 'commands', sessionId: id, commands }));
         // The MCP menu loads on mcp-status; changes after that follow here.
         const offMcp = s.subscribeMcp((json) => sendRaw(ws, json));
+        // Sends the session's practice view (or null) now, then each change.
+        const offPractice = s.subscribePractice((json) => sendRaw(ws, json));
         unsubscribe = () => {
           offEvents();
           offPanel();
@@ -891,6 +1004,7 @@ wss.on('connection', (ws, req) => {
           offUi();
           offCommands();
           offMcp();
+          offPractice();
         };
         return;
       }
@@ -921,6 +1035,7 @@ wss.on('connection', (ws, req) => {
       }
       case 'warm': {
         const s = manager.get(msg.sessionId);
+        if (msg.spare) return s?.warmSpare(msg.style);
         s?.setStyle(msg.style);
         s?.warm();
         return;
@@ -936,7 +1051,7 @@ wss.on('connection', (ws, req) => {
         return;
       case 'retry-unsent': {
         const s = manager.get(msg.sessionId);
-        const error = s ? s.retryBootMessage(msg.id) : 'This session is no longer open.';
+        const error = s ? s.retryBootMessage(msg.id) : tr('This session is no longer open.');
         if (error) sendTo(ws, { type: 'notice', message: error });
         return;
       }
@@ -958,7 +1073,7 @@ wss.on('connection', (ws, req) => {
         const notice = (message: string) => sendTo(ws, { type: 'notice', tone: 'info', message });
         const session = manager.get(msg.sessionId);
         if (session) session.checkReply(msg.replyId, notice);
-        else notice('This reply is not available to check.');
+        else notice(tr('This reply is not available to check.'));
         return;
       }
       case 'reload': {
@@ -971,7 +1086,7 @@ wss.on('connection', (ws, req) => {
       }
       case 'handoff': {
         const why = manager.get(msg.sessionId)?.handoffNow();
-        if (why) sendTo(ws, { type: 'notice', tone: 'info', message: `Can't hand off: ${why}` });
+        if (why) sendTo(ws, { type: 'notice', tone: 'info', message: tr('Can\'t hand off: {why}', { why }) });
         return;
       }
       case 'handoff-dismiss':
@@ -979,47 +1094,59 @@ wss.on('connection', (ws, req) => {
         return;
       case 'remote-control': {
         const why = await manager.get(msg.sessionId)?.setRemoteControl(msg.on);
-        if (why) sendTo(ws, { type: 'notice', message: `Remote Control is off: ${why}` });
+        if (why) sendTo(ws, { type: 'notice', message: tr('Remote Control is off: {why}', { why }) });
         return;
       }
       case 'link-invite':
       case 'link-join': {
         const s = manager.get(msg.sessionId);
-        if (!s) return sendTo(ws, { type: 'notice', message: 'That session is not open.' });
+        if (!s) return sendTo(ws, { type: 'notice', message: tr('That session is not open.') });
         const why = msg.type === 'link-join' ? await links.join(s.linkHost, msg.code, msg.relay) : await links.invite(s.linkHost);
         if (why) sendTo(ws, { type: 'notice', message: why });
         return;
       }
       case 'link-answer':
-        links.answer(msg.sessionId, msg.accept);
+        links.answer(msg.sessionId, msg.accept, msg.requestId!);
         return;
       case 'link-note':
         links.note(msg.sessionId, msg.text);
         return;
       case 'link-forward':
-        links.forward(msg.sessionId, msg.itemId);
+        links.forward(msg.sessionId, [msg.itemId]);
         return;
       case 'link-seen':
         links.seen(msg.sessionId);
         return;
       case 'link-forward-all':
-        links.forward(msg.sessionId, null);
+        links.forward(msg.sessionId, msg.itemIds!);
         return;
-      case 'link-secret':
-        links.secret(msg.sessionId, msg.name, msg.value);
+      case 'link-secret': {
+        const why = links.secret(msg.sessionId, msg.name, msg.value);
+        sendTo(ws, { type: 'link-secret-result', sessionId: msg.sessionId, ok: !why, ...(why ? { error: tr('Not sent: {why}', { why }) } : {}) });
         return;
+      }
       case 'link-wake':
-        links.setWake(msg.sessionId, msg.on);
+        links.setAgent(msg.sessionId, msg.on ? 'tell' : 'off');
+        return;
+      case 'link-agent':
+        links.setAgent(msg.sessionId, msg.mode);
+        return;
+      case 'link-draft':
+        links.settleDraft(msg.sessionId, msg.itemId, msg.send);
+        return;
+      // The value goes to this socket only, never to the broadcast.
+      case 'link-reveal':
+        sendTo(ws, { type: 'link-reveal', sessionId: msg.sessionId, itemId: msg.itemId, value: links.reveal(msg.sessionId, msg.itemId) });
         return;
       case 'link-move': {
         const s = manager.get(msg.sessionId);
-        const why = s ? links.move(s.linkHost, msg.from) : 'That session is not open.';
+        const why = s ? links.move(s.linkHost, msg.from) : tr('That session is not open.');
         if (why) sendTo(ws, { type: 'notice', message: why });
         return;
       }
       case 'link-env': {
-        const r = await links.env(msg.sessionId, msg.itemId, msg.path);
-        sendTo(ws, { type: 'notice', message: r.message, ...(r.ok ? { tone: 'info' as const } : {}) });
+        const r = await links.env(msg.sessionId, msg.itemId, msg.path, msg.replace === true);
+        sendTo(ws, { type: 'link-env-result', sessionId: msg.sessionId, itemId: msg.itemId, path: msg.path, ...r });
         return;
       }
       case 'link-close':
@@ -1067,7 +1194,7 @@ wss.on('connection', (ws, req) => {
       // The source writes a focused handoff through the same tool used by a chat request.
       case 'request-session': {
         const s = await manager.wake(msg.sessionId);
-        if (!s) return sendTo(ws, { type: 'notice', message: 'That session is not open.' });
+        if (!s) return sendTo(ws, { type: 'notice', message: tr('That session is not open.') });
         s.send(`I want to take work to a new session in ${JSON.stringify(msg.folder)}.\nFocus and instruction: ${msg.instruction}\n\nWrite a focused handoff of the relevant context, without copying raw messages, and call the app open_session tool with this folder and instruction. The new session should start working right away. Keep this source session open.`);
         return;
       }
@@ -1077,7 +1204,7 @@ wss.on('connection', (ws, req) => {
           const s = await manager.switchProvider(msg.sessionId, msg.model, msg.effort);
           sendTo(ws, { type: 'opened', sessionId: s.id });
         } catch (err) {
-          sendTo(ws, { type: 'notice', message: `Can't switch: ${errText(err)}` });
+          sendTo(ws, { type: 'notice', message: tr('Can\'t switch: {error}', { error: errText(err) }) });
         }
         return;
       // The asking client moves to the new tab; the source tab is untouched.
@@ -1086,7 +1213,7 @@ wss.on('connection', (ws, req) => {
           const s = await manager.branch(msg.sessionId, msg.item, !!msg.worktree);
           sendTo(ws, { type: 'opened', sessionId: s.id });
         } catch (err) {
-          sendTo(ws, { type: 'notice', message: `Can't branch: ${errText(err)}` });
+          sendTo(ws, { type: 'notice', message: tr('Can\'t branch: {error}', { error: errText(err) }) });
         }
         return;
       case 'continue-in-worktree':
@@ -1094,7 +1221,7 @@ wss.on('connection', (ws, req) => {
           const s = await manager.continueInWorktree(msg.sessionId, msg.viewRoot);
           sendTo(ws, { type: 'opened', sessionId: s.id });
         } catch (err) {
-          sendTo(ws, { type: 'notice', message: `Can't continue in worktree: ${errText(err)}` });
+          sendTo(ws, { type: 'notice', message: tr('Can\'t continue in worktree: {error}', { error: errText(err) }) });
         }
         return;
       case 'list-past':
@@ -1117,6 +1244,17 @@ wss.on('connection', (ws, req) => {
         return;
       case 'round-answer':
         manager.get(msg.sessionId)?.answerChoice(msg.id, { picks: msg.answers.map((a) => ({ option: a.option, note: a.note.trim() })), extra: (msg.extra ?? '').trim() });
+        return;
+      case 'practice-start':
+      case 'practice-answer':
+      case 'practice-hint':
+      case 'practice-skip':
+      case 'practice-report':
+      case 'practice-reason':
+      case 'practice-next':
+      case 'practice-end':
+      case 'practice-save':
+        manager.get(msg.sessionId)?.practiceMessage(msg);
         return;
       case 'page-theme':
         setPageTheme(msg.theme);
@@ -1146,7 +1284,7 @@ wss.on('connection', (ws, req) => {
         return;
       case 'replay-load': {
         // A card relayed into the commander can outlive its session being open; it then says so instead of loading forever.
-        const info = (await manager.get(msg.sessionId)?.replay(msg.id)) ?? { title: 'Replay', pages: [], error: 'This replay is not available while its session is not open' };
+        const info = (await manager.get(msg.sessionId)?.replay(msg.id)) ?? { title: tr('Replay'), pages: [], error: tr('This replay is not available while its session is not open') };
         sendTo(ws, { type: 'replay', sessionId: msg.sessionId, id: msg.id, ...info });
         return;
       }
@@ -1160,21 +1298,21 @@ wss.on('connection', (ws, req) => {
         const cwd = await s?.workRoots.authorize(msg.viewRoot);
         const state = s && cwd
           ? await github.state(cwd, cwd !== s.cwd || !!(await gitBlocked(s)), msg.fresh === true)
-          : { ...emptyState('missing', Date.now(), VIEW_ROOT_ERROR), busy: true };
+          : { ...emptyState('missing', Date.now(), viewRootError()), busy: true };
         sendTo(ws, { type: 'gh-state', sessionId: msg.sessionId, viewRoot: msg.viewRoot, state });
         return;
       }
       case 'gh-list': {
         const s = manager.get(msg.sessionId);
         const cwd = await s?.workRoots.authorize(msg.viewRoot);
-        const list = cwd ? await github.list(cwd, msg.kind) : { kind: msg.kind, error: VIEW_ROOT_ERROR };
+        const list = cwd ? await github.list(cwd, msg.kind) : { kind: msg.kind, error: viewRootError() };
         sendTo(ws, { type: 'gh-list', sessionId: msg.sessionId, viewRoot: msg.viewRoot, ...list });
         return;
       }
       case 'gh-diff': {
         const s = manager.get(msg.sessionId);
         const cwd = await s?.workRoots.authorize(msg.viewRoot);
-        const r = cwd ? await repoDiff(cwd, msg.spec).catch((err) => (console.error('gh diff failed:', err), { diff: null, error: 'Could not read this diff.' })) : { diff: null, error: VIEW_ROOT_ERROR };
+        const r = cwd ? await repoDiff(cwd, msg.spec).catch((err) => (console.error('gh diff failed:', err), { diff: null, error: tr('Could not read this diff.') })) : { diff: null, error: viewRootError() };
         sendTo(ws, { type: 'gh-diff', sessionId: msg.sessionId, viewRoot: msg.viewRoot, key: msg.key, req: msg.req, ...r });
         return;
       }
@@ -1183,10 +1321,10 @@ wss.on('connection', (ws, req) => {
         const reply = { type: 'gh-done', sessionId: msg.sessionId, viewRoot: msg.viewRoot, req: msg.req } as const;
         if (refused) return sendTo(ws, { ...reply, error: refused });
         const s = manager.get(msg.sessionId);
-        if (!s) return sendTo(ws, { ...reply, error: 'This session is closed.' });
+        if (!s) return sendTo(ws, { ...reply, error: tr('This session is closed.') });
         const cwd = await s.workRoots.authorize(msg.viewRoot);
-        if (!cwd) return sendTo(ws, { ...reply, error: VIEW_ROOT_ERROR });
-        if (cwd !== s.cwd) return sendTo(ws, { ...reply, error: 'This folder is open for viewing only.' });
+        if (!cwd) return sendTo(ws, { ...reply, error: viewRootError() });
+        if (cwd !== s.cwd) return sendTo(ws, { ...reply, error: tr('This folder is open for viewing only.') });
         const r = await github.action(s.cwd, () => gitBlocked(s), msg.action, async (branch) => (await manager.openBranch(s.id, branch)).id);
         if (!r.error && ['checkout', 'checkout-pr', 'create-branch'].includes(msg.action.kind)) s.refreshBranch();
         sendTo(ws, { ...reply, ...r });
@@ -1197,7 +1335,7 @@ wss.on('connection', (ws, req) => {
       case 'changes-revert':
       case 'changes-undo': {
         const s = manager.get(msg.sessionId);
-        const r = !s ? { error: 'This session is closed', undo: null }
+        const r = !s ? { error: tr('This session is closed'), undo: null }
           : msg.type === 'changes-revert' ? await s.revertChange(msg.id, msg.path, msg.hunk ?? null) : await s.undoRevert(msg.undo);
         sendTo(ws, { type: 'changes-reverted', sessionId: msg.sessionId, req: msg.req, ...r });
         return;
@@ -1246,7 +1384,7 @@ wss.on('connection', (ws, req) => {
       case 'history-load': {
         const { sessionId, before, until, id } = msg;
         const s = manager.get(sessionId);
-        const reply: ServerMessage = await (s ? s.history(before, until, id) : Promise.reject(new Error('The session is closed'))).then(
+        const reply: ServerMessage = await (s ? s.history(before, until, id) : Promise.reject(new Error(tr('The session is closed')))).then(
           (page) => ({ type: 'history', sessionId, before, ...page }),
           (err) => ({ type: 'history', sessionId, before, events: [], older: before, error: String(err) }),
         );
@@ -1256,7 +1394,7 @@ wss.on('connection', (ws, req) => {
       case 'history-find': {
         const { sessionId, query } = msg;
         const s = manager.get(sessionId);
-        const reply: ServerMessage = await (s ? s.find(query) : Promise.reject(new Error('The session is closed'))).then(
+        const reply: ServerMessage = await (s ? s.find(query) : Promise.reject(new Error(tr('The session is closed')))).then(
           (r) => ({ type: 'history-found', sessionId, query, ...r }),
           (err) => ({ type: 'history-found', sessionId, query, hits: [], more: false, error: String(err) }),
         );
@@ -1268,7 +1406,7 @@ wss.on('connection', (ws, req) => {
         const { sessionId, path, viewRoot } = msg;
         const s = manager.get(sessionId);
         const cwd = await s?.workRoots.authorize(viewRoot);
-        const error = { error: VIEW_ROOT_ERROR };
+        const error = { error: viewRootError() };
         if (msg.type === 'tree-list') sendTo(ws, { type: 'tree', sessionId, path, viewRoot, ...(cwd ? await listTree(cwd, path) : error) });
         else sendTo(ws, { type: 'tree-file', sessionId, path, viewRoot, ...(cwd ? await readTree(cwd, path) : { ...error, text: null, size: 0, binary: false, tooLarge: false }) });
         return;
@@ -1276,13 +1414,13 @@ wss.on('connection', (ws, req) => {
       case 'tree-find': {
         const s = manager.get(msg.sessionId);
         const cwd = await s?.workRoots.authorize(msg.viewRoot);
-        sendTo(ws, { type: 'tree-found', sessionId: msg.sessionId, viewRoot: msg.viewRoot, query: msg.query, ...(cwd ? await findTree(cwd, msg.query) : { error: VIEW_ROOT_ERROR }) });
+        sendTo(ws, { type: 'tree-found', sessionId: msg.sessionId, viewRoot: msg.viewRoot, query: msg.query, ...(cwd ? await findTree(cwd, msg.query) : { error: viewRootError() }) });
         return;
       }
       case 'mention-find':
       case 'mention-list': {
         const s = manager.get(msg.sessionId);
-        if (!s) return sendTo(ws, { type: 'mentions', req: msg.req, entries: [], more: false, error: 'The session is closed' });
+        if (!s) return sendTo(ws, { type: 'mentions', req: msg.req, entries: [], more: false, error: tr('The session is closed') });
         const r = msg.type === 'mention-find' ? await findMentions(s.cwd, msg.query) : await listMentions(s.cwd, msg.path);
         sendTo(ws, 'error' in r ? { type: 'mentions', req: msg.req, entries: [], more: false, error: r.error } : { type: 'mentions', req: msg.req, ...r });
         return;
@@ -1334,7 +1472,7 @@ wss.on('connection', (ws, req) => {
         return calls.undo(ws, msg.callId, msg.id);
       case 'voice-recap': {
         const s = manager.get(msg.sessionId);
-        if (s) manager.voice.request(msg.sessionId, msg.reply, msg.prompt, msg.text, s.provider, ws);
+        if (s) manager.voice.request(msg.sessionId, msg.reply, msg.prompt, msg.text, s.provider, ws, s.accountId);
         return;
       }
       case 'voice-preview': {
@@ -1347,7 +1485,7 @@ wss.on('connection', (ws, req) => {
         manager.voice.cancelPreview(ws, msg.id); return;
       case 'replay-voice': {
         const s = manager.get(msg.sessionId);
-        if (s) manager.voice.narrate(msg.sessionId, msg.id, () => s.replayText(msg.id), s.provider, ws);
+        if (s) manager.voice.narrate(msg.sessionId, msg.id, () => s.replayText(msg.id), s.provider, ws, s.accountId);
         return;
       }
       case 'voice-line': {
@@ -1419,7 +1557,7 @@ wss.on('connection', (ws, req) => {
         return;
       case 'claude-models':
         try {
-          sendTo(ws, { type: 'claude-models', models: await claudeModels(), error: null });
+          sendTo(ws, { type: 'claude-models', models: await claudeModels(msg.accountId), error: null });
         } catch (err) {
           sendTo(ws, { type: 'claude-models', models: [], error: errText(err) });
         }
@@ -1523,32 +1661,32 @@ wss.on('connection', (ws, req) => {
       case 'explain': {
         const { sessionId, thread, excerpt, turns, question, deep } = msg;
         const s = manager.get(sessionId);
-        if (!s) return sendTo(ws, { type: 'explain-error', sessionId, thread, index: turns.length, error: 'That session is no longer open' });
+        if (!s) return sendTo(ws, { type: 'explain-error', sessionId, thread, index: turns.length, error: tr('That session is no longer open') });
         void s.explain({ thread, excerpt, turns, question }, !!deep, (e) => sendTo(ws, e));
         return;
       }
       case 'skills-load': {
         const s = msg.sessionId ? manager.get(msg.sessionId) : undefined;
         try {
-          const catalog = await skillCatalog(s?.cwd ?? null, s?.commands().map((c) => c.name) ?? []);
+          const catalog = await skillCatalog(s?.cwd ?? null, s?.commands().map((c) => c.name) ?? [], s?.accountId);
           sendRaw(ws, JSON.stringify({ type: 'skills', catalog, used: await skillUsage() } satisfies ServerMessage));
         } catch (err) {
-          sendTo(ws, { type: 'notice', message: `Could not list skills: ${errText(err)}` });
+          sendTo(ws, { type: 'notice', message: tr('Could not list skills: {error}', { error: errText(err) }) });
         }
         return;
       }
       case 'skills-suggest': {
         const { sessionId, draft, deep } = msg;
         const s = manager.get(sessionId);
-        if (!s) return sendTo(ws, { type: 'skills-suggested', sessionId, picks: [], error: 'That session is no longer open' });
+        if (!s) return sendTo(ws, { type: 'skills-suggested', sessionId, picks: [], error: tr('That session is no longer open') });
         try {
           if (deep) sendTo(ws, { type: 'skills-suggest-step', sessionId, step: 0 });
-          const catalog = await skillCatalog(s.cwd, s.commands().map((c) => c.name));
+          const catalog = await skillCatalog(s.cwd, s.commands().map((c) => c.name), s.accountId);
           // Deep: the toggles choose the parts of the chat; the session summary is its chapter titles.
           const ctx = deep ? { draft, titles: deep.summary ? s.skillContext().titles : [], turns: deep.recent ? s.skillContext(6).turns : [] } : { draft, ...s.skillContext() };
           const r = deep
-            ? await skillSuggest.runDeep(catalog, ctx, deep, s.provider, (step) => sendTo(ws, { type: 'skills-suggest-step', sessionId, step }))
-            : await skillSuggest.run(catalog, ctx, s.provider);
+            ? await skillSuggest.runDeep(catalog, ctx, deep, s.provider, (step) => sendTo(ws, { type: 'skills-suggest-step', sessionId, step }), s.accountId)
+            : await skillSuggest.run(catalog, ctx, s.provider, s.accountId);
           if (r) sendTo(ws, { type: 'skills-suggested', sessionId, ...r });
         } catch (err) {
           sendTo(ws, { type: 'skills-suggested', sessionId, picks: [], error: errText(err) });
@@ -1566,8 +1704,8 @@ wss.on('connection', (ws, req) => {
         const cwd = s?.cwd ?? null;
         const slash = s?.commands().map((c) => c.name) ?? [];
         try {
-          const catalog = await skillCatalog(cwd, slash);
-          const r = await skillOrganize.run(catalog, s?.provider, (done, total) => sendTo(ws, { type: 'skills-organize-progress', done, total }));
+          const catalog = await skillCatalog(cwd, slash, s?.accountId);
+          const r = await skillOrganize.run(catalog, s?.provider, (done, total) => sendTo(ws, { type: 'skills-organize-progress', done, total }), s?.accountId);
           if (r) sendTo(ws, { type: 'skills-organized', ...r });
         } catch (err) {
           sendTo(ws, { type: 'skills-organized', found: 0, checked: 0, error: errText(err) });
@@ -1575,7 +1713,7 @@ wss.on('connection', (ws, req) => {
         // Stopped or not, what earlier batches stored shows at once.
         invalidateSkills();
         try {
-          sendRaw(ws, JSON.stringify({ type: 'skills', catalog: await skillCatalog(cwd, slash), used: await skillUsage() } satisfies ServerMessage));
+          sendRaw(ws, JSON.stringify({ type: 'skills', catalog: await skillCatalog(cwd, slash, s?.accountId), used: await skillUsage() } satisfies ServerMessage));
         } catch {}
         return;
       }
@@ -1583,15 +1721,16 @@ wss.on('connection', (ws, req) => {
         skillOrganize.stop();
         return;
       case 'close':
-        return mutate('Close', () => manager.close(msg.sessionId));
+        return mutate((error) => tr('Close failed: {error}', { error }), () => manager.close(msg.sessionId));
       case 'rename':
-        return mutate('Rename', () => manager.rename(msg.id, oneLine(msg.title, 80)));
+        return mutate((error) => tr('Rename failed: {error}', { error }), () => manager.rename(msg.id, oneLine(msg.title, 80)));
       case 'retitle':
-        return mutate('New title', () => manager.retitle(msg.id));
+        return mutate((error) => tr('New title failed: {error}', { error }), () => manager.retitle(msg.id));
       case 'archive':
-        return mutate(msg.archived ? 'Archive' : 'Unarchive', () => manager.setArchived(msg.id, msg.archived));
+        return mutate((error) => tr(msg.archived ? 'Archive failed: {error}' : 'Unarchive failed: {error}', { error }), () => manager.setArchived(msg.id, msg.archived));
       case 'delete':
-        return mutate('Delete', () => manager.remove(msg.id, !!msg.worktree));
+        // Clients match this prefix and translate it when they draw it.
+        return mutate((error) => `Delete failed: ${error}`, () => manager.remove(msg.id, !!msg.worktree));
       case 'find-dirs':
         sendTo(ws, { type: 'found', query: msg.query, dirs: await findDirs(msg.query) });
         return;
@@ -1621,21 +1760,21 @@ wss.on('connection', (ws, req) => {
           });
           sendTo(ws, { type: 'opened', sessionId: s.id });
         } catch (err) {
-          sendTo(ws, { type: 'notice', message: `Can't open the commander: ${errText(err)}` });
+          sendTo(ws, { type: 'notice', message: tr('Can\'t open the commander: {error}', { error: errText(err) }) });
         }
         return;
       case 'commander-consult':
         try {
           manager.consultCommander(msg.sessionId, msg.id);
         } catch (err) {
-          sendTo(ws, { type: 'notice', message: `Can't ask the commander: ${errText(err)}` });
+          sendTo(ws, { type: 'notice', message: tr('Can\'t ask the commander: {error}', { error: errText(err) }) });
         }
         return;
       case 'commander-auto':
         try {
           manager.setAutoApprove(msg.on);
         } catch (err) {
-          sendTo(ws, { type: 'notice', message: `Can't change auto-approve: ${errText(err)}` });
+          sendTo(ws, { type: 'notice', message: tr('Can\'t change auto-approve: {error}', { error: errText(err) }) });
         }
         return;
       case 'commander-log-read':
@@ -1645,7 +1784,7 @@ wss.on('connection', (ws, req) => {
         // In memory before any await, so a commander-open sent right after finds it on.
         manager.setCommanderPower(msg.on);
         const error = await saveSettings({ commander: msg.on });
-        if (error) sendTo(ws, { type: 'notice', message: `The Commander's switch was not saved: ${error}` });
+        if (error) sendTo(ws, { type: 'notice', message: tr('The Commander\'s switch was not saved: {error}', { error }) });
         return;
       }
       case 'open':
@@ -1654,7 +1793,7 @@ wss.on('connection', (ws, req) => {
           const s =
             msg.type === 'open'
               ? await manager.openNew(msg.cwd, {
-                ...(msg.model !== undefined ? config.providerDefaults[providerOf(msg.model)] : tabDefaults(config.defaults)),
+                ...(msg.model !== undefined ? config.providerDefaults[providerOf(msg.model)] : config.defaults),
                 ...(msg.mode ? { mode: msg.mode } : {}), ...(msg.model !== undefined ? { model: msg.model } : {}), ...(msg.effort ? { effort: msg.effort } : {}),
                 ...(msg.speed ? { speed: msg.speed } : {}),
                 ...(msg.codexAgentSpeed ? { codexAgentSpeed: msg.codexAgentSpeed } : {}),
@@ -1671,7 +1810,7 @@ wss.on('connection', (ws, req) => {
   ws.on('message', (data) => {
     onMessage(data).catch((err) => {
       console.log(`ws message failed: ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
-      sendTo(ws, { type: 'notice', message: `Something went wrong: ${errText(err)}` });
+      sendTo(ws, { type: 'notice', message: tr('Something went wrong: {error}', { error: errText(err) }) });
     });
   });
 
@@ -1716,9 +1855,13 @@ onEngineOpened((mode, gen) => {
   const msg: ServerMessage = { type: 'engine-opened', mode, gen };
   for (const c of wss.clients) sendTo(c, msg);
 });
+connect.subscribe(sendAccounts);
 login.subscribe((state) => {
   const msg: ServerMessage = { type: 'login', login: state };
-  for (const c of wss.clients) sendTo(c, msg);
+  for (const c of wss.clients) {
+    sendTo(c, msg);
+    if (accountClients.has(c)) sendTo(c, { type: 'claude-account-login', accountId: 'main', login: state });
+  }
 });
 updater.subscribe((update) => {
   const msg: ServerMessage = { type: 'update', update };
@@ -1812,6 +1955,7 @@ function shutdown(why: 'quit' | NodeJS.Signals) {
   const cliGone = manager.closeAll();
   terminal.close();
   login.close();
+  for (const flow of accountLogins.values()) flow.close();
   codex.close();
   stopHelper();
   stt.close();

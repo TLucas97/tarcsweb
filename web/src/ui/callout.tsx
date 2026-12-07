@@ -1,11 +1,12 @@
 import type { ReactNode } from 'react';
+import { tr } from '../i18n.ts';
 import { InlineText } from '../InlineText.tsx';
 import { schema, type Data, type Tone } from './callout.schema.ts';
 import { Card } from './card.tsx';
 import { defineUi } from './define.ts';
 import { pop, rise, type Stage } from './motion.ts';
 
-const NAME: Record<Tone, string> = { note: 'Note', tip: 'Tip', warning: 'Warning', risk: 'Risk' };
+const NAME: Record<Tone, string> = { note: tr('Note'), tip: tr('Tip'), warning: tr('Warning'), risk: tr('Risk') };
 const svg = (d: ReactNode) => (
   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{d}</svg>
 );
@@ -41,4 +42,4 @@ function Callout({ b }: { b: Data }) {
   );
 }
 
-export const callout = defineUi({ schema, Component: Callout, label: 'Building note…' });
+export const callout = defineUi({ schema, Component: Callout, label: tr('Building note…') });

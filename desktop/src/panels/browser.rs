@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::{
     dock::led::{Led, LedPattern},
     live_frame::input::{is_paste, key_input, modifiers},
@@ -412,7 +413,7 @@ impl Desktop {
         let owner = cx.entity();
         let desktop = cx.weak_entity();
         let address =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search or enter address"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search or enter address")));
         let captures = self.panel_ui.browser_captures.clone();
         let view = cx.new(|cx: &mut Context<BrowserView>| {
             cx.observe_in(&owner, window, |view: &mut BrowserView, owner, window, cx| {
@@ -529,7 +530,7 @@ impl Desktop {
         };
         let body = view.clone();
         let desktop = cx.weak_entity();
-        let overlay = FocusOverlay::new("Browser", self.palette, FocusMode::Fill, move |_, _, _| {
+        let overlay = FocusOverlay::new(tr("Browser"), self.palette, FocusMode::Fill, move |_, _, _| {
             body.clone()
         })
         .actions({
@@ -608,7 +609,7 @@ impl BrowserView {
                 self.recordings_loaded = false;
                 if self.capture_owner.take().is_some() {
                     self.captures.borrow_mut().release_owner_if_empty();
-                    self.feedback = Some("The screenshot could not be loaded.".into());
+                    self.feedback = Some(tr("The screenshot could not be loaded.").into());
                 }
             }
         }
@@ -685,7 +686,7 @@ impl BrowserView {
         let svg = cx.svg_renderer();
         let read = cx.background_spawn(async move {
             let bytes = crate::server::read_browser_capture(web_port, &item.src)
-                .ok_or_else(|| "The screenshot could not be loaded.".to_owned())?;
+                .ok_or_else(|| tr("The screenshot could not be loaded.").to_owned())?;
             let (upload, preview) = Desktop::prepare_browser_capture(bytes, id, &item.name, &svg)?;
             Ok(Capture { id, upload, preview, details: item.text, marked: false })
         });
@@ -729,9 +730,9 @@ impl BrowserView {
         let Some(session) = app.store.current.as_ref().filter(|_| app.can_write()) else { return };
         let mut tray = self.captures.borrow_mut();
         if tray.items.len() + tray.loading >= MAX_CAPTURES {
-            self.feedback = Some("The tray is full. Attach or remove captures first.".into());
+            self.feedback = Some(tr("The tray is full. Attach or remove captures first.").into());
         } else if (tray.loading > 0 || !tray.items.is_empty()) && tray.owner.as_ref() != Some(session) {
-            self.feedback = Some("Attach or clear the captures before starting another tray.".into());
+            self.feedback = Some(tr("Attach or clear the captures before starting another tray.").into());
         } else {
             tray.owner = Some(session.clone());
             tray.issued += 1;
@@ -753,15 +754,15 @@ impl BrowserView {
             .map(|session| session.name.as_str());
         let busy = tray.loading > 0 || self.capture_owner.is_some();
         let count = tray.items.len();
-        Some(div().id("browser-captures").role(Role::Group).aria_label("Captures")
+        Some(div().id("browser-captures").role(Role::Group).aria_label(tr("Captures"))
             .flex().flex_col().flex_none().gap(px(6.)).mt(px(8.)).px(px(12.)).py(px(8.))
             .border_1().border_color(p.line).rounded(px(10.)).bg(p.surface).text_size(px(12.))
             .child(div().flex().items_center().gap(px(8.))
                 .child(div().flex_none().font_weight(FontWeight::MEDIUM)
-                    .child(format!("{count} capture{}", if count == 1 { "" } else { "s" })))
+                    .child(trf(if count == 1 { "{n} capture" } else { "{n} captures" }, &[("n", &count)])))
                 .child(div().flex_1().min_w_0().truncate().text_color(p.muted)
-                    .child(owner_name.map_or_else(|| "Session closed".into(), |name| format!("for {name}"))))
-                .child(Button::new("browser-clear-captures").ghost().xsmall().label("Clear").disabled(busy)
+                    .child(owner_name.map_or_else(|| tr("Session closed").into(), |name| trf("for {name}", &[("name", &name)]))))
+                .child(Button::new("browser-clear-captures").ghost().xsmall().label(tr("Clear")).disabled(busy)
                     .on_click(cx.listener(|view, _, window, cx| {
                         let mut tray = view.captures.borrow_mut();
                         for item in tray.items.drain(..) {
@@ -779,7 +780,7 @@ impl BrowserView {
                         div().relative().flex_none().w(px(48.)).h(px(36.))
                             .child(Button::new(("edit-capture", index)).ghost().p(px(0.)).size_full().rounded(px(6.))
                                 .border_1().border_color(p.line)
-                                .accessibility_label(format!("Annotate capture {}", index + 1)).tooltip("Annotate capture")
+                                .accessibility_label(trf("Annotate capture {n}", &[("n", &(index + 1))])).tooltip(tr("Annotate capture"))
                                 .child(div().relative().size_full().rounded(px(6.)).overflow_hidden()
                                     .child(img(item.preview.clone()).size_full().object_fit(ObjectFit::Contain))
                                     .when(item.marked, |tile| tile.child(div().absolute().right(px(3.)).bottom(px(3.))
@@ -790,7 +791,7 @@ impl BrowserView {
                             .child(div().absolute().top(px(-5.)).right(px(-5.))
                                 .child(Button::new(("remove-capture", index)).ghost().size(px(18.)).p(px(0.))
                                     .rounded_full().bg(p.surface).border_1().border_color(p.line).icon(IconName::Close)
-                                    .tooltip("Remove capture").accessibility_label(format!("Remove capture {}", index + 1))
+                                    .tooltip(tr("Remove capture")).accessibility_label(trf("Remove capture {n}", &[("n", &(index + 1))]))
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         let mut tray = view.captures.borrow_mut();
                                         if let Some(index) = tray.items.iter().position(|item| item.id == id) {
@@ -803,7 +804,7 @@ impl BrowserView {
                                         cx.notify();
                                     }))))
                     })))
-                .child(Button::new("browser-attach-captures").primary().small().h(px(28.)).label("Attach")
+                .child(Button::new("browser-attach-captures").primary().small().h(px(28.)).label(tr("Attach"))
                     .disabled(busy || owner_name.is_none() || !app.can_write() || self.watch_only)
                     .on_click(cx.listener(|view, _, window, cx| view.attach_captures(window, cx)))))
             .into_any_element())
@@ -847,7 +848,7 @@ impl BrowserView {
                 }
             }
             Ok(Err(error)) => self.feedback = Some(error.into()),
-            Err(_) => self.feedback = Some("The captures could not be added to their session.".into()),
+            Err(_) => self.feedback = Some(tr("The captures could not be added to their session.").into()),
         }
         cx.notify();
     }
@@ -867,12 +868,15 @@ impl BrowserView {
             let since = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0., |time| time.as_secs_f64() * 1000.) - rec.since;
-            let label = if saving { "Saving…".to_owned() } else { recording_clock(since) };
+            let label = if saving { tr("Saving…").to_owned() } else { recording_clock(since) };
+            if !saving {
+                crate::display_time::elapsed(rec.since, rec.since + since, 1000.);
+            }
             Button::new("browser-record")
                 .ghost().xsmall().h(px(22.)).px(px(9.)).rounded_full()
                 .border_1().border_color(p.line2)
-                .accessibility_label(if saving { "Saving the recording" } else { "Stop recording" })
-                .tooltip(if saving { "Saving the recording" } else { "Stop recording" })
+                .accessibility_label(if saving { tr("Saving the recording") } else { tr("Stop recording") })
+                .tooltip(if saving { tr("Saving the recording") } else { tr("Stop recording") })
                 .disabled(saving || !self.live())
                 .child(div().flex().items_center().gap(px(6.))
                     .child(div().size(px(7.)).rounded_full().bg(if saving { p.faint } else { p.red }))
@@ -880,7 +884,7 @@ impl BrowserView {
                 .on_click(cx.listener(|view, _, _, _| view.socket.send(Command::Record { on: false })))
         } else {
             self.button(
-                "browser-record", IconName::CircleDot, "Record a video of this tab",
+                "browser-record", IconName::CircleDot, tr("Record a video of this tab"),
                 !self.live(), Command::Record { on: true }, cx,
             )
         };
@@ -895,7 +899,7 @@ impl BrowserView {
             .child(self.button(
                 "browser-power",
                 IconName::Power,
-                if running { "Stop the browser" } else { "Start the browser" },
+                if running { tr("Stop the browser") } else { tr("Start the browser") },
                 !self.linked || self.watch_only,
                 if running { Command::Stop } else { Command::Start },
                 cx,
@@ -910,8 +914,8 @@ impl BrowserView {
         if self.recording_notice_dismissed.as_deref() == Some(key) {
             return None;
         }
-        let label = error.map(|error| format!("Recording failed: {error}"))
-            .or_else(|| saved.map(|video| format!("Recording saved · {}", recording_clock(video.ms))))?;
+        let label = error.map(|error| trf("Recording failed: {error}", &[("error", &error)]))
+            .or_else(|| saved.map(|video| trf("Recording saved · {duration}", &[("duration", &recording_clock(video.ms))])))?;
         let key = key.to_owned();
         Some(div().id("browser-recording-notice")
             .role(Role::Status)
@@ -919,7 +923,7 @@ impl BrowserView {
             .text_color(if error.is_some() { p.red } else { p.muted })
             .child(div().flex_1().min_w_0().truncate().child(label))
             .child(Button::new("browser-recording-dismiss")
-                .ghost().xsmall().icon(IconName::Close).accessibility_label("Dismiss")
+                .ghost().xsmall().icon(IconName::Close).accessibility_label(tr("Dismiss"))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.recording_notice_dismissed = Some(key.clone());
                     cx.notify();
@@ -934,26 +938,26 @@ impl BrowserView {
         })?;
         let setup = state.claude.as_ref()?;
         let steps = [
-            ("Add the Claude extension", setup.extension),
-            ("Connect Claude Code", setup.host),
-            ("Sign in", setup.signed_in),
+            (tr("Add the Claude extension"), setup.extension),
+            (tr("Connect Claude Code"), setup.host),
+            (tr("Sign in"), setup.signed_in),
         ];
         let step = steps.iter().position(|(_, done)| !done)?;
         let dismissed = self.dismissed_setup_step == Some(step);
         let action = if state.setup_window {
-            self.button("browser-setup-close", IconName::Close, "Close the setup window", false,
-                Command::SetupWindow { open: false }, cx).label("Close the setup window")
+            self.button("browser-setup-close", IconName::Close, tr("Close the setup window"), false,
+                Command::SetupWindow { open: false }, cx).label(tr("Close the setup window"))
         } else if setup.desktop && step != 1 {
-            self.button("browser-setup-open", IconName::ExternalLink, "Open setup window", false,
-                Command::SetupWindow { open: true }, cx).label("Open setup window")
+            self.button("browser-setup-open", IconName::ExternalLink, tr("Open setup window"), false,
+                Command::SetupWindow { open: true }, cx).label(tr("Open setup window"))
         } else if step == 1 {
-            self.button("browser-setup-check", IconName::RotateCw, "Check again", false,
-                Command::ClaudeCheck, cx).label("Check again")
+            self.button("browser-setup-check", IconName::RotateCw, tr("Check again"), false,
+                Command::ClaudeCheck, cx).label(tr("Check again"))
         } else {
             let (label, url) = if step == 0 {
-                ("Open Web Store", "https://chromewebstore.google.com/detail/claude/fcoeoabgfenejglbffodgkkbkcdhcgfn")
+                (tr("Open Web Store"), "https://chromewebstore.google.com/detail/claude/fcoeoabgfenejglbffodgkkbkcdhcgfn")
             } else {
-                ("Open sign-in", "chrome-extension://fcoeoabgfenejglbffodgkkbkcdhcgfn/sidepanel.html")
+                (tr("Open sign-in"), "chrome-extension://fcoeoabgfenejglbffodgkkbkcdhcgfn/sidepanel.html")
             };
             self.button("browser-setup-tab", IconName::ExternalLink, label, !self.live(),
                 Command::TabOpen { url: url.into() }, cx).label(label)
@@ -961,16 +965,16 @@ impl BrowserView {
         .w_auto().px(px(10.)).h(px(28.));
 
         Some(div().id("browser-claude-setup").role(Role::Group)
-            .aria_label("Set up Claude in Chrome")
+            .aria_label(tr("Set up Claude in Chrome"))
             .flex().flex_col().flex_none()
             .max_h(viewport * 0.5).overflow_y_scroll()
             .mx(px(8.)).mb(px(8.)).px(px(10.)).py(px(8.))
             .border_1().border_color(p.line).rounded(px(8.))
             .child(div().flex().items_center().justify_between().gap(px(8.))
-                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child("Set up Claude in Chrome"))
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child(tr("Set up Claude in Chrome")))
                 .child(Button::new("browser-setup-toggle").ghost().xsmall()
                     .icon(if dismissed { IconName::ChevronDown } else { IconName::Close })
-                    .accessibility_label(if dismissed { "Show setup" } else { "Dismiss setup" })
+                    .accessibility_label(if dismissed { tr("Show setup") } else { tr("Dismiss setup") })
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.dismissed_setup_step = (!dismissed).then_some(step);
                         cx.notify();
@@ -1129,6 +1133,12 @@ impl BrowserView {
 
 impl Render for BrowserView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::display_time::render(window, cx, |window, cx| self.render_content(window, cx))
+    }
+}
+
+impl BrowserView {
+    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let desktop = self
             .desktop
             .upgrade()
@@ -1141,9 +1151,9 @@ impl Render for BrowserView {
         let choice = session.and_then(|session| session.browser_choice.clone().flatten());
         let session_id = session.map(|session| session.id.clone());
         let choice_name = match choice {
-            Some(BrowserChoice::Background) => "Background",
-            Some(BrowserChoice::Chrome) => "My Chrome",
-            _ => "Ask first",
+            Some(BrowserChoice::Background) => tr("Background##browser"),
+            Some(BrowserChoice::Chrome) => tr("My Chrome"),
+            _ => tr("Ask first"),
         };
         let setting = self.desktop.clone();
         let can_write = app.can_write() && !self.watch_only;
@@ -1201,7 +1211,7 @@ impl Render for BrowserView {
             .border_color(p.line)
             .track_focus(&self.focus)
             .tab_stop(true)
-            .aria_label("Type into the page")
+            .aria_label(tr("Type into the page"))
             .when(self.picking, |stage| stage.cursor(CursorStyle::Crosshair))
             .capture_key_down(cx.listener(move |view, event: &gpui::KeyDownEvent, _, cx| {
                 if full && event.keystroke.key == "escape" && !view.live() {
@@ -1305,12 +1315,12 @@ impl Render for BrowserView {
             let stopped = self.watch_only || state.is_some_and(|state| state.status == BrowserStatus::Stopped && state.held);
             let setup_window = state.is_some_and(|state| state.setup_window);
             let message = match state.map(|state| &state.status) {
-                _ if setup_window => "Setup window open",
-                _ if stopped => "The browser is stopped",
-                _ if !self.linked => "Connecting…",
-                Some(BrowserStatus::Starting | BrowserStatus::Stopped) => "Starting Chrome…",
-                Some(BrowserStatus::Error) => "Chrome could not start",
-                _ => "Loading…",
+                _ if setup_window => tr("Setup window open"),
+                _ if stopped => tr("The browser is stopped"),
+                _ if !self.linked => tr("Connecting…"),
+                Some(BrowserStatus::Starting | BrowserStatus::Stopped) => tr("Starting Chrome…"),
+                Some(BrowserStatus::Error) => tr("Chrome could not start"),
+                _ => tr("Loading…"),
             };
             let error = state.and_then(|state| state.error.clone());
             stage = stage.child(
@@ -1341,7 +1351,7 @@ impl Render for BrowserView {
                             status.child(
                                 Button::new("browser-retry").cursor_pointer()
                                     .primary()
-                                    .label(if failed { "Try again" } else { "Start" })
+                                    .label(if failed { tr("Try again") } else { tr("Start") })
                                     .disabled(!self.linked || self.watch_only)
                                     .on_click(cx.listener(|view, _, _, _| {
                                         if !view.watch_only {
@@ -1365,12 +1375,12 @@ impl Render for BrowserView {
                     .p(px(6.))
                     .rounded(px(8.))
                     .bg(p.surface)
-                    .child("Claude is using this tab")
+                    .child(tr("Claude is using this tab"))
                     .child(
                         Button::new("browser-take-over").cursor_pointer()
                             .ghost()
                             .small()
-                            .label("Take over")
+                            .label(tr("Take over"))
                             .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
                                 view.took_over = true;
                                 cx.notify();
@@ -1391,12 +1401,12 @@ impl Render for BrowserView {
                 .flex_col()
                 .gap(px(7.))
                 .overflow_y_scroll()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("Recordings"))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(tr("Recordings")))
                 .when(!self.recordings_loaded || self.recordings.is_empty(), |list| {
                     list.child(div().text_color(p.muted).child(if self.recordings_loaded {
-                        "No recordings yet"
+                        tr("No recordings yet")
                     } else {
-                        "Loading…"
+                        tr("Loading…")
                     }))
                 })
                 .children(self.recordings.iter().map(|recording| {
@@ -1404,7 +1414,7 @@ impl Render for BrowserView {
                         .title
                         .as_ref()
                         .and_then(|title| title.as_deref())
-                        .unwrap_or("Browser recording");
+                        .unwrap_or(tr("Browser recording"));
                     let url = web_url
                         .as_ref()
                         .map(|base| format!("{base}{}", recording.src));
@@ -1422,9 +1432,9 @@ impl Render for BrowserView {
             stage = stage.child(list);
         } else if self.picking || self.feedback.is_some() || self.capture_owner.is_some() || self.captures.borrow().loading > 0 {
             let text = if self.picking {
-                "Click an element to capture it."
+                tr("Click an element to capture it.")
             } else if self.capture_owner.is_some() || self.captures.borrow().loading > 0 {
-                "Capturing…"
+                tr("Capturing…")
             } else {
                 self.feedback.as_deref().unwrap_or("")
             };
@@ -1453,7 +1463,7 @@ impl Render for BrowserView {
             .child(self.button(
                 "browser-back",
                 IconName::ChevronLeft,
-                "Back",
+                tr("Back"),
                 !live || !state.is_some_and(|state| state.can_back),
                 Command::Back,
                 cx,
@@ -1461,7 +1471,7 @@ impl Render for BrowserView {
             .child(self.button(
                 "browser-forward",
                 IconName::ChevronRight,
-                "Forward",
+                tr("Forward"),
                 !live || !state.is_some_and(|state| state.can_forward),
                 Command::Forward,
                 cx,
@@ -1469,7 +1479,7 @@ impl Render for BrowserView {
             .child(self.button(
                 "browser-reload",
                 IconName::RotateCw,
-                "Reload",
+                tr("Reload"),
                 !live,
                 Command::Reload,
                 cx,
@@ -1488,8 +1498,8 @@ impl Render for BrowserView {
                     .small()
                     .icon(crate::dock::chrome_icon(IconName::Scan))
                     .selected(self.picking)
-                    .accessibility_label("Pick elements")
-                    .tooltip("Capture an element")
+                    .accessibility_label(tr("Pick elements"))
+                    .tooltip(tr("Capture an element"))
                     .disabled(!live || !can_write || self.library || self.capture_owner.is_some())
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.picking = !view.picking;
@@ -1505,8 +1515,8 @@ impl Render for BrowserView {
                     .small()
                     .ghost()
                     .icon(crate::dock::chrome_icon(IconName::Camera))
-                    .accessibility_label("Screenshot the page")
-                    .tooltip("Capture the whole page")
+                    .accessibility_label(tr("Screenshot the page"))
+                    .tooltip(tr("Capture the whole page"))
                     .disabled(!live || !can_write || self.capture_owner.is_some())
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.picking = false;
@@ -1518,8 +1528,8 @@ impl Render for BrowserView {
                     .small()
                     .ghost()
                     .icon(IconName::Settings)
-                    .accessibility_label("Test this app with Claude")
-                    .tooltip("Test this app with Claude")
+                    .accessibility_label(tr("Test this app with Claude"))
+                    .tooltip(tr("Test this app with Claude"))
                     .dropdown_menu(move |menu, _, cx| {
                         let enabled = qa_desktop.upgrade().is_some_and(|app| {
                             let app = app.read(cx);
@@ -1529,10 +1539,10 @@ impl Render for BrowserView {
                                     .selected()
                                     .is_some_and(|session| session.caps.slash)
                         });
-                        let mut menu = menu.label("Fills in the composer");
+                        let mut menu = menu.label(tr("Fills in the composer"));
                         for (label, command) in [
-                            ("Learn this app", "/tarcsweb:learn-app"),
-                            ("Validate PR", "/tarcsweb:validate-pr"),
+                            (tr("Learn this app"), "/tarcsweb:learn-app"),
+                            (tr("Validate PR"), "/tarcsweb:validate-pr"),
                         ] {
                             let desktop = qa_desktop.clone();
                             menu =
@@ -1567,7 +1577,7 @@ impl Render for BrowserView {
                         let title = if !tab.title.is_empty() && tab.title != tab.url {
                             tab.title.clone()
                         } else if blank_url(&tab.url) {
-                            "New tab".to_owned()
+                            tr("New tab").to_owned()
                         } else {
                             tab.url.clone()
                         };
@@ -1595,8 +1605,8 @@ impl Render for BrowserView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::Close)
-                                    .accessibility_label("Close browser tab")
-                                    .tooltip("Close tab")
+                                    .accessibility_label(tr("Close browser tab"))
+                                    .tooltip(tr("Close tab"))
                                     .disabled(!live)
                                     .on_click(cx.listener(move |view, _, _, _| {
                                         view.socket.send(Command::TabClose { id: close.clone() })
@@ -1608,7 +1618,7 @@ impl Render for BrowserView {
                 tabs.child(self.button(
                     "browser-new",
                     IconName::Plus,
-                    "New tab",
+                    tr("New tab"),
                     false,
                     Command::TabNew,
                     cx,
@@ -1617,7 +1627,7 @@ impl Render for BrowserView {
         let engine = if self.watch_only
             || state.is_some_and(|state| state.status == BrowserStatus::Stopped)
         {
-            "Stopped"
+            tr("Stopped")
         } else {
             state
                 .and_then(|state| state.engine.as_deref())
@@ -1682,7 +1692,7 @@ impl Render for BrowserView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.ink)
                             .text_size(px(16.))
-                            .child("Browser"),
+                            .child(tr("Browser")),
                     ))
                     .when(full, |header| {
                         header.child(
@@ -1732,19 +1742,19 @@ impl Render for BrowserView {
                             .px(px(6.))
                             .label(choice_name)
                             .dropdown_caret(true)
-                            .accessibility_label(format!(
-                                "Browser for this session's agents: {choice_name}"
+                            .accessibility_label(trf(
+                                "Browser for this session's agents: {name}", &[("name", &choice_name)],
                             ))
                             .disabled(session_id.is_none())
                             .dropdown_menu(move |menu, _, _| {
                                 [
-                                    (None, "Ask first"),
-                                    (Some(BrowserChoice::Background), "Background"),
-                                    (Some(BrowserChoice::Chrome), "My Chrome"),
+                                    (None, tr("Ask first")),
+                                    (Some(BrowserChoice::Background), tr("Background##browser")),
+                                    (Some(BrowserChoice::Chrome), tr("My Chrome")),
                                 ]
                                 .into_iter()
                                 .fold(
-                                    menu.label("Where this session's agents browse"),
+                                    menu.label(tr("Where this session's agents browse")),
                                     |menu, (next, label)| {
                                         let desktop = setting.clone();
                                         let id = session_id.clone();
@@ -1779,11 +1789,11 @@ impl Render for BrowserView {
                                     .icon(crate::dock::chrome_icon(IconName::Film))
                                     .selected(self.library)
                                     .accessibility_label(if count == 0 {
-                                        "Recordings".into()
+                                        tr("Recordings").into()
                                     } else {
-                                        format!("Recordings ({count})")
+                                        trf("Recordings ({n})", &[("n", &count)])
                                     })
-                                    .tooltip("Recordings")
+                                    .tooltip(tr("Recordings"))
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.library = !view.library;
                                         view.picking = false;
@@ -1815,8 +1825,8 @@ impl Render for BrowserView {
                             .ghost()
                             .size(px(26.))
                             .icon(IconName::Maximize)
-                            .accessibility_label("Full screen")
-                            .tooltip("Full screen")
+                            .accessibility_label(tr("Full screen"))
+                            .tooltip(tr("Full screen"))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 let _ = view.desktop.update(cx, |app, cx| {
                                     app.open_browser_focus(window, cx);
@@ -1829,8 +1839,8 @@ impl Render for BrowserView {
                             .small()
                             .size(px(26.))
                             .icon(IconName::Minus)
-                            .accessibility_label("Collapse browser")
-                            .tooltip("Collapse")
+                            .accessibility_label(tr("Collapse browser"))
+                            .tooltip(tr("Collapse"))
                             .on_click(cx.listener(|view, _, _, cx| view.collapse(cx))),
                     )),
             )

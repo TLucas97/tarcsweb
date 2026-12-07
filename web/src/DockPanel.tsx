@@ -1,4 +1,5 @@
-import { Fragment, Suspense, lazy, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { locale, tr } from './i18n.ts';
+import { Fragment, Suspense, lazy, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { sessionOrder, useStore } from './store.ts';
 import { flushSync } from 'react-dom';
 import { send } from './socket.ts';
@@ -11,6 +12,7 @@ import { ownsCtrlKeys } from './appWindow.ts';
 import { usePins } from './prefs.ts';
 import { SessionTile } from './sessionColor.tsx';
 import { TabPhone } from './Remote.tsx';
+import { RowLink } from './Link.tsx';
 import { terminalName } from './terminal.ts';
 import { Skeleton } from './skeleton/Reveal.tsx';
 import type { LedPattern } from './led.tsx';
@@ -69,9 +71,9 @@ function oneLine(text: string | undefined) {
 type Where = { cwd: string; folder?: string; branch: string | null; worktree: boolean };
 
 // Group headers own the folder label; flat search results still need their location.
-function Place({ w, cost, grouped = false, mainName }: { w: Where; cost?: string | null; grouped?: boolean; mainName?: string }) {
+function Place({ w, cost, grouped = false, mainName, link }: { w: Where; cost?: string | null; grouped?: boolean; mainName?: string; link?: ReactNode }) {
   const branch = w.branch;
-  if (grouped && !w.worktree && !branch && !cost && !mainName) return null;
+  if (grouped && !w.worktree && !branch && !cost && !mainName && !link) return null;
   return (
     <span className="dp-l2">
       {!grouped && <span className="dp-f">{baseName(w.folder ?? w.cwd)}</span>}
@@ -84,7 +86,8 @@ function Place({ w, cost, grouped = false, mainName }: { w: Where; cost?: string
         </>
       )}
       {mainName && <span className="dp-parent" title={mainName}>↳ {mainName}</span>}
-      {cost && <span className="dp-cost" title="Cost reported by the provider">{cost}</span>}
+      {link}
+      {cost && <span className="dp-cost" title={tr("Cost reported by the provider")}>{cost}</span>}
     </span>
   );
 }
@@ -98,12 +101,13 @@ type RowProps = Omit<PanelProps, 'folder' | 'past' | 'term' | 'curPattern'> & {
 const Live = memo(function Live({ id, index, member, onSub, brief, n, grouped, mainName, ...p }: RowProps) {
   // The memoized roster index keeps each row's subscription constant-time.
   const s = useStore((state) => state.roster[index]?.id === id ? state.roster[index] : undefined);
+  const linked = useStore((state) => state.links[id]?.phase === 'linked');
   if (!s) return null;
   const cur = s.id === p.current;
   const need = needsYou(s);
   const mood = need ? 'needs' : s.state === 'done' ? 'done' : undefined;
   const tone = mood ? ` ${mood}` : '';
-  const state = subLabel(s);
+  const state = tr(subLabel(s));
   // While a turn runs, what it is doing; otherwise the end of its last reply.
   const doing = s.state === 'working' && !need ? s.activity : '';
   const reply = doing || oneLine(s.lastReply);
@@ -126,7 +130,7 @@ const Live = memo(function Live({ id, index, member, onSub, brief, n, grouped, m
         {s.remote && <TabPhone state={s.remote.state} />}
         <span className={`dp-st${tone}`} title={state}>{state}</span>
       </span>
-      <Place w={where} cost={money(s.cost)} grouped={grouped} mainName={mainName} />
+      <Place w={where} cost={money(s.cost)} grouped={grouped} mainName={mainName} link={linked ? <RowLink id={s.id} unread={s.linkUnread} /> : null} />
       {reply && !brief && <span className={`dp-l3${doing ? ' doing' : ''}`} dir="auto" title={reply}>{reply}</span>}
     </>
   );
@@ -144,14 +148,14 @@ const Live = memo(function Live({ id, index, member, onSub, brief, n, grouped, m
       )}
       <span className="dp-acts">
         {onSub && (
-          <button type="button" className="dp-add" aria-label={`New sub-session of ${s.name}`} title="New sub-session" onClick={() => onSub(s)}><PlusIcon /></button>
+          <button type="button" className="dp-add" aria-label={tr('New sub-session of {session}', { session: s.name })} title={tr("New sub-session")} onClick={() => onSub(s)}><PlusIcon /></button>
         )}
         <button
-          type="button" className="dp-x" aria-label={armed ? `Stop and close ${s.name}` : `Close ${s.name}`} title={armed ? 'Click again to stop it and close' : 'Close (alt W)'}
+          type="button" className="dp-x" aria-label={tr(armed ? 'Stop and close {session}' : 'Close {session}', { session: s.name })} title={tr(armed ? 'Click again to stop it and close' : 'Close (alt W)')}
           onClick={() => p.onClose(s.id)}
         ><XIcon /></button>
       </span>
-      {armed && <span className="dp-arm" role="status">Stop and close? Click again</span>}
+      {armed && <span className="dp-arm" role="status">{tr("Stop and close? Click again")}</span>}
     </div>
   );
 });
@@ -165,14 +169,14 @@ const Closed = memo(function Closed({ m, p, grouped = false }: { m: GroupMember;
     <div className="dp-row closed" data-k={m.id} data-menu={id && p.menuId === id ? '' : undefined}>
       <button
         type="button" className="dp-main" aria-disabled={!id || undefined} aria-busy={busy || undefined}
-        title={id ? `${m.name} · Closed, click to reopen` : `${m.name} · Closed, no saved conversation to reopen`} onClick={() => id && resumeSession(id)}
+        title={tr(id ? '{name} · Closed, click to reopen' : '{name} · Closed, no saved conversation to reopen', { name: m.name })} onClick={() => id && resumeSession(id)}
         onContextMenu={(e) => (id ? p.onMenu(e, id, true) : e.preventDefault())}
       >
         <span className="dp-ic">{busy ? <span className="g spin"></span> : <HistIcon />}</span>
         <span className="dp-l1">
           <span className="dp-nm" dir="auto">{m.name}</span>
           <ProviderTag p={m.provider} />
-          <span className="dp-st">{id ? 'closed' : 'no history'}</span>
+          <span className="dp-st">{id ? 'closed' : tr('no history')}</span>
         </span>
         <Place w={{ cwd: m.cwd, branch: m.worktree?.branch ?? null, worktree: !!m.worktree }} grouped={grouped} />
       </button>
@@ -205,13 +209,13 @@ function Past({ x, p, place, snip }: { x: PastSession; p: PanelProps; place?: bo
 // The skeleton's shape while the list of closed sessions is on its way.
 const RECENT_SAMPLE = (
   <>
-    <div className="dp-sec">Recent</div>
+    <div className="dp-sec">{tr("Recent")}</div>
     <div className="dp-grp">
       {['Fix the dock overflow', 'Release notes', 'Review the search index', 'Plan the settings page'].map((n) => (
         <div key={n} className="dp-row past">
           <div className="dp-main">
             <span className="dp-ic"><HistIcon /></span>
-            <span className="dp-l1"><span className="dp-nm">{n}</span><span className="dp-st">3h</span></span>
+            <span className="dp-l1"><span className="dp-nm">{tr(n)}</span><span className="dp-st">3h</span></span>
           </div>
         </div>
       ))}
@@ -454,11 +458,11 @@ export default function DockPanel(p: PanelProps) {
       <label className="dp-find">
         <FindIcon />
         <input
-          ref={findRef} type="search" value={query} placeholder="Search sessions" aria-label="Search all sessions" spellCheck={false} autoComplete="off"
+          ref={findRef} type="search" value={query} placeholder={tr("Search sessions")} aria-label={tr("Search all sessions")} spellCheck={false} autoComplete="off"
           onChange={(e) => setQuery(e.target.value)} onKeyDown={onFindKey}
         />
         {query && (
-          <button type="button" className="dp-fx" aria-label="Clear search" title="Clear (Esc)" onClick={() => { setQuery(''); findRef.current!.focus(); }}>
+          <button type="button" className="dp-fx" aria-label={tr("Clear search")} title={tr("Clear (Esc)")} onClick={() => { setQuery(''); findRef.current!.focus(); }}>
             <XIcon />
           </button>
         )}
@@ -467,35 +471,35 @@ export default function DockPanel(p: PanelProps) {
         <div className="dp-in" ref={innerRef}>
           {q ? (
             <>
-              {findOpen.length > 0 && <div className="dp-sec">Open</div>}
+              {findOpen.length > 0 && <div className="dp-sec">{tr('Open##sessions')}</div>}
               {findOpen.map((s) => <Live key={s.id} {...liveProps} id={s.id} index={indices.get(s.id)!} brief n={num.get(s.id)} curPattern={s.id === p.current ? p.curPattern : undefined} />)}
-              {findPast.length > 0 && <div className="dp-sec">Closed</div>}
+              {findPast.length > 0 && <div className="dp-sec">{tr("Closed")}</div>}
               {findPast.map((x) => <Past key={x.id} x={x} p={p} place />)}
-              {hits.length > 0 && <div className="dp-sec">In conversations</div>}
+              {hits.length > 0 && <div className="dp-sec">{tr("In conversations")}</div>}
               {hits.map((h) => {
                 const live = open.get(h.id);
                 return live ? <Live key={h.id} {...liveProps} id={h.id} index={indices.get(h.id)!} brief n={num.get(h.id)} curPattern={h.id === p.current ? p.curPattern : undefined} /> : <Past key={h.id} x={h} p={p} place snip={h.snippet} />;
               })}
               {!findOpen.length && !findPast.length && !hits.length && (
                 <p className="dp-empty" role="status">
-                  {q.length >= 2 && (!found || found.indexing) ? (found ? 'Indexing past conversations…' : 'Searching…') : 'No sessions match.'}
+                  {tr(q.length >= 2 && (!found || found.indexing) ? (found ? 'Indexing past conversations…' : 'Searching…') : 'No sessions match.')}
                 </p>
               )}
             </>
           ) : (
             <>
-              {pinnedTop.length > 0 && <div className="dp-sec" data-flip="sec:pinned">Pinned</div>}
+              {pinnedTop.length > 0 && <div className="dp-sec" data-flip="sec:pinned">{tr("Pinned")}</div>}
               {pinnedTop.map((id) => (
                 <div key={id} className="dp-grp" data-flip={`g:${id}`}>
                   <Live {...liveProps} id={id} index={indices.get(id)!} grouped brief={!!p.folder && folderOf.get(id) !== p.folder}
                     onSub={setCreating} n={num.get(id)} curPattern={id === p.current ? p.curPattern : undefined} />
                 </div>
               ))}
-              {p.folder && !here && !pinnedTop.some((id) => open.get(id)?.cwd === p.folder) && <p className="dp-empty">No open sessions in this folder.</p>}
-              {!p.folder && !folders.length && !pinnedTop.length && <p className="dp-empty">No open sessions.</p>}
+              {p.folder && !here && !pinnedTop.some((id) => open.get(id)?.cwd === p.folder) && <p className="dp-empty">{tr("No open sessions in this folder.")}</p>}
+              {!p.folder && !folders.length && !pinnedTop.length && <p className="dp-empty">{tr("No open sessions.")}</p>}
               {orderedFolders.map((f, i) => (
                 <Fragment key={f.cwd}>
-                  {p.folder && f !== here && i === Number(!!here) && <div className="dp-sec" data-flip="sec">Other folders</div>}
+                  {p.folder && f !== here && i === Number(!!here) && <div className="dp-sec" data-flip="sec">{tr("Other folders")}</div>}
                   <section className="dp-folder" aria-label={f.cwd}>
                     {/* The header chip already names the current folder; the others open and close in place. */}
                     {f !== here && (
@@ -505,11 +509,11 @@ export default function DockPanel(p: PanelProps) {
                           onClick={(e) => toggleFolder(f.cwd, e.currentTarget.parentElement!.nextElementSibling)}
                         >
                           <FolderIcon /><span className="dp-folder-name" dir="auto">{baseName(f.cwd)}</span>
-                          <span className={`dp-folder-count${f.busy ? ' busy' : ''}`} aria-label={`${f.count} open sessions`}>{f.count}</span>
+                          <span className={`dp-folder-count${f.busy ? ' busy' : ''}`} aria-label={tr(f.count === 1 ? '{n} open sessions##singular' : '{n} open sessions', { n: f.count })}>{f.count}</span>
                           <Chev />
                         </button>
                         <button
-                          type="button" className="dp-folder-new" aria-label={`New session in ${baseName(f.cwd)}`} title="New session in this folder"
+                          type="button" className="dp-folder-new" aria-label={tr('New session in {folder}', { folder: baseName(f.cwd) })} title={tr("New session in this folder")}
                           aria-busy={p.pending === newKey(f.cwd) || undefined} onClick={() => openNew(f.cwd)}
                         >
                           {p.pending === newKey(f.cwd) ? <span className="g spin"></span> : <PlusIcon />}
@@ -525,15 +529,15 @@ export default function DockPanel(p: PanelProps) {
                           ) : <Closed m={row.member!} p={p} grouped />}
                           {group && (
                             <>
-                              {children.length > 0 && <div className="dp-tree" role="group" aria-label={`Sub-sessions of ${group.main.name}`}>
+                              {children.length > 0 && <div className="dp-tree" role="group" aria-label={tr('Sub-sessions of {name}', { name: group.main.name })}>
                                 {children.map((c) => c.index >= 0 ? (
                                   <Live key={c.id} {...liveProps} id={c.id} index={c.index} member={c.member} grouped brief={!!p.folder && f !== here} n={num.get(c.id)} curPattern={c.id === p.current ? p.curPattern : undefined} />
                                 ) : <Closed key={c.id} m={c.member!} p={p} grouped />)}
                               </div>}
                               {group.cleanupNotice && group.cleanupAt && (
                                 <p className="dp-note">
-                                  Group cleanup {new Date(group.cleanupAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
-                                  <button type="button" onClick={() => send({ type: 'group-keep', groupId: group.id })}>Keep</button>
+                                  {tr('Group cleanup {date}', { date: new Date(group.cleanupAt).toLocaleDateString(locale, { month: 'short', day: 'numeric' }) })}
+                                  <button type="button" onClick={() => send({ type: 'group-keep', groupId: group.id })}>{tr("Keep")}</button>
                                 </p>
                               )}
                             </>
@@ -544,26 +548,26 @@ export default function DockPanel(p: PanelProps) {
                   </section>
                 </Fragment>
               ))}
-              {p.term.length > 0 && <div className="dp-sec">In a terminal</div>}
+              {p.term.length > 0 && <div className="dp-sec">{tr("In a terminal")}</div>}
               {p.term.map((t) => {
                 const name = terminalName(t, allPast);
                 return (
                   <div key={t.id} className="dp-row past" data-k={`t:${t.id}`}>
                     <button
-                      type="button" className="dp-main" title={`${name} · click to resume it here`} aria-busy={p.pending === resumeKey(t.id) || undefined}
+                      type="button" className="dp-main" title={tr('{name} · click to resume it here', { name })} aria-busy={p.pending === resumeKey(t.id) || undefined}
                       onClick={() => resumeSession(t.id)}
                     >
                       <span className="dp-ic">{p.pending === resumeKey(t.id) ? <span className="g spin"></span> : <TermIcon tone={termTone(t)} />}</span>
                       <span className="dp-l1">
                         <span className="dp-nm" dir="auto">{name}</span>
-                        <span className={`dp-st${termTone(t)}`}>{termState(t)}</span>
+                        <span className={`dp-st${termTone(t)}`}>{tr(termState(t))}</span>
                       </span>
                     </button>
                   </div>
                 );
               })}
-              {!pastLoaded && p.folder && <Skeleton label="Loading recent sessions…" sample={RECENT_SAMPLE} />}
-              {past.length > 0 && <div className="dp-sec">Recent</div>}
+              {!pastLoaded && p.folder && <Skeleton label={tr('Loading recent sessions…')} sample={RECENT_SAMPLE} />}
+              {past.length > 0 && <div className="dp-sec">{tr("Recent")}</div>}
               {past.length > 0 && (
                 <div className="dp-grp" ref={recentRef}>
                   {past.map((x) => <Past key={x.id} x={x} p={p} />)}

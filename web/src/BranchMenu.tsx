@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useLayoutEffect, useRef, type KeyboardEvent } from 'react';
 import { create } from 'zustand';
 import { branchFrom } from './actions.ts';
@@ -24,11 +25,11 @@ function openBranch(item: string, el: HTMLElement, user: boolean) {
 
 // Codex tabs hide it with an attribute on the conversation column, so rows subscribe to nothing for it.
 export function BranchBtn({ id, user = false }: { id: string; user?: boolean }) {
-  const title = user ? 'Branch from here: a new tab with this turn and everything before it' : 'Branch from here: a new tab with the conversation up to this reply';
+  const title = tr(user ? 'Branch from here: a new tab with this turn and everything before it' : 'Branch from here: a new tab with the conversation up to this reply');
   return (
-    <button type="button" className="cpb brb" aria-label="Branch from here" title={title} onClick={(e) => openBranch(id, e.currentTarget, user)}>
+    <button type="button" className="cpb brb" aria-label={tr("Branch from here")} title={title} onClick={(e) => openBranch(id, e.currentTarget, user)}>
       <BranchIcon />
-      {!user && <span>Branch</span>}
+      {!user && <span>{tr("Branch")}</span>}
     </button>
   );
 }
@@ -73,17 +74,15 @@ export function BranchMenu() {
     const i = items.indexOf(document.activeElement as HTMLElement);
     items[(i + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length]?.focus();
   };
-  const upTo = target?.user ? 'through this turn' : 'up to this reply';
-
   return (
-    <div className="pop mpop ctx" popover="auto" ref={popRef} role="menu" aria-label="Branch from here" onKeyDown={onKeyDown}>
+    <div className="pop mpop ctx" popover="auto" ref={popRef} role="menu" aria-label={tr("Branch from here")} onKeyDown={onKeyDown}>
       <button className="mi" role="menuitem" onClick={pick(false)}>
-        <span className="nm2"><FolderIcon />Branch here</span>
-        <small>New tab in this folder, with the conversation {upTo}</small>
+        <span className="nm2"><FolderIcon />{tr("Branch here")}</span>
+        <small>{tr(target?.user ? 'New tab in this folder, with the conversation through this turn' : 'New tab in this folder, with the conversation up to this reply')}</small>
       </button>
       <button className="mi" role="menuitem" onClick={pick(true)}>
-        <span className="nm2"><BranchIcon />Branch in a new worktree</span>
-        <small>New git worktree and branch at HEAD. Uncommitted changes are not copied</small>
+        <span className="nm2"><BranchIcon />{tr("Branch in a new worktree")}</span>
+        <small>{tr("New git worktree and branch at HEAD. Uncommitted changes are not copied")}</small>
       </button>
     </div>
   );

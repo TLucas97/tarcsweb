@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useState, type KeyboardEvent } from 'react';
 import { ROUND_CANCELLED, type RichDetail, type RoundKind, type RoundPick, type RoundSpec } from '../../server/protocol.ts';
 import { pickChoiceLocal, useSession, type RichItem } from './store.ts';
@@ -8,7 +9,7 @@ import { compose, useFit, useStartTheme } from './frameDoc.ts';
 import { watchFar, watchNear } from './near.ts';
 
 const EMPTY: RoundPick = { option: null, note: '' };
-const HINT: Record<Exclude<RoundKind, 'choice'>, string> = { text: 'Type your answer', number: 'A number', path: 'A path' };
+const HINT: Record<Exclude<RoundKind, 'choice'>, string> = { text: tr('Type your answer'), number: tr('A number'), path: tr('A path') };
 // A cancel or interrupt reads as "Round cancelled"; any other error is a rejected call, shown as is.
 const cancelled = (e: string) => e === ROUND_CANCELLED || /interrupt/i.test(e);
 // Unsent answers survive a session switch; dropped on submit, oldest first past the cap.
@@ -63,15 +64,15 @@ function RoundDone({ id, spec, picks, extra, fresh, error }: { id: string; spec:
   if (skipped) {
     return (
       <div className={`say old aqd rnd-done${fresh ? ' in' : ''}`} data-id={id}>
-        <div className="rnd-t">{spec.title}<span className="pick-none">{spec.title ? ' · ' : ''}Closed to reply in chat</span></div>
-        {spec.visual?.html && <RoundVisual v={spec.visual} title={spec.title || spec.questions[0]?.title || 'Picture'} />}
+        <div className="rnd-t">{spec.title}<span className="pick-none">{spec.title ? ' · ' : ''}{tr('Closed to reply in chat')}</span></div>
+        {spec.visual?.html && <RoundVisual v={spec.visual} title={spec.title || spec.questions[0]?.title || tr('Picture')} />}
       </div>
     );
   }
   return (
     <div className={`say old aqd rnd-done${fresh ? ' in' : ''}`} data-id={id}>
-      {(spec.title || !picks) && <div className="rnd-t">{spec.title}{!picks && <span className="pick-none">{spec.title ? ' · ' : ''}Round cancelled</span>}</div>}
-      {spec.visual?.html && <RoundVisual v={spec.visual} title={spec.title || spec.questions[0]?.title || 'Picture'} />}
+      {(spec.title || !picks) && <div className="rnd-t">{spec.title}{!picks && <span className="pick-none">{spec.title ? ' · ' : ''}{tr('Round cancelled')}</span>}</div>}
+      {spec.visual?.html && <RoundVisual v={spec.visual} title={spec.title || spec.questions[0]?.title || tr('Picture')} />}
       {spec.questions.map((q, i) => {
         const p = picks?.[i] ?? EMPTY;
         const label = p.option !== null ? q.options[p.option]?.label : null;
@@ -79,13 +80,13 @@ function RoundDone({ id, spec, picks, extra, fresh, error }: { id: string; spec:
         return (
           <div key={i}>
             {q.title} <span className="rnd-to" aria-hidden="true">→</span>{' '}
-            {label ? <b className="pick">{label}</b> : note ? <b className={`pick${q.kind === 'path' ? ' mono' : ''}`}>{note}</b> : <span className="pick-none">no answer</span>}
+            {label ? <b className="pick">{label}</b> : note ? <b className={`pick${q.kind === 'path' ? ' mono' : ''}`}>{note}</b> : <span className="pick-none">{tr('no answer')}</span>}
             {label && note && <span className="rnd-nt"> · {note}</span>}
           </div>
         );
       })}
       {extra && <div className="rnd-ex">{extra}</div>}
-      {picks && <SendTextBtn text={() => roundText(spec, picks, extra)} what="the questions and your answers" />}
+      {picks && <SendTextBtn text={() => roundText(spec, picks, extra)} what={tr('the questions and your answers')} />}
     </div>
   );
 }
@@ -148,8 +149,8 @@ export function Round({ item }: { item: RichItem }) {
 
   return (
     <form className={`frame choice aq rnd${total > 1 ? ' wide' : ''}`} data-id={item.id} onSubmit={(e) => (e.preventDefault(), submit())} onKeyDown={onKey}>
-      <div className="fh"><span className="n">{spec.title || (total === 1 ? '1 question' : `${total} questions`)}</span></div>
-      {spec.visual?.html && <RoundVisual v={spec.visual} title={spec.title || spec.questions[0]?.title || 'Picture'} />}
+      <div className="fh"><span className="n">{spec.title || tr(total === 1 ? '{n} question' : '{n} questions', { n: total })}</span></div>
+      {spec.visual?.html && <RoundVisual v={spec.visual} title={spec.title || spec.questions[0]?.title || tr('Picture')} />}
       <div className="rnd-qs">
         {spec.questions.map((q, i) => {
           const p = picks[i];
@@ -162,8 +163,8 @@ export function Round({ item }: { item: RichItem }) {
                 <b id={head}>{q.title}</b>
                 {/* Kept in the layout while hidden, so picking an option never shifts the header. */}
                 {kind === 'choice'
-                  ? <button type="button" className="opt rnd-clr" disabled={p.option === null} onClick={() => setAt(i, { option: null })}>Clear</button>
-                  : <button type="button" className="opt rnd-clr" disabled={!p.note} onClick={() => setAt(i, { note: '' })}>Clear</button>}
+                  ? <button type="button" className="opt rnd-clr" disabled={p.option === null} onClick={() => setAt(i, { option: null })}>{tr('Clear')}</button>
+                  : <button type="button" className="opt rnd-clr" disabled={!p.note} onClick={() => setAt(i, { note: '' })}>{tr('Clear')}</button>}
               </div>
               {q.setup && <p className="rnd-setup">{q.setup}</p>}
               {/* A typed question is one value; the answer travels in the note. */}
@@ -176,7 +177,7 @@ export function Round({ item }: { item: RichItem }) {
                   />
                   {q.suggested && (
                     <div className="rnd-sug">
-                      <button type="button" className="opt" disabled={p.note === q.suggested} onClick={() => setAt(i, { note: q.suggested })}>Use suggestion</button>
+                      <button type="button" className="opt" disabled={p.note === q.suggested} onClick={() => setAt(i, { note: q.suggested })}>{tr('Use suggestion')}</button>
                       <span className={kind === 'path' ? 'mono' : undefined}>{q.suggested}</span>
                       {q.why && <small className="rnd-why">{q.why}</small>}
                     </div>
@@ -187,14 +188,14 @@ export function Round({ item }: { item: RichItem }) {
                 <label key={k} className={`co${k === q.recommended ? ' rec' : ''}`}>
                   <input type="radio" name={head} checked={p.option === k} onChange={() => setAt(i, { option: k })} onClick={() => p.option === k && setAt(i, { option: null })} />
                   <span>
-                    <b>{o.label}</b>{k === q.recommended && <span className="rnd-badge">recommended</span>}
+                    <b>{o.label}</b>{k === q.recommended && <span className="rnd-badge">{tr('recommended')}</span>}
                     {o.description && <small>{o.description}</small>}
                     {k === q.recommended && q.why && <small className="rnd-why">{q.why}</small>}
                   </span>
                 </label>
               ))}
               {kind === 'choice' && <div className="rnd-n">
-                <textarea ref={autosizeRef} className="aqo" rows={1} aria-label={`Note for: ${q.title}`} placeholder="Note, or your own answer"
+                <textarea ref={autosizeRef} className="aqo" rows={1} aria-label={tr('Note for: {question}', { question: q.title })} placeholder={tr('Note, or your own answer')}
                   value={p.note} onChange={(e) => setAt(i, { note: e.target.value })} />
               </div>}
             </fieldset>
@@ -202,15 +203,15 @@ export function Round({ item }: { item: RichItem }) {
         })}
       </div>
       <div className="rnd-x">
-        <textarea ref={autosizeRef} className="aqo" rows={1} aria-label="Anything else" placeholder="Anything else to add? (optional)"
+        <textarea ref={autosizeRef} className="aqo" rows={1} aria-label={tr('Anything else')} placeholder={tr('Anything else to add? (optional)')}
           value={extra} onChange={(e) => changeExtra(e.target.value)} />
       </div>
       <div className="cf">
-        <span className="rnd-count">{done} of {total} answered</span>
+        <span className="rnd-count">{tr('{done} of {total} answered', { done, total })}</span>
         <span className="rnd-acts">
-          <button type="button" className="opt" disabled={item.partial} onClick={() => submit(true)}>Reply in chat</button>
-          {recs > 0 && <button type="button" className="opt rnd-acc" disabled={allRec} onClick={acceptAll}>{allRec ? 'Recommendations accepted' : 'Accept all recommendations'}</button>}
-          <button className="go2" type="submit" disabled={item.partial} data-robot-react="happy">Send round<kbd aria-hidden="true">Ctrl ↵</kbd></button>
+          <button type="button" className="opt" disabled={item.partial} onClick={() => submit(true)}>{tr('Reply in chat')}</button>
+          {recs > 0 && <button type="button" className="opt rnd-acc" disabled={allRec} onClick={acceptAll}>{tr(allRec ? 'Recommendations accepted' : 'Accept all recommendations')}</button>}
+          <button className="go2" type="submit" disabled={item.partial} data-robot-react="happy">{tr('Send round')}<kbd aria-hidden="true">Ctrl ↵</kbd></button>
         </span>
       </div>
     </form>

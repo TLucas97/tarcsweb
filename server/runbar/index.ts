@@ -1,4 +1,6 @@
 // The run bar's server side: one set of processes per folder, shared by every session and window in it.
+import { tr } from '../i18n.ts';
+import { say } from '../modelText.ts';
 // Runs are detached and write to a log file, so they outlive a server restart and are adopted again at boot.
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -11,6 +13,7 @@ import { isWslHost } from '../machine.ts';
 import { tuning } from '../profile.ts';
 import { tailFile } from '../procLog.ts';
 import { ask } from '../titles.ts';
+import { accountEnv, accountForFolder, hasClaudeAccounts, nestedClaude } from '../claudeAccounts.ts';
 import { OWNED_ENV } from '../terminal.ts';
 import { DESTRUCTIVE, detect, finderContext } from './detect.ts';
 import { HAS_PROC, holderOf, listening, memoryMb, parentOf, portsOf, startTicks, startTicksSync, tree } from './procs.ts';
@@ -151,9 +154,9 @@ function script(c: RunCommand) {
 }
 
 // The app's own variables stay out, so a project's dev server never takes tarcsweb's port.
-function env() {
+function env(accountId: string) {
   const out: NodeJS.ProcessEnv = {};
-  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('CW_') && k !== OWNED_ENV) out[k] = v;
+  for (const [k, v] of Object.entries(accountEnv(accountId))) if (!k.startsWith('CW_') && k !== OWNED_ENV) out[k] = v;
   return out;
 }
 
@@ -471,20 +474,28 @@ class RunBar {
       await writeFile(log, '');
       fh = await open(log, 'a');
     } catch (e) {
-      return fail(`Could not open the log: ${e instanceof Error ? e.message : String(e)}`);
+      return fail(tr('Could not open the log: {error}', { error: e instanceof Error ? e.message : String(e) }));
     }
     if (run.stopping) return void fh.close();
     if (this.closed) {
       void fh.close();
-      return fail('tarcsweb is quitting');
+      return fail(tr('tarcsweb is quitting'));
     }
     const windows = process.platform === 'win32';
     // cmd.exe cannot keep a \\server\share folder as its working directory.
     if (windows && join(folder, cmd.cwd).startsWith('\\\\')) {
       void fh.close();
-      return fail('Project commands cannot run from a network folder (\\\\server\\share) on Windows. Map it to a drive letter first.');
+      return fail(tr('Project commands cannot run from a network folder (\\\\server\\share) on Windows. Map it to a drive letter first.'));
     }
-    const child = spawn(windows ? 'powershell.exe' : '/bin/sh', windows ? ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script(cmd), 'utf16le').toString('base64')] : ['-c', script(cmd)], { cwd: join(folder, cmd.cwd), detached: true, windowsHide: true, stdio: ['ignore', fh.fd, fh.fd], env: env() });
+    let accountId: string;
+    try {
+      accountId = (await accountForFolder(join(folder, cmd.cwd))).id;
+      if (hasClaudeAccounts() && nestedClaude(script(cmd))) throw new Error(tr('Start Claude from this account’s session instead of the terminal.'));
+    } catch (error) {
+      await fh.close();
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+    const child = spawn(windows ? 'powershell.exe' : '/bin/sh', windows ? ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script(cmd), 'utf16le').toString('base64')] : ['-c', script(cmd)], { cwd: join(folder, cmd.cwd), detached: true, windowsHide: true, stdio: ['ignore', fh.fd, fh.fd], env: env(accountId) });
     void fh.close();
     child.on('error', (e) => fail(e.message));
     child.on('exit', (code) => void this.ended(run, code));
@@ -507,7 +518,7 @@ class RunBar {
     this.runs.set(keyOf(folder, saved.cmd.id), run);
     if (!HAS_PROC) {
       await this.ended(run, null);
-      run.state = { ...run.state, errors: 'Restart adoption is only available on Linux. Check the previous process before starting it again.' };
+      run.state = { ...run.state, errors: tr('Restart adoption is only available on Linux. Check the previous process before starting it again.') };
       return;
     }
     // The saved step survives the log cap; a tick scans the whole log for a step reached while the server was down.
@@ -584,7 +595,7 @@ class RunBar {
     // The card may be old: the port's holder now must be the same process, still stoppable.
     const h = await this.holder(shown.port);
     if (!h || h.pid !== pid || !h.stoppable) {
-      run.state = { ...run.state, holder: h ?? undefined, errors: h ? 'Another process holds the port now.' : undefined };
+      run.state = { ...run.state, holder: h ?? undefined, errors: h ? tr('Another process holds the port now.') : undefined };
       if (!h && run.state.phase === 'blocked') this.runs.delete(key);
       return this.broadcast();
     }
@@ -594,7 +605,7 @@ class RunBar {
       if (ours) this.stop(ours.folder, ours.cmd.id);
       else process.kill(pid, 'SIGTERM');
     } catch (e) {
-      run.state = { ...run.state, errors: `Could not stop ${h.name}: ${e instanceof Error ? e.message : String(e)}` };
+      run.state = { ...run.state, errors: tr('Could not stop {name}: {error}', { name: h.name, error: e instanceof Error ? e.message : String(e) }) };
       return this.broadcast();
     }
     for (let i = 0; i < 30; i++) {
@@ -606,7 +617,7 @@ class RunBar {
         return this.start(folder, id);
       }
     }
-    run.state = { ...run.state, errors: `Port :${h.port} is still in use.` };
+    run.state = { ...run.state, errors: tr('Port :{port} is still in use.', { port: h.port }) };
     this.broadcast();
   }
 
@@ -822,39 +833,40 @@ class RunBar {
     const f = this.folder(path);
     const all = this.commands(path);
     if (a.action === 'list') {
-      const rows = all.map((c) => `- ${c.id} · ${c.kind} · ${c.label}: ${c.command}${c.cwd ? ` (in ${c.cwd})` : ''} [${c.source}${c.hidden ? ', hidden' : ''}]`);
-      const sug = f.store.suggestions.map((s) => `- ${s.id} · ${s.kind} · ${s.label}: ${s.command} (waiting for the user)`);
-      return [`Project commands in ${path}:`, ...(rows.length ? rows : ['(none)']), ...(sug.length ? ['Suggestions:', ...sug] : [])].join('\n');
+      const rows = all.map((c) => `- ${c.id} · ${c.kind} · ${c.label}: ${c.command}${c.cwd ? ` (in ${c.cwd})` : ''} [${c.source}${c.hidden ? say(', hidden', ', oculto') : ''}]`);
+      const sug = f.store.suggestions.map((s) => `- ${s.id} · ${s.kind} · ${s.label}: ${s.command} (${say('waiting for the user', 'esperando o usuário')})`);
+      return [`${say('Project commands in', 'Comandos do projeto em')} ${path}:`, ...(rows.length ? rows : [say('(none)', '(nenhum)')]), ...(sug.length ? [say('Suggestions:', 'Sugestões:'), ...sug] : [])].join('\n');
     }
     if (a.action === 'remove') {
-      if (!a.id) throw new Error('remove needs the id from list.');
+      if (!a.id) throw new Error(say('remove needs the id from list.', 'remove precisa do id vindo de list.'));
       const run = this.runs.get(keyOf(path, a.id));
-      if (run && alive(run)) throw new Error('That command is running; the user must stop it first.');
+      if (run && alive(run)) throw new Error(say('That command is running; the user must stop it first.', 'Esse comando está rodando; o usuário precisa pará-lo antes.'));
       const had = f.store.shortcuts.length + f.store.suggestions.length;
       f.store.shortcuts = f.store.shortcuts.filter((c) => c.id !== a.id);
       f.store.suggestions = f.store.suggestions.filter((c) => c.id !== a.id);
-      if (had === f.store.shortcuts.length + f.store.suggestions.length) throw new Error('No shortcut with that id. Commands found in project files cannot be removed; the user can hide them.');
+      if (had === f.store.shortcuts.length + f.store.suggestions.length) throw new Error(say('No shortcut with that id. Commands found in project files cannot be removed; the user can hide them.', 'Não há atalho com esse id. Comandos achados nos arquivos do projeto não podem ser removidos; o usuário pode ocultá-los.'));
       this.forget(path, a.id);
       this.save();
       this.broadcast();
-      return 'Removed.';
+      return say('Removed.', 'Removido.');
     }
     const base = a.action === 'update' ? [...f.store.shortcuts, ...f.store.suggestions].find((c) => c.id === a.id) : undefined;
-    if (a.action === 'update' && !base) throw new Error('update works on shortcuts and suggestions only; give the id from list.');
+    if (a.action === 'update' && !base) throw new Error(say('update works on shortcuts and suggestions only; give the id from list.', 'update só funciona em atalhos e sugestões; informe o id vindo de list.'));
     const label = (a.label ?? base?.label ?? '').trim();
     const command = (a.command ?? base?.command ?? '').trim();
-    if (!str(label, 60) || !str(command, 2000)) throw new Error('label (up to 60 characters) and command are required.');
+    if (!str(label, 60) || !str(command, 2000)) throw new Error(say('label (up to 60 characters) and command are required.', 'label (até 60 caracteres) e command são obrigatórios.'));
     const cwd = a.cwd === undefined ? base?.cwd ?? '' : relative(path, resolve(path, a.cwd));
-    if (cwd.startsWith('..') || isAbsolute(cwd)) throw new Error('cwd must be inside the session folder.');
+    if (cwd.startsWith('..') || isAbsolute(cwd)) throw new Error(say('cwd must be inside the session folder.', 'cwd precisa ficar dentro da pasta da sessão.'));
     const kind: RunKind = a.kind ?? (base?.kind === 'service' ? 'service' : 'action');
     const key = cmdKey({ cwd, command });
-    if (a.action === 'add' && this.commands(path).some((c) => cmdKey(c) === key)) throw new Error('That command is already a button.');
+    if (a.action === 'add' && this.commands(path).some((c) => cmdKey(c) === key)) throw new Error(say('That command is already a button.', 'Esse comando já é um botão.'));
     const why = a.action === 'update' ? 'An agent wants to change this button' : 'Suggested by an agent';
     this.suggest(path, {
       id: base?.id ?? `sc:${randomUUID().slice(0, 8)}`, label, command, cwd, kind,
       destructive: !!(a.destructive ?? base?.destructive) || DESTRUCTIVE.test(`${label} ${command}`), source: 'agent', why,
     });
-    return 'Shown to the user as a suggestion in the project commands card (the pill beside the message box). It becomes a button only when they accept it; do not run it yourself in its place.';
+    return say('Shown to the user as a suggestion in the project commands card (the pill beside the message box). It becomes a button only when they accept it; do not run it yourself in its place.',
+      'Mostrado ao usuário como sugestão no card de comandos do projeto (a pílula ao lado da caixa de mensagem). Só vira botão quando ele aceitar; não rode o comando no lugar dele.');
   }
 
   // The Find commands button: a small model reads the project files and suggests what detection missed.
@@ -865,9 +877,11 @@ class RunBar {
     delete f.findError;
     this.broadcast();
     try {
+      if ((await accountForFolder(path)).id !== 'main') throw new Error(tr('Command discovery is available in main-account folders only.'));
       const ctx = await finderContext(path);
-      const prompt = `${ctx}\n\nList the commands a developer runs in this project: dev servers, build and start, database up/down/seed/reset, tests, lint. Reply with a JSON array only, each item {"label": short name, "command": shell command, "cwd": folder relative to the project root or "", "kind": "service" for long-running or "action" for one-shot, "destructive": true if it deletes data}. At most 12 items. Only commands the files support.`;
-      const text = await ask(prompt, () => {}, 'You read project files and list their run commands. Reply with JSON only, no prose and no code fence.', { maxTokens: 1500, timeoutMs: FIND_TIMEOUT_MS });
+      const prompt = `${ctx}\n\n` + say(`List the commands a developer runs in this project: dev servers, build and start, database up/down/seed/reset, tests, lint. Reply with a JSON array only, each item {"label": short name, "command": shell command, "cwd": folder relative to the project root or "", "kind": "service" for long-running or "action" for one-shot, "destructive": true if it deletes data}. At most 12 items. Only commands the files support.`,
+        `Liste os comandos que um desenvolvedor roda neste projeto: servidores de desenvolvimento, build e start, banco de dados up/down/seed/reset, testes, lint. Responda só com um array JSON, cada item {"label": nome curto, "command": comando de shell, "cwd": pasta relativa à raiz do projeto ou "", "kind": "service" para o que fica rodando ou "action" para o que roda uma vez, "destructive": true se apaga dados}. No máximo 12 itens. Só comandos que os arquivos sustentam.`);
+      const text = await ask(prompt, () => {}, say('You read project files and list their run commands. Reply with JSON only, no prose and no code fence.', 'Você lê arquivos de um projeto e lista os comandos dele. Responda só com JSON, sem prosa e sem cerca de código.'), { maxTokens: 1500, timeoutMs: FIND_TIMEOUT_MS });
       const start = text?.indexOf('[') ?? -1;
       const items: unknown[] = text && start >= 0 ? JSON.parse(text.slice(start, text.lastIndexOf(']') + 1)) : [];
       let added = 0;

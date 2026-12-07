@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use crate::shell::{CloseConversationFind, Desktop, ToggleReading};
 use crate::theme::{
     TypeRole,
@@ -474,13 +475,13 @@ impl Desktop {
                 .text_size(self.text_scale.size(crate::theme::TypeRole::Ui))
                 .text_color(p.muted)
                 .child(div().size(px(7.)).rounded_full().bg(p.accent))
-                .child("Reading lens")
+                .child(tr("Reading lens"))
                 .child(
                     super::action("dismiss-reading-lens", "Turn off reading lens")
                         .icon(crate::dock::path_icon(12, "M3 3l6 6m0-6L3 9"))
                         .size(px(26.))
                         .rounded(px(7.))
-                        .tooltip("Turn off (Esc or middle-click)")
+                        .tooltip(tr("Turn off (Esc or middle-click)"))
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.close_reading_lens(cx);
                         })),
@@ -665,12 +666,12 @@ impl Desktop {
                 .when(!compact, |button| button.child(
                     div()
                         .text_size(self.text_scale.reading_size(TypeRole::Meta))
-                        .child("Read"),
+                        .child(tr("Read##verb")),
                 ))
                 .w(px(if compact { 22. } else { 56. }))
                 .h(px(22.))
                 .px_0()
-                .tooltip("Guided reading here")
+                .tooltip(tr("Guided reading here"))
                 .on_click(move |_, window, cx| {
                     let _ = app.update(cx, |app, cx| {
                         app.start_reading_at(id.clone(), 0, window, cx);
@@ -680,15 +681,15 @@ impl Desktop {
         }
         let speed = self.conversation_reading.wpm;
         let play = if self.conversation_reading.finished {
-            "Read again"
+            tr("Read again")
         } else if self.conversation_reading.playback.is_some() {
-            "Pause"
+            tr("Pause")
         } else if full_screen && !self.conversation_reading.guided_started {
-            "Guided read"
+            tr("Guided read")
         } else if full_screen {
-            "Resume"
+            tr("Resume")
         } else {
-            "Play"
+            tr("Play")
         };
         let app = entity.downgrade();
         let close = app.clone();
@@ -698,7 +699,7 @@ impl Desktop {
         let buttons = div()
             .id("reading-toolbar")
             .role(Role::Toolbar)
-            .aria_label("Guided reading")
+            .aria_label(tr("Guided reading"))
             .key_context("ConversationReader")
             .track_focus(
                 self.conversation_reading
@@ -730,7 +731,7 @@ impl Desktop {
             .when(full_screen, |button| {
                 button.primary().child(if self.conversation_reading.playback.is_some() { "Ⅱ" } else { "▸" })
             })
-            .label(if !full_screen && self.conversation_reading.finished { "Again" } else { play })
+            .label(if !full_screen && self.conversation_reading.finished { tr("Again") } else { play })
             .tooltip(format!("{play} (Space)"))
             .on_click(move |_, window, cx| {
                 let _ = play_app.update(cx, |app, cx| app.play_reading(window, cx));
@@ -739,10 +740,10 @@ impl Desktop {
             .text_size(self.text_scale.reading_size(TypeRole::Caption))
             .whitespace_nowrap()
             .text_color(self.palette.muted)
-            .child(format!("{speed} wpm"));
+            .child(format!("{speed} {}", tr("wpm")));
         let (buttons, full_play) = if full_screen {
             let mode = div().flex().rounded(px(8.)).bg(self.palette.soft).children(
-                [(false, "Follow"), (true, "One word")].into_iter().map(|(one_word, label)| {
+                [(false, tr("Follow")), (true, tr("One word"))].into_iter().map(|(one_word, label)| {
                     let app = app.clone();
                     super::action(label, label)
                         .label(label)
@@ -759,7 +760,7 @@ impl Desktop {
         } else {
             (buttons.child(play).child(speed_label()), None)
         };
-        let buttons = [(false, "Slower", "−"), (true, "Faster", "+")]
+        let buttons = [(false, tr("Slower"), "−"), (true, tr("Faster"), "+")]
             .into_iter()
             .fold(buttons, |element, (faster, title, label)| {
                 let app = app.clone();
@@ -796,8 +797,8 @@ impl Desktop {
             }))
             .children((!full_screen).then(|| {
                 super::action("reading-stop", "Stop reading")
-                    .label("Stop")
-                    .tooltip("Stop reading (Esc)")
+                    .label(tr("Stop"))
+                    .tooltip(tr("Stop reading (Esc)"))
                     .on_click(move |_, window, cx| {
                         let _ = app.update(cx, |app, cx| {
                             app.stop_conversation_reading();
@@ -854,7 +855,7 @@ impl Desktop {
         let palette = self.palette;
         let scroll = ScrollHandle::new();
         let follow = scroll.clone();
-        let overlay = FocusOverlay::new("Reading", palette, FocusMode::Text, move |stage, _, cx| {
+        let overlay = FocusOverlay::new(tr("Reading"), palette, FocusMode::Text, move |stage, _, cx| {
             let scale = stage.text_size.map_or(1., |size| f32::from(size) / 16.);
             div().id("guided-reader").role(Role::Document).children(desktop.upgrade().map(|entity| {
                 let reading = &entity.read(cx).conversation_reading;

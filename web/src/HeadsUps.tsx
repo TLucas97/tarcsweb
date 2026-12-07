@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, type Ref } from 'react';
 import { create } from 'zustand';
 import { CLAIMS_CHALLENGE, CLAIMS_MODEL, claimAgent, claimAgentLabel, isClaimCorrection, type ClaimAgent, type ClaimCheck, type ClaimClosing, type HeadsUp, type PeerAsk, type UiElement, type UiNode } from '../../server/protocol.ts';
@@ -14,7 +15,8 @@ import { terminalAsks, terminalName, useTerminal } from './terminal.ts';
 import { DiffFrame } from './Tools.tsx';
 import { pushEscape } from './escape.ts';
 import { attachText } from './SendToChat.tsx';
-import { isLiveLinkSecret, openLink } from './Link.tsx';
+import { openLink } from './LinkChat.tsx';
+import { reveal } from './linkReplies.ts';
 
 const ACTION = { review: 'Review', log: 'Open log', switch: 'Switch', 'force-stop': 'Force stop', agent: 'Open agent', model: 'Change model', challenge: 'Are you sure about that?', link: 'Open', 'link-copy': 'Copy' } as const;
 // Loads with the commander's tab, or in a main session while a sub-session's ask waits.
@@ -40,18 +42,14 @@ function act(sessionId: string, h: HeadsUp) {
   if (a.kind === 'review') goTo(a.target);
   else if (a.kind === 'log') openLog(sessionId, a.target);
   else if (a.kind === 'force-stop') {
-    if (!send({ type: 'force-stop', sessionId })) useStore.setState({ notice: 'Not connected', noticeInfo: false });
+    if (!send({ type: 'force-stop', sessionId })) useStore.setState({ notice: tr('Not connected'), noticeInfo: false });
   } else if (a.kind === 'agent') pickAgent(sessionId, a.target);
-  else if (a.kind === 'link') openLink(a.target);
+  else if (a.kind === 'link') openLink(a.target, h.id.startsWith('link-secrets:') ? 'secrets' : undefined);
   else if (a.kind === 'link-copy') {
-    // The value never shows in the card; it comes from the link state this client already holds.
-    const link = useStore.getState().links[sessionId];
-    const item = link?.phase === 'linked' ? link.feed.find((f) => f.id === a.target) : undefined;
-    if (item && isLiveLinkSecret(item, Date.now())) {
-      void navigator.clipboard?.writeText(item.text).then(() => useStore.setState({ notice: 'Copied', noticeInfo: true }));
-    } else {
-      useStore.setState({ notice: 'Secret expired', noticeInfo: true });
-    }
+    // Older servers still send per-secret cards; the value comes from the server on demand, never from the card.
+    void reveal(sessionId, a.target).then((v) => (v === null
+      ? useStore.setState({ notice: tr('Secret expired'), noticeInfo: true })
+      : navigator.clipboard?.writeText(v).then(() => useStore.setState({ notice: tr('Copied'), noticeInfo: true }))));
   }
   // The composer's model menu; heads-ups show for the open tab only, so it is this session's.
   else if (a.kind === 'model') document.getElementById('modelPop')?.showPopover();
@@ -94,7 +92,7 @@ function learnMore(n: UiNode, path: number[] = []): { el: UiElement; path: numbe
 const hasButton = (n: UiNode): boolean => typeof n !== 'string' && (n.type === 'Button' || !!n.children?.some(hasButton));
 const EXPLAIN_MS = 60000;
 const pluginText = (t: UiNode, tag: string | null) => fullText(tag ? dropTag(t, tag) : t).replace(/\n{3,}/g, '\n\n').trim();
-const putText = (text: string) => attachText(text) || useStore.setState({ notice: 'No composer open', noticeInfo: true });
+const putText = (text: string) => attachText(text) || useStore.setState({ notice: tr('No composer open'), noticeInfo: true });
 
 // One wait per session, outside the rows, so closing the heads-up panel does not drop it; each ends within EXPLAIN_MS.
 const usePendingAttach = create<{ ids: Record<string, () => void> }>(() => ({ ids: {} }));
@@ -186,8 +184,8 @@ function Answer({ sessionId, h }: { sessionId: string; h: HeadsUp }) {
   const answer = (allow: boolean) => void answerAsk(sessionId, id, allow);
   return (
     <>
-      <button className={`hu-act${no ? ' allow' : ''}`} disabled={sent} data-robot-react="tense" onClick={() => answer(false)}>Deny</button>
-      <button className={`hu-act${no ? '' : ' allow'}`} disabled={sent} data-robot-react="happy" onClick={() => answer(true)}>Allow</button>
+      <button className={`hu-act${no ? ' allow' : ''}`} disabled={sent} data-robot-react="tense" onClick={() => answer(false)}>{tr("Deny")}</button>
+      <button className={`hu-act${no ? '' : ' allow'}`} disabled={sent} data-robot-react="happy" onClick={() => answer(true)}>{tr("Allow")}</button>
     </>
   );
 }
@@ -197,8 +195,8 @@ function PeerAnswer({ ask }: { ask: PeerAsk }) {
   const sent = useAnswering((s) => !!s.ids[ask.id]);
   return (
     <>
-      <button className="hu-act" disabled={sent} data-robot-react="tense" onClick={() => answerAsk(ask.sessionId, ask.id, false)}>Deny</button>
-      <button className="hu-act allow" disabled={sent} data-robot-react="happy" onClick={() => answerAsk(ask.sessionId, ask.id, true)}>Allow</button>
+      <button className="hu-act" disabled={sent} data-robot-react="tense" onClick={() => answerAsk(ask.sessionId, ask.id, false)}>{tr("Deny")}</button>
+      <button className="hu-act allow" disabled={sent} data-robot-react="happy" onClick={() => answerAsk(ask.sessionId, ask.id, true)}>{tr("Allow")}</button>
     </>
   );
 }
@@ -208,13 +206,13 @@ function TermAnswer({ x }: { x: TermAsk }) {
   const sent = useAnswering((s) => !!s.ids[ask.id]);
   return (
     <>
-      <button className="hu-act" disabled={sent} data-robot-react="tense" onClick={() => answerTerminal(ask.id, false)}>Deny</button>
+      <button className="hu-act" disabled={sent} data-robot-react="tense" onClick={() => answerTerminal(ask.id, false)}>{tr("Deny")}</button>
       {ask.always && (
-        <button className="hu-act" disabled={sent} data-robot-react="happy" title="Allow, and don't ask again for similar requests, as the terminal offers" onClick={() => answerTerminal(ask.id, true, true)}>
-          Always
+        <button className="hu-act" disabled={sent} data-robot-react="happy" title={tr("Allow, and don't ask again for similar requests, as the terminal offers")} onClick={() => answerTerminal(ask.id, true, true)}>
+          {tr('Always')}
         </button>
       )}
-      <button className="hu-act allow" disabled={sent} data-robot-react="happy" onClick={() => answerTerminal(ask.id, true)}>Allow</button>
+      <button className="hu-act allow" disabled={sent} data-robot-react="happy" onClick={() => answerTerminal(ask.id, true)}>{tr("Allow")}</button>
     </>
   );
 }
@@ -236,15 +234,18 @@ function AskText({ from, tool, text }: { from: string; tool: string; text: strin
 function label(e: Entry, past: ReturnType<typeof useStore.getState>['past']) {
   if (e.kind === 'term') {
     const a = e.x.ask;
-    return <AskText from={`Terminal · ${terminalName(e.x.session, past)}${a.title ? ` · ${a.title}` : ''}`} tool={a.tool} text={a.command ?? a.summary} />;
+    return <AskText from={`${tr('Terminal')} · ${terminalName(e.x.session, past)}${a.title ? ` · ${a.title}` : ''}`} tool={a.tool} text={a.command ?? a.summary} />;
   }
   if (e.kind === 'plugin') {
     const [tag, rest] = splitTag(e.text);
-    return <><span className="tq-w">{tag ?? 'Heads up'}</span>{rest}</>;
+    return <><span className="tq-w">{tr(tag ?? 'Heads up')}</span>{rest}</>;
   }
   const { h } = e;
-  if (h.ask) return <AskText from={`${h.text.replace(/ needs you$/, '')}${h.ask.title ? ` · ${h.ask.title}` : ''}`} tool={h.ask.tool} text={h.ask.command ?? h.ask.summary} />;
-  return <>{h.text}{h.detail && <small>{h.detail}</small>}</>;
+  if (h.ask) return <AskText from={`${h.text.replace(/ (needs you|precisa de você)$/, '')}${h.ask.title ? ` · ${h.ask.title}` : ''}`} tool={h.ask.tool} text={h.ask.command ?? h.ask.summary} />;
+  // A link draft shows what would go out, clamped, so Send can happen right here.
+  if (h.linkDraft) return <span className="hu-draft"><span>{h.text}</span>{h.detail && <q>{h.detail}</q>}</span>;
+  // The server keeps a permission's text in English, since Answer above matches on it.
+  return <>{h.id.startsWith('perm:') ? tr(h.text) : h.text}{h.detail && <small>{h.detail}</small>}</>;
 }
 
 function hasDiff(e: Entry) {
@@ -253,14 +254,29 @@ function hasDiff(e: Entry) {
 
 function Actions({ sessionId, e, onOpen }: { sessionId: string | null; e: Entry; onOpen: () => void }) {
   if (e.kind === 'term') return <TermAnswer x={e.x} />;
-  if (e.kind === 'plugin') return <button className="hu-act" onClick={onOpen}>Open</button>;
+  if (e.kind === 'plugin') return <button className="hu-act" onClick={onOpen}>{tr("Open")}</button>;
   if (!sessionId) return null;
   const { h } = e;
   if (h.ask) return <PeerAnswer ask={h.ask} />;
+  if (h.linkDraft && h.action?.kind === 'link') return <DraftActs sessionId={sessionId} h={h} target={h.action.target} draft={h.linkDraft} />;
   return (
     <>
-      {h.action && !h.claims && <button className="hu-act" onClick={() => act(sessionId, h)}>{ACTION[h.action.kind]}</button>}
+      {h.action && !h.claims && <button className="hu-act" onClick={() => act(sessionId, h)}>{tr(ACTION[h.action.kind])}</button>}
       <Answer sessionId={sessionId} h={h} />
+    </>
+  );
+}
+
+// The agent's draft answered from the card; the card leaves once the server drops the draft, a new snapshot frees the buttons.
+function DraftActs({ sessionId, h, target, draft }: { sessionId: string; h: HeadsUp; target: string; draft: string }) {
+  const [busyOn, setBusyOn] = useState<HeadsUp | null>(null);
+  const busy = busyOn === h;
+  const answer = (go: boolean) => send({ type: 'link-draft', sessionId: target, itemId: draft, send: go }) && setBusyOn(h);
+  return (
+    <>
+      <button className="hu-act" onClick={() => act(sessionId, h)}>{tr("Open")}</button>
+      <button className="hu-act" disabled={busy} onClick={() => answer(false)}>{tr("Discard")}</button>
+      <button className="hu-act allow" disabled={busy} aria-busy={busy || undefined} onClick={() => answer(true)}>{tr("Send")}</button>
     </>
   );
 }
@@ -299,12 +315,12 @@ function ClaimsBody({ sessionId, h }: { sessionId: string; h: HeadsUp }) {
     localStorage.setItem(AGENTS_KEY, JSON.stringify({ off: next }));
   };
   const verify = () => {
-    if (!send({ type: 'claims-verify', sessionId, agents: picked, claimId: h.id })) useStore.setState({ notice: 'Not connected', noticeInfo: false });
+    if (!send({ type: 'claims-verify', sessionId, agents: picked, claimId: h.id })) useStore.setState({ notice: tr('Not connected'), noticeInfo: false });
   };
   const correct = () => {
     const items = corrections.map(({ text, verdicts }) => [
       `- ${text}`,
-      ...verdicts.map((v) => `  ${claimAgentLabel(v.agent)}: ${VERDICT_LABEL[v.verdict]}. ${v.note}`),
+      ...verdicts.map((v) => `  ${claimAgentLabel(v.agent)}: ${tr(VERDICT_LABEL[v.verdict])}. ${v.note}`),
     ].join('\n'));
     void submit({ type: 'send', id: crypto.randomUUID(), sessionId, text: `${CLAIMS_CHALLENGE}\n${items.join('\n')}` });
     sent();
@@ -319,8 +335,8 @@ function ClaimsBody({ sessionId, h }: { sessionId: string; h: HeadsUp }) {
             <li key={i}>
               {text}
               {why && <div className="hu-claim-note">{why}</div>}
-              {disagree && <div className="hu-claim-note">Checkers disagree</div>}
-              {verdicts.map((v, j) => <div key={`${v.agent}:${j}`} className={`hu-v ${v.verdict}`}><b>{claimAgentLabel(v.agent)}: {VERDICT_LABEL[v.verdict]}.</b> {v.note}</div>)}
+              {disagree && <div className="hu-claim-note">{tr("Checkers disagree")}</div>}
+              {verdicts.map((v, j) => <div key={`${v.agent}:${j}`} className={`hu-v ${v.verdict}`}><b>{claimAgentLabel(v.agent)}: {tr(VERDICT_LABEL[v.verdict])}.</b> {v.note}</div>)}
             </li>
           );
         })}
@@ -330,16 +346,16 @@ function ClaimsBody({ sessionId, h }: { sessionId: string; h: HeadsUp }) {
         {offered.map((a) => <button key={a} type="button" className="hu-act" aria-pressed={!off.includes(a)} disabled={running} onClick={() => flip(a)}>{claimAgentLabel(a)}</button>)}
         <span className="gap" />
         <button type="button" className="hu-act" disabled={running || !picked.length} aria-busy={running || undefined} onClick={verify}>
-          {running ? 'Checking…' : checks.length ? 'Check again' : 'Confirm'}
+          {tr(running ? 'Checking…' : checks.length ? 'Check again' : 'Confirm')}
         </button>
-        {!h.final && !running && corrections.length > 0 && <button type="button" className="hu-act allow" onClick={correct}>Send to Claude</button>}
+        {!h.final && !running && corrections.length > 0 && <button type="button" className="hu-act allow" onClick={correct}>{tr("Send to Claude")}</button>}
       </div>
     </div>
   );
 }
 
 function ClaimErrors({ checks }: { checks: Pick<ClaimCheck, 'agent' | 'status' | 'error'>[] }) {
-  return checks.filter((k) => k.status === 'failed').map((k) => <p key={k.agent} className="hu-v-err">{claimAgentLabel(k.agent)} could not check: {k.error}</p>);
+  return checks.filter((k) => k.status === 'failed').map((k) => <p key={k.agent} className="hu-v-err">{tr('{agent} could not check: {error}', { agent: claimAgentLabel(k.agent), error: k.error ?? '' })}</p>);
 }
 
 function ClaimClosingBody({ closing }: { closing: ClaimClosing }) {
@@ -351,7 +367,7 @@ function ClaimClosingBody({ closing }: { closing: ClaimClosing }) {
             {text}
             {closing.checks.map(({ agent, verdicts }) => {
               const v = verdicts.find((v) => v.claim === i + 1);
-              return v && <div key={agent} className={`hu-v ${v.verdict}`}><b>{claimAgentLabel(agent)}: {v.verdict === 'resolved' ? 'Resolved' : 'Still open'}.</b> {v.note}</div>;
+              return v && <div key={agent} className={`hu-v ${v.verdict}`}><b>{claimAgentLabel(agent)}: {tr(v.verdict === 'resolved' ? 'Resolved' : 'Still open')}.</b> {v.note}</div>;
             })}
           </li>
         ))}
@@ -386,13 +402,13 @@ function Row({ sessionId, e, open, onToggle, ref }: { sessionId: string | null; 
     <div ref={ref} className={`hub${e.need ? ' need' : ''}${detail || plugin || claims || closing ? ' tq' : ''}`}>
       <i className="d"></i>
       {/* An open plugin notice shows its full text below, so the line keeps only its title. */}
-      <span className="tx">{open && plugin ? <span className="tq-w">{tag ?? 'Heads up'}</span> : label(e, past)}</span>
-      {detail && <button className="hu-act" aria-expanded={open} onClick={onToggle}>{open ? 'Hide' : 'Diff'}</button>}
-      {(claims?.length || closing) ? <button className="hu-act" aria-expanded={open} onClick={onToggle}>{open ? 'Hide' : 'Show'}</button> : null}
-      {plugin ? <button className="hu-act" aria-expanded={open} onClick={onToggle}>{open ? 'Hide' : 'Open'}</button> : <Actions sessionId={sessionId} e={e} onOpen={onToggle} />}
-      {e.kind === 'hu' && e.h.ask && sessionId && <button className="hu-act" onClick={() => act(sessionId, e.h)}>Switch</button>}
+      <span className="tx">{open && plugin ? <span className="tq-w">{tr(tag ?? 'Heads up')}</span> : label(e, past)}</span>
+      {detail && <button className="hu-act" aria-expanded={open} onClick={onToggle}>{tr(open ? 'Hide' : 'Diff')}</button>}
+      {(claims?.length || closing) ? <button className="hu-act" aria-expanded={open} onClick={onToggle}>{tr(open ? 'Hide' : 'Show')}</button> : null}
+      {plugin ? <button className="hu-act" aria-expanded={open} onClick={onToggle}>{tr(open ? 'Hide' : 'Open')}</button> : <Actions sessionId={sessionId} e={e} onOpen={onToggle} />}
+      {e.kind === 'hu' && e.h.ask && sessionId && <button className="hu-act" onClick={() => act(sessionId, e.h)}>{tr("Switch")}</button>}
       {e.kind === 'hu' && e.h.dismissable && sessionId && (
-        <button className="hu-x" aria-label="Dismiss" title="Dismiss" onClick={() => dismiss(sessionId, e.h.id)}>
+        <button className="hu-x" aria-label={tr("Dismiss")} title={tr("Dismiss")} onClick={() => dismiss(sessionId, e.h.id)}>
           <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2 2 8" /></svg>
         </button>
       )}
@@ -401,7 +417,7 @@ function Row({ sessionId, e, open, onToggle, ref }: { sessionId: string | null; 
       {open && closing && <ClaimClosingBody closing={closing} />}
       {open && tree && sessionId && (
         <div className="tq-d">
-          <PluginBand sessionId={sessionId} tree={tree} actions={<button type="button" className="plb-btn" disabled={asking} aria-busy={asking || undefined} onClick={attach}>{asking ? 'Attaching…' : 'Attach to chat'}</button>} />
+          <PluginBand sessionId={sessionId} tree={tree} actions={<button type="button" className="plb-btn" disabled={asking} aria-busy={asking || undefined} onClick={attach}>{tr(asking ? 'Attaching…' : 'Attach to chat')}</button>} />
         </div>
       )}
     </div>
@@ -515,23 +531,23 @@ function ActionHeadsUps() {
   // A lone heads-up is shown as itself; the badge and its list only group two or more.
   if (!many) {
     return (
-      <div className="hus" ref={husEl} role="status" aria-label="Heads-up">
+      <div className="hus" ref={husEl} role="status" aria-label={tr("Heads-up")}>
         {pins}
         <Row sessionId={sessionId} e={top} open={unfolded === top.key} onToggle={() => setUnfolded(unfolded === top.key ? null : top.key)} />
       </div>
     );
   }
   return (
-    <div className="hus" ref={husEl} role="status" aria-label="Heads-up">
+    <div className="hus" ref={husEl} role="status" aria-label={tr("Heads-up")}>
       {pins}
       <div className={`hu-badge${top.need ? ' need' : ''}${top.key === fresh ? ' fresh' : ''}`}>
-        <button className="hu-open" aria-expanded={panel} aria-controls="hu-panel" title={panel ? 'Hide heads-ups' : 'Show all heads-ups'} onClick={() => setPanel(!panel)}>
+        <button className="hu-open" aria-expanded={panel} aria-controls="hu-panel" title={tr(panel ? 'Hide heads-ups' : 'Show all heads-ups')} onClick={() => setPanel(!panel)}>
           <i className="d"></i>
           <span key={top.key} className="tx">{label(top, past)}</span>
           {more > 0 && <span className="hu-n">+{more}</span>}
         </button>
-        {hasDiff(top) && <button className="hu-act" onClick={() => unfold(top.key)}>Diff</button>}
-        {top.kind === 'hu' && (top.h.claims?.length || top.h.closing) ? <button className="hu-act" onClick={() => unfold(top.key)}>Show</button> : null}
+        {hasDiff(top) && <button className="hu-act" onClick={() => unfold(top.key)}>{tr("Diff")}</button>}
+        {top.kind === 'hu' && (top.h.claims?.length || top.h.closing) ? <button className="hu-act" onClick={() => unfold(top.key)}>{tr("Show")}</button> : null}
         <Actions sessionId={sessionId} e={top} onOpen={() => unfold(top.key)} />
       </div>
       {panel && (
@@ -545,14 +561,14 @@ function ActionHeadsUps() {
 
 const noop = () => {};
 const infoEntry = (h: HeadsUp): Entry => ({ key: h.id, need: false, kind: 'hu', h });
-const noticeText = (n: number) => `${n} notice${n === 1 ? '' : 's'}`;
+const noticeText = (n: number) => tr(n === 1 ? '{n} notice' : '{n} notices', { n });
 
 // The stack's chip; a new count crossfades in over the old one.
 function Chip({ n, wait, open, onClick }: { n: number; wait: boolean; open: boolean; onClick: () => void }) {
   const [num, setNum] = useState<{ now: number; was: number | null }>({ now: n, was: null });
   if (num.now !== n) setNum({ now: n, was: num.now });
   return (
-    <button className={`hin-chip${wait ? ' wait' : ''}`} aria-expanded={open} aria-controls="hin-panel" title={open ? 'Hide notices' : 'Show notices'} onClick={onClick}>
+    <button className={`hin-chip${wait ? ' wait' : ''}`} aria-expanded={open} aria-controls="hin-panel" title={tr(open ? 'Hide notices' : 'Show notices')} onClick={onClick}>
       <i className="d"></i>
       <span className="hin-ct">
         {num.was !== null && (
@@ -648,7 +664,7 @@ function InfoHeadsUps() {
   // A card that merges from under a visible chip starts lower and travels up into it; in the bar it merges in place.
   const below = n > 0 && !slot;
   return (
-    <div className="hin" role="status" aria-label="Notices" data-hidden={hidden || undefined} data-bar={slot ? '' : undefined} style={slot ? { left: slot.left, right: slot.right, top: slot.top } : undefined}>
+    <div className="hin" role="status" aria-label={tr("Notices")} data-hidden={hidden || undefined} data-bar={slot ? '' : undefined} style={slot ? { left: slot.left, right: slot.right, top: slot.top } : undefined}>
       {chip && (
         <div className="hin-stack" ref={stackRef}>
           {/* Until the first card lands, the chip holds its spot unseen so the next card does not jump. */}

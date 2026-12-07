@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use super::pickers::Picker;
 use crate::{
     protocol::{ClientMessage, CodexSpeed, Effort, Mode, Provider, ServerMessage},
@@ -452,7 +453,7 @@ impl Desktop {
             self.select_composer_model(&model);
         } else {
             self.store.notice = Some(
-                "No loaded model matches that name. Open the model menu to see available models."
+                tr("No loaded model matches that name. Open the model menu to see available models.")
                     .into(),
             );
         }
@@ -469,7 +470,7 @@ impl Desktop {
         {
             self.set_composer_model(model.to_owned(), effort.clone());
         } else {
-            self.store.notice = Some("That effort is unavailable for this model".into());
+            self.store.notice = Some(tr("That effort is unavailable for this model").into());
         }
     }
 
@@ -513,7 +514,7 @@ impl Desktop {
         let (mode, desc) = MODES
             .iter()
             .find(|(value, _, _)| value == current_mode)
-            .map_or(("Mode", ""), |(_, label, desc)| (*label, *desc));
+            .map_or((tr("Mode"), ""), |(_, label, desc)| (*label, tr(desc)));
         let advisor = session.provider == Provider::Claude && session.advisor == Some(true);
         let effort = effort_name(current_effort);
         let model_open = self.composer_ui.picker.opened_by(Picker::Model);
@@ -523,11 +524,12 @@ impl Desktop {
             .ghost()
             .h(px(28.))
             .when(model_open, |button| button.bg(self.palette.soft))
-            .accessibility_label(format!(
-                "Model and effort, {name}, {effort}{}",
-                if advisor { ", Fable advisor on" } else { "" }
+            .accessibility_label(trf(
+                if advisor { "Model and effort, {name}, {effort}, Fable advisor on" }
+                else { "Model and effort, {name}, {effort}" },
+                &[("name", &name), ("effort", &effort)],
             ))
-            .tooltip("Model and effort")
+            .tooltip(tr("Model and effort"))
             .child(
                 div()
                     .flex()
@@ -576,10 +578,10 @@ impl Desktop {
             .ghost()
             .h(px(28.))
             .when(mode_open, |button| button.bg(p.soft))
-            .accessibility_label(format!("Permission mode, {mode}"))
-            .tooltip(format!(
-                "Permission mode: {mode}. {desc} (Shift+Tab cycles)"
-            ))
+            .accessibility_label(trf("Permission mode, {mode}", &[("mode", &mode)]))
+            .tooltip(trf("Permission mode: {mode}. {desc} (Shift+Tab cycles)", &[
+                ("mode", &mode), ("desc", &desc),
+            ]))
             .child(
                 div()
                     .id("composer-mode-label")
@@ -597,7 +599,7 @@ impl Desktop {
                     .children(
                         (!narrow || *current_mode == Mode::BypassPermissions).then(|| {
                             div().when(mode_pending, |label| label.opacity(0.55)).child(if mode == "Accept edits" {
-                                "Edits"
+                                tr("Edits")
                             } else {
                                 mode
                             })
@@ -619,7 +621,7 @@ impl Desktop {
             .child(super::anchor_probe(anchors, |a| &a.mode))
             .into_any_element();
         if compact && narrow {
-            vec![mode]
+            self.composer_account(narrow, cx).into_iter().chain([mode]).collect()
         } else {
             let model = div()
                 .id("composer-model-state").role(gpui::Role::Group)
@@ -630,8 +632,38 @@ impl Desktop {
                 .min_w_0()
                 .child(model)
                 .child(super::anchor_probe(anchors, |a| &a.model));
-            vec![model.into_any_element(), mode]
+            self.composer_account(narrow, cx).into_iter().chain([model.into_any_element(), mode]).collect()
         }
+    }
+
+    // The plan limits of the open session's Claude account.
+    pub(crate) fn current_limits(&self) -> Option<&crate::protocol::Limits> {
+        let account = self.store.selected().and_then(|session| session.account_id.as_deref());
+        self.panel_ui.limits.get(account.unwrap_or("main"))
+    }
+
+    // Which Claude account this session runs on; hidden while there is only one.
+    fn composer_account(&self, narrow: bool, cx: &Context<Self>) -> Option<AnyElement> {
+        let session = self.store.selected()?;
+        let id = session.account_id.clone()?;
+        let account = self.panel_ui.accounts.iter().flatten().find(|account| account.id == id);
+        let name = account.map(|account| &account.name).or(session.account_name.as_ref())?;
+        let name = crate::panels::claude_accounts::account_name(&id, name);
+        let out = account.is_some_and(|account| account.logged_in == Some(false));
+        let label = trf(if out { "Sign in to {name}" } else { "Account: {name}" }, &[("name", &name)]);
+        Some(Button::new("composer-account").cursor_pointer().small().ghost().h(px(28.))
+            .accessibility_label(label.clone())
+            .tooltip(label.clone())
+            .child(div().flex().items_center().gap(px(5.)).min_w_0()
+                .text_size(self.text_scale.reading_size(TypeRole::Ui))
+                .text_color(if out { self.palette.amber } else { self.palette.faint })
+                .child(crate::dock::path_icon(14, crate::panels::claude_accounts::PERSON).size(px(13.)))
+                .children((out || !narrow).then(|| div().max_w(px(if out { 220. } else { 150. })).truncate().child(if out { label } else { name }))))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.panel_ui.account_wanted = Some(id.clone());
+                app.show_account_settings(window, cx);
+            }))
+            .into_any_element())
     }
 
     pub(super) fn composer_mode_index(&self) -> Option<usize> {
@@ -661,13 +693,13 @@ impl Desktop {
                     .text_size(px(12.))
                     .line_height(px(18.))
                     .text_color(self.palette.faint)
-                    .child("Permissions")
+                    .child(tr("Permissions"))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .child(self.composer_kbd("⇧⇥").mr(px(5.)))
-                            .child("cycles"),
+                            .child(tr("cycles")),
                     ),
             )
             .children(MODES.iter().enumerate().map(|(index, (_, label, desc))| {
@@ -675,7 +707,7 @@ impl Desktop {
                     ("mode-option", index),
                     None,
                     *label,
-                    Some((*desc).into()),
+                    Some(tr(desc).into()),
                     Some(self.composer_check_side(current == Some(index), Some(index))),
                     false,
                     (15., 13.),
@@ -774,12 +806,12 @@ impl Desktop {
             .filter(|&index| index < efforts.len());
         let displayed = &efforts[preview.unwrap_or(at)];
         let hint = match displayed {
-            Effort::Low => "Quick answers",
-            Effort::Medium => "Balanced",
-            Effort::High => "Thinks it through",
-            Effort::Xhigh => "Very thorough, slower",
-            Effort::Max => "Everything it has",
-            Effort::Ultra => "Deepest, hands parts to helper agents",
+            Effort::Low => tr("Quick answers"),
+            Effort::Medium => tr("Balanced"),
+            Effort::High => tr("Thinks it through"),
+            Effort::Xhigh => tr("Very thorough, slower"),
+            Effort::Max => tr("Everything it has"),
+            Effort::Ultra => tr("Deepest, hands parts to helper agents"),
             _ => "",
         };
         let p = self.palette;
@@ -807,7 +839,7 @@ impl Desktop {
                         .pb(px(8.))
                         .text_size(px(13.5))
                         .line_height(px(20.))
-                        .child("Effort")
+                        .child(tr("Effort"))
                         .child(
                             div()
                                 .text_size(px(12.))
@@ -819,7 +851,7 @@ impl Desktop {
                     div()
                         .id("composer-effort")
                         .role(gpui::Role::Slider)
-                        .aria_label("Effort")
+                        .aria_label(tr("Effort"))
                         .aria_value(effort_name(current).to_owned())
                         .mx(px(10.))
                         .h(px(30.))
@@ -909,8 +941,8 @@ impl Desktop {
                         .text_size(px(12.))
                         .line_height(px(18.))
                         .text_color(p.faint)
-                        .child("faster")
-                        .child("deeper"),
+                        .child(tr("faster"))
+                        .child(tr("deeper")),
                 )
                 .into_any_element(),
         )
@@ -1021,7 +1053,7 @@ impl Desktop {
         query: &str,
     ) -> (impl Iterator<Item = &'a Model>, Option<SharedString>) {
         let note = match self.composer_ui.settings.catalogs.get(provider) {
-            None => Some("Loading models…".into()),
+            None => Some(tr("Loading models…").into()),
             Some(catalog) => catalog.error.clone().map(SharedString::from),
         };
         (self.composer_ui.settings.visible_models(provider, query), note)
@@ -1127,15 +1159,15 @@ impl Desktop {
                         .px(px(0.))
                         .py(px(0.))
                         .text_size(px(12.6))
-                        .aria_label("Search models"),
+                        .aria_label(tr("Search models")),
                 )
                 .into_any_element()
         }));
         let note = match catalog {
-            None => Some(SharedString::from("Loading models…")),
+            None => Some(SharedString::from(tr("Loading models…"))),
             Some(catalog) => catalog.error.clone().map(SharedString::from),
         }
-        .or_else(|| models.is_empty().then(|| "No models found".into()));
+        .or_else(|| models.is_empty().then(|| tr("No models found").into()));
         let list = div()
             .id("composer-model-list")
             .track_scroll(&settings.model_scroll)
@@ -1153,7 +1185,7 @@ impl Desktop {
                     .text_size(px(12.))
                     .line_height(px(18.))
                     .text_color(p.faint)
-                    .child(PROVIDERS.iter().find(|(option, _)| *option == provider).map_or("Models", |(_, name)| *name)),
+                    .child(PROVIDERS.iter().find(|(option, _)| *option == provider).map_or(tr("Models"), |(_, name)| *name)),
             )
             .children(models.iter().enumerate().map(|(index, model)| {
                 self.render_model_option(model, index, checked == Some(index), false, (index < 9).then_some(index))
@@ -1178,7 +1210,7 @@ impl Desktop {
         );
         if catalog.is_some_and(|catalog| catalog.error.is_some()) {
             children.push(
-                self.composer_menu_row("composer-retry-models", None, "Retry loading models", None, None, false, (13.5, 12.))
+                self.composer_menu_row("composer-retry-models", None, tr("Retry loading models"), None, None, false, (13.5, 12.))
                     .flex_none()
                     .hover(|row| row.bg(p.soft))
                     .on_click(cx.listener(|app, _, _, cx| {
@@ -1194,9 +1226,9 @@ impl Desktop {
         if session.provider == Provider::Codex {
             let speed = session.speed.clone().unwrap_or(CodexSpeed::Standard);
             let available = settings.model(&Provider::Codex, &session.model).is_some_and(|m| m.fast);
-            let mut options = vec![(CodexSpeed::Standard, "Standard", true)];
+            let mut options = vec![(CodexSpeed::Standard, tr("Standard"), true)];
             if available || speed == CodexSpeed::Fast {
-                options.push((CodexSpeed::Fast, if available { "Fast" } else { "Fast unavailable" }, available));
+                options.push((CodexSpeed::Fast, if available { tr("Fast") } else { tr("Fast unavailable") }, available));
             }
             children.push(
                 div()
@@ -1213,7 +1245,7 @@ impl Desktop {
                             .pt(px(4.))
                             .pb(px(8.))
                             .text_size(px(13.5))
-                            .child("Speed")
+                            .child(tr("Speed"))
                             .child(self.composer_segments(
                                 "composer-session-speed",
                                 &speed,
@@ -1253,13 +1285,13 @@ impl Desktop {
                             .pt(px(4.))
                             .pb(px(8.))
                             .text_size(px(13.5))
-                            .child("Codex agents")
+                            .child(tr("Codex agents"))
                             .child(self.composer_segments(
                                 "composer-agent-speed",
                                 &speed,
                                 vec![
-                                    (CodexSpeed::Standard, "Standard", true),
-                                    (CodexSpeed::Fast, "Fast", available),
+                                    (CodexSpeed::Standard, tr("Standard"), true),
+                                    (CodexSpeed::Fast, tr("Fast"), available),
                                 ],
                                 cx,
                                 |app, speed, _| {
@@ -1274,9 +1306,9 @@ impl Desktop {
                             )),
                     )
                     .child(caption(if available {
-                        "Fast uses more of your Codex plan.".into()
+                        tr("Fast uses more of your Codex plan.").into()
                     } else {
-                        "Fast is unavailable for the default Codex agent model.".into()
+                        tr("Fast is unavailable for the default Codex agent model.").into()
                     }))
                     .into_any_element(),
             );
@@ -1294,7 +1326,7 @@ impl Desktop {
                         div()
                             .id("composer-fable-advisor")
                             .role(gpui::Role::Switch)
-                            .aria_label("Fable advisor")
+                            .aria_label(tr("Fable advisor"))
                             .flex()
                             .items_center()
                             .gap(px(16.))
@@ -1310,13 +1342,13 @@ impl Desktop {
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
-                                    .child(div().text_size(px(13.5)).line_height(px(20.)).child("Fable advisor"))
+                                    .child(div().text_size(px(13.5)).line_height(px(20.)).child(tr("Fable advisor")))
                                     .child(
                                         div()
                                             .text_size(px(12.))
                                             .line_height(px(18.))
                                             .text_color(p.muted)
-                                            .child("Claude asks Fable at key moments"),
+                                            .child(tr("Claude asks Fable at key moments")),
                                     ),
                             )
                             .child(self.composer_switch(on))
@@ -1342,7 +1374,7 @@ impl Desktop {
                             .text_size(px(12.))
                             .text_color(p.muted)
                             .whitespace_normal()
-                            .child("Each review reads the whole conversation again, so it costs more as the chat grows.")
+                            .child(tr("Each review reads the whole conversation again, so it costs more as the chat grows."))
                     }))
                     .into_any_element(),
             );

@@ -1,4 +1,5 @@
 use crate::{
+    i18n::{tr, trf},
     protocol::{
         ClientMessage, ClientMessageRunSuggestion, LiteralBool, RunEdit, RunFolder, RunKind,
         RunPhase, ServerMessage, SessionKind,
@@ -139,7 +140,7 @@ impl Desktop {
         self.panel_ui.runbar.pending_full_log = None;
         let title = self.panel_ui.runbar.folder.as_ref()
             .and_then(|folder| folder.commands.iter().find(|command| command.id == id))
-            .map_or_else(|| "Command log".to_owned(), |command| format!("{} log", command.label));
+            .map_or_else(|| tr("Command log").to_owned(), |command| trf("{name} log", &[("name", &command.label)]));
         if let Some(trigger) = self.panel_ui.runbar.pill_focus.as_ref()
             && !crate::shell::modal_open(window, cx)
         {
@@ -153,12 +154,12 @@ impl Desktop {
             div()
                 .id("command-log-text")
                 .role(Role::Log)
-                .aria_label("Command output")
+                .aria_label(tr("Command output"))
                 .whitespace_normal()
                 .child(text.clone())
         }).actions(move |_, _| {
             let copy = copy.clone();
-            kit::secondary_button("copy-command-log", "Copy log", p).on_click(move |_, _, cx| {
+            kit::secondary_button("copy-command-log", tr("Copy log"), p).on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
             })
         });
@@ -212,16 +213,16 @@ impl Desktop {
             kit::compact_frame(dialog, 460., p, window)
                 .on_ok(move |_, window, cx| cancel.is_focused(window) || on_ok(cx))
                 .child(
-                    kit::compact_body("Rename command", None, p)
-                        .child(kit::field(&input, "Command name", false, p, window, cx))
+                    kit::compact_body(tr("Rename command"), None, p)
+                        .child(kit::field(&input, tr("Command name"), false, p, window, cx))
                         .child(
                             kit::actions()
                                 .child(
-                                    kit::secondary_button("rename-command-cancel", "Cancel", p)
+                                    kit::secondary_button("rename-command-cancel", tr("Cancel"), p)
                                         .track_focus(&cancel_focus)
                                         .on_click(|_, window, cx| window.close_dialog(cx)),
                                 )
-                                .child(kit::primary_button("rename-command-save", "Save", p, cx).on_click(
+                                .child(kit::primary_button("rename-command-save", tr("Save"), p, cx).on_click(
                                     move |_, window, cx| {
                                         if on_save(cx) {
                                             window.close_dialog(cx);
@@ -290,30 +291,30 @@ impl Desktop {
             .collect();
         let (color, led, status) = if let Some((r, c)) = failed {
             let status = if c.kind == RunKind::Prod {
-                if r.step.is_some_and(|(step, _)| step == 2.) {
+                tr(if r.step.is_some_and(|(step, _)| step == 2.) {
                     "Start failed"
                 } else {
                     "Build failed"
-                }
+                })
                 .to_owned()
             } else {
-                format!("{} failed", c.label)
+                trf("{name} failed", &[("name", &c.label)])
             };
             (p.red, Some(LedPattern::Fault), status)
         } else if let Some(holder) = blocked {
-            (p.red, Some(LedPattern::Fault), format!("Port :{} is busy", holder.port))
+            (p.red, Some(LedPattern::Fault), trf("Port :{port} is busy", &[("port", &holder.port)]))
         } else if let Some((r, c)) = starting {
             let status = match c.kind {
                 RunKind::Prod if r.step.is_some_and(|(step, total)| step < total) => {
-                    "Building…".to_owned()
+                    tr("Building…").to_owned()
                 }
-                RunKind::Prod => "Starting production…".to_owned(),
-                RunKind::Action => format!("Running {}…", c.label),
-                _ => format!("Starting {}…", c.label),
+                RunKind::Prod => tr("Starting production…").to_owned(),
+                RunKind::Action => trf("Running {name}…", &[("name", &c.label)]),
+                _ => trf("Starting {name}…", &[("name", &c.label)]),
             };
             (p.accent, Some(LedPattern::Run), status)
         } else if !running.is_empty() {
-            let count = format!("{} running", running.len());
+            let count = trf("{n} running", &[("n", &running.len())]);
             let status = running
                 .iter()
                 .find_map(|(r, c)| {
@@ -337,11 +338,11 @@ impl Desktop {
                 None,
                 folder
                     .map_or("", |f| {
-                        if f.commands.iter().any(|c| c.hidden != Some(true)) {
+                        tr(if f.commands.iter().any(|c| c.hidden != Some(true)) {
                             "Nothing running"
                         } else {
                             "No commands found"
-                        }
+                        })
                     })
                     .to_owned(),
             )
@@ -415,9 +416,9 @@ impl Desktop {
                                 .tab_stop(true)
                                 .aria_expanded(open)
                                 .aria_label(if status.is_empty() {
-                                    format!("Project commands for {name}")
+                                    trf("Project commands for {name}", &[("name", &name)])
                                 } else {
-                                    format!("Project commands for {name}: {status}")
+                                    trf("Project commands for {name}: {status}", &[("name", &name), ("status", &status)])
                                 })
                                 .tooltip(move |window, cx| {
                                     gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
@@ -558,7 +559,7 @@ impl Desktop {
                 div()
                     .p(px(6.))
                     .text_color(p.muted)
-                    .child("Reading the project files…"),
+                    .child(tr("Reading the project files…")),
             );
         };
         let path = &folder.folder;
@@ -630,7 +631,7 @@ impl Desktop {
                             .rounded(px(6.))
                             .bg(p.soft)
                             .text_size(meta_size)
-                            .label("Edit")
+                            .label(tr("Edit"))
                             .disabled(!writable)
                             .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, window, _| {
                                 let viewport = window.viewport_size();
@@ -656,7 +657,7 @@ impl Desktop {
                                         menu.item(
                                             PopupMenuItem::new(format!(
                                                 "{} {}",
-                                                if enabled { "Hide" } else { "Show" },
+                                                tr(if enabled { "Hide" } else { "Show" }),
                                                 c.label
                                             ))
                                             .on_click(move |_, _, cx| {
@@ -672,7 +673,7 @@ impl Desktop {
                                     let id = c.id.clone();
                                     let label = c.label.clone();
                                     menu = menu.item(
-                                        PopupMenuItem::new(format!("Rename {label}")).on_click(
+                                        PopupMenuItem::new(trf("Rename {name}", &[("name", &label)])).on_click(
                                             move |_, window, cx| {
                                                 let _ = owner.update(cx, |app, cx| {
                                                     app.rename_project_command(
@@ -692,7 +693,7 @@ impl Desktop {
                                         id: c.id.clone(),
                                     };
                                     menu = menu.item(
-                                        PopupMenuItem::new(format!("Remove {}", c.label)).on_click(
+                                        PopupMenuItem::new(trf("Remove {name}", &[("name", &c.label)])).on_click(
                                             move |_, window, cx| {
                                                 let _ = owner.update(cx, |app, cx| {
                                                     app.confirm_session_change(
@@ -718,7 +719,7 @@ impl Desktop {
                                         menu.item(
                                             PopupMenuItem::new(format!(
                                                 "{} {}",
-                                                if pinned { "Unpin" } else { "Pin" },
+                                                tr(if pinned { "Unpin" } else { "Pin" }),
                                                 c.label
                                             ))
                                             .on_click(move |_, _, cx| {
@@ -741,10 +742,10 @@ impl Desktop {
                                     PopupMenuItem::element(move |_, _| {
                                         div().w((width - px(36.)).max(px(0.))).flex_none()
                                             .flex().flex_col().gap(px(2.)).py(px(9.))
-                                            .child(div().text_size(px(15.)).child(find_label))
+                                            .child(div().text_size(px(15.)).child(tr(find_label)))
                                             .child(div().text_size(px(13.)).line_height(px(17.))
                                                 .w_full().text_color(p.muted).whitespace_normal()
-                                                .child("A small model reads the project files and suggests what was missed"))
+                                                .child(tr("A small model reads the project files and suggests what was missed")))
                                     })
                                         .disabled(snapshot.finding)
                                         .on_click(move |_, _, cx| {
@@ -769,7 +770,7 @@ impl Desktop {
                                 .custom(action_style(false))
                                 .bg(p.soft)
                                 .text_size(meta_size)
-                                .label("Start all")
+                                .label(tr("Start all"))
                                 .disabled(!writable || all_started)
                                 .on_click(send(ClientMessage::RunStartAll {
                                     folder: path.clone(),
@@ -792,7 +793,7 @@ impl Desktop {
                     .pt(px(8.))
                     .text_size(meta_size)
                     .text_color(p.muted)
-                    .child(title),
+                    .child(tr(title)),
             );
             for c in group {
                 let run = folder.runs.iter().find(|run| run.id == c.id);
@@ -815,32 +816,32 @@ impl Desktop {
                                 .join(" · ")
                         })
                         .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "Running".to_owned()),
+                        .unwrap_or_else(|| tr("Running").to_owned()),
                     ),
                     Some(RunPhase::Starting) => (
                         p.accent,
-                        if run.and_then(|r| r.step).is_some_and(|(s, n)| s < n) {
+                        tr(if run.and_then(|r| r.step).is_some_and(|(s, n)| s < n) {
                             "Building…"
                         } else {
                             "Starting…"
-                        }
+                        })
                         .to_owned(),
                     ),
                     Some(RunPhase::Blocked) => (
                         p.red,
                         run.and_then(|r| r.holder.as_ref()).map_or_else(
-                            || "Blocked".to_owned(),
-                            |h| format!("Port :{} is used by {}", h.port, h.name),
+                            || tr("Blocked").to_owned(),
+                            |h| trf("Port :{port} is used by {name}", &[("port", &h.port), ("name", &h.name)]),
                         ),
                     ),
                     Some(RunPhase::Failed) => (
                         p.red,
                         run.and_then(|r| r.exit.flatten())
-                            .map_or_else(|| "Failed".to_owned(), |n| format!("Failed · exit {n}")),
+                            .map_or_else(|| tr("Failed").to_owned(), |n| trf("Failed · exit {code}", &[("code", &n)])),
                     ),
-                    Some(RunPhase::Done) => (p.muted, "Exited".to_owned()),
-                    _ if c.kind == RunKind::Prod => (p.line2, "Builds, then starts".to_owned()),
-                    _ => (p.line2, "Stopped".to_owned()),
+                    Some(RunPhase::Done) => (p.muted, tr("Exited").to_owned()),
+                    _ if c.kind == RunKind::Prod => (p.line2, tr("Builds, then starts").to_owned()),
+                    _ => (p.line2, tr("Stopped").to_owned()),
                 };
                 let start = ClientMessage::RunStart {
                     folder: path.clone(),
@@ -880,10 +881,9 @@ impl Desktop {
                     } else {
                         IconName::Play
                     }))
-                    .accessibility_label(format!(
-                        "{} {}",
-                        if alive { "Stop" } else { "Start" },
-                        c.label
+                    .accessibility_label(trf(
+                        if alive { "Stop {name}" } else { "Start {name}" },
+                        &[("name", &c.label)],
                     ))
                     .disabled(!writable);
                 card = card.child(
@@ -926,7 +926,7 @@ impl Desktop {
                                         .ghost()
                                         .size(px(30.)).rounded(px(8.))
                                         .icon(IconName::ExternalLink)
-                                        .accessibility_label("Open service in browser")
+                                        .accessibility_label(tr("Open service in browser"))
                                         .on_click(send(ClientMessage::RunOpen {
                                             url: format!("http://localhost:{port}/"),
                                         }))
@@ -940,7 +940,7 @@ impl Desktop {
                                     .size(px(30.)).rounded(px(8.))
                                     .when(log_open, |button| button.bg(p.soft).text_color(p.ink))
                                     .icon(super::chrome_icon(IconName::TextAlignStart))
-                                    .accessibility_label("Toggle command log")
+                                    .accessibility_label(tr("Toggle command log"))
                                     .on_click(cx.listener(move |app, _, _, cx| {
                                         let Some(folder) = app.panel_ui.runbar.watched.clone()
                                         else {
@@ -964,7 +964,7 @@ impl Desktop {
                             Button::new(format!("run-takeover-{}", c.id)).cursor_pointer()
                                 .small()
                                 .ghost()
-                                .label("Take over")
+                                .label(tr("Take over"))
                                 .disabled(!writable)
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     app.confirm_session_change(
@@ -1013,7 +1013,7 @@ impl Desktop {
                             .text_color(if tail.is_none() { p.red } else { p.muted })
                             .font_family(CODE_FONT)
                             .child(if output.is_empty() {
-                                "Waiting for output…".to_owned()
+                                tr("Waiting for output…").to_owned()
                             } else {
                                 output.to_owned()
                             }),
@@ -1035,7 +1035,7 @@ impl Desktop {
                     card = card.child(div().ml(px(26.)).mr(px(6.)).mb(px(8.)).flex().items_center().gap(px(6.))
                         .children(attachment.map(|attachment| {
                             Button::new(format!("run-attach-log-{}", c.id)).cursor_pointer()
-                                .small().custom(action_style(true)).label("Attach to chat").disabled(!writable)
+                                .small().custom(action_style(true)).label(tr("Attach to chat")).disabled(!writable)
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     if app.can_write() {
                                         app.close_project_commands();
@@ -1048,7 +1048,7 @@ impl Desktop {
                             Button::new(format!("run-full-log-{}", c.id)).cursor_pointer()
                                 .small()
                                 .ghost()
-                                .label("Full log")
+                                .label(tr("Full log"))
                                 .disabled(!writable)
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     if app.request(ClientMessage::RunFullLog {
@@ -1064,7 +1064,7 @@ impl Desktop {
                         .children((failure.is_some() && !errors.is_empty()).then(|| {
                             let errors = errors.to_owned();
                             Button::new(format!("run-copy-errors-{}", c.id)).cursor_pointer()
-                                .small().ghost().icon(IconName::Copy).accessibility_label("Copy error lines")
+                                .small().ghost().icon(IconName::Copy).accessibility_label(tr("Copy error lines"))
                                 .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(errors.clone())))
                         })));
                 }
@@ -1083,13 +1083,13 @@ impl Desktop {
                     .pb(px(6.))
                     .text_color(p.muted)
                     .text_size(meta_size)
-                    .child(if folder.finding {
+                    .child(tr(if folder.finding {
                         "Looking for commands…"
                     } else if folder.commands.is_empty() {
                         "No commands found in this folder."
                     } else {
                         "Every command is hidden. Show them from Edit."
-                    })
+                    }))
                     .when(folder.commands.is_empty() && !folder.finding, |row| {
                         row.child(
                             Button::new("run-find").cursor_pointer()
@@ -1100,7 +1100,7 @@ impl Desktop {
                                 .px(px(10.))
                                 .rounded(px(6.))
                                 .text_size(meta_size)
-                                .label("Find commands")
+                                .label(tr("Find commands"))
                                 .disabled(!writable)
                                 .on_click(send(ClientMessage::RunFind {
                                     folder: path.clone(),
@@ -1194,7 +1194,7 @@ impl Desktop {
                                     if s.cwd.is_empty() {
                                         String::new()
                                     } else {
-                                        format!("  (in {})", s.cwd)
+                                        trf("  (in {path})", &[("path", &s.cwd)])
                                     }
                                 )),
                         )
@@ -1203,7 +1203,7 @@ impl Desktop {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(p.red)
-                                    .child("Deletes data"),
+                                    .child(tr("Deletes data")),
                             )
                         }),
                 )
@@ -1214,7 +1214,7 @@ impl Desktop {
                         .bg(p.soft)
                         .rounded(px(6.))
                         .text_size(meta_size)
-                        .label("Add")
+                        .label(tr("Add"))
                         .disabled(!writable)
                         .on_click(send(ClientMessage::RunSuggestion(accept))),
                 )
@@ -1224,7 +1224,7 @@ impl Desktop {
                         .ghost()
                         .icon(IconName::Close)
                         .text_color(p.muted.opacity(0.75))
-                        .accessibility_label(format!("Dismiss {}", s.label))
+                        .accessibility_label(trf("Dismiss {name}", &[("name", &s.label)]))
                         .disabled(!writable)
                         .on_click(send(ClientMessage::RunSuggestion(dismiss))),
                 )

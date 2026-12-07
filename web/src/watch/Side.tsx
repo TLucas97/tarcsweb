@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
 import { useEscape } from '../bits.tsx';
 import { upTo, type Action, type FileTouchAt, type WatchModel } from './model.ts';
@@ -23,17 +24,17 @@ type Item = { k: 'say'; id: string; t: number; s: string } | { k: 'act'; id: str
 type State = 'running' | 'done' | 'failed' | 'stopped' | 'working' | 'idle' | 'later';
 type Res = 'run' | 'ok' | 'fail' | '';
 type Group = { id: string; name: string; files: FileTouchAt[] };
-const WORD: Record<State, string> = { running: 'running', done: 'returned', failed: 'failed', stopped: 'stopped', working: 'working', idle: 'idle', later: 'not started' };
+const WORD: Record<State, string> = { running: tr("running"), done: tr("returned"), failed: tr("failed"), stopped: tr("stopped"), working: tr("working"), idle: tr("idle"), later: tr("not started") };
 
 const panKey = (p: Pan) => (p.k === 'files' ? 'files' : p.aid);
 const laneOf = (m: WatchModel, aid: string) => (aid === 'main' ? undefined : m.agents.find((l) => l.row.aid === aid));
 const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1) || p;
 const dirName = (p: string) => p.slice(0, p.lastIndexOf('/') + 1);
 const isRun = (v: string) => v === 'run' || v === 'background';
-const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
+
 
 function nameOf(m: WatchModel, aid: string, lane: Lane | undefined) {
-  return aid === 'main' ? 'Main agent' : m.panelAgent(aid)?.name || lane?.row.label || 'Agent';
+  return aid === 'main' ? tr("Main agent") : m.panelAgent(aid)?.name || lane?.row.label || tr("Agent");
 }
 
 // Where an agent stands at view time T, and the wall span its elapsed time covers (w0 NaN: none to show).
@@ -102,7 +103,7 @@ const kindOf = (a: Action) =>
 export default function Side({ host, pan, open }: { host: SideHost; pan: Pan; open: boolean }) {
   useEscape(open, () => host.setPan(null));
   return (
-    <aside className="wt-pan" data-open={open ? '' : undefined} inert={!open} aria-label={pan.k === 'files' ? 'Files by agent' : 'Agent actions'}>
+    <aside className="wt-pan" data-open={open ? '' : undefined} inert={!open} aria-label={tr(pan.k === 'files' ? "Files by agent" : "Agent actions")}>
       <Body key={panKey(pan)} host={host} pan={pan} open={open} />
     </aside>
   );
@@ -209,10 +210,10 @@ function Body({ host, pan, open }: { host: SideHost; pan: Pan; open: boolean }) 
       <div className="pan-in" ref={root}>
         <header className="pan-h">
           <div className="pan-t">
-            <b>Files</b>
+            <b>{tr("Files")}</b>
             <Close onClick={close} />
           </div>
-          <div className="pan-sub">{n > 1 ? `${n} agents touched files, up to the playhead` : 'Up to the playhead'}</div>
+          <div className="pan-sub">{n > 1 ? tr("{n} agents touched files, up to the playhead", { n }) : tr("Up to the playhead")}</div>
         </header>
         <div className="pan-body">
           <section ref={filesEl} data-tab="files" className="pan-sc" onClick={seek}>
@@ -244,25 +245,24 @@ function Body({ host, pan, open }: { host: SideHost; pan: Pan; open: boolean }) 
           <Close onClick={close} />
         </div>
         <div className="pan-sub mono">
-          {[model, plural(count, 'action')].filter(Boolean).join(' · ')}
+          {[model, tr(count === 1 ? "{n} action" : "{n} actions", { n: count })].filter(Boolean).join(' · ')}
           <span className="pan-took" ref={took} />
         </div>
       </header>
       <div className="pan-tabs" role="tablist">
-        <button type="button" role="tab" aria-selected={tab === 'acts'} onClick={() => setTab('acts')}>Actions</button>
-        <button type="button" role="tab" aria-selected={tab === 'files'} onClick={() => setTab('files')}>
-          Files<span className="mono">{files.length}</span>
+        <button type="button" role="tab" aria-selected={tab === 'acts'} onClick={() => setTab('acts')}>{tr("Actions")}</button>
+        <button type="button" role="tab" aria-selected={tab === 'files'} onClick={() => setTab('files')}>{tr("Files")}<span className="mono">{files.length}</span>
         </button>
       </div>
       <div className="pan-body">
-        <section ref={acts} data-tab="acts" role="tabpanel" aria-label="Actions" className="pan-sc" onScroll={onScroll} onClick={seek}>
+        <section ref={acts} data-tab="acts" role="tabpanel" aria-label={tr("Actions")} className="pan-sc" onScroll={onScroll} onClick={seek}>
           {earlier > 0 ? (
-            <button type="button" className="pan-more" onClick={() => setLimit((l) => l + LIMIT)}>Show {Math.min(LIMIT, earlier)} earlier</button>
+            <button type="button" className="pan-more" onClick={() => setLimit((l) => l + LIMIT)}>{tr("Show {n} earlier", { n: Math.min(LIMIT, earlier) })}</button>
           ) : gone > 0 ? (
-            <p className="pan-note">{plural(gone, 'earlier action')} not kept</p>
+            <p className="pan-note">{tr(gone === 1 ? "{n} earlier action not kept" : "{n} earlier actions not kept", { n: gone })}</p>
           ) : null}
           {!list.length && (
-            <p className="pan-empty">{st.s === 'later' ? 'Not started yet at this point.' : st.s === 'running' || st.s === 'working' ? 'Starting…' : 'No actions here.'}</p>
+            <p className="pan-empty">{tr(st.s === 'later' ? "Not started yet at this point." : st.s === 'running' || st.s === 'working' ? "Starting…" : "No actions here.")}</p>
           )}
           <ol className="pan-list">
             {list.map((it) =>
@@ -274,19 +274,19 @@ function Body({ host, pan, open }: { host: SideHost; pan: Pan; open: boolean }) 
             )}
           </ol>
         </section>
-        <section ref={filesEl} data-tab="files" role="tabpanel" aria-label="Files" className="pan-sc" onClick={seek}>
+        <section ref={filesEl} data-tab="files" role="tabpanel" aria-label={tr("Files")} className="pan-sc" onClick={seek}>
           <FilesView groups={[{ id: aid, name, files }]} single />
         </section>
       </div>
       {away && tab === 'acts' && (
-        <button type="button" className="wt-btn pan-jump" onClick={jump}>Jump to now</button>
+        <button type="button" className="wt-btn pan-jump" onClick={jump}>{tr("Jump to now")}</button>
       )}
     </div>
   );
 }
 
 const Close = ({ onClick }: { onClick: () => void }) => (
-  <button type="button" className="wt-btn pan-x" title="Close (esc)" aria-label="Close" onClick={onClick}>
+  <button type="button" className="wt-btn pan-x" title={tr("Close (esc)")} aria-label={tr("Close")} onClick={onClick}>
     <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><path d="M2 2l6 6M8 2 2 8" /></svg>
   </button>
 );
@@ -301,17 +301,17 @@ const SayRow = memo(function SayRow({ t, s, fresh }: { t: number; s: string; fre
 
 const ActRow = memo(function ActRow({ a, res, cur, fresh, when }: { a: Action; res: Res; cur: boolean; fresh: boolean; when: string }) {
   const k = kindOf(a), file = !!a.path;
-  const name = file ? baseName(a.path) : a.verb === 'agent' ? `Agent: ${a.label}` : a.verb === 'search' ? `Search ${a.label}` : a.label;
+  const name = file ? baseName(a.path) : a.verb === 'agent' ? tr("Agent: {name}", { name: a.label }) : a.verb === 'search' ? tr("Search {what}", { what: a.label }) : a.label;
   const tags: [string, string][] = [];
-  const state = res === 'ok' ? 'ok' : res === 'fail' ? 'failed' : 'running';
+  const state = tr(res === 'ok' ? "ok" : res === 'fail' ? "failed" : "running");
   const tone = res === 'ok' ? 'g' : res === 'fail' ? 'r' : 'a';
   if (a.check) tags.push([`${checkName(a.check, a.cmd || a.label)} ${state}`, tone]);
   else if (isRun(a.verb)) tags.push([state, tone]);
   else if (k === 'edit' || k === 'new') {
     tags.push([`+${a.add}`, 'g'], [`−${a.rm}`, 'r']);
-    if (a.created) tags.push(['new', 'a']);
-  } else if (k === 'read') tags.push(['read', '']);
-  if (res === 'fail' && !a.check && !isRun(a.verb)) tags.push(['failed', 'r']);
+    if (a.created) tags.push([tr("new"), 'a']);
+  } else if (k === 'read') tags.push([tr("read"), '']);
+  if (res === 'fail' && !a.check && !isRun(a.verb)) tags.push([tr("failed"), 'r']);
   return (
     <li data-k={k} data-s={res || undefined} data-cur={cur ? '' : undefined} data-new={fresh ? '' : undefined}>
       <button type="button" className="pa" data-t={a.t} title={[when, a.path || a.cmd || a.label].filter(Boolean).join(' · ')}>
@@ -337,11 +337,11 @@ function FilesView({ groups, single }: { groups: Group[]; single: boolean }) {
       if (f.mode === 'edited') (edited.add(f.path), (add += f.add), (rm += f.rm));
     }
   }
-  if (!paths.size) return <p className="pan-empty">No files touched yet.</p>;
+  if (!paths.size) return <p className="pan-empty">{tr("No files touched yet.")}</p>;
   return (
     <>
       <p className="pf-tot mono">
-        {plural(paths.size, 'file')} · {edited.size} edited · <span className="g">+{add}</span> <span className="r">−{rm}</span>
+        {tr(paths.size === 1 ? "{n} file" : "{n} files", { n: paths.size })} · {tr(edited.size === 1 ? "{n} edited##singular" : "{n} edited", { n: edited.size })} ·<span className="g">+{add}</span> <span className="r">−{rm}</span>
       </p>
       {groups.map((g) =>
         g.files.length ? (
@@ -357,7 +357,7 @@ function FilesView({ groups, single }: { groups: Group[]; single: boolean }) {
                       <span className="pa-d mono">{dirName(f.path)}</span>
                     </span>
                     <span className="pa-m mono">
-                      {f.mode === 'read' ? <span>read</span> : <><span className="g">+{f.add}</span><span className="r">−{f.rm}</span>{f.created && <span className="a">new</span>}</>}
+                      {f.mode === 'read' ? <span>{tr("read")}</span> : <><span className="g">+{f.add}</span><span className="r">−{f.rm}</span>{f.created && <span className="a">{tr("new")}</span>}</>}
                       {f.n > 1 && <span>×{f.n}</span>}
                     </span>
                   </button>

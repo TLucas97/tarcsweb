@@ -1,5 +1,6 @@
 //! GitHub pane of the side panel, ported from main's `web/src/GitHubPane.tsx` (CSS refs: `web/src/styles.css` `.ghp-*`).
 
+use crate::i18n::{tr, trf};
 use super::{PanelId, WorkState};
 use crate::{
     protocol::{
@@ -146,7 +147,7 @@ impl gpui::RenderOnce for GithubLayout {
 
 impl gpui::RenderOnce for BranchList {
     fn render(self, window: &mut Window, _: &mut gpui::App) -> impl IntoElement {
-        div().id("gh-blist").role(Role::Menu).aria_label("Branches")
+        div().id("gh-blist").role(Role::Menu).aria_label(tr("Branches"))
             .max_h(px(320.).min(window.viewport_size().height * 0.5))
             .overflow_y_scroll().track_scroll(&self.scroll).children(self.rows)
     }
@@ -345,15 +346,27 @@ impl GithubPane {
 // ---- pure helpers ported from GitHubPane.tsx ----
 
 pub(super) fn plural(n: u64, one: &str) -> String {
-    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+    let key = match (one, n == 1) {
+        ("file", true) => "{n} file",
+        ("file", false) => "{n} files",
+        ("changed file", true) => "{n} changed file",
+        ("changed file", false) => "{n} changed files",
+        ("commit", true) => "{n} commit",
+        ("commit", false) => "{n} commits",
+        ("skill", true) => "{n} skill",
+        ("skill", false) => "{n} skills",
+        _ => return format!("{n} {one}{}", if n == 1 { "" } else { "s" }),
+    };
+    trf(key, &[("n", &n)])
 }
 
 pub(super) fn num(n: u64) -> String {
     let s = n.to_string();
+    let separator = if crate::i18n::pt_br() { '.' } else { ',' };
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
         if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
+            out.push(separator);
         }
         out.push(c);
     }
@@ -370,7 +383,7 @@ fn can_pr(s: &GhState) -> bool {
     s.gh == "ok" && s.repo.is_some() && s.branch.is_some() && !on_default(s) && s.pr.is_none() && remote_of(s).is_some()
 }
 fn from_remote(s: &GhState) -> Option<String> {
-    remote_of(s).map(|r| format!("from {r}"))
+    remote_of(s).map(|r| trf("from {remote}", &[("remote", &r)]))
 }
 
 /// Not a git repository: no GitHub remote and no branch of any kind.
@@ -380,7 +393,7 @@ pub(super) fn no_git(s: &GhState) -> bool {
 
 fn bad_branch(name: &str) -> Option<&'static str> {
     (name.is_empty() || name.len() > 250 || name.starts_with('-') || name.chars().any(char::is_whitespace))
-        .then_some("Branch names cannot be empty, start with \"-\", contain spaces or be longer than 250 characters.")
+        .then_some(tr("Branch names cannot be empty, start with \"-\", contain spaces or be longer than 250 characters."))
 }
 
 struct Primary {
@@ -393,24 +406,24 @@ struct Primary {
 fn primary(s: &GhState) -> Option<Primary> {
     let p = |label: String, sub: Option<String>, action: Option<GhAction>| Some(Primary { label, sub, action });
     if s.repo.is_none() {
-        return if s.upstream.is_some() { p("Fetch".into(), from_remote(s), Some(GhAction::Fetch)) } else { None };
+        return if s.upstream.is_some() { p(tr("Fetch").into(), from_remote(s), Some(GhAction::Fetch)) } else { None };
     }
     if s.busy {
-        return p("An agent is working".into(), Some("Available once it finishes".into()), None);
+        return p(tr("An agent is working").into(), Some(tr("Available once it finishes").into()), None);
     }
     if s.behind > 0 {
-        return p(format!("Pull {}", plural(s.behind, "commit")), from_remote(s), Some(GhAction::Pull));
+        return p(trf("Pull {commits}", &[("commits", &plural(s.behind, "commit"))]), from_remote(s), Some(GhAction::Pull));
     }
     if s.ahead > 0 {
-        return p(format!("Push {}", plural(s.ahead, "commit")), remote_of(s).map(|r| format!("to {r}")), Some(GhAction::Push));
+        return p(trf("Push {commits}", &[("commits", &plural(s.ahead, "commit"))]), remote_of(s).map(|r| trf("to {remote}", &[("remote", &r)])), Some(GhAction::Push));
     }
     if s.branch.is_some() && s.upstream.is_none() && !on_default(s) && let Some(remote) = &s.remote {
-        return p("Publish branch".into(), Some(format!("to {remote}")), Some(GhAction::Push));
+        return p(tr("Publish branch").into(), Some(trf("to {remote}", &[("remote", &remote)])), Some(GhAction::Push));
     }
     if can_pr(s) && s.upstream.is_some() {
-        return p("Create pull request".into(), None, Some(GhAction::CreatePr { draft: false }));
+        return p(tr("Create pull request").into(), None, Some(GhAction::CreatePr { draft: false }));
     }
-    p("Fetch".into(), from_remote(s), Some(GhAction::Fetch))
+    p(tr("Fetch").into(), from_remote(s), Some(GhAction::Fetch))
 }
 
 #[derive(Clone)]
@@ -422,10 +435,14 @@ pub(super) struct Confirm {
 }
 
 fn confirm_for(a: &GhAction, s: &GhState, pr_branch: Option<&str>) -> Option<Confirm> {
-    let br = s.branch.clone().unwrap_or_else(|| "the current commit".into());
+    let br = s.branch.clone().unwrap_or_else(|| tr("the current commit").into());
     let remote = remote_of(s);
     let refused = if s.dirty > 0 {
-        format!(" {} {} not committed, so it is refused until you commit or stash them.", plural(s.dirty, "changed file"), if s.dirty == 1 { "is" } else { "are" })
+        trf(if s.dirty == 1 {
+            " {n} changed file is not committed, so it is refused until you commit or stash them."
+        } else {
+            " {n} changed files are not committed, so it is refused until you commit or stash them."
+        }, &[("n", &s.dirty)])
     } else {
         String::new()
     };
@@ -434,54 +451,54 @@ fn confirm_for(a: &GhAction, s: &GhState, pr_branch: Option<&str>) -> Option<Con
         GhAction::Fetch => None,
         GhAction::Pull => {
             let upstream = s.upstream.as_ref()?;
-            let what = if s.behind > 0 { plural(s.behind, "commit") } else { "new commits".into() };
-            let dirty = if s.dirty > 0 { format!(" You have {}; git stops if the pull would overwrite one.", plural(s.dirty, "changed file")) } else { String::new() };
-            c(format!("Pull {what} into {br}?"), "Pull", format!("Brings the commits from {upstream} into the files in this session's folder.{dirty}"), false)
+            let what = if s.behind > 0 { plural(s.behind, "commit") } else { tr("new commits").into() };
+            let dirty = if s.dirty > 0 { trf(" You have {files}; git stops if the pull would overwrite one.", &[("files", &plural(s.dirty, "changed file"))]) } else { String::new() };
+            c(trf("Pull {commits} into {branch}?", &[("commits", &what), ("branch", &br)]), tr("Pull"), format!("{}{dirty}", trf("Brings the commits from {upstream} into the files in this session's folder.", &[("upstream", upstream)])), false)
         }
         GhAction::Push => {
             let remote = remote?;
             match &s.upstream {
                 Some(upstream) => {
-                    let def = if on_default(s) { format!(" {br} is the default branch.") } else { String::new() };
-                    c(format!("Push {} to {upstream}?", plural(s.ahead, "commit")), "Push", format!("Sends {} from {br} to {remote} on GitHub.{def}", plural(s.ahead, "commit")), on_default(s))
+                    let def = if on_default(s) { trf(" {branch} is the default branch.", &[("branch", &br)]) } else { String::new() };
+                    c(trf("Push {commits} to {upstream}?", &[("commits", &plural(s.ahead, "commit")), ("upstream", &upstream)]), tr("Push"), format!("{}{def}", trf("Sends {commits} from {branch} to {remote} on GitHub.", &[("commits", &plural(s.ahead, "commit")), ("branch", &br), ("remote", &remote)])), on_default(s))
                 }
-                None => c(format!("Publish {br} to {remote}?"), "Publish", format!("Creates {br} on {remote} and sends its commits there, so they show on GitHub."), false),
+                None => c(trf("Publish {branch} to {remote}?", &[("branch", &br), ("remote", &remote)]), tr("Publish"), trf("Creates {branch} on {remote} and sends its commits there, so they show on GitHub.", &[("branch", &br), ("remote", &remote)]), false),
             }
         }
-        GhAction::Checkout { branch } => c(format!("Switch to {branch}?"), "Switch", format!("Replaces the files in this session's folder with the ones on {branch}.{refused}"), false),
+        GhAction::Checkout { branch } => c(trf("Switch to {branch}?", &[("branch", &branch)]), tr("Switch"), format!("{}{refused}", trf("Replaces the files in this session's folder with the ones on {branch}.", &[("branch", branch)])), false),
         GhAction::CheckoutPr { number } => {
             let named = pr_branch.map(|b| format!("{b}, ")).unwrap_or_default();
-            c(format!("Check out PR #{number}?"), "Check out", format!("Switches this session's folder to {named}the pull request's branch, and replaces its files with that branch's.{refused}"), false)
+            c(trf("Check out PR #{n}?", &[("n", &number)]), tr("Check out"), trf("Switches this session's folder to {named}the pull request's branch, and replaces its files with that branch's.{refused}", &[("named", &named), ("refused", &refused)]), false)
         }
         GhAction::CreateBranch { branch } => c(
-            format!("Create branch {branch} from {br}?"),
-            "Create branch",
-            format!("Creates {branch} at the current commit and switches this session's folder to it. Changed files stay as they are; nothing goes to GitHub."),
+            trf("Create branch {branch} from {base}?", &[("branch", &branch), ("base", &br)]),
+            tr("Create branch"),
+            trf("Creates {branch} at the current commit and switches this session's folder to it. Changed files stay as they are; nothing goes to GitHub.", &[("branch", &branch)]),
             false,
         ),
         GhAction::CreatePr { draft } => {
-            let what = if *draft { "draft pull request" } else { "pull request" };
+            let what = if *draft { tr("draft pull request") } else { tr("pull request") };
             let remote = remote?;
-            let push_first = if s.upstream.is_none() || s.ahead > 0 { format!(" It pushes {br} to {remote} first.") } else { String::new() };
-            let into = s.default_branch.clone().unwrap_or_else(|| "the default branch".into());
-            Some(Confirm { title: format!("Create {what} from {br} into {into}?"), action: format!("Create {what}"), body: format!("Opens a {what} on GitHub with the commits on {br}.{push_first}"), danger: false })
+            let push_first = if s.upstream.is_none() || s.ahead > 0 { trf(" It pushes {branch} to {remote} first.", &[("branch", &br), ("remote", &remote)]) } else { String::new() };
+            let into = s.default_branch.clone().unwrap_or_else(|| tr("the default branch").into());
+            Some(Confirm { title: trf("Create {what} from {branch} into {base}?", &[("what", &what), ("branch", &br), ("base", &into)]), action: trf("Create {what}", &[("what", &what)]), body: format!("{}{push_first}", trf("Opens a {what} on GitHub with the commits on {branch}.", &[("what", &what), ("branch", &br)])), danger: false })
         }
         GhAction::OpenBranch { branch } => c(
-            format!("Open {branch} in a new session?"),
-            "Open",
-            format!("Creates a separate folder (a git worktree) on {branch} and opens a new session there. This session's folder does not change. Deleting that session with its worktree removes the folder; the branch stays."),
+            trf("Open {branch} in a new session?", &[("branch", &branch)]),
+            tr("Open"),
+            trf("Creates a separate folder (a git worktree) on {branch} and opens a new session there. This session's folder does not change. Deleting that session with its worktree removes the folder; the branch stays.", &[("branch", &branch)]),
             false,
         ),
         GhAction::OpenPr { number } => c(
-            format!("Open PR #{number} in a new session?"),
-            "Open",
-            format!("Downloads the pull request into a local branch pr/{number} (or updates it), creates a separate folder on it and opens a new session there. This session's folder does not change."),
+            trf("Open PR #{n} in a new session?", &[("n", &number)]),
+            tr("Open"),
+            trf("Downloads the pull request into a local branch {branch} (or updates it), creates a separate folder on it and opens a new session there. This session's folder does not change.", &[("branch", &format!("pr/{number}"))]),
             false,
         ),
         GhAction::DeleteBranch { branch } => c(
-            format!("Delete branch {branch}?"),
-            "Delete",
-            "Deletes the local branch. Its copy on GitHub stays. A branch with commits that are not merged is not deleted.".into(),
+            trf("Delete branch {branch}?", &[("branch", &branch)]),
+            tr("Delete"),
+            tr("Deletes the local branch. Its copy on GitHub stays. A branch with commits that are not merged is not deleted.").into(),
             true,
         ),
     }
@@ -489,33 +506,33 @@ fn confirm_for(a: &GhAction, s: &GhState, pr_branch: Option<&str>) -> Option<Con
 
 fn running_label(kind: &str) -> &'static str {
     match kind {
-        "fetch" => "Fetching",
-        "pull" => "Pulling",
-        "push" => "Pushing",
-        "checkout" => "Switching",
-        "create-branch" => "Creating branch",
-        "checkout-pr" => "Checking out",
-        "create-pr" => "Creating pull request",
-        "delete-branch" => "Deleting",
-        _ => "Opening",
+        "fetch" => tr("Fetching"),
+        "pull" => tr("Pulling"),
+        "push" => tr("Pushing"),
+        "checkout" => tr("Switching"),
+        "create-branch" => tr("Creating branch"),
+        "checkout-pr" => tr("Checking out"),
+        "create-pr" => tr("Creating pull request"),
+        "delete-branch" => tr("Deleting"),
+        _ => tr("Opening"),
     }
 }
 
 fn list_name(kind: GhKind) -> &'static str {
     match kind {
-        GhKind::Changes => "Changes",
-        GhKind::Prs => "Pull requests",
-        GhKind::Issues => "Issues",
-        GhKind::Branches => "Branches",
+        GhKind::Changes => tr("Changes"),
+        GhKind::Prs => tr("Pull requests"),
+        GhKind::Issues => tr("Issues"),
+        GhKind::Branches => tr("Branches"),
     }
 }
 
 fn pr_state_name(state: &str) -> &'static str {
     match state {
-        "draft" => "Draft",
-        "merged" => "Merged",
-        "closed" => "Closed",
-        _ => "Open",
+        "draft" => tr("Draft"),
+        "merged" => tr("Merged"),
+        "closed" => tr("Closed"),
+        _ => tr("Open"),
     }
 }
 
@@ -534,27 +551,27 @@ fn pr_status(pr: &GhCurrentPr) -> (String, Tone) {
         return (pr_state_name(&pr.state).into(), Tone::Plain);
     }
     if fail > 0 {
-        return (format!("{} failing", plural(fail, "check")), Tone::Bad);
+        return (trf(if fail == 1 { "{n} check failing" } else { "{n} checks failing" }, &[("n", &fail)]), Tone::Bad);
     }
     if pr.mergeable == "conflict" {
-        return ("Conflicts".into(), Tone::Bad);
+        return (tr("Conflicts").into(), Tone::Bad);
     }
     if pr.review.as_deref() == Some("changes") {
-        return ("Changes requested".into(), Tone::Bad);
+        return (tr("Changes requested").into(), Tone::Bad);
     }
     if wait > 0 {
-        return (format!("{} running", plural(wait, "check")), Tone::Plain);
+        return (trf(if wait == 1 { "{n} check running" } else { "{n} checks running" }, &[("n", &wait)]), Tone::Plain);
     }
     if pr.review.as_deref() == Some("approved") {
-        return ("Approved".into(), Tone::Ok);
+        return (tr("Approved").into(), Tone::Ok);
     }
     if pr.state == "draft" {
-        return ("Draft".into(), Tone::Plain);
+        return (tr("Draft").into(), Tone::Plain);
     }
     if !pr.checks.is_empty() {
-        return ("Checks passed".into(), Tone::Ok);
+        return (tr("Checks passed").into(), Tone::Ok);
     }
-    ("Open".into(), Tone::Plain)
+    (tr("Open").into(), Tone::Plain)
 }
 
 /// main's bits.tsx `ago`: now, Nm, Nh today, yesterday, then a short date.
@@ -721,7 +738,7 @@ impl Desktop {
         for v in pane.by.values_mut() {
             if let Some(act) = v.act.as_mut().filter(|a| !a.done) {
                 act.done = true;
-                act.error = Some("The connection dropped before an answer came. Check the state, then try again.".into());
+                act.error = Some(tr("The connection dropped before an answer came. Check the state, then try again.").into());
             }
             let keys: Vec<String> = v.diff_req.keys().cloned().collect();
             for key in keys {
@@ -842,7 +859,7 @@ impl Desktop {
         }
         let Some((GhList::Changes(ch), _)) = self.github.view(session).and_then(|v| v.lists.get(&GhKind::Changes)) else { return };
         let Some(f) = ch.files.iter().find(|f| f.path == path).cloned() else { return };
-        let (pre, side, place) = if f.staged { ("s:", "staged", "Staged") } else { ("w:", if f.status == "untracked" { "untracked" } else { "work" }, "Not staged") };
+        let (pre, side, place) = if f.staged { ("s:", "staged", tr("Staged")) } else { ("w:", if f.status == "untracked" { "untracked" } else { "work" }, tr("Not staged")) };
         let spec = GhDiffSpec { side: side.into(), sha: None, path: f.path.clone(), old_path: f.old_path.clone().filter(|_| f.staged) };
         let k = format!("{pre}f:{}>{}", f.old_path.as_deref().unwrap_or(""), f.path);
         self.github.picked = Some((session.to_owned(), Picked { k, f, spec, place: place.into() }));
@@ -951,7 +968,7 @@ impl Desktop {
         if action == GhAction::Fetch {
             return self.gh_act(src, action, cx);
         }
-        let Some(c) = confirm_for(&action, &state, pr_branch.as_deref()) else { return };
+        if confirm_for(&action, &state, pr_branch.as_deref()).is_none() { return; }
         let Some(session) = self.gh_session().map(str::to_owned) else { return };
         // The target is fixed when the dialog opens; GitHubPane.tsx:296-297 closes it on a new session or branch,
         // and on busy unless the action leaves this folder alone.
@@ -969,6 +986,7 @@ impl Desktop {
         let confirm_focus = cx.focus_handle();
         let closing = std::rc::Rc::new(std::cell::Cell::new(false));
         window.open_dialog(cx, move |dialog, window, cx| {
+            let c = confirm_for(&action, &state, pr_branch.as_deref()).expect("validated GitHub action");
             let (this, src, action, open) = (this.clone(), src.clone(), action.clone(), open.clone());
             let valid = this.upgrade().is_some_and(|app| app.read(cx).gh_confirm_valid(&open));
             let (close_this, close_id) = (this.clone(), open.id);
@@ -1010,7 +1028,7 @@ impl Desktop {
                     kit::compact_body(c.title.clone(), Some(c.body.clone().into()), palette).child(
                         kit::actions()
                             .child(
-                                kit::secondary_button("confirm-cancel", "Cancel", palette)
+                                kit::secondary_button("confirm-cancel", tr("Cancel"), palette)
                                     .track_focus(&cancel_focus)
                                     .on_click(move |_, window, cx| cancel.dispatch_action(&Cancel, window, cx)),
                             )
@@ -1052,7 +1070,7 @@ impl Desktop {
         };
         let kind = action.name();
         let ok = bad.is_none() && self.gh_send(GhClientMessage::Action { session_id: session.clone(), req: req.clone(), action });
-        let error = (!ok).then(|| bad.unwrap_or("Not connected to the server.").to_owned());
+        let error = (!ok).then(|| bad.unwrap_or(tr("Not connected to the server.")).to_owned());
         self.github.by.entry(session).or_default().act = Some(Act { req, src, kind, done: !ok, error, url: None });
         cx.notify();
         self.gh_drain(cx);
@@ -1092,7 +1110,7 @@ impl Desktop {
             cx.notify();
             return;
         }
-        let input = cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder("Find or create a branch"));
+        let input = cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(tr("Find or create a branch")));
         let changes = cx.subscribe_in(&input, window, |app, _, event: &gpui_component::input::InputEvent, window, cx| match event {
             gpui_component::input::InputEvent::Change => cx.notify(),
             gpui_component::input::InputEvent::PressEnter { .. } => app.gh_picker_enter(window, cx),
@@ -1187,15 +1205,15 @@ impl Desktop {
                 .child(t)
         };
         let mut rows = match list {
-            None => vec![self.gh_wait("Loading branches…").px(px(10.)).into_any_element()],
+            None => vec![self.gh_wait(tr("Loading branches…")).px(px(10.)).into_any_element()],
             Some(Err(error)) => vec![dim(error.to_owned()).into_any_element()],
-            Some(Ok(_)) if shown.is_empty() && query.is_empty() => vec![dim("No local branches.".into()).into_any_element()],
+            Some(Ok(_)) if shown.is_empty() && query.is_empty() => vec![dim(tr("No local branches.").into()).into_any_element()],
             Some(Ok(_)) => shown.iter().enumerate().map(|(index, b)| {
                     let off = blocked || b.worktree.is_some();
                     let tip = match &b.worktree {
-                        Some(tree) => format!("Checked out in {tree}"),
-                        None if b.current => "The current branch".into(),
-                        None => format!("Switch to {}", b.name),
+                        Some(tree) => trf("Checked out in {path}", &[("path", &tree)]),
+                        None if b.current => tr("The current branch").into(),
+                        None => trf("Switch to {branch}", &[("branch", &b.name)]),
                     };
                     let (name, current) = (b.name.clone(), b.current);
                     row(format!("gh-pick-{}", b.name).into(), off)
@@ -1210,8 +1228,8 @@ impl Desktop {
                                 .gap(px(6.))
                                 .min_w_0()
                                 .child(div().min_w_0().truncate().font_family(CODE_FONT).child(b.name.clone()))
-                                .when(b.current, |d| d.child(tag("current")))
-                                .when(b.is_default, |d| d.child(tag("default")))
+                                .when(b.current, |d| d.child(tag(tr("current"))))
+                                .when(b.is_default, |d| d.child(tag(tr("default"))))
                                 .when(b.worktree.is_some(), |d| d.child(tag("worktree"))),
                         )
                         .when(!off, |d| {
@@ -1231,7 +1249,7 @@ impl Desktop {
         let create = (!query.is_empty() && !exact).then(|| {
             let off = blocked || invalid.is_some();
             let branch = query.clone();
-            let sub = invalid.map(str::to_owned).unwrap_or_else(|| format!("From {}", state.branch.clone().unwrap_or_else(|| "the current commit".into())));
+            let sub = invalid.map(str::to_owned).unwrap_or_else(|| trf("From {branch}", &[("branch", &state.branch.as_deref().unwrap_or(tr("the current commit")))]));
             row("gh-pick-create".into(), off)
                 .child(
                     div()
@@ -1240,7 +1258,7 @@ impl Desktop {
                         .gap(px(9.))
                         .min_w_0()
                         .child(stroke_icon(BRANCH_ICON, 14.).text_color(p.muted))
-                        .child("Create branch")
+                        .child(tr("Create branch"))
                         .child(div().min_w_0().truncate().font_family(CODE_FONT).child(query.clone())),
                 )
                 .child(div().text_size(meta).line_height(gpui::relative(1.3)).text_color(p.muted).child(sub))
@@ -1294,8 +1312,8 @@ impl Desktop {
                 cx.stop_propagation();
             }))
             .child(div().mb(px(4.)).child(gpui_component::input::Input::new(&picker.input).appearance(false).bg(p.soft).rounded(px(8.)).px(px(10.)).py(px(7.))))
-            .when(state.busy, |d| d.child(dim("The agent is working. Switch branches once it finishes.".into())))
-            .when(state.dirty > 0 && !state.busy, |d| d.child(dim(format!("{}. Commit or stash them before switching.", plural(state.dirty, "changed file")))))
+            .when(state.busy, |d| d.child(dim(tr("The agent is working. Switch branches once it finishes.").into())))
+            .when(state.dirty > 0 && !state.busy, |d| d.child(dim(trf("{files}. Commit or stash them before switching.", &[("files", &plural(state.dirty, "changed file"))]))))
             .child(BranchList { rows, scroll: picker.scroll.clone() });
         div()
             .absolute()
@@ -1324,7 +1342,7 @@ impl Desktop {
             .min_h_0()
             .text_size(self.text_scale.size(TypeRole::Ui));
         let Some(state) = self.gh_state() else {
-            return root.child(self.gh_wait("Reading the repository…").px(px(16.))).into_any_element();
+            return root.child(self.gh_wait(tr("Reading the repository…")).px(px(16.))).into_any_element();
         };
         if no_git(&state) {
             // .ghp-empty: padding 10px 16px, gap 6px (styles.css:871-872)
@@ -1336,9 +1354,9 @@ impl Desktop {
                         .gap(px(6.))
                         .px(px(16.))
                         .py(px(10.))
-                        .child(div().font_weight(FontWeight::BOLD).child("Not a git repository"))
+                        .child(div().font_weight(FontWeight::BOLD).child(tr("Not a git repository")))
                         .child(div().text_color(p.muted).line_height(gpui::relative(1.45)).child(
-                            "This session\u{2019}s folder has no git repository, so there are no branches or pull requests to show.",
+                            tr("This session\u{2019}s folder has no git repository, so there are no branches or pull requests to show."),
                         ))
                         .children(state.error.clone().map(|e| div().text_color(p.muted).text_size(self.text_scale.size(TypeRole::Meta)).child(e))),
                 )
@@ -1431,7 +1449,7 @@ impl Desktop {
                         .text_color(p.muted)
                         .cursor_pointer()
                         .tooltip({
-                            let tip = format!("{}/{} · open on GitHub", repo.owner, repo.name);
+                            let tip = trf("{name} · open on GitHub", &[("name", &format!("{}/{}", repo.owner, repo.name))]);
                             move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                         })
                         .on_click(move |_, _, cx| cx.open_url(&url))
@@ -1444,7 +1462,7 @@ impl Desktop {
                         )
                         .into_any_element()
                 }
-                None => div().text_color(p.ink).font_weight(FontWeight::SEMIBOLD).child("Local repository").into_any_element(),
+                None => div().text_color(p.ink).font_weight(FontWeight::SEMIBOLD).child(tr("Local repository")).into_any_element(),
             })
             .child({
                 let on = |n: u64| if n > 0 { p.ink } else { p.faint };
@@ -1464,7 +1482,7 @@ impl Desktop {
 
         // Branch button and the next-step button with its menu (.ghp-act, .ghp-br, .ghp-prim, .ghp-more: styles.css:884-897).
         let blocked = state.busy || running;
-        let branch_label = state.branch.clone().unwrap_or_else(|| "Detached HEAD".into());
+        let branch_label = state.branch.clone().unwrap_or_else(|| tr("Detached HEAD").into());
         let branch_btn = div()
             .id("gh-branch")
             .w_full()
@@ -1482,7 +1500,7 @@ impl Desktop {
             .child(div().flex_1().min_w_0().truncate().font_family(CODE_FONT).child(branch_label.clone()))
             .when(!read_only, |d| d.cursor_pointer().hover(|d| d.bg(p.soft))
                 .child(chevron(10., false).text_color(p.muted)).tooltip({
-                let tip = state.branch.as_ref().map_or("Detached HEAD. Switch or create a branch".to_owned(), |b| format!("On {b}. Switch or create a branch"));
+                let tip = state.branch.as_ref().map_or_else(|| tr("Detached HEAD. Switch or create a branch").to_owned(), |b| trf("On {branch}. Switch or create a branch", &[("branch", b)]));
                 move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
             }));
         let branch_picker = div()
@@ -1534,7 +1552,7 @@ impl Desktop {
                 .text_color(p.muted)
                 .disabled(running)
                 .child(chevron(10., false))
-                .tooltip("More git actions")
+                .tooltip(tr("More git actions"))
                 .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                     menu = menu.min_w(px(300.));
                     let remote = remote_of(&s).map(str::to_owned);
@@ -1542,49 +1560,49 @@ impl Desktop {
                     let push_off = s.busy || s.repo.is_none() || s.branch.is_none() || remote.is_none() || (s.upstream.is_some() && !ahead);
                     let pr_off = s.busy || !can_pr(&s);
                     let pr_why = if s.busy {
-                        BUSY_WHY.to_owned()
+                        tr(BUSY_WHY).to_owned()
                     } else if s.branch.is_none() {
-                        "No branch checked out".into()
+                        tr("No branch checked out").into()
                     } else if let Some(pr) = &s.pr {
-                        format!("#{} is already open", pr.number)
+                        trf("#{n} is already open", &[("n", &pr.number)])
                     } else if on_default(&s) {
-                        "You are on the default branch".into()
+                        tr("You are on the default branch").into()
                     } else if s.gh != "ok" || s.repo.is_none() || remote.is_none() {
-                        "Needs the GitHub CLI and a GitHub remote".into()
+                        tr("Needs the GitHub CLI and a GitHub remote").into()
                     } else if s.upstream.is_some() {
-                        "Opens it from this branch".into()
+                        tr("Opens it from this branch").into()
                     } else {
-                        format!("Pushes the branch to {} first", remote.clone().unwrap_or_default())
+                        trf("Pushes the branch to {remote} first", &[("remote", &remote.as_deref().unwrap_or_default())])
                     };
                     let pull_sub = if s.busy {
-                        BUSY_WHY.to_owned()
+                        tr(BUSY_WHY).to_owned()
                     } else if s.upstream.is_none() {
-                        "No upstream branch".into()
+                        tr("No upstream branch").into()
                     } else if s.behind > 0 {
-                        format!("{} from {}", plural(s.behind, "commit"), remote.clone().unwrap_or_default())
+                        trf("{commits} from {remote}", &[("commits", &plural(s.behind, "commit")), ("remote", &remote.as_deref().unwrap_or_default())])
                     } else {
-                        "Up to date as of the last fetch".into()
+                        tr("Up to date as of the last fetch").into()
                     };
                     let push_sub = if s.busy {
-                        BUSY_WHY.to_owned()
+                        tr(BUSY_WHY).to_owned()
                     } else if s.repo.is_none() || remote.is_none() {
-                        "No GitHub remote".into()
+                        tr("No GitHub remote").into()
                     } else if s.branch.is_none() {
-                        "No branch checked out".into()
+                        tr("No branch checked out").into()
                     } else if on_default(&s) {
-                        format!("Pushes to the default branch, {}", s.branch.clone().unwrap_or_default())
+                        trf("Pushes to the default branch, {branch}", &[("branch", &s.branch.as_deref().unwrap_or_default())])
                     } else if s.upstream.is_some() {
-                        if ahead { format!("{} to {}", plural(s.ahead, "commit"), remote.clone().unwrap_or_default()) } else { "Nothing to push".into() }
+                        if ahead { trf("{commits} to {remote}", &[("commits", &plural(s.ahead, "commit")), ("remote", &remote.as_deref().unwrap_or_default())]) } else { tr("Nothing to push").into() }
                     } else {
-                        format!("Pushes this branch to {}", remote.clone().unwrap_or_default())
+                        trf("Pushes this branch to {remote}", &[("remote", &remote.as_deref().unwrap_or_default())])
                     };
-                    let fetch_sub = format!("Downloads new commits {}; your files stay as they are", remote.as_ref().map_or("from the remotes".to_owned(), |r| format!("from {r}")));
+                    let fetch_sub = remote.as_ref().map_or_else(|| tr("Downloads new commits from the remotes; your files stay as they are").to_owned(), |r| trf("Downloads new commits from {remote}; your files stay as they are", &[("remote", r)]));
                     let items: [(&str, String, bool, GhAction); 5] = [
-                        ("Fetch", fetch_sub, false, GhAction::Fetch),
-                        ("Pull…", pull_sub, s.busy || s.upstream.is_none(), GhAction::Pull),
-                        (if s.upstream.is_some() { "Push…" } else { "Publish branch…" }, push_sub, push_off, GhAction::Push),
-                        ("Create pull request…", pr_why.clone(), pr_off, GhAction::CreatePr { draft: false }),
-                        ("Create draft pull request…", if pr_off { pr_why } else { "Reviewers are not asked yet".into() }, pr_off, GhAction::CreatePr { draft: true }),
+                        (tr("Fetch"), fetch_sub, false, GhAction::Fetch),
+                        (tr("Pull…"), pull_sub, s.busy || s.upstream.is_none(), GhAction::Pull),
+                        (if s.upstream.is_some() { tr("Push…") } else { tr("Publish branch…") }, push_sub, push_off, GhAction::Push),
+                        (tr("Create pull request…"), pr_why.clone(), pr_off, GhAction::CreatePr { draft: false }),
+                        (tr("Create draft pull request…"), if pr_off { pr_why } else { tr("Reviewers are not asked yet").into() }, pr_off, GhAction::CreatePr { draft: true }),
                     ];
                     for (i, (label, sub, off, action)) in items.into_iter().enumerate() {
                         if i == 3 {
@@ -1620,7 +1638,7 @@ impl Desktop {
             .px(px(16.))
             .when(!wide, |d| d.pt(px(4.)).pb(px(12.)).max_h(px(420.)).overflow_y_scroll())
             .when(wide, |d| d.pb(px(20.)).flex_1().overflow_y_scroll())
-            .when(wide, |d| d.child(self.gh_col_head("Repository", false)))
+            .when(wide, |d| d.child(self.gh_col_head(tr("Repository"), false)))
             .children(self.gh_notice(state, cx))
             .child(repo)
             .child(act_row)
@@ -1648,9 +1666,9 @@ impl Desktop {
         let text = |t: &str| div().text_color(p.muted).line_height(gpui::relative(1.45)).child(t.to_owned());
         Some(match state.gh.as_str() {
             "missing" => note(
-                "GitHub CLI is not installed",
+                tr("GitHub CLI is not installed"),
                 div()
-                    .child(text("Pull requests and issues come from the gh command. Install it from cli.github.com, then reopen this panel."))
+                    .child(text(tr("Pull requests and issues come from the gh command. Install it from cli.github.com, then reopen this panel.")))
                     .child(
                         div()
                             .id("gh-install")
@@ -1664,12 +1682,12 @@ impl Desktop {
                     .into_any_element(),
             ),
             "logged-out" => note(
-                "GitHub CLI is logged out",
+                tr("GitHub CLI is logged out"),
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(text("Run this in a terminal, then reopen this panel:"))
+                    .child(text(tr("Run this in a terminal, then reopen this panel:")))
                     .child(
                         // .ghp-cmd: padding 4px 4px 4px 10px, radius 8, surface, ring line
                         div()
@@ -1688,14 +1706,14 @@ impl Desktop {
                                 gpui_component::button::Button::new("gh-copy-login")
                                     .ghost()
                                     .xsmall()
-                                    .label("Copy")
-                                    .tooltip("Copy command")
+                                    .label(tr("Copy"))
+                                    .tooltip(tr("Copy command"))
                                     .on_click(|_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("gh auth login".into()))),
                             ),
                     )
                     .into_any_element(),
             ),
-            _ if state.repo.is_none() => note("No GitHub remote", text("This repository has no remote on GitHub, so only local branches show here.").into_any_element()),
+            _ if state.repo.is_none() => note(tr("No GitHub remote"), text(tr("This repository has no remote on GitHub, so only local branches show here.")).into_any_element()),
             _ => {
                 let error = state.error.clone()?;
                 // .ghp-note.bad: row, redT bg, coralD text (styles.css:876-877)
@@ -1709,7 +1727,7 @@ impl Desktop {
                     .rounded(px(10.))
                     .bg(tok(p, "--redT", p.red.opacity(0.12)))
                     .child(div().min_w_0().text_color(tok(p, "--coralD", p.red)).child(error))
-                    .child(self.gh_go("gh-retry-state", "Try again", false).on_click(cx.listener(|app, _, _, _| app.gh_reload(None))))
+                    .child(self.gh_go("gh-retry-state", tr("Try again"), false).on_click(cx.listener(|app, _, _, _| app.gh_reload(None))))
                     .into_any_element()
             }
         })
@@ -1742,9 +1760,9 @@ impl Desktop {
         let (bg, fg, text, link) = if let Some(error) = &act.error {
             (tok(p, "--redT", p.red.opacity(0.12)), tok(p, "--coralD", p.red), error.clone(), None)
         } else if act.kind == "open-branch" || act.kind == "open-pr" {
-            (tok(p, "--greenT", green(p).opacity(0.12)), green(p), "Opened in a new session.".to_owned(), None)
+            (tok(p, "--greenT", green(p).opacity(0.12)), green(p), tr("Opened in a new session.").to_owned(), None)
         } else if act.kind == "create-pr" && act.url.is_some() {
-            (tok(p, "--greenT", green(p).opacity(0.12)), green(p), "Pull request created.".to_owned(), act.url.clone())
+            (tok(p, "--greenT", green(p).opacity(0.12)), green(p), tr("Pull request created.").to_owned(), act.url.clone())
         } else {
             return None;
         };
@@ -1765,7 +1783,7 @@ impl Desktop {
                 .when(act.error.is_none(), |d| d.child(stroke_icon("M2.5 7.2l2.3 2.3 4.7-5", 12.)))
                 .child(div().flex_1().min_w_0().child(text))
                 .children(link.map(|url| {
-                    div().id("gh-pr-created").underline().cursor_pointer().child("Open on GitHub ↗").on_click(move |_, _, cx| cx.open_url(&url))
+                    div().id("gh-pr-created").underline().cursor_pointer().child(tr("Open on GitHub ↗")).on_click(move |_, _, cx| cx.open_url(&url))
                 }))
                 .child(
                     div()
@@ -1808,7 +1826,7 @@ impl Desktop {
     fn gh_pr_box(&self, state: &GhState, full: bool, cx: &Context<Self>) -> AnyElement {
         let p = self.palette;
         let Some(pr) = &state.pr else {
-            let text = if on_default(state) { "On the default branch. Pull requests start from another branch." } else { "No pull request for this branch" };
+            let text = if on_default(state) { tr("On the default branch. Pull requests start from another branch.") } else { tr("No pull request for this branch") };
             // .ghp-prl.none: 36px min, padding 6px 10px 6px 12px, radius 10, soft bg, muted (styles.css:935-945)
             return div()
                 .flex()
@@ -1912,23 +1930,26 @@ impl Desktop {
             let mut chips = vec![self.gh_chip(pr_state_name(&pr.state).into(), Tone::Plain)];
             if total > 0 {
                 chips.push(if !fail.is_empty() {
-                    self.gh_chip(format!("{} of {total} checks failing", fail.len()), Tone::Bad)
+                    self.gh_chip(trf("{current} of {total} checks failing", &[("current", &fail.len()), ("total", &total)]), Tone::Bad)
                 } else if !wait.is_empty() {
-                    self.gh_chip(format!("{} of {total} checks running", wait.len()), Tone::Plain)
+                    self.gh_chip(trf("{current} of {total} checks running", &[("current", &wait.len()), ("total", &total)]), Tone::Plain)
                 } else {
-                    self.gh_chip(format!("All {} passed", plural(total as u64, "check")), Tone::Ok)
+                    self.gh_chip(trf(if total == 1 { "All {n} check passed" } else { "All {n} checks passed" }, &[("n", &total)]), Tone::Ok)
                 });
             }
             match pr.review.as_deref() {
-                Some("approved") => chips.push(self.gh_chip("Approved".into(), Tone::Ok)),
-                Some("changes") => chips.push(self.gh_chip("Changes requested".into(), Tone::Bad)),
-                _ if pr.review_requests > 0 => chips.push(self.gh_chip(format!("{} requested", plural(pr.review_requests, "review")), Tone::Plain)),
-                Some("required") => chips.push(self.gh_chip("Review required".into(), Tone::Plain)),
+                Some("approved") => chips.push(self.gh_chip(tr("Approved").into(), Tone::Ok)),
+                Some("changes") => chips.push(self.gh_chip(tr("Changes requested").into(), Tone::Bad)),
+                _ if pr.review_requests > 0 => chips.push(self.gh_chip(trf(
+                    if pr.review_requests == 1 { "{n} review requested" } else { "{n} reviews requested" },
+                    &[("n", &pr.review_requests)],
+                ), Tone::Plain)),
+                Some("required") => chips.push(self.gh_chip(tr("Review required").into(), Tone::Plain)),
                 _ => {}
             }
             match pr.mergeable.as_str() {
-                "conflict" => chips.push(self.gh_chip("Conflicts".into(), Tone::Bad)),
-                "yes" => chips.push(self.gh_chip("No conflicts".into(), Tone::Ok)),
+                "conflict" => chips.push(self.gh_chip(tr("Conflicts").into(), Tone::Bad)),
+                "yes" => chips.push(self.gh_chip(tr("No conflicts").into(), Tone::Ok)),
                 _ => {}
             }
             // .ghp-prd: gap 8, padding 2px 12px 10px 34px; full: padding 0 (styles.css:947-950)
@@ -1977,12 +1998,12 @@ impl Desktop {
                             .child(div().flex_none().size(px(7.)).rounded_full().bg(if failed { p.red } else { tok(p, "--decor", p.faint) }))
                             .child(div().flex_1().min_w_0().truncate().text_color(p.ink).child(c.name.clone()))
                             .child(if failed {
-                                self.gh_go(("gh-check-send", i), "Send to agent", false)
-                                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Puts a prompt about this check in the message box").build(window, cx))
+                                self.gh_go(("gh-check-send", i), tr("Send to agent"), false)
+                                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(tr("Puts a prompt about this check in the message box")).build(window, cx))
                                     .on_click(cx.listener(move |app, _, window, cx| app.gh_draft(prompt.clone(), window, cx)))
                                     .into_any_element()
                             } else {
-                                div().text_color(p.faint).child("running").into_any_element()
+                                div().text_color(p.faint).child(tr("running")).into_any_element()
                             })
                     })))
                 })
@@ -2024,7 +2045,7 @@ impl Desktop {
         let tabs = div()
             .id("gh-tabs")
             .role(Role::TabList)
-            .aria_label("Lists")
+            .aria_label(tr("Lists"))
             .relative()
             .flex_none()
             .flex()
@@ -2065,7 +2086,7 @@ impl Desktop {
                     .role(Role::Tab)
                     .aria_selected(selected)
                     .aria_label(format!("{}, {n}{}", list_name(k), if up > 0 {
-                        format!(", {} to push", plural(up, "commit"))
+                        trf(", {commits} to push", &[("commits", &plural(up, "commit"))])
                     } else { String::new() }))
                     .track_focus(&tabs_focus[index])
                     .focus_visible(|tab| tab.rounded(px(8.)).bg(p.soft))
@@ -2078,7 +2099,7 @@ impl Desktop {
                     .cursor_pointer()
                     .text_color(if selected { p.ink } else { p.muted })
                     .hover(|d| d.text_color(p.ink))
-                    .child(if narrow && k == GhKind::Prs { "PRs" } else { list_name(k) })
+                    .child(if narrow && k == GhKind::Prs { tr("PRs") } else { list_name(k) })
                     .when(!compact || selected || index == 0, |tab| tab.child(
                         div()
                             .flex()
@@ -2133,7 +2154,12 @@ impl Desktop {
         let p = self.palette;
         let meta = self.text_scale.size(TypeRole::Meta);
         let Some((list, _)) = view.and_then(|v| v.lists.get(&kind)) else {
-            return self.gh_wait(&format!("Loading {}…", list_name(kind).to_lowercase())).px(px(16.)).into_any_element();
+            return self.gh_wait(match kind {
+                GhKind::Changes => tr("Loading changes…"),
+                GhKind::Prs => tr("Loading pull requests…"),
+                GhKind::Issues => tr("Loading issues…"),
+                GhKind::Branches => tr("Loading branches…"),
+            }).px(px(16.)).into_any_element();
         };
         let act = view.and_then(|v| v.act.clone());
         let running = act.as_ref().is_some_and(|a| !a.done);
@@ -2184,28 +2210,28 @@ impl Desktop {
                 .rounded(px(10.))
                 .bg(tok(p, "--redT", p.red.opacity(0.12)))
                 .child(div().min_w_0().text_color(tok(p, "--coralD", p.red)).child(error.clone()))
-                .child(self.gh_go("gh-retry-list", "Try again", false).on_click(cx.listener(move |app, _, _, _| app.gh_reload(Some(kind)))))
+                .child(self.gh_go("gh-retry-list", tr("Try again"), false).on_click(cx.listener(move |app, _, _, _| app.gh_reload(Some(kind)))))
                 .into_any_element(),
-            GhList::Prs(items) if items.is_empty() => empty("No open pull requests."),
-            GhList::Issues(items) if items.is_empty() => empty("No open issues."),
-            GhList::Branches(items) if items.is_empty() => empty("No local branches."),
+            GhList::Prs(items) if items.is_empty() => empty(tr("No open pull requests.")),
+            GhList::Issues(items) if items.is_empty() => empty(tr("No open issues.")),
+            GhList::Branches(items) if items.is_empty() => empty(tr("No local branches.")),
             GhList::Changes(_) => div().into_any_element(),
             GhList::Prs(items) => div()
                 .flex()
                 .flex_col()
                 .children(items.iter().map(|pr: &GhPrItem| {
                     let review = match pr.review.as_deref() {
-                        Some("requested") => Some("review requested"),
+                        Some("requested") => Some(tr("review requested")),
                         Some("approved") => Some("approved"),
-                        Some("changes") => Some("changes requested"),
+                        Some("changes") => Some(tr("changes requested")),
                         _ => None,
                     };
                     let checks = match pr.checks.as_deref() {
-                        Some("fail") => Some("checks failing"),
-                        Some("pending") => Some("checks running"),
+                        Some("fail") => Some(tr("checks failing")),
+                        Some("pending") => Some(tr("checks running")),
                         _ => None,
                     };
-                    let sub = [Some(format!("#{}", pr.number)), Some(pr.branch.clone()), Some(if pr.mine { "you".into() } else { pr.author.clone() }), pr.draft.then(|| "draft".into()), checks.map(Into::into), review.map(Into::into)]
+                    let sub = [Some(format!("#{}", pr.number)), Some(pr.branch.clone()), Some(if pr.mine { tr("you").into() } else { pr.author.clone() }), pr.draft.then(|| tr("draft").into()), checks.map(Into::into), review.map(Into::into)]
                         .into_iter()
                         .flatten()
                         .collect::<Vec<String>>()
@@ -2214,7 +2240,7 @@ impl Desktop {
                     let number = pr.number;
                     let branch = pr.branch.clone();
                     let tail = if pr.current {
-                        self.gh_tag("this branch", false, None)
+                        self.gh_tag(tr("this branch"), false, None)
                     } else if read_only {
                         div().into_any_element()
                     } else {
@@ -2222,8 +2248,8 @@ impl Desktop {
                             &src,
                             busy_on(&src),
                             running,
-                            ("New session", None, GhAction::OpenPr { number }, None),
-                            vec![("Check out here…", "Switches this session's folder to the PR".to_owned(), busy.then_some(BUSY_WHY), GhAction::CheckoutPr { number }, Some(branch))],
+                            (tr("New session"), None, GhAction::OpenPr { number }, None),
+                            vec![(tr("Check out here…"), tr("Switches this session's folder to the PR").to_owned(), busy.then_some(BUSY_WHY), GhAction::CheckoutPr { number }, Some(branch))],
                             cx,
                         )
                     };
@@ -2239,9 +2265,9 @@ impl Desktop {
                     let sub = [
                         Some(format!("#{}", i.number)),
                         (!i.labels.is_empty()).then(|| i.labels.join(", ")),
-                        i.assigned_to_me.then(|| "assigned to you".into()),
+                        i.assigned_to_me.then(|| tr("assigned to you").into()),
                         (i.comments > 0).then(|| plural(i.comments, "comment")),
-                        Some(format!("updated {}", ago_iso(&i.updated_at))),
+                        Some(trf("updated {when}", &[("when", &ago_iso(&i.updated_at))])),
                     ]
                     .into_iter()
                     .flatten()
@@ -2249,8 +2275,8 @@ impl Desktop {
                     .join(" · ");
                     let prompt = format!("Work on issue #{}: {} ({})", i.number, i.title, i.url);
                     let tail = self
-                        .gh_go(("gh-issue-work", i.number as usize), "Work on it", false)
-                        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Puts a prompt about this issue in the message box").build(window, cx))
+                        .gh_go(("gh-issue-work", i.number as usize), tr("Work on it"), false)
+                        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(tr("Puts a prompt about this issue in the message box")).build(window, cx))
                         .on_click(cx.listener(move |app, _, window, cx| app.gh_draft(prompt.clone(), window, cx)))
                         .into_any_element();
                     row(stroke_icon(ISSUE_ICON, 14.).into_any_element(), link_title(format!("gh-issue-{}", i.number).into(), i.title.clone(), i.url.clone()), sub, tail)
@@ -2260,16 +2286,16 @@ impl Desktop {
                 .flex()
                 .flex_col()
                 .children(items.iter().map(|b: &GhBranchItem| {
-                    let sub = [b.is_default.then(|| "default".to_owned()), b.updated_at.as_deref().map(ago_iso)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                    let sub = [b.is_default.then(|| tr("default").to_owned()), b.updated_at.as_deref().map(ago_iso)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
                     let src = format!("br:{}", b.name);
                     let name = b.name.clone();
                     // git refuses to switch to, open or delete a branch checked out in any folder, so these rows only say where.
                     let tail = if b.current {
-                        self.gh_tag("current", false, Some("Checked out in this session's folder, so it cannot be switched to, opened in a new session or deleted".into()))
+                        self.gh_tag(tr("current"), false, Some(tr("Checked out in this session's folder, so it cannot be switched to, opened in a new session or deleted").into()))
                     } else if let Some(tree) = &b.worktree {
                         let home = &self.store.home;
                         let tree = if !home.is_empty() && tree.starts_with(home.as_str()) { format!("~{}", &tree[home.len()..]) } else { tree.clone() };
-                        self.gh_tag("in worktree", true, Some(format!("Open in {tree}. Checked out there, so it cannot be switched to, opened in a new session or deleted here")))
+                        self.gh_tag(tr("in worktree"), true, Some(trf("Open in {path}. Checked out there, so it cannot be switched to, opened in a new session or deleted here", &[("path", &tree)])))
                     } else if read_only {
                         div().into_any_element()
                     } else {
@@ -2277,10 +2303,10 @@ impl Desktop {
                             &src,
                             busy_on(&src),
                             running,
-                            ("Switch", busy.then_some(BUSY_WHY), GhAction::Checkout { branch: name.clone() }, Some(format!("Switch to {name}"))),
+                            (tr("Switch"), busy.then_some(BUSY_WHY), GhAction::Checkout { branch: name.clone() }, Some(trf("Switch to {branch}", &[("branch", &name)]))),
                             vec![
-                                ("Open in a new session…", "In its own folder; this session's folder stays".to_owned(), None, GhAction::OpenBranch { branch: name.clone() }, None),
-                                ("Delete branch…", "Local branch only; GitHub's copy stays".to_owned(), b.is_default.then_some("Not available for the default branch"), GhAction::DeleteBranch { branch: name.clone() }, None),
+                                (tr("Open in a new session…"), tr("In its own folder; this session's folder stays").to_owned(), None, GhAction::OpenBranch { branch: name.clone() }, None),
+                                (tr("Delete branch…"), tr("Local branch only; GitHub's copy stays").to_owned(), b.is_default.then_some(tr("Not available for the default branch")), GhAction::DeleteBranch { branch: name.clone() }, None),
                             ],
                             cx,
                         )
@@ -2360,7 +2386,7 @@ impl Desktop {
             .disabled(running)
             .p_0()
             .icon(chevron(10., false))
-            .tooltip("More actions")
+            .tooltip(tr("More actions"))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 menu = menu.min_w(px(300.));
                 for (label, sub, off, action, pr_branch) in &items {

@@ -1,4 +1,5 @@
 import { Card } from './card.tsx';
+import { tr } from '../i18n.ts';
 import { InlineText } from '../InlineText.tsx';
 import { ACCENT } from './chart.tsx';
 import { defineUi } from './define.ts';
@@ -32,7 +33,7 @@ function Spark({ v, i }: { v: number[]; i: number }) {
   const d = v.map((n, k) => `${k ? 'L' : 'M'}${x(k).toFixed(1)} ${y(n).toFixed(1)}`).join('');
   const last = v[v.length - 1];
   return (
-    <div ref={ref} className="ub-spk" role="img" aria-label={`Trend over ${v.length} points: from ${exact(v[0])} to ${exact(last)}, low ${exact(lo)}, high ${exact(hi)}`}>
+    <div ref={ref} className="ub-spk" role="img" aria-label={tr('Trend over {n} points: from {first} to {last}, low {low}, high {high}', { n: v.length, first: exact(v[0]), last: exact(last), low: exact(lo), high: exact(hi) })}>
       {w > 0 && (
         <svg width={w} height={SH} aria-hidden="true">
           <path className="ub-spl" data-i={i} d={d} pathLength={1} />
@@ -45,7 +46,7 @@ function Spark({ v, i }: { v: number[]; i: number }) {
 
 function Stats({ b }: { b: Data }) {
   return (
-    <Card title={b.title} label="Numbers" head={false} stage={enter} className={`ub-statf ub-n${b.items.length}`}>
+    <Card title={b.title} label={tr('Numbers')} head={false} stage={enter} className={`ub-statf ub-n${b.items.length}`}>
       <div className="ub-stats">
         {b.items.map((it, i) => (
           <div key={i} className="ub-st">
@@ -68,4 +69,4 @@ function Stats({ b }: { b: Data }) {
   );
 }
 
-export const stats = defineUi({ schema, Component: Stats, label: 'Building stats…' });
+export const stats = defineUi({ schema, Component: Stats, label: tr('Building stats…') });

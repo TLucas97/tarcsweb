@@ -1,3 +1,4 @@
+import { tr, trx } from './i18n.ts';
 import { memo, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useStore } from './store.ts';
 import { Markdown, typedMarkdown } from './Markdown.tsx';
@@ -126,7 +127,7 @@ export function Reader({ source, label, close }: { source: ReadSource; label: st
   };
 
   const rsvp = oneWord && (playing || started);
-  const playLabel = playing ? 'Pause' : atEnd ? 'Read again' : started ? 'Resume' : 'Guided read';
+  const playLabel = tr(playing ? "Pause" : atEnd ? "Read again" : started ? "Resume" : "Guided read");
   return (
     <div className={`fx-body${rsvp ? ' rsvp-on' : ''}`}>
       <div className="fx-top">
@@ -134,17 +135,17 @@ export function Reader({ source, label, close }: { source: ReadSource; label: st
         <span className="sp"></span>
         {!editing && <div className="rd-ctrl">
           {HL && (
-            <div className="rd-seg" role="group" aria-label="Reading style">
-              <button aria-pressed={!oneWord} onClick={() => style(false)} title="Highlight the sentence in place">Follow</button>
-              <button aria-pressed={oneWord} onClick={() => style(true)} title="One word at a time, in the middle">One word</button>
+            <div className="rd-seg" role="group" aria-label={tr("Reading style")}>
+              <button aria-pressed={!oneWord} onClick={() => style(false)} title={tr("Highlight the sentence in place")}>{tr("Follow")}</button>
+              <button aria-pressed={oneWord} onClick={() => style(true)} title={tr("One word at a time, in the middle")}>{tr("One word")}</button>
             </div>
           )}
           <div className="rd-wpm">
-            <button aria-label="Slower" title="Slower" onClick={() => speed(-20)}>−</button>
-            <span>{wpm} wpm</span>
-            <button aria-label="Faster" title="Faster" onClick={() => speed(20)}>+</button>
+            <button aria-label={tr("Slower")} title={tr("Slower")} onClick={() => speed(-20)}>−</button>
+            <span>{tr("{n} wpm", { n: wpm })}</span>
+            <button aria-label={tr("Faster")} title={tr("Faster")} onClick={() => speed(20)}>+</button>
           </div>
-          <button className="rd-play" onClick={toggle} disabled={!canRead} title={live ? 'Available once the reply finishes' : undefined}>
+          <button className="rd-play" onClick={toggle} disabled={!canRead} title={live ? tr("Available once the reply finishes") : undefined}>
             {playing ? (
               <svg width="10" height="12" viewBox="0 0 10 12" aria-hidden="true"><path d="M1.5 1v10M8.5 1v10" stroke="var(--on-fill,#fff)" strokeWidth="2" strokeLinecap="round" /></svg>
             ) : (
@@ -158,7 +159,7 @@ export function Reader({ source, label, close }: { source: ReadSource; label: st
       <div className="rd-prog" aria-hidden="true"><b ref={bar}></b></div>
       <div className={`fx-stage${fits ? ' fits' : ''}${editing ? ' edit' : ''}`} ref={stage} tabIndex={-1} onClick={onStageClick}>
         {editing ? (
-          <textarea className="rd-edit" defaultValue={body} spellCheck={false} aria-label="Pasted text" />
+          <textarea className="rd-edit" defaultValue={body} spellCheck={false} aria-label={tr("Pasted text")} />
         ) : (
           <article className={`reader${started ? ' reading' : ''}`} ref={art}>
             {source.paste === undefined ? <Prose text={body} live={live} msg={source.itemId} /> : source.md ? <Prose text={source.paste} live={false} /> : <Pasted text={source.paste} />}
@@ -168,11 +169,11 @@ export function Reader({ source, label, close }: { source: ReadSource; label: st
       <div className="rsvp" aria-live="off"><div className="rguide"></div><div className="rw" ref={rw}></div><div className="rguide"></div><div className="rs" ref={rs}></div></div>
       <div className="fx-foot">
         {editing ? (
-          <>Edits are kept when it closes<kbd>ctrl ↵</kbd>close now</>
+          <>{tr("Edits are kept when it closes")}{trx("{key}close now", { key: <kbd>ctrl ↵</kbd> })}</>
         ) : live ? (
-          <>Guided reading starts once the reply finishes</>
+          <>{tr("Guided reading starts once the reply finishes")}</>
         ) : (
-          <><kbd>space</kbd>play / pause<kbd>← →</kbd>sentence<kbd>↑ ↓</kbd>speed{HL && <><kbd>f</kbd>style</>} · click a word to jump there</>
+          <>{trx("{space}play / pause{arrows}sentence{upDown}speed", { space: <kbd>space</kbd>, arrows: <kbd>← →</kbd>, upDown: <kbd>↑ ↓</kbd> })}{HL && trx("{key}style", { key: <kbd>f</kbd> })}{tr(" · click a word to jump there")}</>
         )}
       </div>
     </div>

@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use super::*;
 use crate::protocol::{
     AskReply, ChecklistAnswer, ChecklistSpec, LiteralBool, Mode, Question,
@@ -24,6 +25,7 @@ const PLAN_MODES: [(Mode, &str); 4] = [
 
 #[derive(Default)]
 struct FormState {
+    pt_br: bool,
     picks: BTreeSet<(usize, usize)>,
     notes: Vec<Notes>,
     entries: Vec<Entity<InputState>>,
@@ -75,7 +77,7 @@ fn entry(
 }
 
 fn form_button(id: impl Into<ElementId>, label: &'static str, enabled: bool) -> Button {
-    Button::new(id).cursor_pointer().label(label).small().disabled(!enabled)
+    Button::new(id).cursor_pointer().label(tr(label)).small().disabled(!enabled)
 }
 
 fn section(p: Palette) -> Div {
@@ -158,7 +160,7 @@ fn recommendation_badge(p: Palette) -> Div {
     div().flex_none().h(px(18.)).px(px(6.)).rounded(px(5.))
         .flex().items_center().text_size(px(12.)).font_weight(FontWeight::NORMAL)
         .text_color(p.accent_text).bg(color(p, "--coral-wash", p.soft))
-        .child("recommended")
+        .child(tr("recommended"))
 }
 
 fn footer(p: Palette) -> Div {
@@ -193,7 +195,7 @@ fn option_body(
                         .font_weight(FontWeight::MEDIUM)
                         .child(label.to_owned()),
                 )
-                .when(recommended, |el| el.child(tag(p, "recommended", "good"))),
+                .when(recommended, |el| el.child(tag(p, tr("recommended"), "good"))),
         )
         .when(!description.is_empty(), |el| {
             el.child(muted(p, description.to_owned()))
@@ -360,9 +362,9 @@ pub(super) fn round(
 ) -> AnyElement {
     let p = ctx.palette;
     let fallback = if spec.questions.len() == 1 {
-        "1 question".into()
+        tr("1 question").into()
     } else {
-        format!("{} questions", spec.questions.len())
+        trf("{n} questions", &[("n", &spec.questions.len())])
     };
     let title = title(&spec.title, &fallback);
     // ask_predict's static picture, drawn above the questions and kept once answered.
@@ -450,15 +452,15 @@ fn round_result(
     ctx: &BlockContext<'_>,
 ) -> AnsweredForm {
     let p = ctx.palette;
-    let status = completed_error(error, "Round cancelled").or_else(|| match picks {
-        None => Some("Round cancelled"),
+    let status = completed_error(error, tr("Round cancelled")).or_else(|| match picks {
+        None => Some(tr("Round cancelled")),
         Some(picks)
             if extra.is_empty()
                 && picks
                     .iter()
                     .all(|pick| pick.option.is_none() && pick.note.trim().is_empty()) =>
         {
-            Some("Closed to reply in chat")
+            Some(tr("Closed to reply in chat"))
         }
         _ => None,
     });
@@ -517,6 +519,11 @@ fn round_result(
                 format!("\n\nAnything else: {extra}")
             }
         );
+        for (line, bold) in &mut form.lines {
+            if bold.is_none() && let Some(prefix) = line.strip_suffix("no answer") {
+                *line = format!("{prefix}{}", tr("no answer"));
+            }
+        }
         if !extra.is_empty() {
             form.lines.push((extra.to_owned(), None));
         }
@@ -534,9 +541,9 @@ pub(super) fn checklist(
 ) -> AnyElement {
     let p = ctx.palette;
     let fallback = if spec.items.len() == 1 {
-        "1 item".into()
+        tr("1 item").into()
     } else {
-        format!("{} items", spec.items.len())
+        trf("{n} items", &[("n", &spec.items.len())])
     };
     let title = title(&spec.title, &fallback);
     if let Some(ServerEvent::ToolResult {
@@ -545,10 +552,10 @@ pub(super) fn checklist(
     {
         let answer = checklist.as_ref().and_then(Option::as_ref);
         let status =
-            completed_error(error.as_deref(), "Checklist cancelled").or_else(|| match answer {
-                None => Some("Checklist cancelled"),
+            completed_error(error.as_deref(), tr("Checklist cancelled")).or_else(|| match answer {
+                None => Some(tr("Checklist cancelled")),
                 Some(answer) if answer.ticked.is_empty() && answer.note.trim().is_empty() => {
-                    Some("Closed to reply in chat")
+                    Some(tr("Closed to reply in chat"))
                 }
                 _ => None,
             });
@@ -655,11 +662,11 @@ pub(crate) fn render_permission_card(
     };
     let p = ctx.palette;
     let name = if plan.is_some() {
-        "Plan".into()
+        tr("Plan").into()
     } else if questions.is_some() {
-        "Questions".into()
+        tr("Questions").into()
     } else {
-        label.clone().unwrap_or_else(|| format!("Allow {tool}?"))
+        label.clone().unwrap_or_else(|| trf("Allow {tool}?", &[("tool", &tool)]))
     };
     let body = if let Some(ServerEvent::PermissionResolved {
         allow,
@@ -672,9 +679,9 @@ pub(crate) fn render_permission_card(
         let reply = reply.as_ref();
         if plan.is_none() && questions.is_none() {
             let status = if elsewhere.unwrap_or(false) {
-                "Answered on your phone"
+                tr("Answered on your phone")
             } else if cancelled.is_some() {
-                "No longer needed"
+                tr("No longer needed")
             } else if *allow && reply.is_some_and(|reply| reply.always.is_some()) {
                 "Allowed for this agent"
             } else if *allow {
@@ -693,27 +700,27 @@ pub(crate) fn render_permission_card(
             ));
         }
         let status: SharedString = if elsewhere.unwrap_or(false) {
-            "Answered on your phone".into()
+            tr("Answered on your phone").into()
         } else if plan.is_some() {
             if *allow {
                 let mode = reply
                     .and_then(|reply| reply.mode.as_ref())
                     .and_then(|mode| PLAN_MODES.iter().find(|(item, _)| item == mode));
                 mode.map_or_else(
-                    || "Approved".into(),
-                    |(_, label)| format!("Approved · {label}").into(),
+                    || tr("Approved").into(),
+                    |(_, label)| trf("Approved · {label}", &[("label", label)]).into(),
                 )
             } else if reply.is_some_and(|reply| reply.feedback.is_some()) {
-                "Sent back with notes".into()
+                tr("Sent back with notes").into()
             } else {
-                "Not approved".into()
+                tr("Not approved").into()
             }
         } else if cancelled.is_some() {
-            "Cancelled".into()
+            tr("Cancelled").into()
         } else if *allow {
-            "You answered.".into()
+            tr("You answered.").into()
         } else {
-            "You skipped the question.".into()
+            tr("You skipped the question.").into()
         };
         let answers = if *allow && !elsewhere.unwrap_or(false) && cancelled.is_none() {
             questions.as_ref().zip(reply.and_then(|reply| reply.answers.as_ref()))
@@ -725,7 +732,7 @@ pub(crate) fn render_permission_card(
             div()
                 .children(plan.clone().map(|plan| {
                     if plan.trim().is_empty() {
-                        muted(p, "The plan text did not come through.").into_any_element()
+                        muted(p, tr("The plan text did not come through.")).into_any_element()
                     } else {
                         TextView::markdown("plan-text", plan).into_any_element()
                     }
@@ -803,17 +810,17 @@ pub(super) fn visual_mode(
     let body = match result {
         Some(ServerEvent::ToolResult { visual_mode: Some(Some(answer)), error: None, .. }) => {
             let summary = if answer.skipped.is_some() {
-                "Closed to reply in chat"
+                tr("Closed to reply in chat")
             } else {
                 visual_location(&answer.r#where)
             };
             section(p)
                 .child(summary.to_owned())
                 .children(answer.figure.map(|figure| {
-                    muted(p, if figure { "With 3D figure" } else { "No 3D figure" })
+                    muted(p, if figure { tr("With 3D figure") } else { tr("No 3D figure") })
                 }))
                 .children(answer.saved.map(|saved| {
-                    muted(p, if saved { "Saved in Settings" } else { "Not saved" })
+                    muted(p, if saved { tr("Saved in Settings") } else { tr("Not saved") })
                 }))
                 .children(answer.save_error.as_ref().map(|error| {
                     div().text_color(p.red).child(error.clone())
@@ -821,30 +828,30 @@ pub(super) fn visual_mode(
                 .into_any_element()
         }
         Some(ServerEvent::ToolResult { error, .. }) => {
-            message(p, error.as_deref().unwrap_or("Not answered"), error.is_some())
+            message(p, error.as_deref().unwrap_or(tr("Not answered")), error.is_some())
                 .into_any_element()
         }
-        _ if partial => message(p, "Preparing visual options…", false).into_any_element(),
+        _ if partial => message(p, tr("Preparing visual options…"), false).into_any_element(),
         _ => Form { kind: FormKind::VisualMode(mode.clone()), target, p, partial }
             .into_any_element(),
     };
-    frame(p, ctx.text_scale, title(&mode.title, "Build a visual"), 620., body, None)
+    frame(p, ctx.text_scale, title(&mode.title, tr("Build a visual")), 620., body, None)
 }
 
 fn visual_location(where_: &VisualWhere) -> &str {
     match where_ {
-        VisualWhere::Here => "In the conversation",
-        VisualWhere::Background => "In the background",
+        VisualWhere::Here => tr("In the conversation"),
+        VisualWhere::Background => tr("In the background"),
         VisualWhere::Unknown(value) => value,
     }
 }
 
 fn visual_noun(visual: &VisualKind) -> &str {
     match visual {
-        VisualKind::RenderUi => "picture",
-        VisualKind::AskPrototype => "prototype",
+        VisualKind::RenderUi => tr("picture"),
+        VisualKind::AskPrototype => tr("prototype"),
         VisualKind::Replay => "replay",
-        VisualKind::Unknown(_) => "visual",
+        VisualKind::Unknown(_) => tr("visual"),
     }
 }
 
@@ -877,24 +884,24 @@ struct Form {
 impl RenderOnce for Form {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         if self.partial {
-            return muted(self.p, "Preparing questions…")
+            return muted(self.p, tr("Preparing questions…"))
                 .p(px(12.))
                 .into_any_element();
         }
         hook_key_zones(cx);
         let key = format!("card-form:{}:{}", self.target.session, self.target.id);
         let build = |window: &mut Window, cx: &mut gpui::Context<FormState>| {
-            let mut state = FormState::default();
+            let mut state = FormState { pt_br: crate::i18n::pt_br(), ..FormState::default() };
             match &self.kind {
                 FormKind::Round(round) => {
                     for q in &round.questions {
                         state
                             .notes
-                            .push(notes(window, cx, "Note, or your own answer"));
+                            .push(notes(window, cx, tr("Note, or your own answer")));
                         let fallback = match q.kind.as_ref() {
-                            Some(RoundKind::Number) => "A number",
-                            Some(RoundKind::Path) => "A path",
-                            _ => "Type your answer",
+                            Some(RoundKind::Number) => tr("A number"),
+                            Some(RoundKind::Path) => tr("A path"),
+                            _ => tr("Type your answer"),
                         };
                         state.entries.push(entry(
                             window,
@@ -902,23 +909,23 @@ impl RenderOnce for Form {
                             q.placeholder.as_deref().unwrap_or(fallback),
                         ));
                     }
-                    state.extra = Some(notes(window, cx, "Anything else to add? (optional)"));
+                    state.extra = Some(notes(window, cx, tr("Anything else to add? (optional)")));
                 }
-                FormKind::Checklist(_) => state.extra = Some(notes(window, cx, "Note (optional)")),
+                FormKind::Checklist(_) => state.extra = Some(notes(window, cx, tr("Note (optional)"))),
                 FormKind::Questions(questions) => {
                     state.entries = questions
                         .iter()
-                        .map(|_| entry(window, cx, "Other: type your answer"))
+                        .map(|_| entry(window, cx, tr("Other: type your answer")))
                         .collect();
                 }
                 FormKind::Plan(_, mode) => {
                     state.mode = Some(mode.clone());
-                    state.extra = Some(notes(window, cx, "What should change in the plan?"));
+                    state.extra = Some(notes(window, cx, tr("What should change in the plan?")));
                 }
                 FormKind::Permission {
                     can_explain: true, ..
                 } => {
-                    state.extra = Some(notes(window, cx, "Tell Claude what to do instead"));
+                    state.extra = Some(notes(window, cx, tr("Tell Claude what to do instead")));
                 }
                 FormKind::Permission { .. } => {}
                 FormKind::VisualMode(_) => {}
@@ -1002,9 +1009,41 @@ impl RenderOnce for Form {
                 return body.into_any_element();
             }
             if !is_permission || permission_pending {
-                return muted(p, "Answer sent…").p(px(12.)).into_any_element();
+                return muted(p, tr("Answer sent…")).p(px(12.)).into_any_element();
             }
             state.update(cx, |state, _| state.sent = false);
+        }
+        let pt_br = crate::i18n::pt_br();
+        if state.read(cx).pt_br != pt_br {
+            let (notes, entries, extra) = state.update(cx, |form, _| {
+                form.pt_br = pt_br;
+                (form.notes.clone(), form.entries.clone(), form.extra.clone())
+            });
+            let refresh = crate::conversation::refresh_placeholder;
+            if let FormKind::Round(round) = &self.kind {
+                for (question, (note, entry)) in round.questions.iter().zip(notes.iter().zip(&entries)) {
+                    refresh(note, tr("Note, or your own answer"), window, cx);
+                    let placeholder = question.placeholder.as_deref().unwrap_or_else(|| tr(match question.kind.as_ref() {
+                        Some(RoundKind::Number) => "A number",
+                        Some(RoundKind::Path) => "A path",
+                        _ => "Type your answer",
+                    }));
+                    crate::conversation::refresh_placeholder(entry, placeholder, window, cx);
+                }
+            } else if matches!(self.kind, FormKind::Questions(_)) {
+                for entry in &entries {
+                    crate::conversation::refresh_placeholder(entry, tr("Other: type your answer"), window, cx);
+                }
+            }
+            if let Some(extra) = &extra {
+                let key = match &self.kind {
+                    FormKind::Round(_) => "Anything else to add? (optional)",
+                    FormKind::Checklist(_) => "Note (optional)",
+                    FormKind::Plan(..) => "What should change in the plan?",
+                    _ => "Tell Claude what to do instead",
+                };
+                refresh(extra, tr(key), window, cx);
+            }
         }
         let form = state.read(cx);
         let enabled = !self.partial && !permission_pending && self.target.available(cx);
@@ -1048,13 +1087,13 @@ impl RenderOnce for Form {
                                 .text_color(p.ink)
                                 .child(key)
                         }))
-                        .child(label)
+                        .child(tr(label))
                 };
                 let deny = option("deny", "Deny", *default_to_no, Some("n"))
-                    .tooltip("Deny (N when the conversation has focus)")
+                    .tooltip(tr("Deny (N when the conversation has focus)"))
                     .on_click(permission(&self.target, &state, false, None));
                 let allow = option("allow", "Allow", !*default_to_no, (!*default_to_no).then_some("↵"))
-                    .when(!*default_to_no, |b| b.tooltip("Allow (Enter)"))
+                    .when(!*default_to_no, |b| b.tooltip(tr("Allow (Enter)")))
                     .on_click(permission(&self.target, &state, true, None));
                 let always_reply = AskReply {
                     always: Some(LiteralBool),
@@ -1063,7 +1102,7 @@ impl RenderOnce for Form {
                 let bash = tool.as_ref() == "Bash";
                 let accessible_name: SharedString = match title {
                     Some(title) => format!("{title} {tool} {prompt}").into(),
-                    None => format!("Allow {tool}? {prompt}").into(),
+                    None => trf("Allow {tool}? {prompt}", &[("tool", &tool), ("prompt", &prompt)]).into(),
                 };
                 let expanded = bash && form.command_expanded;
                 let feedback = form.feedback;
@@ -1130,9 +1169,9 @@ impl RenderOnce for Form {
                                 form_button(
                                     "expand-command",
                                     if expanded {
-                                        "Show less"
+                                        tr("Show less")
                                     } else {
-                                        "Show all"
+                                        tr("Show all")
                                     },
                                     true,
                                 )
@@ -1174,15 +1213,15 @@ impl RenderOnce for Form {
                     .child(deny)
                     .when(*can_explain, |el| {
                         el.child(
-                            option("deny-with-note", "Deny…", false, None)
-                                .tooltip("Deny and tell Claude what to do instead")
+                            option("deny-with-note", tr("Deny…"), false, None)
+                                .tooltip(tr("Deny and tell Claude what to do instead"))
                                 .on_click(toggle_feedback(&state, true)),
                         )
                     })
                     .when(*always, |el| {
                         el.child(
-                            option("always", "Always", false, None)
-                                .tooltip("Allow this and similar requests for this session")
+                            option("always", tr("Always"), false, None)
+                                .tooltip(tr("Allow this and similar requests for this session"))
                                 .on_click(permission(
                                     &self.target,
                                     &state,
@@ -1347,13 +1386,13 @@ impl Form {
         };
         let figure_available = mode.figure == Some(true);
         let question = if mode.fixed.is_some() {
-            format!("Use an isometric 3D figure in the {name}?")
+            trf("Use an isometric 3D figure in the {name}?", &[("name", &name)])
         } else {
-            format!("Build the {name} here or in the background?")
+            trf("Build the {name} here or in the background?", &[("name", &name)])
         };
         let description = match &mode.fixed {
-            Some(where_) => format!("Build location from Settings: {}.", visual_location(where_)),
-            None => "In the background, a subagent builds it and the chat stays free.".to_owned(),
+            Some(where_) => trf("Build location from Settings: {location}.", &[("location", &visual_location(where_))]),
+            None => tr("In the background, a subagent builds it and the chat stays free.").to_owned(),
         };
 
         let toggle = |id, label, checked, figure| {
@@ -1387,21 +1426,21 @@ impl Form {
         };
         let mut actions = footer(p)
             .flex_wrap()
-            .child(form_button("skip-visual-mode", "Reply in chat", enabled).ghost().on_click(
+            .child(form_button("skip-visual-mode", tr("Reply in chat"), enabled).ghost().on_click(
                 pick(mode.fixed.clone().unwrap_or(VisualWhere::Here), None, true),
             ));
         if let Some(where_) = &mode.fixed {
             actions = actions
-                .child(form_button("visual-without-figure", "Without figure", enabled)
+                .child(form_button("visual-without-figure", tr("Without figure"), enabled)
                     .on_click(pick(where_.clone(), Some(false), false)))
-                .child(form_button("visual-with-figure", "With 3D figure", enabled).primary()
+                .child(form_button("visual-with-figure", tr("With 3D figure"), enabled).primary()
                     .on_click(pick(where_.clone(), Some(true), false)));
         } else {
             let figure = figure_available.then_some(form.visual_figure);
             actions = actions
-                .child(form_button("visual-here", "Build it here", enabled)
+                .child(form_button("visual-here", tr("Build it here"), enabled)
                     .on_click(pick(VisualWhere::Here, figure, false)))
-                .child(form_button("visual-background", "Build in background", enabled).primary()
+                .child(form_button("visual-background", tr("Build in background"), enabled).primary()
                     .on_click(pick(VisualWhere::Background, figure, false)));
         }
 
@@ -1410,10 +1449,10 @@ impl Form {
                 .child(question)
                 .child(muted(p, description))
                 .when(mode.fixed.is_none() && figure_available, |el| {
-                    el.child(toggle("visual-figure", "Use an isometric 3D figure", form.visual_figure, true))
+                    el.child(toggle("visual-figure", tr("Use an isometric 3D figure"), form.visual_figure, true))
                 })
                 .when(mode.fixed.is_none(), |el| {
-                    el.child(toggle("visual-remember", "Remember my choice", form.visual_remember, false))
+                    el.child(toggle("visual-remember", tr("Remember my choice"), form.visual_remember, false))
                 }))
             .child(actions)
             .into_any_element()
@@ -1506,9 +1545,9 @@ impl Form {
                 .child(
                     Textarea::new(note)
                         .aria_label(if denying {
-                            "Reason for denying"
+                            tr("Reason for denying")
                         } else {
-                            "What should change in the plan?"
+                            tr("What should change in the plan?")
                         })
                         .disabled(!enabled),
                 )
@@ -1729,7 +1768,7 @@ impl Form {
                                     div().pt(px(2.)).pr(px(14.)).pb(px(12.)).pl(px(39.)).child(
                                         UnderlinedNote {
                                             palette: p, note: form.notes[i].clone(),
-                                            label: format!("Note for {}", q.title).into(), enabled,
+                                            label: trf("Note for {name}", &[("name", &q.title)]).into(), enabled,
                                         },
                                     ),
                                 )
@@ -1747,7 +1786,7 @@ impl Form {
                                         .w_full(),
                                 )
                                 .when(invalid, |el| {
-                                    el.child(muted(p, "Enter a number").mt(px(4.)).text_color(p.red))
+                                    el.child(muted(p, tr("Enter a number")).mt(px(4.)).text_color(p.red))
                                 })
                                 .children(suggestion.map(
                                     |suggested| {
@@ -1763,7 +1802,7 @@ impl Form {
                                             .child(
                                                 form_button(
                                                     ("suggestion", i),
-                                                    "Use suggestion",
+                                                    tr("Use suggestion"),
                                                     enabled && note != suggested,
                                                 )
                                                 .ghost()
@@ -1844,9 +1883,9 @@ impl Form {
             .pr(px(10.))
             .py(px(8.))
             .text_size(TextScale::default().size(crate::theme::TypeRole::Meta))
-            .child(muted(p, format!("{answered} of {total} answered")).mr_auto())
+            .child(muted(p, trf("{answered} of {total} answered", &[("answered", &answered), ("total", &total)])).mr_auto())
             .child(
-                form_button("skip-round", "Reply in chat", enabled)
+                form_button("skip-round", tr("Reply in chat"), enabled)
                     .ghost()
                     .text_color(p.muted)
                     .on_click(submit(&self.target, state, move |session_id, id| {
@@ -1870,9 +1909,9 @@ impl Form {
                     form_button(
                         "all-recommendations",
                         if all {
-                            "Recommendations accepted"
+                            tr("Recommendations accepted")
                         } else {
-                            "Accept all recommendations"
+                            tr("Accept all recommendations")
                         },
                         enabled && !all,
                     )
@@ -1895,7 +1934,7 @@ impl Form {
                 )
             })
             .child(
-                form_button("send-round", "Send round", can_send)
+                form_button("send-round", tr("Send round"), can_send)
                     // The web's `.go2`: `--fill` with `--on-fill` text, beige in the dark theme.
                     .custom(
                         gpui_component::button::ButtonCustomVariant::new(cx)
@@ -1956,7 +1995,7 @@ impl Form {
             .child(questions)
             .children(form.extra.as_ref().map(|extra| {
                 section(p).px(px(14.)).py(px(10.)).child(UnderlinedNote {
-                    palette: p, note: extra.clone(), label: "Anything else".into(), enabled,
+                    palette: p, note: extra.clone(), label: tr("Anything else").into(), enabled,
                 })
             }))
             .child(actions)
@@ -2027,12 +2066,12 @@ impl Form {
             .child(
                 muted(
                     p,
-                    format!("{} of {} ticked", ticked.len(), spec.items.len()),
+                    trf("{n} of {total} ticked", &[("n", &ticked.len()), ("total", &spec.items.len())]),
                 )
                 .mr_auto(),
             )
             .child(
-                form_button("skip-checklist", "Reply in chat", enabled)
+                form_button("skip-checklist", tr("Reply in chat"), enabled)
                     .ghost()
                     .on_click(submit(&self.target, state, |session_id, id| {
                         ClientMessage::ChecklistAnswer {
@@ -2049,9 +2088,9 @@ impl Form {
                     form_button(
                         "recommended",
                         if all {
-                            "Recommended ticked"
+                            tr("Recommended ticked")
                         } else {
-                            "Tick recommended"
+                            tr("Tick recommended")
                         },
                         enabled && !all,
                     )
@@ -2283,7 +2322,7 @@ impl Form {
                         }))
                         .child(div().px(px(14.)).py(px(7.)).child(
                             Input::new(&form.entries[i])
-                                .aria_label(format!("Other answer for {}", q.question))
+                                .aria_label(trf("Other answer for {question}", &[("question", &q.question)]))
                                 .disabled(!enabled)
                                 .w_full(),
                         ))
@@ -2370,12 +2409,12 @@ impl Form {
         let p = self.p;
         let form = state.read(cx);
         let body = div().child(section(p).child(if plan.trim().is_empty() {
-            muted(p, "The plan text did not come through.").into_any_element()
+            muted(p, tr("The plan text did not come through.")).into_any_element()
         } else {
             TextView::markdown("plan-text", plan.to_owned()).into_any_element()
         }));
         if form.feedback {
-            self.feedback_body(body, enabled, state, cx, "Send back")
+            self.feedback_body(body, enabled, state, cx, tr("Send back"))
         } else {
             let reply = AskReply {
                 mode: form.mode.clone(),
@@ -2384,12 +2423,12 @@ impl Form {
             body.child(
                 footer(p)
                     .child(
-                        form_button("plan-feedback", "Keep planning", enabled)
+                        form_button("plan-feedback", tr("Keep planning"), enabled)
                             .ghost()
                             .mr_auto()
                             .on_click(toggle_feedback(state, true)),
                     )
-                    .child(muted(p, "Then"))
+                    .child(muted(p, tr("Then")))
                     .children(
                         PLAN_MODES
                             .into_iter()
@@ -2407,7 +2446,7 @@ impl Form {
                             }),
                     )
                     .child(
-                        form_button("approve", "Approve", enabled)
+                        form_button("approve", tr("Approve"), enabled)
                             .primary()
                             .on_click(permission(&self.target, state, true, Some(reply))),
                     ),

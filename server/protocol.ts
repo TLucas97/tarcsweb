@@ -240,6 +240,39 @@ export type RoundSpec = {
 };
 // One ask_round answer: a picked option, a note, both, or neither (unanswered).
 export type RoundPick = { option: number | null; note: string };
+
+// Practice mode (notes/tutor/practice-mode-spec.md). The server owns the block; clients render this key-free snapshot.
+export type PracticePhase = 'waiting' | 'open' | 'closing' | 'closed';
+export type PracticeDash = 'pending' | 'ready' | 'answered' | 'returning';
+export type PracticeMark = 'understood' | 'again' | 'not-yet' | 'skipped';
+export type PracticeItemView = {
+  id: string; question: string; options: string[];
+  figure: { html: string; width: number; height: number; alt: string };
+  // Hint steps revealed so far, oldest first; cue: the figure's data-cue to outline once a hint shows.
+  hints: string[]; cue: string;
+  // Options already ruled out on this item (each pick that missed), and the last pick's outcome.
+  missed: number[]; picked?: { option: number; right: boolean };
+  // Only after a right answer.
+  rule?: string;
+  returning: boolean; teach?: string;
+  // The learner opened Hint before answering, so a right answer will not count as unaided.
+  assisted: boolean; reason?: string;
+};
+export type PracticeClosing = {
+  rows: { concept: string; title: string; mark: PracticeMark }[];
+  unsolved: { question: string; answer: string; explain: string; review: string }[];
+  summary?: string; saved?: boolean;
+};
+export type PracticeView = {
+  blockId: string; topic: string; concepts: { id: string; title: string }[]; lang: string; mode: 'practice' | 'check';
+  phase: PracticePhase;
+  dashes: { state: PracticeDash; current: boolean }[];
+  // The wait line for the current slot when its item has not arrived; stage null = no current-step highlight.
+  step?: { n: number; stage: 0 | 1 | 2 | null };
+  item?: PracticeItemView;
+  closing?: PracticeClosing;
+  startedAt: number;
+};
 // ask_round's error when the round was cancelled; any other error is a rejected call the card shows.
 export const ROUND_CANCELLED = 'The user did not answer.';
 // What the user sent from an ask_prototype card: named controls merged with window.proto.set values; dropped keys did not fit the cap.
@@ -273,6 +306,10 @@ export type RichDetail =
   | { kind: 'plan'; plan: PlanSpec }
   | { kind: 'choice'; choice: ChoiceSpec }
   | { kind: 'round'; round: RoundSpec }
+  // practice_open's row: reopens Focus while the block runs; its result's closing lines draw the outcome after.
+  | { kind: 'practice'; blockId: string; topic: string; concepts: { id: string; title: string }[] }
+  // practice_offer's chips under a reply.
+  | { kind: 'practice-offer'; topic: string; concept: string; title: string; questions: number }
   | { kind: 'checklist'; checklist: ChecklistSpec }
   // visual_mode's card, pushed by the server (no tool_use of its own): where to build the next visual.
   | { kind: 'visual-mode'; mode: VisualModeSpec }
@@ -357,6 +394,8 @@ type OwnEvent =
       visualMode?: VisualModeAnswer | null; images?: GenImage[]; ms?: number; brief?: string; video?: BrowserVideo; uploads?: AskedFile[]; pagePngs?: ReplayPng[]; theme?: 'auto';
       // parent: set on calls made inside a code program, as on their tool event.
       parent?: string;
+      // practice_open's late result: the block's closing data, read back from practice_wait's ended lines.
+      practice?: PracticeClosing;
     }
   // id is the tool_use id, so the card replaces that tool's line.
   // questions: an AskUserQuestion call; plan: an ExitPlanMode call waiting for approval, back the mode it returns to by default.
@@ -616,6 +655,8 @@ export type HeadsUp = {
   id: string; need: boolean; text: string; detail: string; action: HeadsUpAction | null; dismissable: boolean; ask?: PeerAsk;
   claims?: string[]; claimWhy?: string[]; checks?: ClaimCheck[]; codexReady?: boolean; final?: boolean; closing?: ClaimClosing;
   claimCheckers?: ClaimChecker[]; claimExtracting?: boolean; claimReplyId?: string;
+  // A link draft card: the draft's feed item id, for Send and Discard (link-draft) on the card; action.target is the session.
+  linkDraft?: string;
 };
 export type ContextDetail = { name: string; tokens: number; children?: ContextDetail[] };
 // more: the row has a detail list, loaded with context-load so map patches carry only totals.
@@ -708,10 +749,12 @@ export type SessionOrigin = { sessionId: string; role: 'main' | 'child' | 'peer'
 // The app-wide session that oversees the others; at most one exists.
 export type SessionKind = 'commander';
 export type GroupMember = { id: string; savedId: string | null; name: string; cwd: string; provider: Provider; worktree: { path: string; repo: string; branch: string; sourceCwd?: string } | null };
-export type SessionGroup = { id: string; main: GroupMember; children: GroupMember[]; entries: { seq: number; author: string; text: string; at: number }[]; revision: number; read: number; touchedAt: number };
+export type SessionGroup = { id: string; accountId?: string; main: GroupMember; children: GroupMember[]; entries: { seq: number; author: string; text: string; at: number }[]; revision: number; read: number; touchedAt: number };
 export type GroupState = Omit<SessionGroup, 'entries'> & { unread: number; cleanupAt: number | null; cleanupNotice: boolean };
 export type WorkRoot = { path: string; branch: string | null; at: number; canContinue?: true };
 export type SessionSummary = Settings & {
+  accountId?: string;
+  accountName?: string;
   group?: { id: string; mainId: string };
   // Absent for a normal session. The commander has its own dock entry and stays out of folder lists.
   kind?: SessionKind;
@@ -787,9 +830,11 @@ export type LinkPeer = {
   files: string[];
   overlap: string[];
 };
-// author 'app': the app wrote it (Linked, Unlinked). held: an incoming note waiting for "Send to my agent" (bypass sessions).
+// author 'app': the app wrote it (Linked, Unlinked). held: an incoming note waiting for "Send to my agent" (every mode).
 // delivered: an incoming note already handed to this session's agent. seen: the user opened the link view since it came.
-// secret: name is the secret's name; text is the value while a received one is unexpired (expiresAt, ms), else ''.
+// draft: an agent note waiting for the user's Send or Discard (kind secret: an agent secret, value via link-reveal).
+// secret: name is the secret's name and text is always ''; live marks a received one whose value can still be fetched
+// with link-reveal (until expiresAt, ms).
 export type LinkFeedItem = {
   id: string;
   at: number;
@@ -802,14 +847,19 @@ export type LinkFeedItem = {
   held?: true;
   delivered?: true;
   seen?: true;
+  draft?: true;
+  live?: true;
 };
 export type LinkState =
-  // The host shows code until expiresAt (ms). request: a guest passed the code check and waits for Accept.
-  | { phase: 'inviting'; code: string; relay?: string; expiresAt: number; request: { name: string; sas: string[] } | null }
+  // The host shows code until expiresAt (ms). request: a guest passed the code check and waits for Accept (id goes back in link-answer).
+  | { phase: 'inviting'; code: string; relay?: string; expiresAt: number; request: { id: string; name: string; sas: string[] } | null }
   // status failed carries the one error copy the UI shows.
   | { phase: 'joining'; code: string; status: 'connecting' | 'waiting-approval' | 'failed'; sas: string[] | null; error?: string }
-  // feed: newest first, capped at 50. wake: a new note starts a report-only turn when the session is idle.
-  | { phase: 'linked'; peer: LinkPeer; sas: string[]; feed: LinkFeedItem[]; wake?: true };
+  // feed: newest first, capped at 50. agent: off = no wake, agent notes are drafts; tell = a new note starts a
+  // report-only turn, notes are drafts; auto = wake, and agent notes go out without a draft (agent secrets stay drafts).
+  // wake: agent !== 'off', kept for older clients.
+  | { phase: 'linked'; peer: LinkPeer; sas: string[]; feed: LinkFeedItem[]; agent: LinkAgentMode; wake?: true };
+export type LinkAgentMode = 'off' | 'tell' | 'auto';
 
 // One optional MCP set from ~/.claude/mcp; state is the worst status of its servers once known.
 export type McpPack = { key: string; on: boolean; state?: 'connected' | 'pending' | 'failed' | 'needs-auth'; error?: string };
@@ -832,7 +882,7 @@ export type McpPhase = 'starting' | 'restarting' | 'waiting';
 export type McpAuthReply = { url?: string; manual?: true; checked?: true; error?: string };
 
 // A Codex row's id is its thread id.
-export type PastSession = { id: string; name: string; cwd: string; branch: string | null; lastModified: number; archived: boolean; provider: Provider };
+export type PastSession = { id: string; name: string; cwd: string; branch: string | null; lastModified: number; archived: boolean; provider: Provider; accountId?: string; accountName?: string };
 // A saved conversation whose text matches a palette search; snippet wraps each match in \u0002 and \u0003.
 export type SearchHit = PastSession & { source: string; snippet: string };
 // A session the AI search picked; why says in a few words what fits the question.
@@ -939,9 +989,24 @@ export type GhAction =
   // Local branch only, git branch -d: an unmerged branch is refused, and GitHub's copy stays.
   | { kind: 'delete-branch'; branch: string };
 
+export const sharingKeys = ['instructions', 'skills', 'agentsCommands', 'hooks', 'mcp'] as const;
+export type ClaudeSharing = { instructions: boolean; skills: boolean; agentsCommands: boolean; hooks: boolean; mcp: boolean };
+export type ClaudeAccount = { id: string; name: string; folders: string[]; stayInside: boolean; sharing: ClaudeSharing };
+// loggedIn is null until the first sign-in check answers.
+export type ClaudeAccountView = { id: string; name: string; folders: string[]; stayInside: boolean; sharing: ClaudeSharing; loggedIn: boolean | null; email: string | null; plan: string | null };
 export type ServerMessage =
+  // Main first. Sent to clients that asked for the list, on every change.
+  | { type: 'claude-accounts'; accounts: ClaudeAccountView[] }
+  | { type: 'claude-account-login'; accountId: string; login: LoginState }
   // A session's link changed; null when it has none. Sent to every client on change and after hello.
   | { type: 'link'; sessionId: string; link: LinkState | null }
+  // The session's practice block, on every change and after hello; null closes Focus mode.
+  | { type: 'practice'; sessionId: string; view: PracticeView | null }
+  // Replies to the one socket that asked. reveal: the value, null once expired or gone.
+  | { type: 'link-reveal'; sessionId: string; itemId: string; value: string | null }
+  // confirm replace: NAME already has a line in path; ask, then send link-env again with replace.
+  | { type: 'link-env-result'; sessionId: string; itemId: string; path: string; ok: boolean; message: string; confirm?: 'replace' }
+  | { type: 'link-secret-result'; sessionId: string; ok: boolean; error?: string }
   | DesktopInstallMessage
   | DesktopShellMessage
   | { type: 'desktop-shell-unavailable' }
@@ -1011,8 +1076,8 @@ export type ServerMessage =
     text?: string; truncated?: boolean; quiet: { ms: number; exact: boolean } | null;
   }
   | ({ type: 'map'; sessionId: string } & MapPatch)
-  // Plan limits are account-wide, so they go to every client.
-  | { type: 'limits'; limits: Limits }
+  // Plan limits are account-wide, so they go to every client; no accountId means the main account.
+  | { type: 'limits'; limits: Limits; accountId?: string }
   | ({ type: 'replay'; sessionId: string; id: string } & ReplayInfo)
   // Spoken recaps go to every client, but only the speaker takes new ones; the global switch too.
   | VoiceClip
@@ -1233,6 +1298,11 @@ export const PAGE_THEMES = ['light', 'dark', 'carbon'] as const;
 export type PageThemeName = (typeof PAGE_THEMES)[number];
 
 export type ClientMessage =
+  | { type: 'claude-accounts-list' }
+  | { type: 'claude-account-create'; name: string; folders: string[] }
+  | { type: 'claude-account-edit'; accountId: string; patch: Partial<Omit<ClaudeAccount, 'id'>> }
+  | { type: 'claude-account-remove' | 'claude-account-login-start' | 'claude-account-login-cancel' | 'claude-account-logout'; accountId: string }
+  | { type: 'claude-account-login-code'; accountId: string; code: string }
   | { type: 'desktop-install-status' | 'desktop-install-start' | 'desktop-install-dismiss' }
   | { type: 'desktop-shell-status' | 'desktop-shell-rebuild' | 'desktop-shell-check-update' | 'desktop-shell-install-update' }
   | { type: 'voice-capabilities'; native: boolean }
@@ -1276,17 +1346,26 @@ export type ClientMessage =
   // answer: the host's Accept/Decline on a request. forward: hands a held note to this session's agent.
   | { type: 'link-invite' | 'link-close'; sessionId: string }
   | { type: 'link-join'; sessionId: string; code: string; relay?: string }
-  | { type: 'link-answer'; sessionId: string; accept: boolean }
+  // requestId: the inviting request's id the user saw; the server requires it and ignores a stale one.
+  | { type: 'link-answer'; sessionId: string; accept: boolean; requestId?: string }
   | { type: 'link-note'; sessionId: string; text: string }
   | { type: 'link-forward'; sessionId: string; itemId: string }
   | { type: 'link-seen'; sessionId: string }
-  // secret: a named value for the peer. move: takes session from's live link into sessionId. env: writes a received
-  // secret's NAME=value line to path; the reply is a notice.
+  // secret: a named value for the peer, answered with link-secret-result. move: takes session from's live link into
+  // sessionId. env: writes a received secret's NAME=value line to path, answered with link-env-result; replace confirms
+  // overwriting an existing NAME line.
   | { type: 'link-secret'; sessionId: string; name: string; value: string }
+  // Older clients' Wake on notes switch: on maps to agent 'tell', off to 'off'.
   | { type: 'link-wake'; sessionId: string; on: boolean }
+  | { type: 'link-agent'; sessionId: string; mode: LinkAgentMode }
   | { type: 'link-move'; sessionId: string; from: string }
-  | { type: 'link-forward-all'; sessionId: string }
-  | { type: 'link-env'; sessionId: string; itemId: string; path: string }
+  // itemIds: the held notes the client showed; required by the server, only the ones still held are forwarded.
+  | { type: 'link-forward-all'; sessionId: string; itemIds?: string[] }
+  | { type: 'link-env'; sessionId: string; itemId: string; path: string; replace?: true }
+  // A received secret's (or an agent secret draft's) value, answered with link-reveal to the asking socket only.
+  | { type: 'link-reveal'; sessionId: string; itemId: string }
+  // An agent draft: send it to the peer, or discard it.
+  | { type: 'link-draft'; sessionId: string; itemId: string; send: boolean }
   // fresh: the user is looking at the list (Ctrl+K, Start), so stale Codex rows may boot the app-server to refresh.
   | { type: 'list-past'; fresh?: boolean }
   | { type: 'find-dirs'; query: string }
@@ -1346,6 +1425,14 @@ export type ClientMessage =
   | { type: 'map-open'; sessionId: string }
   // id is the ask_round tool_use id; one answer per question, in order.
   | { type: 'round-answer'; sessionId: string; id: string; answers: RoundPick[]; extra?: string }
+  // Practice mode clicks; the server grades and answers with a new practice snapshot.
+  // start: an offer chip opened Focus before the agent's practice_open arrived.
+  | { type: 'practice-start'; sessionId: string; topic: string; title: string; questions: number; check: boolean }
+  | { type: 'practice-answer'; sessionId: string; blockId: string; itemId: string; option: number }
+  | { type: 'practice-hint' | 'practice-skip' | 'practice-report'; sessionId: string; blockId: string; itemId: string }
+  | { type: 'practice-reason'; sessionId: string; blockId: string; itemId: string; text: string }
+  | { type: 'practice-next' | 'practice-end'; sessionId: string; blockId: string }
+  | { type: 'practice-save'; sessionId: string; blockId: string; save: boolean }
   // The theme the client paints model pages in, so the server's check PNGs match it.
   | { type: 'page-theme'; theme: PageThemeName }
   // id is the ask_prototype tool_use id; empty values and note means "reply in chat".
@@ -1393,7 +1480,8 @@ export type ClientMessage =
   // Searches every event of the session, loaded by this client or not.
   | { type: 'history-find'; sessionId: string; query: string }
   // The user started typing: the server starts that session's CLI so the first reply skips its boot.
-  | { type: 'warm'; sessionId: string; style?: ReplyStyle }
+  // spare: a guessed intent (focus, a restored draft, dictation) that boots only into a free idle slot, never in Lite.
+  | { type: 'warm'; sessionId: string; style?: ReplyStyle; spare?: boolean }
   | { type: 'tree-list' | 'tree-read'; sessionId: string; viewRoot?: string; path: string }
   // Go to file: paths of the session folder matching query.
   | { type: 'tree-find'; sessionId: string; viewRoot?: string; query: string }
@@ -1436,7 +1524,7 @@ export type ClientMessage =
   // codex-check starts Codex's app-server if needed and reads the account.
   | { type: 'codex-check' | 'codex-login-cancel' | 'codex-logout' | 'codex-models' }
   | { type: 'codex-agent-fast'; sessionId: string | null }
-  | { type: 'claude-models' }
+  | { type: 'claude-models'; accountId?: string }
   // opencode-check reads the install, integrations and catalog again.
   | { type: 'opencode-check' | 'opencode-models' }
   | { type: 'codex-login-start'; flow: CodexLoginFlow }

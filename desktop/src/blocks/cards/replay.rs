@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 // Replay card and viewer: web Rich.tsx ReplayCard and Replay.tsx ReplayViewer, with pages live in the app's Chrome.
 use super::*;
 use crate::live_frame::{self, Fit, LivePage, Mode as SurfaceMode, PageEvent, PageSpec, Staged};
@@ -352,7 +353,7 @@ impl RenderOnce for ReplayCard {
         let info = state.clone().flatten().and_then(Result::ok);
         let pages = info.as_ref().map_or(&[][..], |info| info.pages.as_slice());
         let start = ((self.page as usize).max(1) - 1).min(pages.len().saturating_sub(1));
-        let title = info.as_ref().map_or_else(|| title(&self.name, "Replay"), |info| title(&info.title, "Replay"));
+        let title = info.as_ref().map_or_else(|| title(&self.name, tr("Replay")), |info| title(&info.title, tr("Replay")));
         let open: Rc<dyn Fn(usize, &mut Window, &mut App)> = {
             let (desktop, key, session, info, pngs) =
                 (self.target.desktop.clone(), key.clone(), self.target.session.clone(), info.clone(), self.pngs.clone());
@@ -392,7 +393,7 @@ impl RenderOnce for ReplayCard {
                         .flex_none()
                         .text_size(scale.reading_size(crate::theme::TypeRole::Caption))
                         .text_color(p.faint)
-                        .child(format!("{n} page{}", if n > 1 { "s" } else { "" })),
+                        .child(trf(if n > 1 { "{n} pages" } else { "{n} page" }, &[("n", &n)])),
                 )
             })
             .child(div().flex_1());
@@ -402,7 +403,7 @@ impl RenderOnce for ReplayCard {
             let text = replay_text(&info, &self.pngs);
             let target = self.target.clone();
             actions.push(
-                header_button("replay-send-list", SEND_ICON, 16, "Attach the replay's page list to your message", p)
+                header_button("replay-send-list", SEND_ICON, 16, tr("Attach the replay's page list to your message"), p)
                     .on_click(move |_, window, cx| {
                         let _ = target.desktop.update(cx, |app, cx| {
                             if app.is_selected(&target.session) && app.can_write() {
@@ -414,26 +415,26 @@ impl RenderOnce for ReplayCard {
             );
             let full = open.clone();
             actions.push(
-                header_button("replay-full", FULL_ICON, 12, "Open the replay full screen", p)
+                header_button("replay-full", FULL_ICON, 12, tr("Open the replay full screen"), p)
                     .on_click(move |_, window, cx| full(start, window, cx))
                     .into_any_element(),
             );
         }
         let failed = state.clone().flatten().and_then(Result::err).or(self.error.clone());
         let body = if let Some(error) = failed {
-            message(p, &error, true).into_any_element()
+            message(p, &live_frame::failure_text(&error), true).into_any_element()
         } else if closed {
-            message(p, "Not available: its session is closed.", false).into_any_element()
+            message(p, tr("Not available: its session is closed."), false).into_any_element()
         } else if let Some(info) = info.clone() {
             self.body(&info, start, origin, open, cx).into_any_element()
         } else {
-            message(p, "Loading the replay…", false).into_any_element()
+            message(p, tr("Loading the replay…"), false).into_any_element()
         };
         let frame = div()
             .id("replay-frame")
             .relative()
             .role(Role::Group)
-            .aria_label(format!("replay · {title}"))
+            .aria_label(trf("replay · {title}", &[("title", &title)]))
             .max_w_full()
             .min_w_0()
             .overflow_hidden()
@@ -466,7 +467,7 @@ fn header_button(id: &'static str, path: &str, view_box: u8, label: &'static str
     div()
         .id(id)
         .role(Role::Button)
-        .aria_label(label)
+        .aria_label(tr(label))
         .flex_none()
         .size(px(22.))
         .flex()
@@ -476,7 +477,7 @@ fn header_button(id: &'static str, path: &str, view_box: u8, label: &'static str
         .text_color(p.faint)
         .cursor_pointer()
         .hover(|s| s.bg(p.soft).text_color(p.ink))
-        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(label).build(window, cx))
+        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tr(label)).build(window, cx))
         .child(icon(view_box, path, if view_box == 12 { 1.4 } else { 1.5 }).size(px(13.)))
 }
 
@@ -523,7 +524,7 @@ impl ReplayCard {
             div()
                 .id("replay-thumb")
                 .role(Role::Button)
-                .aria_label("Open replay")
+                .aria_label(tr("Open replay"))
                 .flex_none()
                 .relative()
                 .w(px(264.))
@@ -571,7 +572,7 @@ impl ReplayCard {
                         .text_color(p.muted)
                         .cursor_pointer()
                         .hover(|s| s.bg(p.soft).text_color(p.ink))
-                        .child("Send image")
+                        .child(tr("Send image"))
                         .on_click(move |_, window, cx| {
                             let _ = target.desktop.update(cx, |app, cx| {
                                 if app.is_selected(&target.session) {
@@ -600,7 +601,7 @@ impl ReplayCard {
                         div()
                             .id("replay-open")
                             .role(Role::Button)
-                            .aria_label("Open replay")
+                            .aria_label(tr("Open replay"))
                             .mt_auto()
                             .self_start()
                             .flex()
@@ -613,7 +614,7 @@ impl ReplayCard {
                             .cursor_pointer()
                             .hover(|s| s.bg(color(p, "--fill-hover", p.fill)))
                             .on_click(move |_, window, cx| go(start, window, cx))
-                            .child("Open replay")
+                            .child(tr("Open replay"))
                             .child(
                                 div()
                                     .ml(px(6.))
@@ -654,7 +655,7 @@ pub(crate) fn open_viewer(
     if info.pages.is_empty() || replay_open(cx) {
         return;
     }
-    let title = title(&info.title, "Replay");
+    let title = title(&info.title, tr("Replay"));
     let weak = desktop.clone();
     let view = cx.new(|cx| ReplayViewer {
         desktop,
@@ -1085,7 +1086,7 @@ fn bar_button(id: &'static str, path: &str, label: &'static str, p: Palette) -> 
     div()
         .id(id)
         .role(Role::Button)
-        .aria_label(label)
+        .aria_label(tr(label))
         .flex_none()
         .size(px(32.))
         .flex()
@@ -1095,7 +1096,7 @@ fn bar_button(id: &'static str, path: &str, label: &'static str, p: Palette) -> 
         .text_color(p.muted)
         .cursor_pointer()
         .hover(|s| s.bg(p.soft).text_color(p.ink))
-        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(label).build(window, cx))
+        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tr(label)).build(window, cx))
         .child(icon(16, path, 1.5).size(px(16.)))
 }
 
@@ -1149,8 +1150,8 @@ impl ReplayViewer {
                 .flex()
                 .flex_col()
                 .items_center()
-                .child(message(p, &error, true))
-                .child(Button::new("replay-retry").small().outline().label("Retry")
+                .child(message(p, &live_frame::failure_text(&error), true))
+                .child(Button::new("replay-retry").small().outline().label(tr("Retry"))
                     .on_click(cx.listener(|this, _, window, cx| this.retry(window, cx))))
                 .into_any_element(),
             (Some(k), None) => {
@@ -1167,7 +1168,7 @@ impl ReplayViewer {
                     .child(canvas(move |bounds, _, _| frame_bounds.set(Some(bounds)), |_, _, _, _| {}).absolute().size_full())
                     .into_any_element()
             }
-            (None, None) => message(p, "Loading…", false).into_any_element(),
+            (None, None) => message(p, tr("Loading…"), false).into_any_element(),
         };
         // Revealed with the first frame, an error, or after 800 ms at the latest; then a 140 ms fade (web .rpstage iframe).
         if self.revealed.is_none() && (showing.is_some() || errored || self.opened.elapsed().as_millis() > 800) {
@@ -1235,12 +1236,12 @@ impl ReplayViewer {
             .gap(px(6.))
             .child(div().text_color(p.muted).truncate().child(format!("{} · {}", page.id, page.title)))
             .child(
-                bar_button("replay-again", REPLAY_ICON, "Replay the page animation (r)", p)
+                bar_button("replay-again", REPLAY_ICON, tr("Replay the page animation (r)"), p)
                     .on_click(cx.listener(|this, _, window, cx| this.replay(window, cx))),
             )
             .children(png.map(|png| {
                 let desktop = self.desktop.clone();
-                bar_button("replay-send-image", SEND_ICON, "Attach this page's picture to your message", p).on_click(move |_, window, cx| {
+                bar_button("replay-send-image", SEND_ICON, tr("Attach this page's picture to your message"), p).on_click(move |_, window, cx| {
                     let _ = desktop.update(cx, |app, cx| {
                         if app.is_selected(&session) {
                             app.attach_conversation_image(png.clone(), window, cx);
@@ -1293,7 +1294,7 @@ impl ReplayViewer {
             )
             .children(segments)
             .child(
-                bar_button("replay-prev", PREV_ICON, "Previous page (p)", p)
+                bar_button("replay-prev", PREV_ICON, tr("Previous page (p)"), p)
                     .ml(px(6.))
                     .when(i == 0, |el| el.opacity(0.35).cursor_default())
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1306,7 +1307,7 @@ impl ReplayViewer {
                 div()
                     .id(if last { "replay-done" } else { "replay-next" })
                     .role(Role::Button)
-                    .aria_label(if last { "Done" } else { "Next page" })
+                    .aria_label(if last { tr("Done") } else { tr("Next page") })
                     .flex_none()
                     .h(px(32.))
                     .flex()
@@ -1319,8 +1320,8 @@ impl ReplayViewer {
                     .text_color(p.on_fill)
                     .cursor_pointer()
                     .hover(|s| s.bg(color(p, "--fill-hover", p.fill)))
-                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if last { "Close (Esc)" } else { "Next page (n)" }).build(window, cx))
-                    .child(if last { "Done" } else { "Next" })
+                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if last { tr("Close (Esc)") } else { tr("Next page (n)") }).build(window, cx))
+                    .child(if last { tr("Done") } else { tr("Next") })
                     .when(!last, |el| el.child(icon(16, NEXT_ICON, 1.6).size(px(15.))))
                     .on_click(move |_, window, cx| {
                         if last {
@@ -1361,7 +1362,7 @@ impl ReplayViewer {
                 .shadow(shadow(p))
                 .cursor_pointer()
                 .child(icon(16, SEND_ICON, 1.5).size(px(14.)))
-                .child(if self.added.is_some() { "Added" } else { "Send to chat" })
+                .child(tr(if self.added.is_some() { "Added" } else { "Send to chat" }))
                 .on_click(cx.listener(|this, _, window, cx| this.to_chat(window, cx)))
         })
     }

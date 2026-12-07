@@ -1,7 +1,8 @@
+import { tr, trx, locale } from './i18n.ts';
 import { useContext, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { ChartSpec, ChoiceSpec, RichDetail, TableSpec } from '../../server/protocol.ts';
-import { Source, openReplay, useSession, useStore, type RichItem } from './store.ts';
+import { PRACTICE_MARKS, Source, openReplay, reopenPractice, sent, startPracticeLocal, useSession, useStore, type RichItem } from './store.ts';
 import { send } from './socket.ts';
 import { Pending, reduceMotion } from './bits.tsx';
 import { heavy, pauseOffscreen, useLite } from './perf.ts';
@@ -38,7 +39,7 @@ function Still({ path, title, onPlay }: { path: string; title: string; onPlay?: 
   return (
     <div className="vstill">
       {src && <img src={src} alt={title} decoding="async" />}
-      {onPlay && <button type="button" className="go2 vplay" onClick={onPlay}>Play live</button>}
+      {onPlay && <button type="button" className="go2 vplay" onClick={onPlay}>{tr('Play live')}</button>}
     </div>
   );
 }
@@ -87,7 +88,7 @@ function Visual({ item }: { item: RichItem }) {
   const png = item.result?.png;
   const still = lite && !live && !!png;
   const play = () => (setLive(true), setCover(true));
-  const title = d.title || 'Visual';
+  const title = d.title || tr('Visual');
   const themed = followsTheme(item.result);
   const theme = useStartTheme(themed);
   // The browser tab takes the theme in effect when it is clicked.
@@ -98,8 +99,8 @@ function Visual({ item }: { item: RichItem }) {
   // The same actions in the card header and, while full screen, in the viewer's bar.
   const acts = (cls: string) => (
     <>
-      <button type="button" className={cls} aria-label="Replay animation" title="Replay animation" onClick={(e) => (e.stopPropagation(), setRun(run + 1), play())}>{REPLAY_ICON}</button>
-      {png && <SendImageBtn icon src={() => sign(png)} name={title} className={cls} />}
+      <button type="button" className={cls} aria-label={tr('Replay animation')} title={tr('Replay animation')} onClick={(e) => (e.stopPropagation(), setRun(run + 1), play())}>{REPLAY_ICON}</button>
+      {png && <SendImageBtn icon src={() => sign(png)} name={d.title || 'Visual'} className={cls} />}
       <OpenTabBtn className={cls} page={tab} />
     </>
   );
@@ -108,25 +109,25 @@ function Visual({ item }: { item: RichItem }) {
       <div className="fh">
         <span className="tool mono">render_ui</span>
         <span className="n">{title}</span>
-        {item.seen && <span className="seen">Picture checked</span>}
+        {item.seen && <span className="seen">{tr('Picture checked')}</span>}
         {item.partial && !!d.wrote && <span className="end ig-t">{d.wrote} KB</span>}
         {ready && <span className="fh-acts">{acts('fh-ic')}<FxBtn label={title} stage={VISUAL_STAGE} /></span>}
       </div>
       {full && createPortal(acts('fv-ic'), full.acts)}
-      {full && item.seen && createPortal('Picture checked', full.extra)}
+      {full && item.seen && createPortal(tr('Picture checked'), full.extra)}
       {err ? (
         <div className="vmsg bad">{err}</div>
       ) : item.partial ? (
         // The input is still streaming and its size is unknown, so a short card names the step instead of a canvas.
-        <div className="vmsg"><Pending text="Writing the page…" /></div>
+        <div className="vmsg"><Pending text={tr('Writing the page…')} /></div>
       ) : (
         <div className="vbox" style={{ width: d.width * k, height: d.height * k }}>
           {ready ? (
             <>
-              {png && (still ? near : cover) && <Still path={png} title={d.title || 'Visual'} onPlay={still ? play : undefined} />}
+              {png && (still ? near : cover) && <Still path={png} title={d.title || tr('Visual')} onPlay={still ? play : undefined} />}
               {near && !still && (
                 <iframe
-                  key={run} className="live-vis" sandbox="allow-scripts" title={d.title || 'Visual'} srcDoc={compose(d.html, d.title, d.interactive, '', theme)}
+                  key={run} className="live-vis" sandbox="allow-scripts" title={d.title || tr('Visual')} srcDoc={compose(d.html, d.title, d.interactive, '', theme)}
                   data-themed={theme ? '' : undefined} width={d.width} height={d.height} onLoad={() => setCover(false)}
                   // Opt-in: an interactive frame takes the pointer, so the chat does not scroll over it.
                   style={{ ...(k < 1 ? { transform: `scale(${k})`, transformOrigin: '0 0' } : {}), ...(d.interactive ? { pointerEvents: 'auto' } : {}) }}
@@ -134,7 +135,7 @@ function Visual({ item }: { item: RichItem }) {
               )}
             </>
           ) : (
-            <div className="vmsg"><span className="think" ref={pauseOffscreen}>Drawing…</span></div>
+            <div className="vmsg"><span className="think" ref={pauseOffscreen}>{tr('Drawing…')}</span></div>
           )}
         </div>
       )}
@@ -165,31 +166,31 @@ function ReplayCard({ item }: { item: RichItem }) {
     <div className="frame" data-id={item.id}>
       <div className="fh">
         <span className="tool mono">replay</span>
-        <span className="n">{info?.title || 'Replay'}</span>
-        {pages.length > 0 && <span className="rp-count">{pages.length} page{pages.length > 1 ? 's' : ''}</span>}
+        <span className="n">{info?.title || tr('Replay##noun')}</span>
+        {pages.length > 0 && <span className="rp-count">{tr(pages.length === 1 ? '{n} page' : '{n} pages', { n: pages.length })}</span>}
         {info && pages.length > 0 && (
           <span className="fh-acts">
-            <SendTextBtn icon className="fh-ic" text={() => replayText(info, pngs)} what="the replay's page list" />
+            <SendTextBtn icon className="fh-ic" text={() => replayText(info, pngs)} what={tr("the replay's page list")} />
             {p0 && <OpenTabBtn className="fh-ic" page={() => ({ url: pageTabUrl(p0.url, themed) })} />}
-            <button type="button" className="fx-btn" aria-label="Open the replay full screen" title="Full screen" onClick={() => open(start)}>{OPEN_ICON}</button>
+            <button type="button" className="fx-btn" aria-label={tr('Open the replay full screen')} title={tr('Full screen')} onClick={() => open(start)}>{OPEN_ICON}</button>
           </span>
         )}
       </div>
       {info?.error || item.result?.error ? (
         <div className="vmsg bad">{info?.error || item.result?.error}</div>
       ) : closed ? (
-        <div className="vmsg">Not available: its session is closed.</div>
+        <div className="vmsg">{tr('Not available: its session is closed.')}</div>
       ) : !info ? (
-        <div className="vmsg"><span className="think" ref={pauseOffscreen}>Loading the replay…</span></div>
+        <div className="vmsg"><span className="think" ref={pauseOffscreen}>{tr('Loading the replay…')}</span></div>
       ) : (
         <div className="rpcard">
           <div
-            className="thumb" role="button" tabIndex={0} aria-label="Open replay" onClick={() => open(start)} data-themed={themed ? '' : undefined}
+            className="thumb" role="button" tabIndex={0} aria-label={tr('Open replay')} onClick={() => open(start)} data-themed={themed ? '' : undefined}
             onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), open(start))}
           >
             {p0 && doc?.html && (
               <iframe
-                sandbox="allow-scripts" tabIndex={-1} title="Page preview" srcDoc={doc.html} data-themed={themed ? '' : undefined}
+                sandbox="allow-scripts" tabIndex={-1} title={tr('Page preview')} srcDoc={doc.html} data-themed={themed ? '' : undefined}
                 style={{ width: p0.width, height: p0.height, transform: `scale(${k})` }}
               />
             )}
@@ -206,7 +207,7 @@ function ReplayCard({ item }: { item: RichItem }) {
                 );
               })}
             </div>
-            <button className="go2" onClick={() => open(start)}>Open replay<kbd aria-hidden="true">↵</kbd></button>
+            <button className="go2" onClick={() => open(start)}>{tr('Open replay')}<kbd aria-hidden="true">↵</kbd></button>
           </div>
         </div>
       )}
@@ -216,7 +217,7 @@ function ReplayCard({ item }: { item: RichItem }) {
 
 // "3.2", "1,250", "38%".
 const fmt = (v: number, unit = '') => {
-  const n = Math.abs(v) >= 1000 ? v.toLocaleString('en-US', { maximumFractionDigits: 1 }) : String(Number(v.toFixed(2)));
+  const n = Math.abs(v) >= 1000 ? v.toLocaleString(locale, { maximumFractionDigits: 1 }) : String(Number(v.toFixed(2)));
   return unit === '%' ? `${n}%` : n;
 };
 function niceMax(x: number) {
@@ -231,7 +232,7 @@ export function Legend({ c }: { c: ChartSpec }) {
   if (c.series.length < 2) return null;
   return (
     <span className="legend">
-      {c.series.map((s, i) => <span key={i} title={s.name || `Series ${i + 1}`}><i style={{ background: SERIES[i] }}></i><span>{s.name || `Series ${i + 1}`}</span></span>)}
+      {c.series.map((s, i) => <span key={i} title={s.name || tr('Series {n}', { n: i + 1 })}><i style={{ background: SERIES[i] }}></i><span>{s.name || tr('Series {n}', { n: i + 1 })}</span></span>)}
     </span>
   );
 }
@@ -326,7 +327,7 @@ export function LineChart({ c, play = 'no', room = 0 }: { c: ChartSpec; play?: P
 }
 
 const SendChart = ({ c }: { c: ChartSpec }) => (
-  <SendTextBtn text={() => `${c.title ? `Chart "${c.title}"` : 'Chart'} (show_chart spec):\n${fenced(JSON.stringify(c, null, 2), 'json')}`} what="the chart" />
+  <SendTextBtn text={() => `${c.title ? `Chart "${c.title}"` : 'Chart'} (show_chart spec):\n${fenced(JSON.stringify(c, null, 2), 'json')}`} what={tr('the chart')} />
 );
 
 // Charts whose entrance already ran (or that streamed in), by item id, so a remount shows them settled.
@@ -360,7 +361,7 @@ function Chart({ item }: { item: RichItem }) {
   if (err) {
     return (
       <div className="frame" data-id={item.id} ref={ref}>
-        <div className="fh"><span className="n">{c.title || 'Chart'}</span></div>
+        <div className="fh"><span className="n">{c.title || tr('Chart')}</span></div>
         <div className="vmsg bad">{err}</div>
       </div>
     );
@@ -370,7 +371,7 @@ function Chart({ item }: { item: RichItem }) {
     const cols = Math.min(4, Math.max(1, v.length));
     return (
       <div className="frame" data-id={item.id} ref={ref}>
-        {c.title ? <div className="fh"><span className="n">{c.title}</span><SendChart c={c} /><FxBtn label={c.title} /></div> : <div className="ub-acts"><SendChart c={c} /><FxBtn label="Numbers" /></div>}
+        {c.title ? <div className="fh"><span className="n">{c.title}</span><SendChart c={c} /><FxBtn label={c.title} /></div> : <div className="ub-acts"><SendChart c={c} /><FxBtn label={tr('Numbers')} /></div>}
         <div className={`stats s${cols}`} style={{ gridTemplateColumns: `repeat(${cols},150px)` }}>
           {v.map((x, i) => <div key={i}><b>{fmt(x, c.unit)}{c.unit && c.unit !== '%' ? <small className="u">{c.unit}</small> : null}</b><small>{c.labels[i] ?? ''}</small></div>)}
         </div>
@@ -382,13 +383,13 @@ function Chart({ item }: { item: RichItem }) {
   return (
     <div className="frame" data-id={item.id} ref={ref}>
       <div className="fh">
-        <span className="n">{c.title || 'Chart'}</span>
+        <span className="n">{c.title || tr('Chart')}</span>
         <Legend c={c} />
         {c.type === 'bar' ? c.unit && <span>{c.unit}</span> : last !== undefined && c.series.length === 1 && <span className="end">{fmt(last, c.unit)}</span>}
         {!empty && <SendChart c={c} />}
-        <FxBtn label={c.title || 'Chart'} />
+        <FxBtn label={c.title || tr('Chart')} />
       </div>
-      {empty ? <div className="vmsg"><Pending text="Drawing the chart…" /></div> : c.type === 'bar' ? <BarChart c={c} room={room} play={play} /> : <LineChart c={c} play={play} room={room} />}
+      {empty ? <div className="vmsg"><Pending text={tr('Drawing the chart…')} /></div> : c.type === 'bar' ? <BarChart c={c} room={room} play={play} /> : <LineChart c={c} play={play} room={room} />}
     </div>
   );
 }
@@ -399,7 +400,7 @@ function Table({ item }: { item: RichItem }) {
   if (err) {
     return (
       <div className="frame" data-id={item.id}>
-        <div className="fh"><span className="n">{t.title || 'Table'}</span></div>
+        <div className="fh"><span className="n">{t.title || tr('Table')}</span></div>
         <div className="vmsg bad">{err}</div>
       </div>
     );
@@ -414,7 +415,7 @@ function Choice({ item }: { item: RichItem }) {
   const label = typeof r?.choice === 'number' ? c.options[r.choice]?.label : null;
   return (
     <div className="say old" data-id={item.id}>
-      {label ? <>You picked <b className="pick">{label}</b>.</> : r?.answer ? <>You answered <b className="pick">{r.answer}</b></> : <>{c.question} <span className="pick-none">No answer was given.</span></>}
+      {label ? trx('You picked {answer}.', { answer: <b className="pick">{label}</b> }) : r?.answer ? trx('You answered {answer}', { answer: <b className="pick">{r.answer}</b> }) : <>{c.question} <span className="pick-none">{tr('No answer was given.')}</span></>}
     </div>
   );
 }
@@ -427,7 +428,7 @@ function Picture({ item }: { item: RichItem }) {
   const home = useStore((s) => s.home);
   const r = item.result;
   const img = r?.images?.[0];
-  const name = d.path.split('/').pop() || 'Image';
+  const name = d.path.split('/').pop() || tr('Image');
   return (
     <div className="frame ig pic" data-id={item.id}>
       <div className="fh">
@@ -442,8 +443,70 @@ function Picture({ item }: { item: RichItem }) {
           <figcaption className="mono" title={img.path}>{tilde(img.path, home)}</figcaption>
         </figure>
       ) : (
-        <div className="vmsg"><Pending text="Loading the image…" /></div>
+        <div className="vmsg"><Pending text={tr('Loading the image…')} /></div>
       )}
+    </div>
+  );
+}
+
+// practice_open's row: reopens practice mode while the block runs; once it ends, one row per concept (the result's closing data).
+function PracticeRow({ item }: { item: RichItem }) {
+  const d = item.detail as Of<'practice'>;
+  const sessionId = useSession();
+  const view = useStore((s) => (sessionId ? s.practice[sessionId] : undefined));
+  const mine = view?.blockId === d.blockId ? view : undefined;
+  const rows = item.result?.practice?.rows ?? mine?.closing?.rows ?? [];
+  const err = item.result?.error;
+  const lang = mine?.lang || undefined;
+  return (
+    <div className="frame pr-card" data-id={item.id}>
+      <div className="fh"><span className="tool mono">practice</span><span className="n">{d.topic}</span></div>
+      {err ? (
+        <div className="vmsg bad">{err}</div>
+      ) : (
+        <div className="pr-cbody">
+          {rows.length > 0 ? (
+            <ul className="pr-marks">
+              {rows.map((r) => (
+                <li key={r.concept} className="pr-crow">
+                  <span className="pr-cname" lang={lang}>{r.title}</span>
+                  <span className={`pr-mark ${r.mark}`}><span className="pr-sym" aria-hidden="true">{PRACTICE_MARKS[r.mark].sym}</span>{PRACTICE_MARKS[r.mark].label}</span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <ul className="pr-cchips">{d.concepts.map((c) => <li key={c.id} lang={lang}>{c.title}</li>)}</ul>
+          )}
+          {mine && mine.phase !== 'closed' && sessionId && (
+            <button type="button" className="pr-pri" onClick={() => reopenPractice(sessionId)}>{tr('Back to practice')}</button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// practice_offer's chips: either opens practice mode at once in its wait state; the server sends the chat message.
+function PracticeOffer({ item }: { item: RichItem }) {
+  const d = item.detail as Of<'practice-offer'>;
+  const sessionId = useSession();
+  const busy = useStore((s) => {
+    const v = sessionId ? s.practice[sessionId] : undefined;
+    return !!v && v.phase !== 'closed';
+  });
+  const start = (check: boolean) => {
+    if (!sessionId || busy) return;
+    if (!send({ type: 'practice-start', sessionId, topic: d.topic, title: d.title, questions: d.questions, check })) return;
+    startPracticeLocal(sessionId, {
+      blockId: `local:${crypto.randomUUID()}`, topic: d.title, concepts: [{ id: d.concept, title: d.title }], lang: '', mode: check ? 'check' : 'practice',
+      phase: 'waiting', dashes: Array.from({ length: d.questions }, (_, i) => ({ state: 'pending', current: i === 0 })), step: { n: 1, stage: null }, startedAt: Date.now(),
+    });
+    sent();
+  };
+  return (
+    <div className="pr-offer" data-id={item.id} role="group" aria-label={d.title}>
+      <button type="button" className="pr-chip pri" aria-disabled={busy || undefined} onClick={() => start(false)}>{tr(d.questions === 1 ? 'Practice this · {n} questions##singular' : 'Practice this · {n} questions', { n: d.questions })}</button>
+      <button type="button" className="pr-chip" aria-disabled={busy || undefined} onClick={() => start(true)}>{tr('Check what I know')}</button>
     </div>
   );
 }
@@ -478,5 +541,9 @@ export function Rich({ item }: { item: RichItem }) {
       return <Checklist item={item} />;
     case 'visual-mode':
       return <VisualMode item={item} />;
+    case 'practice':
+      return <PracticeRow item={item} />;
+    case 'practice-offer':
+      return <PracticeOffer item={item} />;
   }
 }

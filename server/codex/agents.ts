@@ -5,6 +5,8 @@ import { diffHunks, unpatch } from '../changes.ts';
 import { displayPath, failBrief, oneLine } from '../text.ts';
 import { lastStamp, type AgentTracker } from '../agents.ts';
 import { cardCommand } from '../tools.ts';
+import { agentResultNote, agentSummary, reportCut, say } from '../modelText.ts';
+import { tr } from '../i18n.ts';
 import { errorMessage } from './main.ts';
 import { codexAccount } from './account.ts';
 import { codex } from './client.ts';
@@ -36,9 +38,19 @@ const SUMMARY_MAX = 120;
 const ACT_TEXT_MAX = 4000;
 const LIVE_MAX = 12000;
 
-const DEV_NOTE = `You run as a background subagent of another coding agent (Claude Code or Codex, in the tarcsweb web UI). The user watches you in an agents panel.
+const devNote = () => say(`You run as a background subagent of another coding agent (Claude Code or Codex, in the tarcsweb web UI). The user watches you in an agents panel.
 - For work with 3 or more steps, keep your plan up to date with the plan tool; the panel shows it as your progress.
-- End with a short report for the agent that started you: what you did, the files you changed, and anything left undone or uncertain.`;
+- End with a short report for the agent that started you: what you did, the files you changed, and anything left undone or uncertain.`,
+`Você roda como subagente em segundo plano de outro agente de código (Claude Code ou Codex, na interface web tarcsweb). O usuário acompanha você em um painel de agentes.
+- Para trabalho com 3 ou mais passos, mantenha o seu plano atualizado com a ferramenta de plano; o painel o mostra como o seu progresso.
+- Termine com um relatório curto para o agente que iniciou você: o que você fez, os arquivos que mudou e o que ficou por fazer ou incerto.
+- Escreva suas mensagens, o plano e o relatório em português do Brasil. Código, identificadores e conteúdo de arquivos mantêm o idioma que o projeto já usa.`);
+// Also thrown by images.ts; the main agent relays them.
+export const codexMissing = () => say('The codex CLI is not installed on this machine. Install it, then sign in from Settings > Account in tarcsweb.', 'A CLI codex não está instalada nesta máquina. Instale-a e depois entre em Configurações > Conta no tarcsweb.');
+export const codexSignedOut = (error: string | null | undefined) => {
+  const why = error ? ` (${error})` : '';
+  return say(`Codex is not signed in${why}. The user can sign in from Settings > Account in tarcsweb.`, `O Codex não está conectado${why}. O usuário pode entrar em Configurações > Conta no tarcsweb.`);
+};
 
 export type StartArgs = { description: string; prompt: string; model?: string; effort?: string; service_tier?: 'default' | 'fast' | 'ultrafast'; cwd?: string };
 // One approval as the session's permission card shows it; facts are what the commander's destructive list reads.
@@ -50,6 +62,7 @@ export const changePaths = (cwd: string, changes: FileUpdateChange[]) =>
 
 // What the runner needs from its session.
 export type CodexHost = {
+  accountId: string;
   cwd: string;
   mode: () => Mode;
   changed: () => void;
@@ -159,7 +172,7 @@ export async function changeTexts(cwd: string, c: FileUpdateChange) {
   } else {
     after = await readText(dest);
     before = after === null ? null : unpatch(after, c.diff);
-    if (before === null) note = 'Diff not available';
+    if (before === null) note = tr('Diff not available');
   }
   return { dest, before, after, note, add, rm };
 }
@@ -179,26 +192,27 @@ export class CodexAgents {
   async start(args: StartArgs, id: string) {
     await codex.refreshBinary();
     const status = codexAccount.status?.signedIn ? codexAccount.status : await codexAccount.check();
-    if (!status.installed) throw new Error('The codex CLI is not installed on this machine. Install it, then sign in from Settings > Account in tarcsweb.');
-    if (!status.signedIn) throw new Error(`Codex is not signed in${status.error ? ` (${status.error})` : ''}. The user can sign in from Settings > Account in tarcsweb.`);
+    if (!status.installed) throw new Error(codexMissing());
+    if (!status.signedIn) throw new Error(codexSignedOut(status.error));
     if ([...this.runs.values()].filter((r) => r.state === 'running').length >= tuning().codexAgents) {
-      throw new Error(`${tuning().codexAgents} Codex agents are already running. Wait for one to finish or stop one first.`);
+      throw new Error(say(`${tuning().codexAgents} Codex agents are already running. Wait for one to finish or stop one first.`, `${tuning().codexAgents} agentes Codex já estão rodando. Espere um terminar ou pare um antes.`));
     }
     const cwd = args.cwd ? resolve(this.host.cwd, args.cwd) : this.host.cwd;
-    if (!(await stat(cwd).then((s) => s.isDirectory(), () => false))) throw new Error(`The folder ${cwd} does not exist.`);
+    if (!(await stat(cwd).then((s) => s.isDirectory(), () => false))) throw new Error(say(`The folder ${cwd} does not exist.`, `A pasta ${cwd} não existe.`));
     const selected = await codexAccount.agentModel(args.model, cwd);
     const model = selected.model;
     const tier = args.service_tier ?? (this.host.speed() === 'fast' && codexFast(selected) ? 'fast' : undefined);
     const serviceTier = tier === 'fast' ? 'priority' : tier;
     const thread = await startThread({
-      cwd, model, effort: args.effort || undefined, mode: this.host.mode(), developerInstructions: DEV_NOTE, ephemeral: this.ephemeral,
+      accountId: this.host.accountId,
+      cwd, model, effort: args.effort || undefined, mode: this.host.mode(), developerInstructions: devNote(), ephemeral: this.ephemeral,
       serviceTier,
       config: { 'tools.update_plan.enabled': true, ...CLAUDE_DOCS, ...NATIVE_AGENTS_OFF },
     }).catch((e: unknown) => { throw new Error(this.modelError(errText(e), model)); });
     if (!this.ephemeral) void hiddenThreads.add(thread.id).catch((e: unknown) => console.warn('[codex] agent thread not hidden', e));
     const now = Date.now();
     const run: Run = {
-      id, name: oneLine(args.description || 'Codex agent', 80), thread, task: args.prompt.slice(0, TASK_MAX),
+      id, name: oneLine(args.description || tr('Codex agent'), 80), thread, task: args.prompt.slice(0, TASK_MAX),
       serviceTier: serviceTier === 'default' ? undefined : serviceTier,
       state: 'running', startedAt: now, endedAt: null, tokens: null, window: null, used: null,
       plan: [], planTask: '', planAt: now, planLast: now, planDone: 0,
@@ -230,8 +244,8 @@ export class CodexAgents {
   // Steers the running turn, or starts a new one on a finished agent whose thread is still open.
   async message(id: string, text: string) {
     const run = this.find(id);
-    if (!run) throw new Error(`No Codex agent with id ${id}.`);
-    if (run.thread.closed) throw new Error(`Codex agent "${run.name}" has ended and its thread is closed. Start a new Codex agent instead.`);
+    if (!run) throw new Error(tr('No Codex agent with id {id}.', { id }));
+    if (run.thread.closed) throw new Error(tr('Codex agent "{name}" has ended and its thread is closed. Start a new Codex agent instead.', { name: run.name }));
     run.followUps.push({ at: Date.now(), text: text.slice(0, TASK_MAX) });
     if (run.followUps.length > FOLLOW_MAX) run.followUps.shift();
     run.rev++;
@@ -416,7 +430,7 @@ export class CodexAgents {
       case 'closed':
         clearTimeout(r.idle);
         if (r.state === 'running') {
-          if (!r.stopping) r.error = `Codex stopped: ${oneLine(e.reason, 300)}`;
+          if (!r.stopping) r.error = tr('Codex stopped: {reason}', { reason: oneLine(e.reason, 300) });
           this.finish(r, r.stopping ? 'stopped' : 'failed');
         }
         r.unsub();
@@ -460,7 +474,7 @@ export class CodexAgents {
     this.host.tracker.externalCommand({
       owner: { kind: 'codex', id: r.id, label: r.name }, tool: item.id, cwd: item.cwd || r.thread.cwd,
       command: shellText(item.command), startedAt: at - (ended ? ms ?? 0 : 0),
-      ...(ended ? { state, endedAt: at, exit: item.exitCode, ms, error: item.status === 'declined' ? 'Declined' : undefined } : {}),
+      ...(ended ? { state, endedAt: at, exit: item.exitCode, ms, error: item.status === 'declined' ? tr('Declined') : undefined } : {}),
       output: item.aggregatedOutput || undefined,
     });
   }
@@ -495,24 +509,24 @@ export class CodexAgents {
         if (out) e.out = clip(out);
         if (item.exitCode !== null) e.exit = item.exitCode;
         const failed = item.status === 'failed' || (item.exitCode ?? 0) !== 0;
-        settle(e, item.status === 'declined' ? 'Declined' : failed ? failBrief(out) || `Exit code ${item.exitCode ?? '?'}` : null);
+        settle(e, item.status === 'declined' ? tr('Declined') : failed ? failBrief(out) || `Exit code ${item.exitCode ?? '?'}` : null);
         return;
       }
       case 'fileChange':
         item.changes.forEach((c, i) => {
           const d = changeDetail(this.host.cwd, c);
           const e: WatchEntry = { k: 'tool', id: `${item.id}:${i}`, at: now, verb: d.created ? 'write' : 'edit', s: d.path, add: d.add, rm: d.rm, ...(d.created ? { created: true as const } : {}) };
-          settle(this.pushAct(r, e), item.status === 'completed' ? null : item.status === 'declined' ? 'Declined' : 'Not applied');
+          settle(this.pushAct(r, e), item.status === 'completed' ? null : tr(item.status === 'declined' ? 'Declined' : 'Not applied'));
         });
         return;
       case 'mcpToolCall':
-        if (open) settle(open, item.status === 'failed' || item.error ? item.error?.message || 'Failed' : null);
+        if (open) settle(open, item.status === 'failed' || item.error ? item.error?.message || tr('Failed') : null);
         return;
       case 'dynamicToolCall':
-        if (open) settle(open, item.success === false || item.status === 'failed' ? 'Failed' : null);
+        if (open) settle(open, item.success === false || item.status === 'failed' ? tr('Failed') : null);
         return;
       case 'webSearch':
-        settle(this.pushAct(r, { k: 'tool', id: item.id, at: now, verb: 'web', s: oneLine(item.query || item.action?.query || item.action?.url || 'web search', SUMMARY_MAX) }), null);
+        settle(this.pushAct(r, { k: 'tool', id: item.id, at: now, verb: 'web', s: oneLine(item.query || item.action?.query || item.action?.url || tr('web search'), SUMMARY_MAX) }), null);
         return;
       case 'agentMessage': {
         const t = item.text.trim();
@@ -582,10 +596,10 @@ export class CodexAgents {
       const paths = changes.map((c) => displayPath(this.host.cwd, resolve(r.thread.cwd, c.path)));
       const detail = changes.length === 1 ? changeDetail(this.host.cwd, changes[0]) : null;
       const tool = changes.every((c) => c.kind.type === 'add') && changes.length ? 'Write' : 'Edit';
-      ask = { agentId: r.id, tool, summary: paths.join(', ') || a.grantRoot || 'files', title: who, detail, signal: a.signal, facts: { tool, paths: changePaths(r.thread.cwd, changes), ...(a.grantRoot ? { grantRoot: a.grantRoot } : {}) } };
+      ask = { agentId: r.id, tool, summary: paths.join(', ') || a.grantRoot || tr('files'), title: who, detail, signal: a.signal, facts: { tool, paths: changePaths(r.thread.cwd, changes), ...(a.grantRoot ? { grantRoot: a.grantRoot } : {}) } };
     } else {
-      const want = Object.entries((a.permissions ?? {}) as Record<string, unknown>).filter(([, v]) => v != null).map(([k]) => (k === 'fileSystem' ? 'file system' : k));
-      ask = { agentId: r.id, tool: 'Permissions', summary: `More access: ${want.join(', ') || 'unspecified'}`, title: who, detail: null, signal: a.signal };
+      const want = Object.entries((a.permissions ?? {}) as Record<string, unknown>).filter(([, v]) => v != null).map(([k]) => (k === 'fileSystem' ? tr('file system') : k));
+      ask = { agentId: r.id, tool: 'Permissions', summary: tr('More access: {what}', { what: want.join(', ') || tr('unspecified') }), title: who, detail: null, signal: a.signal };
     }
     r.pending++;
     this.host.changed();
@@ -615,17 +629,16 @@ export class CodexAgents {
     if (r.reported || r.stopping === 'agent' || r.stopping === 'session') return;
     r.reported = true;
     const status = state === 'done' ? 'completed' : state === 'stopped' ? 'killed' : 'failed';
-    const how = state === 'done' ? 'completed' : state === 'stopped' ? 'was stopped by the user' : `failed${r.error ? `: ${r.error}` : ''}`;
-    const body = report.length > REPORT_MAX ? `${report.slice(0, REPORT_MAX)}\n[cut; the full report is in the agents panel]` : report;
+    const body = report.length > REPORT_MAX ? `${report.slice(0, REPORT_MAX)}\n${reportCut()}` : report;
     this.host.report([
       '<task-notification>',
       `<task-id>${r.thread.id}</task-id>`,
       `<tool-use-id>${r.id}</tool-use-id>`,
       `<status>${status}</status>`,
-      `<summary>Codex agent "${r.name}" (${r.thread.model}) ${how}</summary>`,
+      `<summary>${agentSummary('Codex', r.name, r.thread.model, state, r.error)}</summary>`,
       ...(body ? [`<result>${body}</result>`] : []),
       '</task-notification>',
-      `This is the result of Codex agent ${r.id}.${state === 'done' && !r.thread.closed ? ' Send it a follow-up with mcp__app__codex_message if needed.' : ''}`,
+      agentResultNote('Codex', r.id, state === 'done' && !r.thread.closed ? 'mcp__app__codex_message' : null),
     ].join('\n'), r.id);
   }
 

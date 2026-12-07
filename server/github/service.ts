@@ -1,4 +1,5 @@
 import { realpath } from 'node:fs/promises';
+import { tr } from '../i18n.ts';
 import { relative, resolve } from 'node:path';
 import { repoRoot } from '../changes/git.ts';
 import type { GhAction, GhList, GhState } from '../protocol.ts';
@@ -61,14 +62,14 @@ class TtlCache<T> {
   }
 }
 
-const AUTH_ERROR: Record<Exclude<GhAuth, 'ok'>, string> = { missing: 'gh is not installed.', 'logged-out': 'gh is logged out. Run gh auth login in a terminal.' };
+const AUTH_ERROR: Record<Exclude<GhAuth, 'ok'>, () => string> = { missing: () => tr('gh is not installed.'), 'logged-out': () => tr('gh is logged out. Run gh auth login in a terminal.') };
 // Kinds held in the lists cache; 'changes' has its own shorter one.
 const KINDS: GhList['kind'][] = ['prs', 'issues', 'branches'];
-const DETACHED = 'HEAD is detached. Check out a branch first.';
-const NO_REMOTE = 'This repo has no GitHub remote.';
-const NOT_GIT = 'This folder is not a git repository.';
-const BAD_NAME = 'That is not a valid branch name.';
-const NO_UPSTREAM = 'This branch has no upstream yet. Push it first.';
+const DETACHED = () => tr('HEAD is detached. Check out a branch first.');
+const NO_REMOTE = () => tr('This repo has no GitHub remote.');
+const NOT_GIT = () => tr('This folder is not a git repository.');
+const BAD_NAME = () => tr('That is not a valid branch name.');
+const NO_UPSTREAM = () => tr('This branch has no upstream yet. Push it first.');
 
 const sameRepo = (a: { owner: string; name: string }, b: { owner: string; name: string }) =>
   a.owner.toLowerCase() === b.owner.toLowerCase() && a.name.toLowerCase() === b.name.toLowerCase();
@@ -161,19 +162,19 @@ export class GitHubService {
   async list(cwd: string, kind: GhList['kind']): Promise<ListAnswer> {
     try {
       const root = await repoRoot(cwd);
-      if (!root) return { kind, error: NOT_GIT };
+      if (!root) return { kind, error: NOT_GIT() };
       if (kind === 'changes') return await this.changes.get(root, () => this.buildChanges(root));
       return await this.lists.get(`${root}\0${kind}`, () => this.buildList(root, kind));
     } catch (err) {
       console.error('gh list failed:', err);
-      return { kind, error: 'Could not load this list.' };
+      return { kind, error: tr('Could not load this list.') };
     }
   }
 
   // Local git only, so it works without gh or a GitHub remote.
   private async buildChanges(root: string): Promise<ListAnswer> {
     const items = await repoChanges(root, await this.readLocal(root));
-    return items ? { kind: 'changes', items } : { kind: 'changes', error: 'Could not read the changed files.' };
+    return items ? { kind: 'changes', items } : { kind: 'changes', error: tr('Could not read the changed files.') };
   }
 
   private async buildList(root: string, kind: Exclude<GhList['kind'], 'changes'>): Promise<ListAnswer> {
@@ -187,8 +188,8 @@ export class GitHubService {
       return { kind, items };
     }
     const state = await this.states.get(root, () => this.build(root));
-    if (state.gh !== 'ok') return { kind, error: AUTH_ERROR[state.gh] };
-    if (!state.repo) return { kind, error: NO_REMOTE };
+    if (state.gh !== 'ok') return { kind, error: AUTH_ERROR[state.gh]() };
+    if (!state.repo) return { kind, error: NO_REMOTE() };
     if (kind === 'prs') {
       const r = await listPrs(root, state.repo.owner, state.repo.name, headOf(await localFacts(root)));
       return r.ok ? { kind, items: r.value } : { kind, error: r.error };
@@ -203,10 +204,10 @@ export class GitHubService {
     let out: Outcome;
     try {
       const root = await repoRoot(cwd);
-      out = root ? await this.perform(root, busy, action, open) : { error: NOT_GIT };
+      out = root ? await this.perform(root, busy, action, open) : { error: NOT_GIT() };
     } catch (err) {
       console.error('gh action failed:', err);
-      out = { error: 'The action failed unexpectedly.' };
+      out = { error: tr('The action failed unexpectedly.') };
     }
     this.epoch++;
     return { ...out, state: await this.state(cwd, !!(await busy()), true, false) };
@@ -223,7 +224,7 @@ export class GitHubService {
       if (why) return { error: why };
     }
     const local = await localFacts(root);
-    if (!NO_REMOTE_KINDS.includes(a.kind) && badRemote(local)) return { error: 'A remote name starts with "-". Rename it in a terminal.' };
+    if (!NO_REMOTE_KINDS.includes(a.kind) && badRemote(local)) return { error: tr('A remote name starts with "-". Rename it in a terminal.') };
     switch (a.kind) {
       case 'fetch':
         return this.fetch(root, local);
@@ -233,22 +234,22 @@ export class GitHubService {
         return this.push(root, local, busy);
       // --no-overwrite-ignore: git switch would otherwise replace ignored local files the other branch tracks.
       case 'checkout': {
-        if (!(await validBranchName(root, a.branch))) return { error: BAD_NAME };
+        if (!(await validBranchName(root, a.branch))) return { error: BAD_NAME() };
         if (a.branch === local.branch) return { error: null };
         const why = await this.blocked(root, a.branch);
-        return why ? { error: why } : this.write(busy, 'Checkout', () => git(root, ['switch', '--no-overwrite-ignore', a.branch], WRITE_MS));
+        return why ? { error: why } : this.write(busy, tr('Checkout'), () => git(root, ['switch', '--no-overwrite-ignore', a.branch], WRITE_MS));
       }
       case 'create-branch':
-        if (!(await validBranchName(root, a.branch))) return { error: BAD_NAME };
-        return this.write(busy, 'Creating the branch', () => git(root, ['switch', '--no-overwrite-ignore', '-c', a.branch], WRITE_MS));
+        if (!(await validBranchName(root, a.branch))) return { error: BAD_NAME() };
+        return this.write(busy, tr('Creating the branch'), () => git(root, ['switch', '--no-overwrite-ignore', '-c', a.branch], WRITE_MS));
       case 'checkout-pr':
         return this.checkoutPr(root, local, a.number, busy);
       case 'create-pr':
         return this.createPr(root, local, a.draft, busy);
       case 'open-branch':
-        if (!(await validBranchName(root, a.branch))) return { error: BAD_NAME };
+        if (!(await validBranchName(root, a.branch))) return { error: BAD_NAME() };
         // Without this, git worktree add would turn an unknown name into a new branch or a detached HEAD.
-        if (!(await this.hasBranch(root, a.branch))) return { error: 'No branch with this name.' };
+        if (!(await this.hasBranch(root, a.branch))) return { error: tr('No branch with this name.') };
         return this.openIn(root, a.branch, open);
       case 'open-pr':
         return this.openPr(root, local, a.number, open);
@@ -265,9 +266,9 @@ export class GitHubService {
   // (a +refs/*:refs/* there would move or prune local branches).
   private async fetch(root: string, local: LocalFacts): Promise<Outcome> {
     const remotes = [...new Set([local.github?.remote, local.upstreamRemote].filter((r): r is string => !!r && r !== '.'))];
-    if (!remotes.length) return { error: 'This repo has no remote to fetch from.' };
+    if (!remotes.length) return { error: tr('This repo has no remote to fetch from.') };
     for (const r of remotes) {
-      const out = this.ran(await git(root, ['fetch', '--refmap=', '--no-recurse-submodules', '--prune', r, `+refs/heads/*:refs/remotes/${r}/*`], NETWORK_MS), 'Fetch');
+      const out = this.ran(await git(root, ['fetch', '--refmap=', '--no-recurse-submodules', '--prune', r, `+refs/heads/*:refs/remotes/${r}/*`], NETWORK_MS), tr('Fetch'));
       if (out.error) return out;
     }
     return { error: null };
@@ -275,46 +276,46 @@ export class GitHubService {
 
   // A fetch of the upstream branch into its tracking ref, then a fast-forward merge; never a bare git pull.
   private async pull(root: string, local: LocalFacts, busy: Busy): Promise<Outcome> {
-    if (!local.branch) return { error: DETACHED };
+    if (!local.branch) return { error: DETACHED() };
     const { upstreamRemote: r, upstreamBranch: b } = local;
-    if (!r || r === '.' || !b) return { error: NO_UPSTREAM };
+    if (!r || r === '.' || !b) return { error: NO_UPSTREAM() };
     const tracking = `refs/remotes/${r}/${b}`;
-    const fetched = this.ran(await git(root, ['fetch', '--refmap=', '--no-recurse-submodules', '--no-tags', r, `+refs/heads/${b}:${tracking}`], NETWORK_MS), 'Pull');
+    const fetched = this.ran(await git(root, ['fetch', '--refmap=', '--no-recurse-submodules', '--no-tags', r, `+refs/heads/${b}:${tracking}`], NETWORK_MS), tr('Pull'));
     if (fetched.error) return fetched;
     // Another session may have switched branches while the fetch ran; merging then would move the wrong branch.
     const head = await git(root, ['symbolic-ref', '--short', '-q', 'HEAD']);
-    if (!head.ok || head.out.trim() !== local.branch) return { error: 'The branch changed during the pull. Try again.' };
-    return this.write(busy, 'Pull', () => git(root, ['merge', '--ff-only', '--no-overwrite-ignore', tracking], WRITE_MS));
+    if (!head.ok || head.out.trim() !== local.branch) return { error: tr('The branch changed during the pull. Try again.') };
+    return this.write(busy, tr('Pull'), () => git(root, ['merge', '--ff-only', '--no-overwrite-ignore', tracking], WRITE_MS));
   }
 
   // Explicit remote and refspec, so remote.<name>.mirror or a forcing remote.<name>.push never applies. Never forced.
   private async push(root: string, local: LocalFacts, busy: Busy): Promise<Outcome> {
-    if (!local.branch) return { error: DETACHED };
-    if (local.upstreamRemote === '.') return { error: 'This branch tracks a local branch. Push it in a terminal.' };
+    if (!local.branch) return { error: DETACHED() };
+    if (local.upstreamRemote === '.') return { error: tr('This branch tracks a local branch. Push it in a terminal.') };
     if (local.upstreamRemote) {
-      if (!local.upstreamBranch) return { error: 'This branch tracks something that is not a branch. Push it in a terminal.' };
+      if (!local.upstreamBranch) return { error: tr('This branch tracks something that is not a branch. Push it in a terminal.') };
       const ref = `HEAD:refs/heads/${local.upstreamBranch}`;
-      return this.write(busy, 'Push', () => git(root, ['push', local.upstreamRemote!, ref], NETWORK_MS));
+      return this.write(busy, tr('Push'), () => git(root, ['push', local.upstreamRemote!, ref], NETWORK_MS));
     }
-    if (!local.github) return { error: NO_REMOTE };
+    if (!local.github) return { error: NO_REMOTE() };
     const remote = local.github.remote;
-    return this.write(busy, 'Push', () => git(root, ['push', '-u', remote, `HEAD:refs/heads/${local.branch}`], NETWORK_MS));
+    return this.write(busy, tr('Push'), () => git(root, ['push', '-u', remote, `HEAD:refs/heads/${local.branch}`], NETWORK_MS));
   }
 
   // The PR head goes into its own new branch pr/<n> (no upstream: a fork's head is not pushable from here), then a
   // switch. gh pr checkout is not used: it can fast-forward a same-named branch and overwrite ignored files.
   private async checkoutPr(root: string, local: LocalFacts, n: number, busy: Busy): Promise<Outcome> {
-    if (!local.github) return { error: NO_REMOTE };
+    if (!local.github) return { error: NO_REMOTE() };
     const name = `pr/${n}`;
     if (local.branch === name) return { error: null };
-    if (await this.hasBranch(root, name)) return { error: `A branch named ${name} already exists. Switch to it from Branches.` };
+    if (await this.hasBranch(root, name)) return { error: tr('A branch named {name} already exists. Switch to it from Branches.', { name }) };
     const dirty = await this.dirtyText(root);
     if (dirty) return { error: dirty };
     const remote = local.github.remote;
-    const fetched = await this.write(busy, `Fetching PR #${n}`, () => this.fetchPr(root, remote, n));
+    const fetched = await this.write(busy, tr('Fetching PR #{n}', { n }), () => this.fetchPr(root, remote, n));
     if (fetched.error) return fetched;
     const sha = (await git(root, ['rev-parse', '--verify', '-q', `refs/heads/${name}`])).out.trim();
-    const switched = await this.write(busy, `Checking out PR #${n}`, () => git(root, ['switch', '--no-overwrite-ignore', name], WRITE_MS));
+    const switched = await this.write(busy, tr('Checking out PR #{n}', { n }), () => git(root, ['switch', '--no-overwrite-ignore', name], WRITE_MS));
     // Drop the branch just made, so a retry does not trip on it; update-ref only deletes it if it still points there.
     if (switched.error && sha) await git(root, ['update-ref', '-d', `refs/heads/${name}`, sha]);
     return switched;
@@ -331,20 +332,20 @@ export class GitHubService {
 
   // The fetch also updates a pr/<n> left by an earlier open; without '+' git only fast-forwards it.
   private async openPr(root: string, local: LocalFacts, n: number, open: Opener): Promise<Outcome> {
-    if (!local.github) return { error: NO_REMOTE };
+    if (!local.github) return { error: NO_REMOTE() };
     const name = `pr/${n}`;
     const where = (await worktreeBranches(root)).get(name);
-    if (where) return { error: `This branch is already open in ${where}.` };
+    if (where) return { error: tr('This branch is already open in {where}.', { where }) };
     const r = await this.fetchPr(root, local.github.remote, n);
-    if (!r.ok && /\(non-fast-forward\)/.test(r.err)) return { error: `${name} has commits that are not in the pull request. Open it from Branches, or delete it first.` };
-    const fetched = this.ran(r, `Fetching PR #${n}`);
+    if (!r.ok && /\(non-fast-forward\)/.test(r.err)) return { error: tr('{name} has commits that are not in the pull request. Open it from Branches, or delete it first.', { name }) };
+    const fetched = this.ran(r, tr('Fetching PR #{n}', { n }));
     return fetched.error ? fetched : this.openIn(root, name, open);
   }
 
   // A branch held by any worktree (this checkout included) is named here; git's own refusal covers a race.
   private async openIn(root: string, branch: string, open: Opener): Promise<Outcome> {
     const where = (await worktreeBranches(root)).get(branch);
-    if (where) return { error: `This branch is already open in ${where}.` };
+    if (where) return { error: tr('This branch is already open in {where}.', { where }) };
     try {
       return { error: null, opened: await open(branch) };
     } catch (err) {
@@ -354,12 +355,12 @@ export class GitHubService {
 
   // git branch -d only, never forced: git itself refuses an unmerged branch.
   private async deleteBranch(root: string, local: LocalFacts, branch: string): Promise<Outcome> {
-    if (!(await validBranchName(root, branch))) return { error: BAD_NAME };
-    if (branch === local.branch) return { error: 'This is the current branch. Switch to another branch first.' };
-    if (branch === (await this.defaultBranch(root, local))) return { error: 'This is the default branch, so it cannot be deleted here.' };
+    if (!(await validBranchName(root, branch))) return { error: BAD_NAME() };
+    if (branch === local.branch) return { error: tr('This is the current branch. Switch to another branch first.') };
+    if (branch === (await this.defaultBranch(root, local))) return { error: tr('This is the default branch, so it cannot be deleted here.') };
     const where = (await worktreeBranches(root)).get(branch);
-    if (where) return { error: `This branch is checked out in ${where}.` };
-    return this.ran(await git(root, ['branch', '-d', '--', branch]), 'Deleting the branch');
+    if (where) return { error: tr('This branch is checked out in {where}.', { where }) };
+    return this.ran(await git(root, ['branch', '-d', '--', branch]), tr('Deleting the branch'));
   }
 
   // GitHub's answer when the state has one, else the remote's HEAD; a stale state is rebuilt so the guard never skips it.
@@ -370,15 +371,15 @@ export class GitHubService {
   // The --head gh pr create needs: where the branch lives, as owner:branch when that is not the base repo.
   private prHeadArg(local: LocalFacts): string | Outcome {
     const head = headOf(local);
-    if (!head) return { error: 'This branch tracks a remote that is not on GitHub.' };
+    if (!head) return { error: tr('This branch tracks a remote that is not on GitHub.') };
     return sameRepo(head, local.github!) ? head.branch : `${head.owner}:${head.branch}`;
   }
 
   private async createPr(root: string, local: LocalFacts, draft: boolean, busy: Busy): Promise<Outcome> {
-    if (!local.branch) return { error: DETACHED };
+    if (!local.branch) return { error: DETACHED() };
     const repo = await this.ghRepo(root, local);
     if (typeof repo !== 'string') return repo;
-    if (local.branch === (await this.defaultBranch(root, local))) return { error: 'This is the default branch. Create a branch for the pull request first.' };
+    if (local.branch === (await this.defaultBranch(root, local))) return { error: tr('This is the default branch. Create a branch for the pull request first.') };
     // Checked before pushing, so a branch that tracks a non-GitHub remote is not pushed for nothing.
     const head = this.prHeadArg(local);
     if (typeof head !== 'string') return head;
@@ -391,29 +392,29 @@ export class GitHubService {
     const r = await gh(root, ['pr', 'create', '--fill', ...(draft ? ['--draft'] : []), '-R', repo, '--head', head]);
     const url = /https:\/\/github\.com\/\S+?\/pull\/\d+/.exec(`${r.out}\n${r.err}`)?.[0];
     if (r.ok) return url ? { error: null, url } : { error: null };
-    const error = /already exists/i.test(r.err) ? 'A pull request for this branch already exists.' : failText(r, 'Creating the pull request');
+    const error = /already exists/i.test(r.err) ? tr('A pull request for this branch already exists.') : failText(r, tr('Creating the pull request'));
     return url ? { error, url } : { error };
   }
 
   // github.com/owner/name for gh -R (the host pinned), or the refusal when gh or the remote is missing.
   private async ghRepo(root: string, local: LocalFacts): Promise<string | Outcome> {
-    if (!local.github) return { error: NO_REMOTE };
+    if (!local.github) return { error: NO_REMOTE() };
     const auth = await this.ghAuth(root);
-    if (auth !== 'ok') return { error: AUTH_ERROR[auth] };
+    if (auth !== 'ok') return { error: AUTH_ERROR[auth]() };
     return `github.com/${local.github.owner}/${local.github.name}`;
   }
 
   // Read fresh, not from the shared status cache; a failed read refuses.
   private async dirtyText(root: string) {
     const n = await changedCount(root);
-    if (n === null) return 'Could not read the changed files. Try again.';
-    return n ? `${n} changed file${n === 1 ? '' : 's'}. Commit or stash them first.` : null;
+    if (n === null) return tr('Could not read the changed files. Try again.');
+    return n ? tr(n === 1 ? '{n} changed file. Commit or stash them first.' : '{n} changed files. Commit or stash them first.', { n }) : null;
   }
 
   // Why switching to branch is refused here: another worktree holds it, or there are uncommitted files.
   private async blocked(root: string, branch: string) {
     const where = (await worktreeBranches(root)).get(branch);
-    if (where && where !== root) return `${branch} is checked out in ${where}.`;
+    if (where && where !== root) return tr('{branch} is checked out in {where}.', { branch, where });
     return this.dirtyText(root);
   }
 }

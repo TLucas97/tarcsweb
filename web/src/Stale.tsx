@@ -1,6 +1,7 @@
 import { Component, type ReactNode } from 'react';
 import { create } from 'zustand';
 import { DesktopInstallNotice } from './DesktopInstall.tsx';
+import { tr } from './i18n.ts';
 
 // Set when a lazy chunk fails to load, usually because the server rebuilt and old hashed files are gone.
 const useStale = create<{ stale: boolean }>(() => ({ stale: false }));
@@ -33,8 +34,8 @@ export function StaleBar() {
     <>
       <DesktopInstallNotice />
       {stale && <div className="stale" role="alert">
-        <span>A newer version is available. Reload to update.</span>
-        <button type="button" onClick={() => location.reload()}>Reload</button>
+        <span>{tr('A newer version is available. Reload to update.')}</span>
+        <button type="button" onClick={() => location.reload()}>{tr('Reload')}</button>
       </div>}
     </>
   );

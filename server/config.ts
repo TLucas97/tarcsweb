@@ -212,6 +212,9 @@ export const config = normalize(rawConfig.value);
 export const linkRelayOverride = parseLinkRelay(process.env.CW_LINK_RELAY);
 export const configuredLinkRelay = () => linkRelayOverride ?? config.linkRelay;
 
+// The language the user picked; undefined while the default stands, so replies follow the language they write in.
+export const pickedLanguage = () => (rawConfig.value.language === config.language ? config.language : undefined);
+
 // Picks the variant for the configured language.
 export const t = <T>(by: Record<Language, T>): T => by[config.language];
 

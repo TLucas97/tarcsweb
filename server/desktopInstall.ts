@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { tr } from './i18n.ts';
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -47,7 +48,7 @@ export class DesktopInstall {
   private setShellStatus(status: DesktopShellStatus) {
     clearTimeout(this.shellTimer);
     this.shellTimer = pending(status.phase) && status.phase !== 'restarting' ? setTimeout(() => {
-      this.setShellStatus({ phase: 'failed', message: 'The desktop app did not respond.' });
+      this.setShellStatus({ phase: 'failed', message: tr('The desktop app did not respond.') });
     }, status.phase === 'checking' ? 60_000 : 10 * 60_000).unref() : undefined;
     this.shellStatus = status;
     this.emitShell();
@@ -146,11 +147,11 @@ export class DesktopInstall {
         headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'tarcsweb' }, signal: AbortSignal.timeout(30_000),
       });
       if (response.status === 404) return { assets: [] };
-      if (!response.ok) throw new Error(`Could not check the desktop release (HTTP ${response.status}).`);
+      if (!response.ok) throw new Error(tr('Could not check the desktop release (HTTP {status}).', { status: response.status }));
       const data = await response.json() as Release;
       if (!Array.isArray(data.assets) || !data.assets.every((a) => a && typeof a.name === 'string'
         && Number.isSafeInteger(a.size) && a.size > 0 && typeof a.browser_download_url === 'string'
-        && (a.digest == null || typeof a.digest === 'string'))) throw new Error('The desktop release data is invalid.');
+        && (a.digest == null || typeof a.digest === 'string'))) throw new Error(tr('The desktop release data is invalid.'));
       return data;
     })();
     this.release = { until: Date.now() + 5 * 60_000, value };
@@ -166,12 +167,12 @@ export class DesktopInstall {
       const release = await this.latest();
       const asset = release.assets.find((a) => a.name === target?.name);
       this.emit(asset && (typeof asset.digest !== 'string' || !/^sha256:[a-f0-9]{64}$/i.test(asset.digest))
-        ? { phase: 'unavailable', message: 'The desktop installer has no valid SHA-256 checksum for verification.' }
+        ? { phase: 'unavailable', message: tr('The desktop installer has no valid SHA-256 checksum for verification.') }
         : target && asset
         ? { phase: 'ready', platform: target.platform }
-        : { phase: 'unavailable', message: 'The latest release has no desktop installer for this platform.' });
+        : { phase: 'unavailable', message: tr('The latest release has no desktop installer for this platform.') });
     } catch (e) {
-      this.emit({ phase: 'failed', message: `${(e as Error).message} Try again.` });
+      this.emit({ phase: 'failed', message: tr('{error} Try again.', { error: (e as Error).message }) });
     }
   }
 
@@ -181,7 +182,7 @@ export class DesktopInstall {
       if (error) throw new Error(error);
       this.emit();
     } catch {
-      this.emit({ phase: 'failed', message: 'Could not save this choice. Try again.' });
+      this.emit({ phase: 'failed', message: tr('Could not save this choice. Try again.') });
     }
   }
 
@@ -202,11 +203,11 @@ export class DesktopInstall {
       const target = await this.target();
       const asset = (await this.latest()).assets.find((a) => a.name === target?.name);
       if (!target || !asset) {
-        this.emit({ phase: 'unavailable', message: 'The latest release has no desktop installer for this platform.' });
+        this.emit({ phase: 'unavailable', message: tr('The latest release has no desktop installer for this platform.') });
         return;
       }
       if (typeof asset.digest !== 'string' || !/^sha256:[a-f0-9]{64}$/i.test(asset.digest)) {
-        this.emit({ phase: 'unavailable', message: 'The desktop installer has no valid SHA-256 checksum for verification.' });
+        this.emit({ phase: 'unavailable', message: tr('The desktop installer has no valid SHA-256 checksum for verification.') });
         return;
       }
       this.emit({ phase: 'downloading', progress: 0, platform: target.platform });
@@ -221,7 +222,7 @@ export class DesktopInstall {
       const file = join(folder, asset.name);
       partial = `${file}.part`;
       const response = await fetch(asset.browser_download_url, { headers: { 'User-Agent': 'tarcsweb' }, signal: AbortSignal.timeout(15 * 60_000) });
-      if (!response.ok || !response.body) throw new Error(`Could not download the installer (HTTP ${response.status}).`);
+      if (!response.ok || !response.body) throw new Error(tr('Could not download the installer (HTTP {status}).', { status: response.status }));
       const hash = createHash('sha256');
       const handle = await open(partial, 'w', 0o600);
       let bytes = 0;
@@ -229,7 +230,7 @@ export class DesktopInstall {
       try {
         for await (const chunk of response.body) {
           bytes += chunk.length;
-          if (bytes > asset.size) throw new Error('The installer size does not match the release.');
+          if (bytes > asset.size) throw new Error(tr('The installer size does not match the release.'));
           hash.update(chunk);
           await handle.writeFile(chunk);
           const next = Math.floor(bytes * 100 / asset.size);
@@ -239,8 +240,8 @@ export class DesktopInstall {
           }
         }
       } finally { await handle.close(); }
-      if (bytes !== asset.size) throw new Error('The installer download is incomplete.');
-      if (asset.digest.toLowerCase() !== `sha256:${hash.digest('hex')}`) throw new Error('The installer checksum does not match the release.');
+      if (bytes !== asset.size) throw new Error(tr('The installer download is incomplete.'));
+      if (asset.digest.toLowerCase() !== `sha256:${hash.digest('hex')}`) throw new Error(tr('The installer checksum does not match the release.'));
       await rename(partial, file);
       partial = undefined;
       this.emit({ phase: 'opening', platform: target.platform });
@@ -283,7 +284,7 @@ export class DesktopInstall {
           child.once('exit', (code, signal) => {
             clearTimeout(timer);
             if (code === 0) resolve();
-            else reject(new Error(`The desktop app could not start (${signal || `exit ${code}`}). Check AppImage support and try again.`));
+            else reject(new Error(tr('The desktop app could not start ({reason}). Check AppImage support and try again.', { reason: signal || tr('exit {code}', { code: String(code) }) })));
           });
         });
       } else if (target.platform === 'macos') {
@@ -311,8 +312,8 @@ export class DesktopInstall {
         if (error) throw new Error(error);
       }
       this.emit({ phase: 'done', platform: target.platform, message: target.platform === 'linux'
-        ? 'Open tarcsweb from your app launcher.' : target.platform === 'macos'
-          ? 'Drag tarcsweb to Applications, then open it.' : 'Follow the installer, then open tarcsweb from the Start menu.' });
+        ? tr('Open tarcsweb from your app launcher.') : target.platform === 'macos'
+          ? tr('Drag tarcsweb to Applications, then open it.') : tr('Follow the installer, then open tarcsweb from the Start menu.') });
     } catch (e) {
       if (partial) await rm(partial, { force: true }).catch(() => {});
       let restoration = '';
@@ -325,8 +326,8 @@ export class DesktopInstall {
           const error = await saveSettings({ desktopInstallDismissed: dismissed });
           if (error) throw new Error(error);
         }
-      } catch (restore) { restoration = ` Could not restore the previous launcher state: ${(restore as Error).message}`; }
-      this.emit({ phase: 'failed', message: `${(e as Error).message}${restoration} Try again.` });
+      } catch (restore) { restoration = tr(' Could not restore the previous launcher state: {error}', { error: (restore as Error).message }); }
+      this.emit({ phase: 'failed', message: tr('{error}{restoration} Try again.', { error: (e as Error).message, restoration }) });
     } finally { this.busy = false; }
   }
 }

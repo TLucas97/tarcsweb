@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from 'react';
 import { create } from 'zustand';
 import { send } from './socket.ts';
@@ -99,7 +100,7 @@ function rowMenu(e: MouseEvent<HTMLElement>, rel: string, dir: boolean) {
   useUi.setState({
     menu: {
       at: menuAt(e), caption: ref, target: rel,
-      items: [{ label: 'Send to chat', run: () => sendToChat(`${ref} `) }, { label: 'Copy path', run: () => copyPath(rel, path) }],
+      items: [{ label: tr("Send to chat"), run: () => sendToChat(`${ref} `) }, { label: tr("Copy path"), run: () => copyPath(rel, path) }],
     },
   });
 }
@@ -133,21 +134,21 @@ function Folder({ path, depth }: { path: string; depth: number }) {
   const pad = { paddingLeft: 8 + depth * 14 };
   const loading = !dir || dir === 'loading';
   // A subfolder opens in place, so its wait holds one row; the root list gets the full skeleton and its reveal.
-  if (loading && depth) return <Skeleton label="Loading…" sample={sampleRow('folder-entry', false, depth)} />;
+  if (loading && depth) return <Skeleton label={tr("Loading…")} sample={sampleRow('folder-entry', false, depth)} />;
   let body = null;
   if (!loading) {
     const shown = 'error' in dir ? [] : hidden ? dir.entries : dir.entries.filter((e) => !noise(e.name));
     body = 'error' in dir ? <div className="ft-note bad" style={pad}>{dir.error}</div>
-      : !shown.length ? <div className="ft-note" style={pad}>{dir.entries.length ? 'Only hidden files' : 'Empty folder'}</div>
+      : !shown.length ? <div className="ft-note" style={pad}>{tr(dir.entries.length ? "Only hidden files" : "Empty folder")}</div>
       : (
         <>
           {shown.map((e) => <Row key={e.name} path={join(path, e.name)} e={e} depth={depth} />)}
-          {dir.more > 0 && <div className="ft-note" style={pad}>{dir.more} more not shown</div>}
+          {dir.more > 0 && <div className="ft-note" style={pad}>{tr("{n} more not shown", { n: dir.more })}</div>}
         </>
       );
   }
   if (depth) return body;
-  return <Reveal ready={!loading} shape={TREE_SHAPE} label="Loading files…" done="Files loaded" sample={TREE_SAMPLE}>{body}</Reveal>;
+  return <Reveal ready={!loading} shape={TREE_SHAPE} label={tr("Loading files…")} done={tr("Files loaded")} sample={TREE_SAMPLE}>{body}</Reveal>;
 }
 
 // Each row subscribes to its own path, so opening a folder or moving the selection re-renders only the rows it touches.
@@ -160,7 +161,7 @@ const Row = memo(function Row({ path: p, e, depth }: { path: string; e: TreeEntr
     <div role="none">
       <button
         className={`ft-row${e.dir ? ' dir' : ''}${sel ? ' sel' : ''}${noise(e.name) || e.ignored ? ' dim' : ''}${ctx ? ' ctx' : ''}`}
-        style={{ paddingLeft: 8 + depth * 14 }} title={`${p}${e.link ? ' (link)' : ''}${e.ignored ? ' · ignored by git' : ''}`} role="treeitem"
+        style={{ paddingLeft: 8 + depth * 14 }} title={`${p}${e.link ? tr(" (link)") : ''}${e.ignored ? tr(" · ignored by git") : ''}`} role="treeitem"
         aria-expanded={e.dir ? on : undefined} aria-selected={sel}
         onClick={() => (e.dir ? toggle(p) : selectFile(p))}
         onContextMenu={(ev) => rowMenu(ev, p, e.dir)}
@@ -168,7 +169,7 @@ const Row = memo(function Row({ path: p, e, depth }: { path: string; e: TreeEntr
         <FileIcon name={e.name} dir={e.dir} open={on} />
         <MidCut text={e.name} className="ft-name" title={false} />
         {e.link && <span className="ft-link">↗</span>}
-        {copied && <span className="ft-tag" role="status">Copied</span>}
+        {copied && <span className="ft-tag" role="status">{tr("Copied")}</span>}
       </button>
       {e.dir && on && <div role="group"><Folder path={p} depth={depth + 1} /></div>}
     </div>
@@ -205,7 +206,7 @@ function FindBox() {
   };
   return (
     <input
-      className="ft-find" type="search" placeholder="Go to file" aria-label="Go to file" spellCheck={false} autoComplete="off"
+      className="ft-find" type="search" placeholder={tr("Go to file")} aria-label={tr("Go to file")} spellCheck={false} autoComplete="off"
       value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={onKey}
     />
   );
@@ -216,9 +217,9 @@ function Found() {
   const selected = useTree((s) => s.selected);
   if (!find) return null;
   const f = find.found;
-  if (!f) return <div className="ft-note" style={{ paddingLeft: 8 }}>Searching…</div>;
+  if (!f) return <div className="ft-note" style={{ paddingLeft: 8 }}>{tr("Searching…")}</div>;
   if ('error' in f) return <div className="ft-note bad" style={{ paddingLeft: 8 }}>{f.error}</div>;
-  if (!f.paths.length) return <div className="ft-note" style={{ paddingLeft: 8 }}>No matching files</div>;
+  if (!f.paths.length) return <div className="ft-note" style={{ paddingLeft: 8 }}>{tr("No matching files")}</div>;
   return (
     <>
       {f.paths.map((p) => {
@@ -235,7 +236,7 @@ function Found() {
           </button>
         );
       })}
-      {f.more && <div className="ft-note" style={{ paddingLeft: 8 }}>Type more to narrow it down</div>}
+      {f.more && <div className="ft-note" style={{ paddingLeft: 8 }}>{tr("Type more to narrow it down")}</div>}
     </>
   );
 }
@@ -368,7 +369,7 @@ function Code({ path, text, line }: { path: string; text: string; line: number |
     useUi.setState({
       menu: {
         at: menuAt(e), caption: q.ref,
-        items: [{ label: 'Send to chat', run: sendQuote }, { label: 'Copy', run: () => void navigator.clipboard?.writeText(q.text) }],
+        items: [{ label: tr("Send to chat"), run: sendQuote }, { label: tr("Copy"), run: () => void navigator.clipboard?.writeText(q.text) }],
       },
     });
   };
@@ -380,9 +381,7 @@ function Code({ path, text, line }: { path: string; text: string; line: number |
       </div>
       {spot && !menuUp && (
         <button className="xbtn ft-send" style={spot} onPointerDown={(e) => e.preventDefault()} onClick={sendQuote}>
-          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" /></svg>
-          Send to chat
-        </button>
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" /></svg>{tr("Send to chat")}</button>
       )}
     </>
   );
@@ -461,9 +460,9 @@ function TreeImage({ path }: { path: string }) {
     void sign(`${cwd.replace(/\/$/, '')}/${path}`).then((u) => live && setSrc(u));
     return () => { live = false; };
   }, [cwd, path]);
-  if (src === undefined) return <div className="ft-empty"><span className="spin"></span><span className="sr" role="status">Loading…</span></div>;
-  if (src === null) return <div className="ft-empty">This image could not be opened.</div>;
-  const name = path.split('/').pop() || 'Image';
+  if (src === undefined) return <div className="ft-empty"><span className="spin"></span><span className="sr" role="status">{tr("Loading…")}</span></div>;
+  if (src === null) return <div className="ft-empty">{tr("This image could not be opened.")}</div>;
+  const name = path.split('/').pop() || tr("Image");
   return (
     <div className="ft-img">
       <span className="stc-host">
@@ -478,23 +477,23 @@ function Viewer() {
   const path = useTree((s) => s.selected);
   const line = useTree((s) => s.line);
   const file = useTree((s) => s.file);
-  if (!path) return <div className="ft-empty">Pick a file to read it here</div>;
+  if (!path) return <div className="ft-empty">{tr("Pick a file to read it here")}</div>;
   const body =
-    !file || file === 'loading' ? <Skeleton label="Loading…" sample={CODE_SAMPLE} />
+    !file || file === 'loading' ? <Skeleton label={tr("Loading…")} sample={CODE_SAMPLE} />
     : file.error ? <div className="ft-empty">{file.error}</div>
     : file.binary && RASTER.test(path) ? <TreeImage path={path} />
-    : file.binary ? <div className="ft-empty">Binary file, {size(file.size)}. Not shown.</div>
-    : file.tooLarge ? <div className="ft-empty">Too large to show ({size(file.size)}). Files up to 1 MB open here.</div>
+    : file.binary ? <div className="ft-empty">{tr("Binary file, {size}. Not shown.", { size: size(file.size) })}</div>
+    : file.tooLarge ? <div className="ft-empty">{tr("Too large to show ({size}). Files up to 1 MB open here.", { size: size(file.size) })}</div>
     : <Code path={path} text={file.text ?? ''} line={line} />;
   const text = file && file !== 'loading' && file.text !== null ? file.text : null;
   return (
     <>
       <div className="ft-head fh">
         <span className="ft-path mono" title={path}>{path}</span>
-        {file && file !== 'loading' && !file.error && <span className="ft-size">{size(file.size)}{text !== null && langFor(path) && !colorable(text) ? ' · too big to color' : ''}</span>}
+        {file && file !== 'loading' && !file.error && <span className="ft-size">{size(file.size)}{text !== null && langFor(path) && !colorable(text) ? tr(" · too big to color") : ''}</span>}
         <span className="sp"></span>
-        <button className="btnx" title="Read the file again" onClick={() => selectFile(path, line)}>Reload</button>
-        {text !== null && <CopyBtn text={text} what="file" />}
+        <button className="btnx" title={tr("Read the file again")} onClick={() => selectFile(path, line)}>{tr("Reload")}</button>
+        {text !== null && <CopyBtn text={text} what={tr("file")} />}
       </div>
       {body}
     </>
@@ -508,18 +507,16 @@ export default function FilesPanel() {
   useEffect(() => () => useUi.setState({ menu: null }), []);
   return (
     <div className="ft">
-      <nav className="ft-side" aria-label="Files">
+      <nav className="ft-side" aria-label={tr("Files")}>
         <div className="ft-bar">
           <span className="ft-root" title={folder}>{folder}</span>
-          <button className="ft-tog" aria-pressed={hidden} title="Show dotfiles, .git and node_modules" onClick={() => useTree.setState({ hidden: !hidden })}>
-            Hidden
-          </button>
-          <button className="ft-tog" title="Collapse all folders" onClick={() => useTree.setState({ open: {} })}>Collapse</button>
+          <button className="ft-tog" aria-pressed={hidden} title={tr("Show dotfiles, .git and node_modules")} onClick={() => useTree.setState({ hidden: !hidden })}>{tr("Hidden")}</button>
+          <button className="ft-tog" title={tr("Collapse all folders")} onClick={() => useTree.setState({ open: {} })}>{tr("Collapse")}</button>
         </div>
         <div className="ft-findbar"><FindBox /></div>
         <div className="ft-list" role="tree" aria-label={folder}>{finding ? <Found /> : <Folder path="" depth={0} />}</div>
       </nav>
-      <section className="ft-view" aria-label="File">
+      <section className="ft-view" aria-label={tr("File")}>
         <Viewer />
       </section>
       <MenuHost />

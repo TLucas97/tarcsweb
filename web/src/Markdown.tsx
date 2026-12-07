@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { createContext, Fragment, memo, useContext, useEffect, useMemo, type ComponentProps, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -90,7 +91,7 @@ function StretchLink({ href, children }: { href: string; children: ReactNode }) 
   return open ? (
     <span role="button" tabIndex={0} className="st-link" data-st-o={id} aria-expanded="false" onClick={onClick} onKeyDown={onKeyDown}>{children}</span>
   ) : (
-    <button type="button" className="st-x" data-st-c={id} aria-expanded="true" aria-label="Show less" title="Show less" onClick={onClick}>«</button>
+    <button type="button" className="st-x" data-st-c={id} aria-expanded="true" aria-label={tr('Show less')} title={tr('Show less')} onClick={onClick}>«</button>
   );
 }
 
@@ -137,7 +138,7 @@ function GfmTable({ node, ...p }: ComponentProps<'table'> & ExtraProps) {
   const src = () => (pos ? text.slice(pos.start.offset ?? 0, pos.end.offset ?? text.length).trim() : '');
   return (
     <div className="frame">
-      <div className="ub-acts">{pos && <SendTextBtn text={src} what="the table" />}<FxBtn label="Table" /></div>
+      <div className="ub-acts">{pos && <SendTextBtn text={src} what={tr('the table')} />}<FxBtn label={tr('Table')} /></div>
       <table className="tbl" {...p} />
     </div>
   );

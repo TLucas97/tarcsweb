@@ -6,6 +6,7 @@ import { toggleRemote } from './Remote.tsx';
 import { openSettings } from './SettingsEntry.tsx';
 import { send } from './socket.ts';
 import { currentSummary, setPalette, useStore } from './store.ts';
+import { tr } from './i18n.ts';
 
 // run returns why it could not run, shown as a notice. textFirst: a pick only types it, so it runs on send.
 export type AppItem = SlashItem & { app: true; textFirst?: true; run: (args: string, s: SessionSummary) => string | void };
@@ -13,7 +14,7 @@ export type AppItem = SlashItem & { app: true; textFirst?: true; run: (args: str
 // Opens a composer popover through its own button; one in the closed + menu opens from the + button.
 function openPop(id: string) {
   const btn = document.querySelector<HTMLButtonElement>(`[popovertarget="${id}"]`);
-  if (!btn) return 'Not available here';
+  if (!btn) return tr('Not available here');
   btn.click();
 }
 
@@ -23,9 +24,9 @@ const ITEMS: Omit<AppItem, 'app'>[] = [
   {
     name: 'rc', aliases: ['remote-control'], hint: '[on|off]', description: 'Turn Remote Control on or off for this session',
     run: (args, s) => {
-      if (s.caps?.remote === false) return 'Remote Control works on Claude tabs only';
+      if (s.caps?.remote === false) return tr('Remote Control works on Claude tabs only');
       const a = word(args);
-      if (a && a !== 'on' && a !== 'off') return 'Use /rc, /rc on or /rc off';
+      if (a && a !== 'on' && a !== 'off') return tr('Use /rc, /rc on or /rc off');
       toggleRemote(s.id, a ? a === 'on' : !s.remote || s.remote.state === 'error');
     },
   },
@@ -35,7 +36,7 @@ const ITEMS: Omit<AppItem, 'app'>[] = [
       const a = word(args);
       if (!a || s.provider !== 'claude') return openPop('modelPop');
       const m = M.find(([id, name]) => name.toLowerCase().includes(a) || id.includes(a));
-      if (!m) return `No Claude model matches "${args.trim()}"`;
+      if (!m) return tr('No Claude model matches "{name}"', { name: args.trim() });
       applySettings({ model: m[0], ...(s.effort === 'ultra' ? { effort: 'max' as const } : {}) });
     },
   },
@@ -45,7 +46,7 @@ const ITEMS: Omit<AppItem, 'app'>[] = [
       const a = word(args);
       if (!a || s.provider !== 'claude') return openPop('modelPop');
       const e = EFFORTS.find((x) => x === a);
-      if (!e) return `Effort is one of ${EFFORTS.join(', ')}`;
+      if (!e) return tr('Effort is one of {levels}', { levels: EFFORTS.join(', ') });
       applySettings({ effort: e });
     },
   },
@@ -55,7 +56,7 @@ const ITEMS: Omit<AppItem, 'app'>[] = [
       const a = word(args);
       if (!a) return openPop('modePop');
       const m = PM.find(([id, label]) => id.toLowerCase() === a || label.toLowerCase().startsWith(a));
-      if (!m) return 'Mode is one of ask, accept, plan, auto, bypass';
+      if (!m) return tr('Mode is one of ask, accept, plan, auto, bypass');
       applySettings({ mode: m[0] });
     },
   },
@@ -64,20 +65,20 @@ const ITEMS: Omit<AppItem, 'app'>[] = [
     name: 'rename', hint: '<name>', description: 'Rename this session',
     run: (args, s) => {
       const title = args.trim().replace(/\s+/g, ' ').slice(0, 80);
-      if (!title) return 'Type the new name after /rename';
+      if (!title) return tr('Type the new name after /rename');
       renameSession(s.id, title);
     },
   },
   {
     name: 'handoff-now', hint: '', description: 'Write a handoff, then compact',
     run: (_a, s) => {
-      if (s.caps?.handoff === false) return 'Handoff works on Claude tabs only';
+      if (s.caps?.handoff === false) return tr('Handoff works on Claude tabs only');
       send({ type: 'handoff', sessionId: s.id });
     },
   },
   {
     name: 'reload', aliases: ['reload-plugins'], hint: '', description: 'Reload the session to pick up new instructions and settings',
-    run: (_a, s) => (isBusy(s.id) ? 'Reload is available once it finishes' : void send({ type: 'reload', sessionId: s.id })),
+    run: (_a, s) => (isBusy(s.id) ? tr('Reload is available once it finishes') : void send({ type: 'reload', sessionId: s.id })),
   },
   { name: 'resume', hint: '', description: 'Open another session', run: () => setPalette('switch') },
   { name: 'mcp', hint: '', description: 'Show MCP servers', run: () => openPop('mcpPop') },
@@ -88,7 +89,7 @@ const ITEMS: Omit<AppItem, 'app'>[] = [
   },
   {
     name: 'close', aliases: ['exit', 'quit'], hint: '', description: 'Close this session; the history stays', textFirst: true,
-    run: (_a, s) => (isBusy(s.id) ? 'It is busy; close it from its tab menu' : closeSession(s.id)),
+    run: (_a, s) => (isBusy(s.id) ? tr('It is busy; close it from its tab menu') : closeSession(s.id)),
   },
 ];
 
@@ -110,7 +111,7 @@ export function appCommandOf(text: string): { item: AppItem; args: string } | nu
 // Runs a command against the session on screen; problems show as a notice.
 export function runApp(item: AppItem, args: string) {
   const s = currentSummary(useStore.getState());
-  const why = s ? item.run(args, s) : 'Open a session first';
+  const why = s ? item.run(args, s) : tr('Open a session first');
   if (!why) return;
   useStore.setState({ notice: why, noticeInfo: true });
   // A short shake on the composer answers "why didn't it run?" where the user typed; the notice gives the reason.

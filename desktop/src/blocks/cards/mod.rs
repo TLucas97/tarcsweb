@@ -1,4 +1,6 @@
+use crate::i18n::{tr, trf};
 mod forms;
+mod practice;
 mod proto;
 mod replay;
 mod upload;
@@ -142,6 +144,34 @@ pub(crate) fn render_tool_card(
     let p = ctx.palette;
     let result = match detail {
         ToolDetail::Round { round } => forms::round(round, result, partial, target, ctx),
+        ToolDetail::Practice { block_id, topic, concepts } => practice::PracticeRow {
+            session: ctx.session_id.into(),
+            block: block_id.clone(),
+            topic: topic.clone(),
+            concepts: concepts.clone(),
+            result_rows: match result {
+                Some(ServerEvent::ToolResult { practice: Some(closing), .. }) => {
+                    closing.rows.iter().map(|row| (row.title.clone(), row.mark.clone())).collect()
+                }
+                Some(ServerEvent::ToolResult { answer: Some(answer), .. }) => practice::concept_rows(answer),
+                _ => Vec::new(),
+            },
+            error: error.map(str::to_owned),
+            palette: p,
+            scale: ctx.text_scale,
+            desktop: ctx.desktop.clone(),
+        }
+        .into_any_element(),
+        ToolDetail::PracticeOffer { topic, title, questions, .. } => practice::PracticeOffer {
+            session: ctx.session_id.into(),
+            topic: topic.clone(),
+            title: title.clone(),
+            questions: questions.max(1.) as usize,
+            palette: p,
+            scale: ctx.text_scale,
+            desktop: ctx.desktop.clone(),
+        }
+        .into_any_element(),
         ToolDetail::Checklist { checklist } => {
             forms::checklist(checklist, result, partial, target, ctx)
         }
@@ -152,7 +182,7 @@ pub(crate) fn render_tool_card(
             Some(error) => frame(
                 p,
                 ctx.text_scale,
-                title(&table.title, "Table"),
+                title(&table.title, tr("Table")),
                 680.,
                 message(p, error, true),
                 None,
@@ -198,7 +228,7 @@ pub(crate) fn render_tool_card(
                             .truncate(),
                     )
                     .into_any_element(),
-                _ => message(p, "Loading the image…", false).into_any_element(),
+                _ => message(p, tr("Loading the image…"), false).into_any_element(),
             };
             div()
                 .w(px(660.))
@@ -238,7 +268,7 @@ pub(crate) fn render_tool_card(
                 .into_any_element()
         }
         ToolDetail::Image { prompt, count } => ImageJob {
-            prompt: title(prompt, "Image"),
+            prompt: title(prompt, tr("Image")),
             count: (*count as usize).clamp(1, 4),
             result: result.and_then(|event| match event {
                 ServerEvent::ToolResult { error, ms, images, .. } => {
@@ -260,7 +290,7 @@ pub(crate) fn render_tool_card(
             wrote,
             ..
         } => {
-            let label = title(name, "Visual");
+            let label = title(name, tr("Visual"));
             let png = match result {
                 Some(ServerEvent::ToolResult { png, .. }) => png.as_deref(),
                 _ => None,
@@ -295,8 +325,8 @@ pub(crate) fn render_tool_card(
                         .size(px(22.))
                         .ghost()
                         .icon(gpui_kit_assets::IconName::RotateCw)
-                        .tooltip("Replay animation")
-                        .accessibility_label("Replay animation")
+                        .tooltip(tr("Replay animation"))
+                        .accessibility_label(tr("Replay animation"))
                         .on_click(move |_, _, cx| live_frame::replay(&key, cx)),
                 );
                 if let Some(image) = still {
@@ -306,8 +336,8 @@ pub(crate) fn render_tool_card(
                             .size(px(22.))
                             .ghost()
                             .icon(gpui_kit_assets::IconName::ExternalLink)
-                            .accessibility_label("Send image")
-                            .tooltip("Send image")
+                            .accessibility_label(tr("Send image"))
+                            .tooltip(tr("Send image"))
                             .on_click(move |_, window, cx| {
                                 let _ = attach.desktop.update(cx, |app, cx| {
                                     if app.is_selected(&attach.session) {
@@ -323,8 +353,8 @@ pub(crate) fn render_tool_card(
                         .size(px(22.))
                         .ghost()
                         .icon(gpui_kit_assets::IconName::Maximize)
-                        .tooltip("Full screen")
-                        .accessibility_label(format!("Open {label} full screen"))
+                        .tooltip(tr("Full screen"))
+                        .accessibility_label(trf("Open {label} full screen", &[("label", &label)]))
                         .on_click(move |_, window, cx| {
                             let mut spec = spec.clone();
                             spec.origin = live_frame::origin(&desktop, cx);
@@ -336,7 +366,7 @@ pub(crate) fn render_tool_card(
                 .child(div().flex_none().rounded(px(5.)).px(px(6.)).bg(p.soft)
                     .font_family(CODE_FONT).text_size(px(12.)).text_color(p.muted).child("render_ui"))
                 .child(div().flex_1().min_w_0().truncate().child(label.clone()))
-                .children(wrote.filter(|_| partial).map(|kb| muted(p, format!("{kb} KB")).flex_none()));
+                .children(wrote.filter(|_| partial).map(|kb| muted(p, trf("{kb} KB", &[("kb", &kb)])).flex_none()));
             // The measured page can be wider than the declared canvas; the card follows it.
             let page_width = live_frame::known_size(id).map_or(*width as f32, |(w, _)| w);
             let frame_width = if ready { page_width + 2. } else { (*width as f32 + 2.).clamp(260., 762.) };
@@ -353,7 +383,7 @@ pub(crate) fn render_tool_card(
             styled,
             ..
         } => {
-            let label = title(name, "Prototype");
+            let label = title(name, tr("Prototype"));
             let png = match result {
                 Some(ServerEvent::ToolResult { png, .. }) => png.as_deref(),
                 _ => None,
@@ -368,7 +398,7 @@ pub(crate) fn render_tool_card(
                 return Some(frame(
                     p,
                     ctx.text_scale,
-                    format!("prototype · {label}"),
+                    trf("prototype · {label}", &[("label", &label)]),
                     (*width as f32 + 2.).max(440.),
                     preview_body(p, None, &label, *height as f32, error, true),
                     None,
@@ -408,7 +438,7 @@ pub(crate) fn render_tool_card(
                 return Some(frame(
                     p,
                     ctx.text_scale,
-                    title(&chart.title, "Chart"),
+                    title(&chart.title, tr("Chart")),
                     620.,
                     message(p, error, true),
                     None,
@@ -418,9 +448,9 @@ pub(crate) fn render_tool_card(
                 return Some(frame(
                     p,
                     ctx.text_scale,
-                    title(&chart.title, "Chart"),
+                    title(&chart.title, tr("Chart")),
                     620.,
-                    message(p, "Drawing the chart…", false),
+                    message(p, tr("Drawing the chart…"), false),
                     None,
                 ));
             }
@@ -459,7 +489,7 @@ pub(crate) fn render_tool_card(
                 620.,
                 message(
                     p,
-                    selected.as_deref().unwrap_or("No answer was given."),
+                    selected.as_deref().unwrap_or(tr("No answer was given.")),
                     false,
                 ),
                 None,
@@ -530,7 +560,7 @@ impl RenderOnce for ImageJob {
             Some(ImageResult {
                 error: Some(error), ..
             }) => message(p, &error, true),
-            Some(result) if result.images.is_empty() => message(p, "No image came back.", false),
+            Some(result) if result.images.is_empty() => message(p, tr("No image came back."), false),
             Some(result) => {
                 let many = result.images.len() > 1;
                 div().flex().flex_col().gap(px(12.)).p(px(12.)).children(
@@ -572,7 +602,7 @@ impl RenderOnce for ImageJob {
                     }),
                 )
             }
-            None if stale => message(p, "This generation did not finish.", false),
+            None if stale => message(p, tr("This generation did not finish."), false),
             None => {
                 let many = self.count > 1;
                 let rows = (0..self.count).step_by(2).map(|first| {
@@ -618,9 +648,9 @@ impl RenderOnce for ImageJob {
                             .gap(px(12.))
                             .child(pending_activity(
                                 if many {
-                                    format!("Generating {} images with Codex…", self.count)
+                                    trf("Generating {n} images with Codex…", &[("n", &self.count)])
                                 } else {
-                                    "Generating the image with Codex…".to_owned()
+                                    tr("Generating the image with Codex…").to_owned()
                                 },
                                 p,
                                 scale,
@@ -630,7 +660,7 @@ impl RenderOnce for ImageJob {
                                     Button::new("stop-image")
                                         .small()
                                         .ghost()
-                                        .label("Stop")
+                                        .label(tr("Stop"))
                                         .on_click(move |_, _, cx| {
                                             target.send(cx, |session_id, id| {
                                                 ClientMessage::ImageStop { session_id, id }
@@ -747,7 +777,7 @@ impl RenderOnce for ImageJob {
 
 pub(crate) fn render_plan_card(plan: &PlanSpec, ctx: &BlockContext<'_>) -> AnyElement {
     let p = ctx.palette;
-    let title = title(&plan.title, "Plan");
+    let title = title(&plan.title, tr("Plan"));
     let scale = ctx.text_scale;
     let bounds = Rc::new(Cell::new(size(px(458.), px(60. + 33. * plan.steps.len() as f32))));
     let measured = bounds.clone();
@@ -765,8 +795,8 @@ pub(crate) fn render_plan_card(plan: &PlanSpec, ctx: &BlockContext<'_>) -> AnyEl
             .size(px(22.))
             .ghost()
             .icon(gpui_kit_assets::IconName::Maximize)
-            .accessibility_label("Open plan full screen")
-            .tooltip("Full screen")
+            .accessibility_label(tr("Open plan full screen"))
+            .tooltip(tr("Full screen"))
             .on_click(move |_, window, cx| {
                 let plan = plan_source.clone();
                 open_focus(FocusOverlay::new(title.clone(), p, FocusMode::Element(bounds.get()), move |stage, _, _| {
@@ -800,13 +830,13 @@ fn plan_body(plan: &PlanSpec, p: Palette) -> gpui::Stateful<Div> {
                 .flex()
                 .gap(px(4.))
                 .child(div().text_color(p.ink).child(done.to_string()))
-                .child(muted(p, format!("of {} done", plan.steps.len()))),
+                .child(muted(p, trf("of {len} done", &[("len", &plan.steps.len())]))),
         )
         .children(plan.steps.iter().enumerate().map(|(i, step)| {
             let (mark, state, kind) = match step.status {
-                StepStatus::Done => ("✓", "Done", "good"),
-                StepStatus::Doing => ("●", "In progress", "warning"),
-                _ => ("○", "Pending", "neutral"),
+                StepStatus::Done => ("✓", tr("Done"), "good"),
+                StepStatus::Doing => ("●", tr("In progress"), "warning"),
+                _ => ("○", tr("Pending"), "neutral"),
             };
             div()
                 .id(i)
@@ -873,7 +903,7 @@ fn table_status(value: &str) -> Option<&'static str> {
 
 fn layout_table(table: &TableSpec, ctx: &BlockContext<'_>, window: &mut Window, stage: Option<FocusStage>) -> AnyElement {
     let p = ctx.palette;
-    let name = title(&table.title, "Table");
+    let name = title(&table.title, tr("Table"));
     let zoom = stage.map_or(1., |stage| stage.scale);
     let scale = ctx.text_scale.multiplier() * zoom;
     let cell_padding = if window.viewport_size().width < px(1130.) { 10. } else { 14. } * zoom;
@@ -997,7 +1027,7 @@ fn layout_table(table: &TableSpec, ctx: &BlockContext<'_>, window: &mut Window, 
         .w_full()
         .overflow_x_scroll()
         .when(table.columns.is_empty(), |el| {
-            el.child(muted(p, "Building the table…").p(px(12.)))
+            el.child(muted(p, tr("Building the table…")).p(px(12.)))
         })
         .child(
             div()
@@ -1069,8 +1099,8 @@ fn layout_table(table: &TableSpec, ctx: &BlockContext<'_>, window: &mut Window, 
                 .size(px(22.))
                 .ghost()
                 .icon(gpui_kit_assets::IconName::Maximize)
-                .accessibility_label("Open table full screen")
-                .tooltip("Full screen")
+                .accessibility_label(tr("Open table full screen"))
+                .tooltip(tr("Full screen"))
                 .on_click(move |_, window, cx| {
                     let view_table = table.clone();
                     let view_session = session.clone();
@@ -1167,7 +1197,7 @@ fn preview_body(
     match (error, path) {
         (Some(error), _) => message(p, error, true).into_any_element(),
         (_, Some(path)) => preview(path, name, height).into_any_element(),
-        _ if partial => message(p, "Writing the page…", false).into_any_element(),
-        _ => message(p, "No saved preview", false).into_any_element(),
+        _ if partial => message(p, tr("Writing the page…"), false).into_any_element(),
+        _ => message(p, tr("No saved preview"), false).into_any_element(),
     }
 }

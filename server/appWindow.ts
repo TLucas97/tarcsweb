@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { tr } from './i18n.ts';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { config } from './config.ts';
@@ -64,7 +65,7 @@ export function launch(cmd: string, args: string[], extra: NodeJS.ProcessEnv = {
   if (IN_TAURI) return launchTauri(cmd, args, extra);
   return new Promise((done) => {
     const child = spawn(cmd, args, { detached: true, stdio: 'ignore', env: { ...process.env, ...extra } });
-    child.on('error', (e) => done(`Could not open the app: ${e.message}`));
+    child.on('error', (e) => done(tr('Could not open the app: {error}', { error: e.message })));
     child.on('spawn', () => {
       child.unref();
       done(null);
@@ -76,7 +77,7 @@ async function launchTauri(cmd: string, args: string[], extra: NodeJS.ProcessEnv
   const env = { ...await launchEnvironment(cmd), ...extra };
   return new Promise((done) => {
     const child = spawn(cmd, args, { detached: true, stdio: 'ignore', env });
-    child.on('error', (e) => done(`Could not open the app: ${e.message}`));
+    child.on('error', (e) => done(tr('Could not open the app: {error}', { error: e.message })));
     child.on('spawn', () => {
       child.unref();
       done(null);
@@ -87,8 +88,8 @@ async function launchTauri(cmd: string, args: string[], extra: NodeJS.ProcessEnv
 export async function openSurface(mode: OpenMode, path = '/', wsl?: boolean): Promise<string | null> {
   const base = new URL(appUrl());
   let target: URL;
-  try { target = new URL(path, base); } catch { return 'Invalid app path'; }
-  if (target.origin !== base.origin) return 'The app path must stay on this server';
+  try { target = new URL(path, base); } catch { return tr('Invalid app path'); }
+  if (target.origin !== base.origin) return tr('The app path must stay on this server');
   if (mode === 'native') return (await import('./engines.ts')).openNative();
   if (IN_TAURI && mode === 'desktop') {
     shellSend({ cmd: 'show', path: target.pathname + target.search + target.hash });

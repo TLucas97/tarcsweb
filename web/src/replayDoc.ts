@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useState } from 'react';
 import type { ReplayInfo, ReplayPng } from '../../server/protocol.ts';
 import { PAGE_TOKENS, pageTheme, themeHead, type PageTheme } from './frameDoc.ts';
@@ -45,7 +46,7 @@ function compose(html: string, base: string, theme: PageTheme | null) {
 export function pageDoc(url: string, theme: PageTheme | null = null) {
   let doc = docs.get(url);
   if (!doc) {
-    doc = fetch(url).then((r) => (r.ok ? r.text() : Promise.reject(new Error(`The page did not load (HTTP ${r.status})`))));
+    doc = fetch(url).then((r) => (r.ok ? r.text() : Promise.reject(new Error(tr("The page did not load (HTTP {status})", { status: r.status })))));
     doc.catch(() => docs.delete(url));
     docs.set(url, doc);
     while (docs.size > DOCS_MAX) docs.delete(docs.keys().next().value!);

@@ -81,11 +81,29 @@ const STORE_PREFIX = 'jobs:'
 // The terminal trims trailing spaces between Texts; a no-break space survives.
 const NB = ' '
 
+// tarcsweb's language setting picks the text: pt-BR, or English for anything else.
+let isPt = false
+async function loadLanguage($: EngineInterface) {
+  try {
+    const home = (await $.env.get('HOME')) ?? ''
+    isPt = JSON.parse(await $.fs.read(`${home}/.config/tarcsweb/config.json`)).language === 'pt-BR'
+  } catch {
+    isPt = false
+  }
+}
+const tr = (en: string, pt: string) => (isPt ? pt : en)
+
 const PROGRESS_RULE = [
   'Progress reporting: when a task will take 3 or more steps, call mcp__agents-panel__progress',
   'once at the start with {task, total, done: 0, step} and again each time a step finishes (done + 1, next step).',
   'Send it in the same response as your next real tool call, never as a call on its own.',
   'Skip it for questions, chat and single-step work.',
+].join(' ')
+const PROGRESS_RULE_PT = [
+  'Relato de progresso: quando uma tarefa for levar 3 passos ou mais, chame mcp__agents-panel__progress',
+  'uma vez no começo com {task, total, done: 0, step} e de novo a cada passo concluído (done + 1, próximo passo).',
+  'Envie na mesma resposta da sua próxima chamada de ferramenta de verdade, nunca como uma chamada sozinha.',
+  'Pule em perguntas, conversa e trabalho de um passo só.',
 ].join(' ')
 
 const GLYPH: Partial<Record<AgentStatus, [string, string]>> = {
@@ -97,26 +115,28 @@ const GLYPH: Partial<Record<AgentStatus, [string, string]>> = {
   killed: ['■', 'error'],
 }
 
-const KIND: Record<Kind, [string, string, string]> = {
-  read: ['·', 'subtle', 'read'],
-  edit: ['✎', 'warning', 'edited'],
-  create: ['+', 'success', 'created'],
-}
+const kindInfo = (kind: Kind): [string, string, string] =>
+  ({
+    read: ['·', 'subtle', tr('read', 'lido')],
+    edit: ['✎', 'warning', tr('edited', 'editado')],
+    create: ['+', 'success', tr('created', 'criado')],
+  } as Record<Kind, [string, string, string]>)[kind]
 
 const FILE_TOOL: Record<string, Kind> = { Read: 'read', Edit: 'edit', NotebookEdit: 'edit', Write: 'edit' }
 
-const VERB: Record<string, string> = {
-  Read: 'reading',
-  Grep: 'searching',
-  Glob: 'searching',
-  Bash: 'running',
-  Edit: 'editing',
-  Write: 'writing',
-  NotebookEdit: 'editing',
-  WebFetch: 'fetching',
-  WebSearch: 'searching the web',
-  Agent: 'starting agent',
-  Skill: 'loading skill',
+// English, then Portuguese.
+const VERB: Record<string, [string, string]> = {
+  Read: ['reading', 'lendo'],
+  Grep: ['searching', 'buscando'],
+  Glob: ['searching', 'buscando'],
+  Bash: ['running', 'rodando'],
+  Edit: ['editing', 'editando'],
+  Write: ['writing', 'escrevendo'],
+  NotebookEdit: ['editing', 'editando'],
+  WebFetch: ['opening', 'abrindo'],
+  WebSearch: ['researching', 'pesquisando'],
+  Agent: ['starting agent', 'criando agent'],
+  Skill: ['loading skill', 'carregando skill'],
 }
 
 const isDone = (row: Row) => DONE.includes(row.status)
@@ -137,7 +157,7 @@ const elapsed = (ms: number) => {
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}`
 }
 
-const age = (ms: number) => (ms < 3000 ? 'now' : elapsed(ms))
+const age = (ms: number) => (ms < 3000 ? tr('now', 'agora') : elapsed(ms))
 const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text)
 const shortPath = (path: string) => path.split('/').slice(-2).join('/')
 const sizeOf = (file: FileHit) => (file.added + file.removed === 0 ? '' : `+${file.added} −${file.removed}`)
@@ -146,7 +166,8 @@ const activityOf = (tool: string, input: Record<string, unknown>) => {
   const pick = (key: string) => (typeof input[key] === 'string' ? (input[key] as string) : undefined)
   const path = pick('file_path') ?? pick('notebook_path')
   const target = path?.split('/').pop() ?? pick('pattern') ?? pick('description') ?? pick('command') ?? pick('url') ?? pick('query') ?? ''
-  const verb = VERB[tool] ?? `using ${tool.replace(/^mcp__[^_]+__/, '')}`
+  const known = VERB[tool]
+  const verb = known ? tr(...known) : `${tr('using', 'usando')} ${tool.replace(/^mcp__[^_]+__/, '')}`
   return clip(`${verb} ${target}`.trim(), 60)
 }
 
@@ -158,12 +179,12 @@ const etaOf = (row: Row, at: number) => {
   if (seen <= 0 || tasks.done >= tasks.total || isDone(row)) return undefined
   const left = ((lastStepAt - progressStartAt) / seen) * (tasks.total - tasks.done) - (at - lastStepAt)
   if (!Number.isFinite(left) || left > 86_400_000) return undefined
-  return left < 5000 ? 'almost done' : `~${elapsed(left)} left`
+  return left < 5000 ? tr('almost there', 'quase lá') : tr(`~${elapsed(left)} left`, `~${elapsed(left)} restantes`)
 }
 
 const newMain = (at: number): Row => ({
   id: MAIN,
-  description: 'Main agent',
+  description: tr('Main agent', 'Agente principal'),
   type: 'main',
   model: '',
   context: 0,
@@ -209,8 +230,8 @@ let spinner: { cancel: () => void } | undefined
 const shown = () => (isMainShown ? [main, ...rows.values()] : [...rows.values()])
 const active = () => shown().filter(row => !isDone(row))
 const rowOf = (agentId?: string) => (agentId === undefined ? main : rows.get(agentId))
-const nameOf = (id: string) => (id === MAIN ? 'main' : (rows.get(id)?.description ?? 'another agent'))
-const stopLabel = (row: Row) => (row.isStoppedByYou ? 'stopped by you' : 'interrupted')
+const nameOf = (id: string) => (id === MAIN ? tr('main', 'principal') : (rows.get(id)?.description ?? tr('another agent', 'outro agent')))
+const stopLabel = (row: Row) => (row.isStoppedByYou ? tr('stopped by you', 'parado por você') : tr('interrupted', 'interrompido'))
 const isCollapsed = (row: Row) => collapsed.get(row.id) ?? isDone(row)
 const runningJobs = () => [...jobs.values()].filter(job => job.status === 'running')
 const isBusy = () => active().length > 0 || runningJobs().length > 0
@@ -239,8 +260,8 @@ function endJob($: EngineInterface, job: Job, status: Job['status'], exitCode?: 
   job.endedAt = now
   job.exitCode = exitCode ?? job.exitCode
   if (status === 'failed') {
-    const code = job.exitCode === undefined ? '' : ` (code ${job.exitCode})`
-    $.ui.toast(`✖ background failed${code}: ${clip(job.label, 50)} · ${nameOf(job.owner)}`, { timeoutMs: 12_000 })
+    const code = job.exitCode === undefined ? '' : ` (${tr('code', 'código')} ${job.exitCode})`
+    $.ui.toast(`✖ ${tr('background failed', 'background falhou')}${code}: ${clip(job.label, 50)} · ${nameOf(job.owner)}`, { timeoutMs: 12_000 })
   }
   void saveJobs($)
 }
@@ -269,7 +290,7 @@ const jobEta = (job: Job) => {
   const { ratio, ratioBase } = job
   if (ratio === undefined || ratioBase === undefined || ratio <= ratioBase.ratio || ratio >= 1) return undefined
   const left = ((now - ratioBase.at) / (ratio - ratioBase.ratio)) * (1 - ratio)
-  return left < 5000 ? 'almost done' : `~${elapsed(left)} left`
+  return left < 5000 ? tr('almost there', 'quase lá') : tr(`~${elapsed(left)} left`, `~${elapsed(left)} restantes`)
 }
 
 // The engine keeps task logs in <tmp>/claude-<uid>/<project>/<session id>/tasks; the Bash result names only the id.
@@ -396,7 +417,7 @@ async function show($: EngineInterface, isAsked: boolean) {
     // The engine places an unasked pane only from 144 columns; say so at most once a minute.
     if (!opened.isPlaced && !isAsked && now - narrowToastAt > 60_000) {
       narrowToastAt = now
-      $.ui.toast('agents: terminal too narrow to open the panel automatically, use /agents-panel', { timeoutMs: 8000 })
+      $.ui.toast(tr('agents: terminal too narrow to open the panel by itself, use /agents-panel', 'agents: terminal estreito para abrir o painel sozinho, use /agents-panel'), { timeoutMs: 8000 })
     }
   }
   if (!isBusy()) return
@@ -428,7 +449,7 @@ function touch($: EngineInterface, row: Row, path: string, kind: Kind, added: nu
     const key = `${path}|${[row.id, other.id].sort().join('|')}`
     if (!warned.has(key)) {
       warned.add(key)
-      $.ui.toast(`⚠ conflict: ${shortPath(path)} edited by ${nameOf(row.id)} and ${nameOf(other.id)}`, { timeoutMs: 12_000 })
+      $.ui.toast(tr(`⚠ conflict: ${shortPath(path)} edited by ${nameOf(row.id)} and ${nameOf(other.id)}`, `⚠ conflito: ${shortPath(path)} editado por ${nameOf(row.id)} e ${nameOf(other.id)}`), { timeoutMs: 12_000 })
     }
   }
 }
@@ -447,31 +468,31 @@ async function openInEditor($: EngineInterface, file: FileHit) {
   }
   // Passing the project folder makes VS Code reuse (or open) that project's window.
   const opened = await $.process.run(['code', top ?? dir, '-g', `${file.path}:${line}`]).catch(() => undefined)
-  if (opened === undefined || opened.exitCode !== 0) $.ui.toast('agents: could not open in VS Code', { timeoutMs: 6000 })
+  if (opened === undefined || opened.exitCode !== 0) $.ui.toast(tr('agents: could not open in VS Code', 'agents: não consegui abrir no VS Code'), { timeoutMs: 6000 })
 }
 
 async function stopAgent($: EngineInterface, row: Row) {
-  row.activity = 'stopping'
+  row.activity = tr('stopping', 'parando')
   row.isStoppedByYou = true
   $.ui.invalidate('ui.render')
-  await $.tool.call({ tool: 'TaskStop', task_id: row.id }).catch(() => $.ui.toast(`agents: could not stop ${row.description}`, { timeoutMs: 6000 }))
+  await $.tool.call({ tool: 'TaskStop', task_id: row.id }).catch(() => $.ui.toast(tr(`agents: could not stop ${row.description}`, `agents: não consegui parar ${row.description}`), { timeoutMs: 6000 }))
 }
 
 // Opens the full output in VS Code; the log lives outside any project, so no folder is passed.
 async function openLog($: EngineInterface, job: Job) {
   if (job.outputFile === undefined) return
   const opened = await $.process.run(['code', '-g', job.outputFile]).catch(() => undefined)
-  if (opened === undefined || opened.exitCode !== 0) $.ui.toast('agents: could not open the log in VS Code', { timeoutMs: 6000 })
+  if (opened === undefined || opened.exitCode !== 0) $.ui.toast(tr('agents: could not open the log in VS Code', 'agents: não consegui abrir o log no VS Code'), { timeoutMs: 6000 })
 }
 
 async function stopJob($: EngineInterface, job: Job) {
   job.isStoppedByYou = true
-  job.last = 'stopping'
+  job.last = tr('stopping', 'parando')
   $.ui.invalidate('ui.render')
   const stopped = await $.tool.call({ tool: 'TaskStop', task_id: job.id }).catch(() => undefined)
   if (stopped === undefined || stopped.deny !== undefined || stopped.isError === true) {
     job.isStoppedByYou = false
-    $.ui.toast(`agents: could not stop ${clip(job.label, 40)}`, { timeoutMs: 6000 })
+    $.ui.toast(tr(`agents: could not stop ${clip(job.label, 40)}`, `agents: não consegui parar ${clip(job.label, 40)}`), { timeoutMs: 6000 })
     return
   }
   now = await $.clock.now()
@@ -563,6 +584,7 @@ async function reportProgress($: EngineInterface, agentId: string | undefined, i
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    await loadLanguage($)
     cwd = await $.session.cwd()
     isWeb = (await $.process.run(['printenv', 'TARCSWEB']).catch(() => undefined))?.stdout.trim() === '1'
     // A reload mid-task rebuilds the main card here, so its clock starts now and not at zero.
@@ -574,18 +596,20 @@ export const register: Register = on => {
       ticker ??= $.clock.every(1000, () => void sync($))
       spinner ??= $.clock.every(120, () => spin($))
     }
-    await $.command.register({ name: 'agents-panel', description: 'Show the agents panel' })
+    await $.command.register({ name: 'agents-panel', description: tr('Show the agents panel', 'Mostra o painel de agents') })
     await $.tool.register({
       name: 'progress',
-      description:
+      description: tr(
         'Report task progress to the agents panel the user watches: the task, how many steps, how many are done, and the step now running. Cheap; batch it with your next real tool call.',
+        'Relata o progresso da tarefa no painel de agents que o usuário acompanha: a tarefa, quantos passos, quantos estão prontos e o passo em andamento. Barato; envie junto com a sua próxima chamada de ferramenta de verdade.',
+      ),
       inputSchema: {
         type: 'object',
         properties: {
-          task: { type: 'string', description: 'Short task title, on the first call' },
-          total: { type: 'integer', minimum: 1, description: 'Number of steps in the task' },
-          done: { type: 'integer', minimum: 0, description: 'Steps finished so far' },
-          step: { type: 'string', description: 'The step running now, a few words' },
+          task: { type: 'string', description: tr('Short task title, on the first call', 'Título curto da tarefa, na primeira chamada') },
+          total: { type: 'integer', minimum: 1, description: tr('Number of steps in the task', 'Número de passos da tarefa') },
+          done: { type: 'integer', minimum: 0, description: tr('Steps finished so far', 'Passos concluídos até agora') },
+          step: { type: 'string', description: tr('The step running now, a few words', 'O passo em andamento, em poucas palavras') },
         },
         required: ['total', 'done', 'step'],
       },
@@ -596,17 +620,17 @@ export const register: Register = on => {
 
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
-    return { sections: [...composed.sections, { id: 'agents-panel:progress', text: PROGRESS_RULE, scope: 'session' }] }
+    return { sections: [...composed.sections, { id: 'agents-panel:progress', text: tr(PROGRESS_RULE, PROGRESS_RULE_PT), scope: 'session' }] }
   })
 
   on('command.run', { command: 'agents-panel' }, async $ => {
     await show($, true)
-    return { text: shown().length === 0 && jobs.size === 0 ? 'Nothing running right now' : 'Agents panel open' }
+    return { text: shown().length === 0 && jobs.size === 0 ? tr('Nothing running now', 'Nada rodando agora') : tr('Agents panel open', 'Painel de agents aberto') }
   })
 
   on('agent.spawn', async ($, e, next) => {
     // Skip when the prompt already names the tool (a host such as claude-web added its own rule).
-    const prompt = e.prompt.includes(PROGRESS) ? e.prompt : `${e.prompt}\n\n${PROGRESS_RULE}`
+    const prompt = e.prompt.includes(PROGRESS) ? e.prompt : `${e.prompt}\n\n${tr(PROGRESS_RULE, PROGRESS_RULE_PT)}`
     const started = await next({ ...e, prompt })
     if (started.deny !== undefined || started.agentId === undefined) return started
     now = await $.clock.now()
@@ -620,7 +644,7 @@ export const register: Register = on => {
       status: 'running',
       isWaiting: false,
       tools: 0,
-      activity: 'starting',
+      activity: tr('starting', 'começando'),
       startedAt: now,
       files: [],
     })
@@ -650,7 +674,7 @@ export const register: Register = on => {
 
   on('turn.step', async function* ($, e, next) {
     const row = rowOf(e.agentId)
-    if (row !== undefined) row.activity = 'thinking'
+    if (row !== undefined) row.activity = tr('thinking', 'pensando')
     const response = yield* next(e)
     if (row !== undefined) {
       row.model = e.model
@@ -777,9 +801,9 @@ export const register: Register = on => {
     if ((running.length === 0 && background === 0) || (isOpen && isPlaced)) return next(e)
     const waiting = running.filter(row => row.isWaiting || row.status === 'waiting').length
     const tail = [
-      `agents: ${running.length} running`,
-      waiting > 0 ? `${waiting} waiting for you` : undefined,
-      background > 0 ? `${background} in background` : undefined,
+      `agents: ${running.length} ${tr('running', 'rodando')}`,
+      waiting > 0 ? `${waiting} ${tr('waiting for you', 'esperando você')}` : undefined,
+      background > 0 ? `${background} ${tr('in background', 'em background')}` : undefined,
     ]
       .filter(part => part !== undefined)
       .join(' · ')
@@ -816,11 +840,11 @@ export const register: Register = on => {
       stopped: all.filter(row => row.status === 'killed').length,
     }
     const summary: [string, string][] = [
-      [`${counts.running} running`, 'claude'],
-      [`${counts.waiting} waiting for you`, 'warning'],
-      [`${counts.done} done`, 'success'],
-      [`${counts.failed} failed`, 'error'],
-      [`${counts.stopped} stopped`, 'error'],
+      [`${counts.running} ${tr('running', 'rodando')}`, 'claude'],
+      [`${counts.waiting} ${tr('waiting for you', 'esperando você')}`, 'warning'],
+      [`${counts.done} ${tr('done', counts.done === 1 ? 'concluído' : 'concluídos')}`, 'success'],
+      [`${counts.failed} ${tr('failed', 'com falha')}`, 'error'],
+      [`${counts.stopped} ${tr('stopped', counts.stopped === 1 ? 'parado' : 'parados')}`, 'error'],
     ]
     const parts = summary.filter(([text]) => !text.startsWith('0 '))
     const width = Math.max(24, e.props.bodyColumns)
@@ -832,7 +856,7 @@ export const register: Register = on => {
     }
 
     const taskBar = (row: Row, cells: number) => {
-      if (row.tasks === undefined) return <Text dimColor>no task list</Text>
+      if (row.tasks === undefined) return <Text dimColor>{tr('no task list', 'sem lista de tarefas')}</Text>
       const filled = Math.round((row.tasks.done / row.tasks.total) * cells)
       return (
         <Box>
@@ -846,7 +870,7 @@ export const register: Register = on => {
     const stopButton = (row: Row) =>
       row.id === MAIN || isDone(row) ? null : (
         <Button key={`stop-${row.id}`} plain onPress={() => void stopAgent($, row)}>
-          <Text color="error">{`${NB}[stop]`}</Text>
+          <Text color="error">{`${NB}[${tr('stop', 'parar')}]`}</Text>
         </Button>
       )
 
@@ -861,11 +885,11 @@ export const register: Register = on => {
 
     // tail: the file's age in a card, its state word in the focused timeline.
     const fileLine = (owner: Row, file: FileHit, prefix: string, nameWidth: number, tail: 'age' | 'word') => {
-      const [mark, color, word] = KIND[file.kind]
+      const [mark, color, word] = kindInfo(file.kind)
       const isFresh = now - file.at < FRESH_MS
       const hasConflict = file.conflicts.length > 0
       const end = hasConflict
-        ? ` ⚠ also: ${clip(file.conflicts.map(nameOf).join(', '), 18)}`
+        ? ` ⚠ ${tr('also', 'também')}: ${clip(file.conflicts.map(nameOf).join(', '), 18)}`
         : tail === 'age'
           ? ` ${age(now - file.at).padStart(5)}`
           : ` ${word}`
@@ -889,14 +913,14 @@ export const register: Register = on => {
     const statusLine = (row: Row, guide: string) => {
       const isWaiting = row.isWaiting || row.status === 'waiting'
       const [text, color] = isWaiting
-        ? ['needs your approval', 'warning']
+        ? [tr('needs your confirmation', 'precisa da sua confirmação'), 'warning']
         : row.status === 'failed'
-          ? ['failed', 'error']
+          ? [tr('failed', 'falhou'), 'error']
           : row.status === 'killed'
             ? [stopLabel(row), 'error']
             : isDone(row)
-              ? ['done', 'success']
-            : [`now: ${row.step ?? row.activity ?? 'starting'}`, 'claude']
+              ? [tr('done', 'concluído'), 'success']
+            : [`${tr('now', 'agora')}: ${row.step ?? row.activity ?? tr('starting', 'começando')}`, 'claude']
       return (
         <Box>
           <Text color="subtle">{nb(guide)}</Text>
@@ -960,7 +984,7 @@ export const register: Register = on => {
             <Text color="subtle">{nb(head)}</Text>
             <Text color={color}>{`${glyph}${NB}`}</Text>
             {nameButton(row, row.description, isDone(row), toggle(row))}
-            {conflicts && <Text color="warning">{`${NB}⚠ conflict`}</Text>}
+            {conflicts && <Text color="warning">{`${NB}⚠ ${tr('conflict', 'conflito')}`}</Text>}
             {row.status === 'killed' && <Text color="error">{nb(` [${stopLabel(row)}]`)}</Text>}
             {stopButton(row)}
           </Box>
@@ -1012,7 +1036,7 @@ export const register: Register = on => {
                 })}
                 {row.files.some(file => file.conflicts.length > 0) ? <Text color="warning">⚠</Text> : <Text>{NB}</Text>}
                 {row.tasks === undefined ? <Text dimColor>{nb(elapsed((row.endedAt ?? now) - row.startedAt))}</Text> : taskBar(row, MINI_CELLS)}
-                {eta !== undefined && <Text dimColor>{nb(` ${eta.replace(' left', '')}`)}</Text>}
+                {eta !== undefined && <Text dimColor>{nb(` ${eta.replace(tr(' left', ' restantes'), '')}`)}</Text>}
                 {stopButton(row)}
               </Box>
             )
@@ -1020,7 +1044,7 @@ export const register: Register = on => {
           {focus !== undefined && (
             <Box flexDirection="column" marginTop={1}>
               <Text color="claude" wrap="truncate-end">
-                {`── ${clip(focus.description, 24)}${focus.id === pinned ? ' (pinned)' : ''} · ${focus.step ?? focus.activity ?? ''}`}
+                {`── ${clip(focus.description, 24)}${focus.id === pinned ? tr(' (pinned)', ' (fixado)') : ''} · ${focus.step ?? focus.activity ?? ''}`}
               </Text>
               {files.map(file => fileLine(focus, file, `${age(now - file.at).padStart(5)} `, Math.max(10, width - 6 - 2 - 10 - 10), 'word'))}
               {Array.from({ length: FOCUS_FILES - files.length }, () => (
@@ -1042,7 +1066,7 @@ export const register: Register = on => {
       if (running.length + ended.length === 0) return null
       const kindOf = (job: Job) => nb(job.kind.padEnd(9))
       const indent = nb(' '.repeat(11))
-      const title = `── background${running.length > 0 ? ` · ${running.length} running` : ''} `
+      const title = `── ${tr('in background', 'em background')}${running.length > 0 ? ` · ${running.length} ${tr('running', 'rodando')}` : ''} `
       return (
         <Box flexDirection="column" marginTop={1}>
           <Text color={running.length > 0 ? 'claude' : 'subtle'} wrap="truncate-end">
@@ -1052,11 +1076,16 @@ export const register: Register = on => {
             const left = job.deadline === undefined ? undefined : job.deadline - now
             const meta = [
               elapsed(now - job.startedAt),
-              left === undefined ? undefined : left > 0 ? `expires in ${elapsed(left)}` : 'expiring',
+              left === undefined ? undefined : left > 0 ? `${tr('expires in', 'expira em')} ${elapsed(left)}` : tr('expiring', 'expirando'),
               nameOf(job.owner),
             ].filter(part => part !== undefined)
             const detail =
-              job.last ?? (job.kind === 'shell' ? 'no output yet' : job.kind === 'monitor' ? 'waiting for the first event' : 'progress in /workflows')
+              job.last ??
+              (job.kind === 'shell'
+                ? tr('no output yet', 'sem saída ainda')
+                : job.kind === 'monitor'
+                  ? tr('waiting for the first event', 'esperando o primeiro evento')
+                  : tr('progress in /workflows', 'progresso em /workflows'))
             const quiet = now - (job.lastOutputAt ?? job.startedAt)
             const isStale = job.kind === 'shell' && quiet > STALE_MS
             const eta = jobEta(job)
@@ -1075,7 +1104,7 @@ export const register: Register = on => {
                   <Text dimColor wrap="truncate-end">{nb(` · ${meta.join(' · ')}`)}</Text>
                   {!job.isStoppedByYou && (
                     <Button key={`stop-job-${job.id}`} plain onPress={() => void stopJob($, job)}>
-                      <Text color="error">{`${NB}[stop]`}</Text>
+                      <Text color="error">{`${NB}[${tr('stop', 'parar')}]`}</Text>
                     </Button>
                   )}
                 </Box>
@@ -1090,7 +1119,7 @@ export const register: Register = on => {
                       <Text dimColor>{nb(' · ')}</Text>
                     </Box>
                   )}
-                  {isStale && <Text color="warning">{nb(`no output for ${elapsed(quiet)} · `)}</Text>}
+                  {isStale && <Text color="warning">{nb(`${tr('no output for', 'sem saída há')} ${elapsed(quiet)} · `)}</Text>}
                   <Text dimColor wrap="truncate-end">{clip(detail, 200)}</Text>
                 </Box>
               </Box>
@@ -1101,15 +1130,15 @@ export const register: Register = on => {
             const how =
               job.status === 'killed'
                 ? job.isStoppedByYou
-                  ? 'stopped by you'
+                  ? tr('stopped by you', 'parado por você')
                   : job.endsWithOwner
-                    ? 'ended with the agent'
-                    : 'interrupted'
+                    ? tr('ended with the agent', 'encerrado com o agent')
+                    : tr('interrupted', 'interrompido')
                 : job.exitCode !== undefined
-                  ? `exited ${job.exitCode}`
+                  ? `${tr('exited', 'saiu')} ${job.exitCode}`
                   : job.status === 'failed'
-                    ? 'failed'
-                    : 'done'
+                    ? tr('failed', 'falhou')
+                    : tr('done', 'concluído')
             return (
               <Box>
                 <Text color={color}>{`${glyph}${NB}`}</Text>
@@ -1131,7 +1160,7 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column">
         {all.length === 0 ? (
-          !hasJobs && <Text dimColor>Nothing running right now</Text>
+          !hasJobs && <Text dimColor>{tr('Nothing running now', 'Nada rodando agora')}</Text>
         ) : (
           <Box>
             {parts.map(([text, color], index) => (
@@ -1139,7 +1168,7 @@ export const register: Register = on => {
             ))}
             {(all.some(isDone) || [...jobs.values()].some(job => job.status !== 'running')) && (
               <Button key="clear" plain onPress={() => clearDone($)}>
-                <Text dimColor>{`${NB}${NB}[clear]`}</Text>
+                <Text dimColor>{`${NB}${NB}[${tr('clear', 'limpar')}]`}</Text>
               </Button>
             )}
           </Box>
@@ -1148,7 +1177,7 @@ export const register: Register = on => {
         {background()}
         {all.length === 0 && [...jobs.values()].some(job => job.status !== 'running') && (
           <Button key="clear-jobs" plain onPress={() => clearDone($)}>
-            <Text dimColor>[clear]</Text>
+            <Text dimColor>{tr('[clear]', '[limpar]')}</Text>
           </Button>
         )}
       </Box>

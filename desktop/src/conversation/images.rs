@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use crate::shell::Desktop;
 use crate::theme::{Appearance, Palette, focus_overlay::{FocusMode, FocusOverlay, close_focus, open_focus}};
 use gpui::{
@@ -157,7 +158,7 @@ impl ConversationImage {
                                     app.attach_downloaded_image_to(session, original, &label, window, cx);
                                 }
                                 Err(_) => {
-                                    app.store.notice = Some("The image could not be loaded.".into());
+                                    app.store.notice = Some(tr("The image could not be loaded.").into());
                                     cx.notify();
                                 }
                             });
@@ -171,7 +172,7 @@ impl ConversationImage {
 }
 
 pub(super) fn attach_thumbnail(path: PathBuf, desktop: WeakEntity<Desktop>) -> impl IntoElement {
-    thumbnail_action(ConversationImage::Local(path), "Image".into(), desktop)
+    thumbnail_action(ConversationImage::Local(path), tr("Image").into(), desktop)
 }
 
 pub(super) fn thumbnail_action(
@@ -190,7 +191,7 @@ pub(super) fn thumbnail_action(
         .child(
             super::action("attach-thumbnail", "Attach image to message")
                 .icon(gpui_kit_assets::IconName::ArrowUp)
-                .tooltip("Attach image to message")
+                .tooltip(tr("Attach image to message"))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     image.attach(None, &label, &desktop, window, cx);
@@ -251,7 +252,7 @@ pub(super) fn open_drawing(
     window: &mut Window,
     cx: &mut App,
 ) {
-    ImageViewer::open(ViewerImage::Drawing(image), "Drawing for this explanation".into(), desktop, false, window, cx);
+    ImageViewer::open(ViewerImage::Drawing(image), tr("Drawing for this explanation").into(), desktop, false, window, cx);
 }
 
 impl ImageViewer {
@@ -263,7 +264,7 @@ impl ImageViewer {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let label = if label.is_empty() { "Image".into() } else { label };
+        let label = if label.is_empty() { tr("Image").into() } else { label };
         let palette = desktop.upgrade().map_or_else(
             || Palette::new(Appearance::Light),
             |entity| entity.read(cx).palette,
@@ -410,7 +411,7 @@ impl Render for ImageViewer {
                                 .with_fallback(|| {
                                     div()
                                         .p(px(12.))
-                                        .child("The image could not be loaded.")
+                                        .child(tr("The image could not be loaded."))
                                         .into_any_element()
                                 }),
                         ),
@@ -436,7 +437,7 @@ impl ImageViewer {
                     .small()
                     .ghost()
                     .icon(gpui_kit_assets::IconName::ArrowUp)
-                    .label("Attach to message")
+                    .label(tr("Attach to message"))
                     .on_click(move |_, window, cx| {
                         let Some(view) = view.upgrade() else { return; };
                         let view = view.read(cx);
@@ -513,7 +514,7 @@ impl Asset for RemoteOriginal {
 }
 
 fn download(url: &str) -> Result<Arc<Image>, ImageCacheError> {
-    let failed = || ImageCacheError::Asset("The image could not be downloaded.".into());
+    let failed = || ImageCacheError::Asset(tr("The image could not be downloaded.").into());
     let output = Command::new("curl")
         .args([
             "-q",
@@ -627,6 +628,8 @@ struct Budget {
     entries: Vec<Entry>,
     epoch: u64,
     epoch_scheduled: bool,
+    // The epoch whose pass left every entry resolved; until a new entry or epoch, another pass changes nothing.
+    settled: Option<u64>,
 }
 
 impl Global for Budget {}
@@ -638,16 +641,25 @@ impl Budget {
     fn touch(key: Key, window: &mut Window, cx: &mut App) {
         let budget = cx.default_global::<Self>();
         let epoch = budget.epoch;
-        match budget.entries.iter_mut().find(|entry| entry.key == key) {
-            Some(entry) => entry.used = epoch,
-            None => budget.entries.push(Entry { key, item: None, bytes: 0, resolved: false, used: epoch }),
-        }
+        let added = match budget.entries.iter_mut().find(|entry| entry.key == key) {
+            Some(entry) => {
+                entry.used = epoch;
+                false
+            }
+            None => {
+                budget.entries.push(Entry { key, item: None, bytes: 0, resolved: false, used: epoch });
+                true
+            }
+        };
         if !std::mem::replace(&mut budget.epoch_scheduled, true) {
             window.on_next_frame(|_, cx| {
                 let budget = cx.default_global::<Self>();
                 budget.epoch += 1;
                 budget.epoch_scheduled = false;
             });
+        }
+        if !added && budget.settled == Some(epoch) {
+            return;
         }
         let mut entries = std::mem::take(&mut budget.entries);
         for entry in entries.iter_mut().filter(|entry| !entry.resolved) {
@@ -671,7 +683,9 @@ impl Budget {
             total -= entry.bytes;
             evicted.push(entry);
         }
-        cx.default_global::<Self>().entries = kept;
+        let budget = cx.default_global::<Self>();
+        budget.settled = kept.iter().all(|entry| entry.resolved).then_some(epoch);
+        budget.entries = kept;
         for entry in evicted {
             entry.release(window, cx);
         }
@@ -797,7 +811,9 @@ impl ImageCache for Images {
             let item = ImageCacheItem::new(source, cx);
             let image = item.use_image(window);
             let entry = Entry { key: key.clone(), item: Some(item), bytes: 0, resolved: false, used: 0 };
-            cx.default_global::<Budget>().entries.push(entry);
+            let budget = cx.default_global::<Budget>();
+            budget.entries.push(entry);
+            budget.settled = None;
             image
         });
         Budget::touch(key, window, cx);

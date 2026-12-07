@@ -1,9 +1,11 @@
 import { Card } from './card.tsx';
+import { tr } from '../i18n.ts';
 import { InlineText } from '../InlineText.tsx';
 import { defineUi } from './define.ts';
-import { SAY, timeAt } from './loose.ts';
+import { timeAt } from './loose.ts';
 import { pop, rise, type Stage } from './motion.ts';
 import { schema, type Data } from './timeline.schema.ts';
+import { STEP_STATUS } from './steps.tsx';
 
 const DRAW = [0.65, 0, 0.35, 1] as const; // EASE_DRAW
 const center = (el: Element) => {
@@ -32,7 +34,7 @@ const enter: Stage = (root) => {
 function Timeline({ b }: { b: Data }) {
   const dated = b.items.some((it) => it.date);
   return (
-    <Card title={b.title} label="Timeline" stage={enter} className={`ub-tl${dated ? '' : ' ub-nod'}`}>
+    <Card title={b.title} label={tr('Timeline')} stage={enter} className={`ub-tl${dated ? '' : ' ub-nod'}`}>
       <ol className="ub-tl-l">
         {b.items.map((it, i) => {
           const nx = b.items[i + 1]?.state;
@@ -46,8 +48,8 @@ function Timeline({ b }: { b: Data }) {
               <div className="ub-tl-c">
                 <span className="ub-tl-t">
                   <InlineText>{it.title}</InlineText>
-                  {it.state === 'now' && <span className="ub-tl-now" aria-hidden="true">Now</span>}
-                  {it.state && <span className="ub-sr">, {SAY[it.state]}</span>}
+                  {it.state === 'now' && <span className="ub-tl-now" aria-hidden="true">{tr('Now')}</span>}
+                  {it.state && <span className="ub-sr">, {STEP_STATUS[it.state]}</span>}
                 </span>
                 {it.detail && <span className="ub-tl-x"><InlineText>{it.detail}</InlineText></span>}
               </div>
@@ -59,4 +61,4 @@ function Timeline({ b }: { b: Data }) {
   );
 }
 
-export const timeline = defineUi({ schema, Component: Timeline, label: 'Building timeline…' });
+export const timeline = defineUi({ schema, Component: Timeline, label: tr('Building timeline…') });

@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect } from 'react';
 import { useStore } from './store.ts';
 
@@ -14,7 +15,7 @@ export function announce(text: string) {
   const r = region;
   // Cleared first and set a frame later, so a fresh region or a repeated text is still read.
   r.textContent = '';
-  requestAnimationFrame(() => (r.textContent = text));
+  requestAnimationFrame(() => (r.textContent = tr(text)));
 }
 
 // A visual or prototype card while its input streams: one note when writing starts and one when it ends, never per KB.

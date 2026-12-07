@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { pref } from '../bits.tsx';
 import { onTheme, tick } from '../led.tsx';
 import { reduceMotion, subscribe as onPerf } from '../perf.ts';
@@ -612,7 +613,7 @@ export class Game {
 
   private hud(dt: number) {
     if (this.flash > 0) this.flash -= dt;
-    const sc = pad(this.score), hi = `HI ${pad(this.best)}`, hint = this.t < this.hintUntil;
+    const sc = pad(this.score), hi = tr('HI {score}', { score: pad(this.best) }), hint = this.t < this.hintUntil;
     if (sc !== this.shown.sc) this.sc.textContent = this.shown.sc = sc;
     if (hi !== this.shown.hi) this.hi.textContent = this.shown.hi = hi;
     if (hint !== this.shown.hint) this.hint.toggleAttribute('data-on', (this.shown.hint = hint));

@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { tr } from './i18n.ts';
+import { say } from './modelText.ts';
 import { mkdir, open, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
@@ -7,6 +9,7 @@ import { oneLine } from './text.ts';
 import { fullText } from './stretch.ts';
 import { ask, type Asking } from './titles.ts';
 import { CACHE_DIR } from './config.ts';
+import { accountEnv, accountForFolder } from './claudeAccounts.ts';
 
 const HOME = homedir();
 const CLAUDE = process.env.CLAUDE_CONFIG_DIR || join(HOME, '.claude');
@@ -292,9 +295,12 @@ async function scanGlobal(): Promise<Group[]> {
 }
 
 // .claude/skills in the session folder and its parents, below home (home's own is My skills).
-async function scanProject(cwd: string): Promise<Group | null> {
+async function scanProject(cwd: string, accountId = 'main'): Promise<Group | null> {
   const dirs: string[] = [];
-  for (let d = resolve(cwd); d.startsWith(HOME + '/') && dirs.length < 8; d = dirname(d)) dirs.push(join(d, '.claude', 'skills'));
+  for (let d = resolve(cwd); d !== HOME && d !== dirname(d) && dirs.length < 8; d = dirname(d)) {
+    if (accountId === 'main' ? !d.startsWith(HOME + '/') : (await accountForFolder(d)).id !== accountId) break;
+    dirs.push(join(d, '.claude', 'skills'));
+  }
   const raws = (await Promise.all(dirs.map((d) => skillsIn(d)))).flat();
   return raws.length ? { origin: { key: 'project', label: 'This project', kind: 'project' }, prefix: '', slash: true, raws } : null;
 }
@@ -359,7 +365,14 @@ function cached<T>(hit: Cached<T> | null | undefined, load: () => Promise<T>): C
 }
 
 // Every skill on disk, keyed by the slash names the session's CLI actually offers.
-export async function skillCatalog(cwd: string | null, slashNames: string[]): Promise<SkillCatalog> {
+export async function skillCatalog(cwd: string | null, slashNames: string[], accountId = 'main'): Promise<SkillCatalog> {
+  if (accountId !== 'main') {
+    const raws = await skillsIn(join(accountEnv(accountId).CLAUDE_CONFIG_DIR!, 'skills'));
+    const groups: Group[] = [{ origin: { key: 'user', label: 'My skills', kind: 'user' }, prefix: '', slash: true, raws }];
+    const project = cwd && await scanProject(cwd, accountId);
+    if (project) groups.push(project);
+    return build(groups, new Set(slashNames), new Map());
+  }
   global = cached(global, scanGlobal);
   let project: Promise<Group | null> = Promise.resolve(null);
   if (cwd) {
@@ -439,25 +452,36 @@ const PICKS = 5;
 const TITLES = 30;
 const CATALOG_DESC = 140;
 const TIMEOUT_MS = 45_000;
-const SYSTEM = 'You pick agent skills (instruction files a coding agent reads) that fit what a user is working on. Reply with JSON only, no prose and no code fence.';
+const pickSystem = () => say('You pick agent skills (instruction files a coding agent reads) that fit what a user is working on. Reply with JSON only, no prose and no code fence.',
+  'Você escolhe skills de agente (arquivos de instruções que um agente de programação lê) que servem ao que um usuário está fazendo. Responda só com JSON, sem prosa e sem cerca de código.');
+
+const draftLine = (draft: string) => `${say('Draft being typed', 'Rascunho sendo digitado')}: ${draft}`;
+const chatLines = (ctx: SkillContext) => {
+  const turns = ctx.turns.map((t) => `${say('User', 'Usuário')}: ${oneLine(t.prompt, 700)}\n${say('Agent reply, last part', 'Resposta do agente, parte final')}: ${t.reply.trim() ? oneLine(fullText(t.reply).slice(-600), 600) : say('(no reply text)', '(resposta sem texto)')}`);
+  return [
+    ctx.titles.length ? `${say('Session chapters, oldest first', 'Capítulos da sessão, do mais antigo ao mais novo')}: ${ctx.titles.slice(-TITLES).map((t) => oneLine(t, 80)).join(' · ')}` : '',
+    turns.length ? `${say('Recent turns, oldest first', 'Turnos recentes, do mais antigo ao mais novo')}:\n${turns.join('\n\n')}` : '',
+  ];
+};
+const catalogHead = () => say('Catalog (key: description):', 'Catálogo (chave: descrição):');
+const skillKey = () => say('Skill key', 'Chave da skill');
 
 function promptFor(ctx: SkillContext, skills: SkillInfo[]) {
-  const turns = ctx.turns.map((t) => {
-    const reply = t.reply.trim() ? oneLine(fullText(t.reply).slice(-600), 600) : '(no reply text)';
-    return `User: ${oneLine(t.prompt, 700)}\nAgent reply, last part: ${reply}`;
-  });
   const catalog = skills.map((s) => `${s.key}: ${oneLine(s.desc, CATALOG_DESC) || s.name}`);
   return [
-    `Pick at most ${PICKS} skills from the catalog that would clearly help with what the user is doing or about to do, best first.`,
-    'The draft the user is typing now matters most; the session so far gives context. Skip loose matches; an empty list is a fine answer.',
-    `For each pick, "why" is one short sentence (at most 16 words) on how it helps, written in the same language as the user's messages.`,
-    'Answer with a JSON array like [{"key":"gsap-core","why":"..."}], using keys exactly as the catalog writes them.',
+    say(`Pick at most ${PICKS} skills from the catalog that would clearly help with what the user is doing or about to do, best first.`,
+      `Escolha no máximo ${PICKS} skills do catálogo que claramente ajudariam no que o usuário está fazendo ou vai fazer, a melhor primeiro.`),
+    say('The draft the user is typing now matters most; the session so far gives context. Skip loose matches; an empty list is a fine answer.',
+      'O rascunho que o usuário digita agora é o que mais importa; a sessão até aqui dá contexto. Pule o que combina pouco; uma lista vazia é uma boa resposta.'),
+    say(`For each pick, "why" is one short sentence (at most 16 words) on how it helps, written in the same language as the user's messages.`,
+      'Em cada escolha, "why" é uma frase curta (até 16 palavras) sobre como ela ajuda, no mesmo idioma das mensagens do usuário.'),
+    say('Answer with a JSON array like [{"key":"gsap-core","why":"..."}], using keys exactly as the catalog writes them.',
+      'Responda com um array JSON como [{"key":"gsap-core","why":"..."}], com as chaves exatamente como o catálogo escreve.'),
     '',
-    `Draft being typed: ${ctx.draft.trim() ? oneLine(ctx.draft, 1500) : '(empty)'}`,
-    ctx.titles.length ? `Session chapters, oldest first: ${ctx.titles.slice(-TITLES).map((t) => oneLine(t, 80)).join(' · ')}` : '',
-    turns.length ? `Recent turns, oldest first:\n${turns.join('\n\n')}` : '',
+    draftLine(ctx.draft.trim() ? oneLine(ctx.draft, 1500) : say('(empty)', '(vazio)')),
+    ...chatLines(ctx),
     '',
-    'Catalog (key: description):',
+    catalogHead(),
     catalog.join('\n'),
   ].filter((l, i, a) => l || a[i - 1]).join('\n');
 }
@@ -491,41 +515,41 @@ export class SkillSuggest {
   private q: Asking | null = null;
 
   // null: superseded by a newer request or stopped.
-  async run(catalog: SkillCatalog, ctx: SkillContext, provider: Provider): Promise<{ picks: SkillPick[]; error?: string } | null> {
+  async run(catalog: SkillCatalog, ctx: SkillContext, provider: Provider, accountId = 'main'): Promise<{ picks: SkillPick[]; error?: string } | null> {
     const n = this.stop();
-    if (!ctx.draft.trim() && !ctx.turns.length) return { picks: [], error: 'Write what you want to do first, then ask again' };
-    if (!catalog.skills.length) return { picks: [], error: 'No skills found on this machine' };
+    if (!ctx.draft.trim() && !ctx.turns.length) return { picks: [], error: tr('Write what you want to do first, then ask again') };
+    if (!catalog.skills.length) return { picks: [], error: tr('No skills found on this machine') };
     const t0 = performance.now();
     let text: string | null = null;
     try {
-      text = await ask(promptFor(ctx, catalog.skills), (q) => n === this.n && (this.q = q), SYSTEM, { provider, maxTokens: 800, timeoutMs: TIMEOUT_MS });
+      text = await ask(promptFor(ctx, catalog.skills), (q) => n === this.n && (this.q = q), pickSystem(), { provider, accountId, maxTokens: 800, timeoutMs: TIMEOUT_MS });
     } catch (e) {
       if (n === this.n) console.error(`skills: suggestion failed: ${e instanceof Error ? e.message : String(e)}`);
     }
     if (n !== this.n) return null;
-    if (text === null) return { picks: [], error: "Couldn't get suggestions, try again" };
+    if (text === null) return { picks: [], error: tr("Couldn't get suggestions, try again") };
     const picks = parse(text, catalog.skills);
     console.log(`skills: suggested ${picks.length} of ${catalog.skills.length} (${provider}) in ${Math.round(performance.now() - t0)} ms`);
     return { picks };
   }
 
   // Shortlists from every full description, then reads the candidates' files and ranks them. step reports each stage.
-  async runDeep(catalog: SkillCatalog, ctx: SkillContext, deep: SkillDeep, provider: Provider, step: (i: number) => void): Promise<{ picks: SkillPick[]; error?: string } | null> {
+  async runDeep(catalog: SkillCatalog, ctx: SkillContext, deep: SkillDeep, provider: Provider, step: (i: number) => void, accountId = 'main'): Promise<{ picks: SkillPick[]; error?: string } | null> {
     const n = this.stop();
-    if (!deep.note.trim()) return { picks: [], error: 'Describe what you want to do first' };
-    if (!catalog.skills.length) return { picks: [], error: 'No skills found on this machine' };
+    if (!deep.note.trim()) return { picks: [], error: tr('Describe what you want to do first') };
+    if (!catalog.skills.length) return { picks: [], error: tr('No skills found on this machine') };
     const t0 = performance.now();
     const track = (q: Asking | null) => n === this.n && (this.q = q);
     const failed = (e: unknown) => n === this.n && console.error(`skills: deep suggestion failed: ${e instanceof Error ? e.message : String(e)}`);
     step(1);
     let text: string | null = null;
     try {
-      text = await ask(shortlistPrompt(ctx, deep.note, catalog.skills), track, SYSTEM, { provider, maxTokens: 1000, timeoutMs: DEEP_TIMEOUT_MS });
+      text = await ask(shortlistPrompt(ctx, deep.note, catalog.skills), track, pickSystem(), { provider, accountId, maxTokens: 1000, timeoutMs: DEEP_TIMEOUT_MS });
     } catch (e) {
       failed(e);
     }
     if (n !== this.n) return null;
-    if (text === null) return { picks: [], error: "Couldn't search the skills, try again" };
+    if (text === null) return { picks: [], error: tr("Couldn't search the skills, try again") };
     const byKey = new Map(catalog.skills.map((s) => [s.key, s]));
     const shortlist = parseKeys(text).flatMap((k) => byKey.get(k) ?? []).slice(0, SHORTLIST);
     if (!shortlist.length) return { picks: [] };
@@ -535,12 +559,12 @@ export class SkillSuggest {
     step(3);
     text = null;
     try {
-      text = await ask(rankPrompt(ctx, deep.note, read), track, SYSTEM, { provider, model: DEEP_MODEL, maxTokens: 1000, timeoutMs: DEEP_TIMEOUT_MS });
+      text = await ask(rankPrompt(ctx, deep.note, read), track, pickSystem(), { provider, accountId, model: DEEP_MODEL, maxTokens: 1000, timeoutMs: DEEP_TIMEOUT_MS });
     } catch (e) {
       failed(e);
     }
     if (n !== this.n) return null;
-    if (text === null) return { picks: [], error: "Couldn't rank the skills, try again" };
+    if (text === null) return { picks: [], error: tr("Couldn't rank the skills, try again") };
     const picks = parse(text, shortlist);
     console.log(`skills: deep suggested ${picks.length} of ${shortlist.length} shortlisted (${provider}) in ${Math.round(performance.now() - t0)} ms`);
     return { picks };
@@ -561,37 +585,41 @@ const DEEP_TIMEOUT_MS = 90_000;
 const DEEP_MODEL = 'claude-sonnet-5-5';
 
 function deepContext(ctx: SkillContext, note: string) {
-  const turns = ctx.turns.map((t) => `User: ${oneLine(t.prompt, 700)}\nAgent reply, last part: ${t.reply.trim() ? oneLine(fullText(t.reply).slice(-600), 600) : '(no reply text)'}`);
   return [
-    `What the user wants, in their words: ${oneLine(note, 2000)}`,
-    ctx.draft.trim() ? `Draft being typed: ${oneLine(ctx.draft, 1500)}` : '',
-    ctx.titles.length ? `Session chapters, oldest first: ${ctx.titles.slice(-TITLES).map((t) => oneLine(t, 80)).join(' · ')}` : '',
-    turns.length ? `Recent turns, oldest first:\n${turns.join('\n\n')}` : '',
+    `${say('What the user wants, in their words', 'O que o usuário quer, nas palavras dele')}: ${oneLine(note, 2000)}`,
+    ctx.draft.trim() ? draftLine(oneLine(ctx.draft, 1500)) : '',
+    ...chatLines(ctx),
   ].filter(Boolean).join('\n');
 }
 
 function shortlistPrompt(ctx: SkillContext, note: string, skills: SkillInfo[]) {
   return [
-    `List up to ${SHORTLIST} catalog keys of skills that could help with what the user wants, best first.`,
-    'Cast a wide net: include any skill that may fit, since a later step reads each one in full. The user\'s own words matter most.',
-    'Answer with a JSON array of keys like ["gsap-core","animate"], using keys exactly as the catalog writes them.',
+    say(`List up to ${SHORTLIST} catalog keys of skills that could help with what the user wants, best first.`,
+      `Liste até ${SHORTLIST} chaves do catálogo, de skills que poderiam ajudar no que o usuário quer, a melhor primeiro.`),
+    say('Cast a wide net: include any skill that may fit, since a later step reads each one in full. The user\'s own words matter most.',
+      'Seja abrangente: inclua toda skill que possa servir, porque um passo seguinte lê cada uma inteira. As palavras do próprio usuário são o que mais importa.'),
+    say('Answer with a JSON array of keys like ["gsap-core","animate"], using keys exactly as the catalog writes them.',
+      'Responda com um array JSON de chaves como ["gsap-core","animate"], exatamente como o catálogo as escreve.'),
     '',
     deepContext(ctx, note),
     '',
-    'Catalog (key: description):',
+    catalogHead(),
     skills.map((s) => `${s.key}: ${oneLine(s.desc, DEEP_DESC) || s.name}`).join('\n'),
   ].join('\n');
 }
 
 function rankPrompt(ctx: SkillContext, note: string, read: { s: SkillInfo; text: string }[]) {
   return [
-    `Pick at most ${PICKS} of the skills below that would clearly help with what the user wants, best first. Skip loose matches; an empty list is a fine answer.`,
-    `For each pick, "why" is one short sentence (at most 16 words) on how it helps, written in the same language as the user's words.`,
-    'Answer with a JSON array like [{"key":"gsap-core","why":"..."}], using keys exactly as given.',
+    say(`Pick at most ${PICKS} of the skills below that would clearly help with what the user wants, best first. Skip loose matches; an empty list is a fine answer.`,
+      `Escolha no máximo ${PICKS} das skills abaixo que claramente ajudariam no que o usuário quer, a melhor primeiro. Pule o que combina pouco; uma lista vazia é uma boa resposta.`),
+    say(`For each pick, "why" is one short sentence (at most 16 words) on how it helps, written in the same language as the user's words.`,
+      'Em cada escolha, "why" é uma frase curta (até 16 palavras) sobre como ela ajuda, no mesmo idioma das palavras do usuário.'),
+    say('Answer with a JSON array like [{"key":"gsap-core","why":"..."}], using keys exactly as given.',
+      'Responda com um array JSON como [{"key":"gsap-core","why":"..."}], com as chaves exatamente como dadas.'),
     '',
     deepContext(ctx, note),
     '',
-    read.map(({ s, text }) => `Skill key: ${s.key}\nDescription: ${oneLine(s.desc, DESC_MAX)}\nStart of its file:\n"""\n${text}\n"""`).join('\n\n'),
+    read.map(({ s, text }) => `${skillKey()}: ${s.key}\n${say('Description', 'Descrição')}: ${oneLine(s.desc, DESC_MAX)}\n${say('Start of its file', 'Começo do arquivo')}:\n"""\n${text}\n"""`).join('\n\n'),
   ].join('\n');
 }
 
@@ -609,7 +637,8 @@ function parseKeys(text: string): string[] {
 const ORG_BATCH = 20;
 const ORG_EXCERPT = 1500;
 const ORG_TIMEOUT_MS = 90_000;
-const ORG_SYSTEM = 'You read the start of agent skill files and report who made each one. Reply with JSON only, no prose and no code fence.';
+const orgSystem = () => say('You read the start of agent skill files and report who made each one. Reply with JSON only, no prose and no code fence.',
+  'Você lê o começo de arquivos de skills de agente e informa quem fez cada uma. Responda só com JSON, sem prosa e sem cerca de código.');
 
 type OrgItem = Pending & { text: string; fp: string };
 
@@ -618,12 +647,16 @@ const afterFrontmatter = (text: string, max = ORG_EXCERPT) => text.replace(/^---
 
 function orgPrompt(items: OrgItem[]) {
   return [
-    'For each skill below, find the person, company or project its text names as the author or maker: a byline, "made by", "maintained by", a copyright line, or "the official X skill".',
-    'Do not guess from the topic or from a library or tool the skill only talks about. When the text names no author, use null.',
-    '"quote" is the exact words from that skill\'s text that name the author, copied character for character; use "" with null.',
-    `Answer with a JSON array of ${items.length} objects like [{"key":"...","author":"Name","quote":"..."},{"key":"...","author":null,"quote":""}], using keys exactly as given.`,
+    say('For each skill below, find the person, company or project its text names as the author or maker: a byline, "made by", "maintained by", a copyright line, or "the official X skill".',
+      'Para cada skill abaixo, ache a pessoa, empresa ou projeto que o texto dela nomeia como autor: uma assinatura, "made by" ou "feito por", "maintained by" ou "mantido por", uma linha de copyright, ou "the official X skill" ("a skill oficial de X").'),
+    say('Do not guess from the topic or from a library or tool the skill only talks about. When the text names no author, use null.',
+      'Não adivinhe pelo assunto nem por uma biblioteca ou ferramenta de que a skill só fala. Quando o texto não nomear um autor, use null.'),
+    say('"quote" is the exact words from that skill\'s text that name the author, copied character for character; use "" with null.',
+      '"quote" são as palavras exatas do texto daquela skill que nomeiam o autor, copiadas caractere por caractere e sem traduzir; use "" com null.'),
+    say(`Answer with a JSON array of ${items.length} objects like [{"key":"...","author":"Name","quote":"..."},{"key":"...","author":null,"quote":""}], using keys exactly as given.`,
+      `Responda com um array JSON de ${items.length} objetos como [{"key":"...","author":"Nome","quote":"..."},{"key":"...","author":null,"quote":""}], com as chaves exatamente como dadas.`),
     '',
-    items.map((it) => `Skill key: ${it.key}\nName: ${it.name}\nText:\n"""\n${it.text}\n"""`).join('\n\n'),
+    items.map((it) => `${skillKey()}: ${it.key}\n${say('Name', 'Nome')}: ${it.name}\n${say('Text', 'Texto')}:\n"""\n${it.text}\n"""`).join('\n\n'),
   ].join('\n');
 }
 
@@ -649,13 +682,17 @@ function orgParse(reply: string, items: OrgItem[]) {
 }
 
 const THEME_BATCH = 60;
-const THEME_SYSTEM = 'You sort agent skills (instruction files a coding agent reads) into themes. Reply with JSON only, no prose and no code fence.';
+const themeSystem = () => say('You sort agent skills (instruction files a coding agent reads) into themes. Reply with JSON only, no prose and no code fence.',
+  'Você separa skills de agente (arquivos de instruções que um agente de programação lê) por tema. Responda só com JSON, sem prosa e sem cerca de código.');
 
 function themePrompt(items: ThemePending[]) {
   return [
-    `Put each skill below in the one theme that fits it best. Themes: ${SKILL_THEMES.join(' | ')}.`,
-    'Judge by what the skill helps the agent do. Use "Other" only when no theme fits.',
-    `Answer with a JSON array of ${items.length} objects like [{"key":"...","theme":"UI & design"}], using keys and theme names exactly as given.`,
+    say(`Put each skill below in the one theme that fits it best. Themes: ${SKILL_THEMES.join(' | ')}.`,
+      `Ponha cada skill abaixo no único tema que melhor serve a ela. Temas: ${SKILL_THEMES.join(' | ')}.`),
+    say('Judge by what the skill helps the agent do. Use "Other" only when no theme fits.',
+      'Julgue pelo que a skill ajuda o agente a fazer. Use "Other" só quando nenhum tema servir.'),
+    say(`Answer with a JSON array of ${items.length} objects like [{"key":"...","theme":"UI & design"}], using keys and theme names exactly as given.`,
+      `Responda com um array JSON de ${items.length} objetos como [{"key":"...","theme":"UI & design"}], com as chaves e os nomes de tema exatamente como dados.`),
     '',
     items.map((it) => `${it.key}: ${it.name}. ${oneLine(it.desc, 300)}`).join('\n'),
   ].join('\n');
@@ -684,7 +721,7 @@ export class SkillOrganize {
   private q: Asking | null = null;
 
   // null: stopped or superseded. provider undefined lets ask() pick the signed-in account.
-  async run(catalog: SkillCatalog, provider: Provider | undefined, progress: (done: number, total: number) => void): Promise<{ found: number; checked: number; sorted?: number; error?: string } | null> {
+  async run(catalog: SkillCatalog, provider: Provider | undefined, progress: (done: number, total: number) => void, accountId = 'main'): Promise<{ found: number; checked: number; sorted?: number; error?: string } | null> {
     const n = this.stop();
     const todo = pendingOf.get(catalog) ?? [];
     const themeless = themePendingOf.get(catalog) ?? [];
@@ -709,12 +746,12 @@ export class SkillOrganize {
         if (asked.length) {
           let reply: string | null = null;
           try {
-            reply = await ask(orgPrompt(asked), (q) => n === this.n && (this.q = q), ORG_SYSTEM, { ...(provider ? { provider } : {}), maxTokens: 2000, timeoutMs: ORG_TIMEOUT_MS });
+            reply = await ask(orgPrompt(asked), (q) => n === this.n && (this.q = q), orgSystem(), { provider, accountId, maxTokens: 2000, timeoutMs: ORG_TIMEOUT_MS });
           } catch (e) {
             if (n === this.n) console.error(`skills: organize failed: ${e instanceof Error ? e.message : String(e)}`);
           }
           if (n !== this.n) return null;
-          if (reply === null) return { found, checked: done, error: "Couldn't read the skills, try again" };
+          if (reply === null) return { found, checked: done, error: tr("Couldn't read the skills, try again") };
           got = orgParse(reply, asked);
         }
         const at = Date.now();
@@ -733,12 +770,12 @@ export class SkillOrganize {
         const batch = themeless.slice(i, i + THEME_BATCH);
         let reply: string | null = null;
         try {
-          reply = await ask(themePrompt(batch), (q) => n === this.n && (this.q = q), THEME_SYSTEM, { ...(provider ? { provider } : {}), maxTokens: 2000, timeoutMs: ORG_TIMEOUT_MS });
+          reply = await ask(themePrompt(batch), (q) => n === this.n && (this.q = q), themeSystem(), { provider, accountId, maxTokens: 2000, timeoutMs: ORG_TIMEOUT_MS });
         } catch (e) {
           if (n === this.n) console.error(`skills: sorting by theme failed: ${e instanceof Error ? e.message : String(e)}`);
         }
         if (n !== this.n) return null;
-        if (reply === null) return { found, checked, sorted, error: "Couldn't sort the skills, try again" };
+        if (reply === null) return { found, checked, sorted, error: tr("Couldn't sort the skills, try again") };
         const got = themeParse(reply, batch);
         const at = Date.now();
         for (const it of batch) {

@@ -5,10 +5,11 @@ import { browser } from '../browser.ts';
 import { BROWSER_RECORD } from '../tools.ts';
 import type { BrowserLayers } from '../prompt.ts';
 import { config } from '../config.ts';
+import { say } from '../modelText.ts';
 import { oneLine } from '../text.ts';
 import { livePrompt } from './promptReload.ts';
 import { CHROME } from './mcpMenu.ts';
-import { PROGRESS_NOTE, PROGRESS_TOOL } from './util.ts';
+import { PROGRESS_TOOL, progressNote } from './util.ts';
 
 export const CHROME_TOOL = `mcp__${CHROME}__`;
 const BROWSER_AGENT = 'browser';
@@ -23,26 +24,42 @@ const CHOICE_WAIT_MS = 10 * 60_000;
 export const BROWSER_HOOK_SEC = (CHOICE_WAIT_MS + BROWSER_CHECK_MS) / 1000 + 15;
 // Claude in Chrome tools that only list or pick browsers; the model calls them itself when the user asks.
 const CHROME_PICKS = ['list_connected_browsers', 'select_browser', 'switch_browser'];
-const CHROME_ON_PANEL = "Checked by the app: Claude in Chrome's selected browser is the Browser panel's Chrome, so its calls act on the panel, not the user's own Chrome.";
-const CHROME_RESET = "The Browser panel's Chrome or this session's Claude restarted while Claude in Chrome was checked. Try again.";
-const CHROME_ELSEWHERE = "Claude in Chrome could not be pointed at the Browser panel's Chrome. Try the call again.";
-const OWN_ELSEWHERE = "Claude in Chrome could not be pointed at the user's own Chrome. Try the call again.";
-const NO_CHOICE = 'The user has not chosen a browser for this session, so the call did not run. Do not retry it on your own: ask the user, or go on without the browser.';
-const NO_CHOICE_SAID = (said: string) => `The user did not pick a browser for this session, so the call did not run. On the card they wrote: "${said}". Do not retry it on your own; answer what they wrote.`;
-const SAID = (said: string) => `On the browser card the user also wrote: "${said}"`;
-const PANEL_LATER = 'Background turned on Playwright (panel) for this session. Its tools load when this reply ends, so tell the user and use them in the next reply.';
-const PANEL_LATER_CODEX = "Background turned on Playwright (panel) for this session. It is not in this Codex thread's tools: they arrive when this reply ends and the thread reopens, so tell the user and use them in the next reply.";
-const PANEL_ONLY = "This session uses Background, so Claude in Chrome stays on the Browser panel's Chrome. If the user wants their own Chrome, call mcp__app__browser_choice with choice chrome first.";
-const OWN_ONLY = "This session uses My Chrome, so Claude in Chrome stays off the Browser panel's Chrome. If the user wants the panel, call mcp__app__browser_choice with choice background first.";
-const NO_OWN_CHROME = "The user's own Chrome is not connected to Claude in Chrome. Ask the user to open Chrome with the Claude extension signed in, then try again.";
-const MANY_OWN_CHROME = "More than one of the user's own Chrome browsers is connected. Call list_connected_browsers, ask the user which one to use, then select_browser it.";
-const OWN_WINDOW = (server: string) =>
-  `${server} drives its own Chrome, which would open a window, so the app refused it. Use the Browser panel's tools (mcp__${PANEL_SERVERS.playwright}__*, mcp__${PANEL_SERVERS.devtools}__*); if they are off, ask the user to turn them on in the MCP menu.`;
+const CHROME_ON_PANEL = () => say("Checked by the app: Claude in Chrome's selected browser is the Browser panel's Chrome, so its calls act on the panel, not the user's own Chrome.",
+  'Verificado pelo app: o navegador selecionado no Claude in Chrome é o Chrome do painel do navegador, então as chamadas dele agem no painel, não no Chrome do próprio usuário.');
+const CHROME_RESET = () => say("The Browser panel's Chrome or this session's Claude restarted while Claude in Chrome was checked. Try again.",
+  'O Chrome do painel do navegador ou o Claude desta sessão reiniciou enquanto o Claude in Chrome era verificado. Tente de novo.');
+const CHROME_ELSEWHERE = () => say("Claude in Chrome could not be pointed at the Browser panel's Chrome. Try the call again.",
+  'Não foi possível apontar o Claude in Chrome para o Chrome do painel do navegador. Tente a chamada de novo.');
+const OWN_ELSEWHERE = () => say("Claude in Chrome could not be pointed at the user's own Chrome. Try the call again.",
+  'Não foi possível apontar o Claude in Chrome para o Chrome do próprio usuário. Tente a chamada de novo.');
+const NO_CHOICE = () => say('The user has not chosen a browser for this session, so the call did not run. Do not retry it on your own: ask the user, or go on without the browser.',
+  'O usuário não escolheu um navegador para esta sessão, então a chamada não rodou. Não tente de novo por conta própria: pergunte ao usuário ou siga sem o navegador.');
+const NO_CHOICE_SAID = (said: string) => say(`The user did not pick a browser for this session, so the call did not run. On the card they wrote: "${said}". Do not retry it on your own; answer what they wrote.`,
+  `O usuário não escolheu um navegador para esta sessão, então a chamada não rodou. No card, ele escreveu: "${said}". Não tente de novo por conta própria; responda ao que ele escreveu.`);
+const SAID = (said: string) => say(`On the browser card the user also wrote: "${said}"`, `No card do navegador, o usuário também escreveu: "${said}"`);
+const PANEL_LATER = () => say('Background turned on Playwright (panel) for this session. Its tools load when this reply ends, so tell the user and use them in the next reply.',
+  'Segundo plano ligou o Playwright (painel) para esta sessão. As ferramentas dele carregam quando esta resposta terminar, então avise o usuário e use-as na próxima resposta.');
+const PANEL_LATER_CODEX = () => say("Background turned on Playwright (panel) for this session. It is not in this Codex thread's tools: they arrive when this reply ends and the thread reopens, so tell the user and use them in the next reply.",
+  'Segundo plano ligou o Playwright (painel) para esta sessão. Ele não está nas ferramentas desta thread do Codex: elas chegam quando esta resposta terminar e a thread reabrir, então avise o usuário e use-as na próxima resposta.');
+const PANEL_ONLY = () => say("This session uses Background, so Claude in Chrome stays on the Browser panel's Chrome. If the user wants their own Chrome, call mcp__app__browser_choice with choice chrome first.",
+  'Esta sessão usa Segundo plano, então o Claude in Chrome fica no Chrome do painel do navegador. Se o usuário quiser o próprio Chrome, chame antes mcp__app__browser_choice com choice chrome.');
+const OWN_ONLY = () => say("This session uses My Chrome, so Claude in Chrome stays off the Browser panel's Chrome. If the user wants the panel, call mcp__app__browser_choice with choice background first.",
+  'Esta sessão usa Meu Chrome, então o Claude in Chrome fica fora do Chrome do painel do navegador. Se o usuário quiser o painel, chame antes mcp__app__browser_choice com choice background.');
+const NO_OWN_CHROME = () => say("The user's own Chrome is not connected to Claude in Chrome. Ask the user to open Chrome with the Claude extension signed in, then try again.",
+  'O Chrome do próprio usuário não está conectado ao Claude in Chrome. Peça ao usuário para abrir o Chrome com a extensão do Claude conectada e tente de novo.');
+const MANY_OWN_CHROME = () => say("More than one of the user's own Chrome browsers is connected. Call list_connected_browsers, ask the user which one to use, then select_browser it.",
+  'Mais de um navegador Chrome do próprio usuário está conectado. Chame list_connected_browsers, pergunte ao usuário qual usar e selecione-o com select_browser.');
+const OWN_WINDOW = (server: string) => say(
+  `${server} drives its own Chrome, which would open a window, so the app refused it. Use the Browser panel's tools (mcp__${PANEL_SERVERS.playwright}__*, mcp__${PANEL_SERVERS.devtools}__*); if they are off, ask the user to turn them on in the MCP menu.`,
+  `${server} controla um Chrome próprio, que abriria uma janela, então o app recusou a chamada. Use as ferramentas do painel do navegador (mcp__${PANEL_SERVERS.playwright}__*, mcp__${PANEL_SERVERS.devtools}__*); se estiverem desligadas, peça ao usuário para ligá-las no menu MCP.`);
+const CLAUDE_NOT_HERE = (why: string) => say(`Claude in Chrome cannot run in the Browser panel on this machine. ${why}`, `O Claude in Chrome não pode rodar no painel do navegador nesta máquina. ${why}`);
+const CHROME_SLOW = () => say('Claude in Chrome did not answer in time.', 'O Claude in Chrome não respondeu a tempo.');
 // What browser_choice tells the model once the session has a choice.
-const CHOICE_REPLY: Record<BrowserChoice, string> = {
-  background: 'Browser for this session: Background. Browser tools run in the Browser panel, without a window.',
-  chrome: "Browser for this session: My Chrome. Claude in Chrome acts in the user's own Chrome; Playwright and DevTools still run in the Browser panel, without a window.",
-};
+const CHOICE_REPLY = (choice: BrowserChoice) => (choice === 'background'
+  ? say('Browser for this session: Background. Browser tools run in the Browser panel, without a window.',
+    'Navegador desta sessão: Segundo plano. As ferramentas de navegador rodam no painel do navegador, sem janela.')
+  : say("Browser for this session: My Chrome. Claude in Chrome acts in the user's own Chrome; Playwright and DevTools still run in the Browser panel, without a window.",
+    'Navegador desta sessão: Meu Chrome. O Claude in Chrome age no Chrome do próprio usuário; o Playwright e o DevTools continuam rodando no painel do navegador, sem janela.'));
 // The card's inputs. adds: Background has nothing to run on the panel here, so picking it turns on Playwright (panel).
 export type BrowserCard = { limit: string | null; chrome: boolean; adds: boolean };
 // inUse marks the browser this CLI's calls go to, once that is settled.
@@ -107,8 +124,8 @@ export class BrowserGate {
   // The session's choice, asking once for every call that comes before the answer; said is what the user wrote on that card.
   async choose(signal: AbortSignal): Promise<{ choice: BrowserChoice; said: string }> {
     const said = this.choice ? '' : await (this.asking ??= this.ask(signal));
-    if (signal.aborted) throw new Error('The browser call was cancelled.');
-    if (!this.choice) throw new Error(said ? NO_CHOICE_SAID(said) : NO_CHOICE);
+    if (signal.aborted) throw new Error(say('The browser call was cancelled.', 'A chamada de navegador foi cancelada.'));
+    if (!this.choice) throw new Error(said ? NO_CHOICE_SAID(said) : NO_CHOICE());
     // A Background that came from the Settings default or a restored tab is checked on first use.
     this.panelForBackground();
     return { choice: this.choice, said };
@@ -129,7 +146,7 @@ export class BrowserGate {
 
   // What browser_choice tells the model: the choice, the user's own words, and tools that arrive only after this reply.
   reply({ choice, said }: { choice: BrowserChoice; said: string }) {
-    return [CHOICE_REPLY[choice], said && SAID(said), this.laterNote()].filter(Boolean).join(' ');
+    return [CHOICE_REPLY(choice), said && SAID(said), this.laterNote()].filter(Boolean).join(' ');
   }
 
   // Background would have no tool here, and was not given one before: no Playwright or DevTools server on the panel, and no
@@ -150,7 +167,7 @@ export class BrowserGate {
   // What the model hears while the run it is in still lacks the Playwright (panel) that Background turned on.
   private laterNote() {
     if (!this.panelLater || this.panelLater !== this.host.run()) return '';
-    return this.host.codex() ? PANEL_LATER_CODEX : PANEL_LATER;
+    return this.host.codex() ? PANEL_LATER_CODEX() : PANEL_LATER();
   }
 
   // The browser layers this session's running CLI has on the panel, so the panel keeps Chrome up and shows them.
@@ -186,8 +203,9 @@ export class BrowserGate {
     const chrome = this.claudeOnPanel(l);
     const servers = [PANEL_SERVERS.playwright, PANEL_SERVERS.devtools, ...(chrome ? [CHROME] : [])].map((s) => `mcp__${s}`);
     const tools = [...servers, BROWSER_RECORD, PROGRESS_TOOL, 'Read', 'Grep', 'Glob', 'ToolSearch'];
-    const prompt = livePrompt.browserAgentPromptOf(chrome) + PROGRESS_NOTE;
-    return { [BROWSER_AGENT]: { description: livePrompt.browserAgentDescription, prompt, tools, model: config.browserAgentModel } };
+    const p = livePrompt();
+    const prompt = p.browserAgentPrompt(chrome) + progressNote();
+    return { [BROWSER_AGENT]: { description: p.BROWSER_AGENT_DESCRIPTION, prompt, tools, model: config.browserAgentModel } };
   }
 
   // Asks for the session's choice on its first browser call, then routes the call. Panel calls need Chrome up first, and
@@ -224,7 +242,7 @@ export class BrowserGate {
         return deny(message(err));
       }
     }
-    if (tool === 'claude' && browser.claudeWhyNot) return deny([`Claude in Chrome cannot run in the Browser panel on this machine. ${browser.claudeWhyNot}`, this.laterNote()].filter(Boolean).join(' '));
+    if (tool === 'claude' && browser.claudeWhyNot) return deny([CLAUDE_NOT_HERE(browser.claudeWhyNot), this.laterNote()].filter(Boolean).join(' '));
     const id = this.host.id;
     const q = this.host.q();
     // Held from here until the call ends (Post hooks, turn end or CLI stop), so Chrome cannot idle out under it.
@@ -232,7 +250,7 @@ export class BrowserGate {
     let on: 'panel' | 'pick' = 'panel';
     // A check still running near its deadline denies, so it never runs into the hook's own timeout.
     let late: NodeJS.Timeout | undefined;
-    const deadline = new Promise<never>((_, no) => (late = setTimeout(() => no(new Error('The browser check timed out. Try the call again.')), BROWSER_CHECK_MS + 5000)));
+    const deadline = new Promise<never>((_, no) => (late = setTimeout(() => no(new Error(say('The browser check timed out. Try the call again.', 'A verificação do navegador passou do tempo. Tente a chamada de novo.'))), BROWSER_CHECK_MS + 5000)));
     try {
       if (tool !== 'claude') await Promise.race([browser.ensure(until), deadline]);
       else on = await Promise.race([this.chromeCheck(name, args.deviceId, until, signal), deadline]);
@@ -246,11 +264,11 @@ export class BrowserGate {
     // Its list names browsers "Browser 1, 2…", so the model cannot tell which one is the panel without the id.
     if (on === 'pick' && name === `${CHROME_TOOL}list_connected_browsers`) {
       const device = await browser.claudeDevice().catch(() => null);
-      if (device) return note(`Checked by the app: the Browser panel's Chrome is the browser with deviceId ${device}.`);
+      if (device) return note(say(`Checked by the app: the Browser panel's Chrome is the browser with deviceId ${device}.`, `Verificado pelo app: o Chrome do painel do navegador é o navegador com deviceId ${device}.`));
     }
     if (on === 'panel' && tool === 'claude' && this.chromeNoted !== q) {
       this.chromeNoted = q;
-      return note(CHROME_ON_PANEL);
+      return note(CHROME_ON_PANEL());
     }
     return {};
   }
@@ -265,11 +283,11 @@ export class BrowserGate {
   // panel's extension on the bridge, every connected browser is the user's own and the call runs as in stock Claude Code.
   private async ownChrome(action: string, picked: unknown, until: number, signal: AbortSignal): Promise<HookJSONOutput> {
     const q = this.host.q();
-    if (!q) throw new Error(CHROME_RESET);
+    if (!q) throw new Error(CHROME_RESET());
     const device = await browser.claudeDevice();
     if (CHROME_PICKS.includes(action)) {
-      if (device && action === 'list_connected_browsers') return note(`Checked by the app: deviceId ${device} is the Browser panel's Chrome, not the user's own.`);
-      if (device && picked === device) throw new Error(OWN_ONLY);
+      if (device && action === 'list_connected_browsers') return note(say(`Checked by the app: deviceId ${device} is the Browser panel's Chrome, not the user's own.`, `Verificado pelo app: o deviceId ${device} é o Chrome do painel do navegador, não o do próprio usuário.`));
+      if (device && picked === device) throw new Error(OWN_ONLY());
       return {};
     }
     if (!device) return {};
@@ -277,10 +295,10 @@ export class BrowserGate {
     const used = list.find((b) => b.inUse)?.deviceId;
     if (used && used !== device) return {};
     const own = list.filter((b) => b.deviceId !== device);
-    if (!own.length) throw new Error(NO_OWN_CHROME);
-    if (own.length > 1) throw new Error(MANY_OWN_CHROME);
+    if (!own.length) throw new Error(NO_OWN_CHROME());
+    if (own.length > 1) throw new Error(MANY_OWN_CHROME());
     await this.chromeCall(q, 'select_browser', { deviceId: own[0].deviceId }, until, signal);
-    if ((await this.chromeBrowsers(q, until, signal)).find((b) => b.inUse)?.deviceId !== own[0].deviceId) throw new Error(OWN_ELSEWHERE);
+    if ((await this.chromeBrowsers(q, until, signal)).find((b) => b.inUse)?.deviceId !== own[0].deviceId) throw new Error(OWN_ELSEWHERE());
     return {};
   }
 
@@ -288,24 +306,24 @@ export class BrowserGate {
   private async chromeCheck(name: string, picked: unknown, until: number, signal: AbortSignal): Promise<'panel' | 'pick'> {
     const action = name.slice(CHROME_TOOL.length);
     const q = this.host.q();
-    if (!q) throw new Error(CHROME_RESET);
+    if (!q) throw new Error(CHROME_RESET());
     if (CHROME_PICKS.includes(action)) {
       // The panel starts so it shows up in the list.
       await browser.ensure(Math.min(until, Date.now() + 40_000)).catch(() => {});
-      if (action !== 'list_connected_browsers' && picked !== (await browser.claudeDevice())) throw new Error(PANEL_ONLY);
+      if (action !== 'list_connected_browsers' && picked !== (await browser.claudeDevice())) throw new Error(PANEL_ONLY());
       return 'pick';
     }
     try {
       await browser.ensure(Math.min(until, Date.now() + 40_000));
     } catch (err) {
-      throw new Error(`The Browser panel's Chrome did not start: ${message(err)}`);
+      throw new Error(say(`The Browser panel's Chrome did not start: ${message(err)}`, `O Chrome do painel do navegador não iniciou: ${message(err)}`));
     }
     // The start may have found that this machine's Chrome cannot host Claude in Chrome.
-    if (browser.claudeWhyNot) throw new Error(`Claude in Chrome cannot run in the Browser panel on this machine. ${browser.claudeWhyNot}`);
+    if (browser.claudeWhyNot) throw new Error(CLAUDE_NOT_HERE(browser.claudeWhyNot));
     const run = browser.runId;
     const connectBy = Math.min(until, Date.now() + CHROME_CONNECT_MS);
     for (;;) {
-      if (this.host.q() !== q || browser.runId !== run) throw new Error(CHROME_RESET);
+      if (this.host.q() !== q || browser.runId !== run) throw new Error(CHROME_RESET());
       const device = await browser.claudeDevice();
       let list: ChromeBrowser[] | null = null;
       let err: unknown = null;
@@ -315,19 +333,21 @@ export class BrowserGate {
         if (signal.aborted) throw e;
         err = e;
       }
-      if (this.host.q() !== q || browser.runId !== run) throw new Error(CHROME_RESET);
+      if (this.host.q() !== q || browser.runId !== run) throw new Error(CHROME_RESET());
       if (device && list?.some((b) => b.deviceId === device)) {
         if (list.find((b) => b.inUse)?.deviceId === device) return 'panel';
         // The user's Background choice is what allows this selection.
         await this.chromeCall(q, 'select_browser', { deviceId: device }, until, signal);
         if ((await this.chromeBrowsers(q, until, signal)).find((b) => b.inUse)?.deviceId === device) return 'panel';
-        throw new Error(CHROME_ELSEWHERE);
+        throw new Error(CHROME_ELSEWHERE());
       }
       if (Date.now() + 1000 > connectBy) {
-        if (!list) throw new Error(`Could not check which browser Claude in Chrome uses: ${message(err)}`);
+        if (!list) throw new Error(say(`Could not check which browser Claude in Chrome uses: ${message(err)}`, `Não foi possível verificar qual navegador o Claude in Chrome usa: ${message(err)}`));
         throw new Error(device
-          ? "The Browser panel's Claude extension did not connect. Open the Browser panel and check that Claude in Chrome is signed in there."
-          : 'Claude in Chrome is not set up in the Browser panel. Open the panel, install the Claude extension there and sign in.');
+          ? say("The Browser panel's Claude extension did not connect. Open the Browser panel and check that Claude in Chrome is signed in there.",
+            'A extensão do Claude no painel do navegador não conectou. Abra o painel do navegador e confira se o Claude in Chrome está conectado lá.')
+          : say('Claude in Chrome is not set up in the Browser panel. Open the panel, install the Claude extension there and sign in.',
+            'O Claude in Chrome não está configurado no painel do navegador. Abra o painel, instale a extensão do Claude lá e entre na conta.'));
       }
       await new Promise<void>((ok) => {
         const done = () => {
@@ -338,7 +358,7 @@ export class BrowserGate {
         const t = setTimeout(done, 1000);
         signal.addEventListener('abort', done);
       });
-      if (signal.aborted) throw new Error('The browser check was cancelled.');
+      if (signal.aborted) throw new Error(say('The browser check was cancelled.', 'A verificação do navegador foi cancelada.'));
     }
   }
 
@@ -347,15 +367,15 @@ export class BrowserGate {
   private async chromeCall(q: Query, action: string, args: Record<string, unknown>, until: number, signal: AbortSignal) {
     type Request = (req: Record<string, unknown>, opts?: { signal?: AbortSignal }) => Promise<{ response?: unknown }>;
     const ctl = q as Query & { request?: Request };
-    if (!ctl.request) throw new Error('This Claude Code version cannot check the Claude in Chrome browser.');
+    if (!ctl.request) throw new Error(say('This Claude Code version cannot check the Claude in Chrome browser.', 'Esta versão do Claude Code não consegue verificar o navegador do Claude in Chrome.'));
     const ms = Math.min(15_000, until - Date.now());
-    if (ms <= 0) throw new Error('Claude in Chrome did not answer in time.');
+    if (ms <= 0) throw new Error(CHROME_SLOW());
     const late = AbortSignal.timeout(ms);
     let r: { response?: unknown };
     try {
       r = await ctl.request({ subtype: 'mcp_call', tool: `${CHROME_TOOL}${action}`, arguments: args }, { signal: AbortSignal.any([signal, late]) });
     } catch (err) {
-      if (late.aborted && !signal.aborted) throw new Error('Claude in Chrome did not answer in time.');
+      if (late.aborted && !signal.aborted) throw new Error(CHROME_SLOW());
       throw err;
     }
     const res = r.response as { content?: { type: string; text?: string }[]; isError?: boolean } | undefined;
@@ -367,7 +387,7 @@ export class BrowserGate {
   // Throws when the list cannot be read, so an error never passes for "no browser" or "another browser".
   private async chromeBrowsers(q: Query, until: number, signal: AbortSignal): Promise<ChromeBrowser[]> {
     const list = JSON.parse(await this.chromeCall(q, 'list_connected_browsers', {}, until, signal));
-    if (!Array.isArray(list)) throw new Error('Claude in Chrome sent an unexpected browser list.');
+    if (!Array.isArray(list)) throw new Error(say('Claude in Chrome sent an unexpected browser list.', 'O Claude in Chrome mandou uma lista de navegadores inesperada.'));
     return list.filter((b) => typeof b?.deviceId === 'string');
   }
 }

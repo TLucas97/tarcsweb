@@ -1,3 +1,4 @@
+import { tr, trx } from './i18n.ts';
 import { Fragment, useEffect, useId, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { beginSetting, currentSummary, patchMcpList, patchSummary, setDefaults, setMcpAuth, settingReq, useStore, type McpAuth } from './store.ts';
@@ -62,7 +63,7 @@ export function applySettings({ advisor, ...patch }: Partial<Settings>) {
   const go = (sent: Partial<Settings>, msg: (req: string) => ClientMessage) => {
     const req = settingReq();
     if (send(msg(req))) beginSetting(live.id, req, sent);
-    else useStore.setState({ notice: 'Not connected', noticeInfo: false });
+    else useStore.setState({ notice: tr('Not connected'), noticeInfo: false });
   };
   if (patch.mode) go({ mode: next.mode }, (req) => ({ type: 'set-mode', sessionId: live.id, mode: next.mode, req }));
   const speed = patch.speed && providerOf(next.model) === 'codex' ? patch.speed : undefined;
@@ -202,18 +203,18 @@ export function ModeMenu() {
     <>
       <button
         type="button" ref={btnRef} className={`mi${settings.mode === 'bypassPermissions' ? ' risk' : ''}${pending ? ' pending' : ''}`} popoverTarget="modePop"
-        role="menuitem" aria-haspopup="menu" aria-expanded={open} aria-busy={pending || undefined} aria-label={`Permission mode: ${name}`}
+        role="menuitem" aria-haspopup="menu" aria-expanded={open} aria-busy={pending || undefined} aria-label={tr('Permission mode: {mode}', { mode: tr(name) })}
       >
-        <span className="nm2"><ShieldIcon />Permission mode</span><span className="side md">{name}</span>
+        <span className="nm2"><ShieldIcon />{tr("Permission mode")}</span><span className="side md">{tr(name)}</span>
       </button>
       {/* Outside the + menu's DOM, so /mode can show it while that menu is closed. */}
-      {createPortal(<div className="pop mpop" id="modePop" popover="auto" ref={popRef} aria-label="Permission mode" onKeyDown={onKeyDown}>
-        <div className="pg"><span>Permissions</span><span><kbd>⇧⇥</kbd> cycles</span></div>
+      {createPortal(<div className="pop mpop" id="modePop" popover="auto" ref={popRef} aria-label={tr("Permission mode")} onKeyDown={onKeyDown}>
+        <div className="pg"><span>{tr("Permissions")}</span><span>{trx('{key} cycles', { key: <kbd>⇧⇥</kbd> })}</span></div>
         <div className="mlist" ref={listRef}>
           <div role="menu">
             {PM.map(([k, n, d], i) => (
               <button type="button" key={k} className="mi" role="menuitemradio" aria-checked={k === checked} onClick={() => pick(k)}>
-                <span className="nm2">{n}</span><small>{d}</small>
+                <span className="nm2">{tr(n)}</span><small>{tr(d)}</small>
                 <span className="side"><span className="ck"><Check /></span><kbd>{i + 1}</kbd></span>
               </button>
             ))}
@@ -251,14 +252,14 @@ export function ModeChip() {
   return (
     <button
       type="button" className={`seg mode-seg${settings.mode === 'bypassPermissions' ? ' risk' : ''}${pending ? ' pending' : ''}`} popoverTarget="modePop"
-      aria-haspopup="menu" aria-expanded={open} data-pressed={pressed || undefined} aria-busy={pending || undefined} aria-label={`Permission mode: ${name}`}
-      title={`Permission mode: ${name}. ${desc} (Shift+Tab cycles)`}
+      aria-haspopup="menu" aria-expanded={open} data-pressed={pressed || undefined} aria-busy={pending || undefined} aria-label={tr('Permission mode: {mode}', { mode: tr(name) })}
+      title={tr('Permission mode: {mode}. {desc} (Shift+Tab cycles)', { mode: tr(name), desc: tr(desc) })}
       onClick={(e) => {
         mine.current = true;
         invokers.set('modePop', e.currentTarget);
       }}
     >
-      <ShieldIcon /><span className="md">{SHORT[settings.mode] ?? name}</span>
+      <ShieldIcon /><span className="md">{tr(SHORT[settings.mode] ?? name)}</span>
     </button>
   );
 }
@@ -370,7 +371,7 @@ export function ModelMenu({ own }: { own?: { id: string; value: Settings; set: (
   const catalog = viewing === 'claude' ? claude : viewing === 'codex' ? codex : opencode;
   const selected = catalog.find((m) => m.id === checked) ?? (viewing === provider && settings.model ? { id: settings.model, name: label, desc: 'Current model', provider, efforts, defaultEffort: settings.effort } : null);
   const available = selected && !catalog.some((m) => m.id === selected.id) ? [...catalog, selected] : catalog;
-  const visible = view.query.trim() ? available.filter((m) => `${m.name} ${m.id} ${m.desc}`.toLowerCase().includes(view.query.trim().toLowerCase())) : available;
+  const visible = view.query.trim() ? available.filter((m) => [`${m.name} ${m.id} ${m.desc}`, `${tr(m.name)} ${m.id} ${tr(m.desc)}`].some((text) => text.toLowerCase().includes(view.query.trim().toLowerCase()))) : available;
   // A model of the other provider takes the tab over in place, so both lists stay usable.
   const keyed = visible;
   const browse = (patch: Partial<typeof view>) => setCatalogs((s) => ({ ...s, [viewing]: { ...s[viewing], ...patch } }));
@@ -420,18 +421,18 @@ export function ModelMenu({ own }: { own?: { id: string; value: Settings; set: (
   return (
     <>
       <button type="button" ref={btnRef} className={`seg${pending ? ' pending' : ''}`} popoverTarget={popId} aria-haspopup="menu" aria-expanded={open} aria-busy={pending || undefined}>
-        <span className="md">{label}</span><span>·</span><span>{settings.effort}</span>{advisorOn && <span className="adv-chip">+ Fable</span>}<Chev />
+        <span className="md">{tr(label)}</span><span>·</span><span>{settings.effort}</span>{advisorOn && <span className="adv-chip">+ Fable</span>}<Chev />
       </button>
-      <div className="pop mpop model-pop" id={popId} popover="auto" ref={popRef} aria-label="Model and effort" onKeyDown={onKeyDown}>
+      <div className="pop mpop model-pop" id={popId} popover="auto" ref={popRef} aria-label={tr("Model and effort")} onKeyDown={onKeyDown}>
         <div className="model-browse"><Seg<Provider> small label="Model provider" value={viewing} options={[['claude', 'Claude'], ['codex', 'Codex'], ['opencode', 'OpenCode']]} onPick={setBrowsing} /></div>
-        <div className="mcp-sbox"><input className="mcp-search" aria-label={`Search ${GROUP[viewing]} models`} placeholder="Search models" value={view.query} onChange={(e) => browse({ query: e.target.value })} /></div>
+        <div className="mcp-sbox"><input className="mcp-search" aria-label={tr('Search {provider} models', { provider: tr(GROUP[viewing]) })} placeholder={tr("Search models")} value={view.query} onChange={(e) => browse({ query: e.target.value })} /></div>
         <div className="mlist" ref={listRef}>
           <div role="menu" ref={itemsRef}>
             {groups.map(([p, items]) => {
               const note = p === 'codex' ? codexNote : p === 'opencode' ? opencodeNote(opencodeStatus, opencodeModels, opencodeError) : !claudeOk ? 'Sign in to Claude in Settings › Account to use it' : claudeError ?? (!claudeModels ? 'Loading Claude models…' : null);
               return (
-                <div key={p} role="group" aria-label={GROUP[p]} className="mgroup">
-                  <div className="pg" role="presentation"><span>{GROUP[p]}</span></div>
+                <div key={p} role="group" aria-label={tr(GROUP[p])} className="mgroup">
+                  <div className="pg" role="presentation"><span>{tr(GROUP[p])}</span></div>
                   {items.map((m) => {
                     const k = keyed.indexOf(m);
                     return (
@@ -439,41 +440,41 @@ export function ModelMenu({ own }: { own?: { id: string; value: Settings; set: (
                         type="button" key={m.id} className="mi" role="menuitemradio" aria-checked={m.id === checked} data-m={m.id}
                         onClick={() => pick(m)}
                       >
-                        <span className="nm2">{m.name}</span><small>{m.desc}</small>
+                        <span className="nm2">{tr(m.name)}</span><small>{tr(m.desc)}</small>
                         <span className="side"><span className="ck"><Check /></span>{k >= 0 && k < 9 && <kbd>{k + 1}</kbd>}</span>
                       </button>
                     );
                   })}
-                  {note && <p className="mnote">{note}</p>}
-                  {!items.length && !note && <p className="mnote">No models found</p>}
+                  {note && <p className="mnote">{tr(note)}</p>}
+                  {!items.length && !note && <p className="mnote">{tr("No models found")}</p>}
                 </div>
               );
             })}
           </div>
           <i className="hl"></i>
         </div>
-        {viewing === 'codex' && codexError && <><p className="mnote" role="alert">{codexError}</p><button type="button" className="mi" onClick={() => { useSetup.setState({ codexModelsError: null }); loadCodexModels(); }}>Retry loading models</button></>}
-        {viewing === 'opencode' && opencodeError && <><p className="mnote" role="alert">{opencodeError}</p><button type="button" className="mi" onClick={() => { useSetup.setState({ opencodeModelsError: null, opencodeModels: null }); loadOpencodeModels(); }}>Retry loading models</button></>}
-        {viewing === 'claude' && claudeError && <button type="button" className="mi" onClick={() => { useSetup.setState({ claudeModelsError: null }); loadClaudeModels(); }}>Retry loading models</button>}
+        {viewing === 'codex' && codexError && <><p className="mnote" role="alert">{codexError}</p><button type="button" className="mi" onClick={() => { useSetup.setState({ codexModelsError: null }); loadCodexModels(); }}>{tr("Retry loading models")}</button></>}
+        {viewing === 'opencode' && opencodeError && <><p className="mnote" role="alert">{opencodeError}</p><button type="button" className="mi" onClick={() => { useSetup.setState({ opencodeModelsError: null, opencodeModels: null }); loadOpencodeModels(); }}>{tr("Retry loading models")}</button></>}
+        {viewing === 'claude' && claudeError && <button type="button" className="mi" onClick={() => { useSetup.setState({ claudeModelsError: null }); loadClaudeModels(); }}>{tr("Retry loading models")}</button>}
         {!own && provider === 'codex' && <>
           <div className="sep"></div>
-          <div className="effh"><b style={{ fontWeight: 400 }}>Speed</b><Seg small label="Codex speed" value={settings.speed ?? 'standard'} options={fastAvailable || settings.speed === 'fast' ? [['standard', 'Standard'], ['fast', fastAvailable ? 'Fast' : 'Fast unavailable']] : [['standard', 'Standard']]} onPick={(speed) => { if (speed === 'standard' || fastAvailable) apply({ speed }); }} /></div>
-          <p className="mnote">{!fastAvailable && settings.speed === 'fast' ? 'Choose Standard. Fast is unavailable for this model. ' : 'Fast increases usage. '}{summary?.state === 'working' ? 'Applies to your next new turn, not messages added to this reply.' : 'Applies to your next message.'}</p>
+          <div className="effh"><b style={{ fontWeight: 400 }}>{tr("Speed")}</b><Seg small label="Codex speed" value={settings.speed ?? 'standard'} options={fastAvailable || settings.speed === 'fast' ? [['standard', 'Standard'], ['fast', fastAvailable ? 'Fast' : 'Fast unavailable']] : [['standard', 'Standard']]} onPick={(speed) => { if (speed === 'standard' || fastAvailable) apply({ speed }); }} /></div>
+          <p className="mnote">{tr(!fastAvailable && settings.speed === 'fast' ? 'Choose Standard. Fast is unavailable for this model.' : 'Fast increases usage.')} {tr(summary?.state === 'working' ? 'Applies to your next new turn, not messages added to this reply.' : 'Applies to your next message.')}</p>
         </>}
         {agentSpeedShown && agentSpeed.installed && <>
           <div className="sep"></div>
           <div className="effh">
-            <b style={{ fontWeight: 400 }}>Codex agents</b>
+            <b style={{ fontWeight: 400 }}>{tr("Codex agents")}</b>
             <Seg small label="Codex agents speed" value={settings.codexAgentSpeed ?? 'standard'} options={AGENT_SPEEDS}
               disabledOption={agentSpeed.available ? undefined : 'fast'} onPick={(codexAgentSpeed) => apply({ codexAgentSpeed })} />
           </div>
-          <p className="mnote">{agentSpeed.hint}</p>
+          <p className="mnote">{tr(agentSpeed.hint)}</p>
         </>}
         {efforts.length > 0 && <>
         <div className="sep"></div>
-        <div className="effh"><b style={{ fontWeight: 400 }}>Effort</b><span>{efforts[hintAt]} · {E[efforts[hintAt]]}</span></div>
+        <div className="effh"><b style={{ fontWeight: 400 }}>{tr("Effort")}</b><span>{efforts[hintAt]} · {tr(E[efforts[hintAt]])}</span></div>
         <div
-          className={`bars${preview !== null ? ' pv' : ''}`} role="slider" tabIndex={0} aria-label="Effort" aria-valuemin={1} aria-valuemax={efforts.length}
+          className={`bars${preview !== null ? ' pv' : ''}`} role="slider" tabIndex={0} aria-label={tr("Effort")} aria-valuemin={1} aria-valuemax={efforts.length}
           aria-valuenow={eff + 1} aria-valuetext={settings.effort} onKeyDown={onBarsKey} onMouseLeave={() => setPreview(null)}
           style={{ gridTemplateColumns: `repeat(${efforts.length},1fr)` }}
         >
@@ -486,19 +487,19 @@ export function ModelMenu({ own }: { own?: { id: string; value: Settings; set: (
             </button>
           ))}
         </div>
-        <div className="effn"><span>faster</span><span>deeper</span></div>
+        <div className="effn"><span>{tr("faster")}</span><span>{tr("deeper")}</span></div>
         </>}
         {advisorShown && viewing === 'claude' && <>
           <div className="sep"></div>
           <div className="adv-set" onClick={(e) => { if (!(e.target as HTMLElement).closest('button')) apply({ advisor: !advisorOn }); }}>
-            <span className="adv-set-t" id={`${popId}-adv`}>Fable advisor</span>
-            <small id={`${popId}-adv-h`}>Claude asks Fable at key moments</small>
+            <span className="adv-set-t" id={`${popId}-adv`}>{tr("Fable advisor")}</span>
+            <small id={`${popId}-adv-h`}>{tr("Claude asks Fable at key moments")}</small>
             <button
               type="button" role="switch" className="set-sw" aria-checked={advisorOn} aria-busy={advisorPending || undefined}
               aria-labelledby={`${popId}-adv`} aria-describedby={`${popId}-adv-h`} onClick={() => apply({ advisor: !advisorOn })}
             ><i /></button>
           </div>
-          {advisorOn && <p className="mnote adv-cost">Each review reads the whole conversation again, so it costs more as the chat grows.</p>}
+          {advisorOn && <p className="mnote adv-cost">{tr("Each review reads the whole conversation again, so it costs more as the chat grows.")}</p>}
         </>}
       </div>
     </>
@@ -540,11 +541,11 @@ export function PlusMenu({ onArm, children }: { onArm: () => void; children: Rea
     <>
       <button
         type="button" ref={btnRef} className="attach plus-btn" popoverTarget="plusPop" aria-haspopup="menu" aria-expanded={open}
-        aria-label="Attach and more" title="Attach, voice, skills and more" onPointerDown={onArm}
+        aria-label={tr("Attach and more")} title={tr("Attach, voice, skills and more")} onPointerDown={onArm}
       >
         <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
       </button>
-      <div className="pop mpop ctx plus-pop" id="plusPop" popover="auto" ref={popRef} role="menu" aria-label="Attach and more" onClick={onClick} onKeyDown={onKeyDown}>
+      <div className="pop mpop ctx plus-pop" id="plusPop" popover="auto" ref={popRef} role="menu" aria-label={tr("Attach and more")} onClick={onClick} onKeyDown={onKeyDown}>
         {children}
       </div>
     </>
@@ -597,7 +598,7 @@ function mcpView(r: McpRow, live: boolean, phase: McpPhase | undefined, applying
   }
   if (!r.on || !live) return { mark: null, word: '' };
   switch (r.state) {
-    case 'connected': return { mark: 'ok', word: r.tools ? `${r.tools} ${r.tools === 1 ? 'tool' : 'tools'}` : 'Connected' };
+    case 'connected': return { mark: 'ok', word: r.tools ? tr(r.tools === 1 ? '{n} tool' : '{n} tools', { n: r.tools }) : 'Connected' };
     case 'pending': return { mark: 'wait', word: 'Connecting' };
     case 'needs-auth': return { mark: 'warn', word: '', sub: 'Needs sign-in', tone: 'warn' };
     case 'failed': return { mark: 'bad', word: 'Failed', sub: r.error, tone: 'bad' };
@@ -714,8 +715,8 @@ function McpPop({ summary }: { summary: SessionSummary }) {
     if (inTauri()) authTabs.set(tabKey(summary.id, row.key), null);
     const tab = inTauri() ? null : window.open('', '_blank');
     if (tab) {
-      tab.document.title = 'Signing in…';
-      tab.document.body.textContent = `Opening the sign-in page for ${mcpLabel(row)}…`;
+      tab.document.title = tr('Signing in…');
+      tab.document.body.textContent = tr('Opening the sign-in page for {server}…', { server: mcpLabel(row) });
       authTabs.set(tabKey(summary.id, row.key), tab);
     }
     setMcpAuth(summary.id, row.key, { step: 'opening' });
@@ -744,7 +745,7 @@ function McpPop({ summary }: { summary: SessionSummary }) {
   };
 
   const q = query.trim().toLowerCase();
-  const match = (r: McpRow) => !q || [r.key, GROUP_NAME[r.group] ?? ''].some((s) => s.toLowerCase().includes(q));
+  const match = (r: McpRow) => !q || [r.key, GROUP_NAME[r.group] ?? '', tr(GROUP_NAME[r.group] ?? '')].some((s) => s.toLowerCase().includes(q));
   const shown = rows.filter((r) => r.group !== 'builtin' && match(r));
   const builtins = rows.filter((r) => r.group === 'builtin');
 
@@ -752,32 +753,32 @@ function McpPop({ summary }: { summary: SessionSummary }) {
     <>
       <button
         type="button" ref={btnRef} className={`mi${count.bad ? ' risk' : ''}`} popoverTarget="mcpPop" role="menuitem" aria-haspopup="menu" aria-expanded={open}
-        aria-label={`MCP servers${count.on ? `, ${count.on} on` : ''}${count.bad ? ', needs attention' : ''}`}
+        aria-label={[tr('MCP servers'), count.on ? tr('{n} on', { n: count.on }) : '', count.bad ? tr('needs attention') : ''].filter(Boolean).join(', ')}
       >
-        <span className="nm2"><PlugIcon />MCP servers</span>{count.on > 0 && <span className="side md"><span className="mi-n">{count.on}</span></span>}
+        <span className="nm2"><PlugIcon />{tr("MCP servers")}</span>{count.on > 0 && <span className="side md"><span className="mi-n">{count.on}</span></span>}
       </button>
       {/* Outside the + menu's DOM, so /mcp can show it while that menu is closed. */}
-      {createPortal(<div className="pop mpop" id="mcpPop" popover="auto" ref={popRef} aria-label="MCP servers">
-        <div className="pg"><span>MCP servers</span><span>This session</span></div>
-        <p className="mcp-hint">Stage changes, then apply.</p>
+      {createPortal(<div className="pop mpop" id="mcpPop" popover="auto" ref={popRef} aria-label={tr("MCP servers")}>
+        <div className="pg"><span>{tr("MCP servers")}</span><span>{tr("This session")}</span></div>
+        <p className="mcp-hint">{tr("Stage changes, then apply.")}</p>
         <div className="mcp-sbox">
           <input
-            ref={searchRef} className="mcp-search" placeholder="Search by name or source" aria-label="Search MCP servers" value={query}
+            ref={searchRef} className="mcp-search" placeholder={tr("Search by name or source")} aria-label={tr("Search MCP servers")} value={query}
             autoComplete="off" spellCheck={false} onChange={(e) => setQuery(e.currentTarget.value)}
             onKeyDown={(e) => { if (e.key === 'Enter') e.preventDefault(); }}
           />
           {query && (
-            <button type="button" className="mcp-clear" aria-label="Clear search" onClick={() => { setQuery(''); searchRef.current?.focus(); }}>
+            <button type="button" className="mcp-clear" aria-label={tr("Clear search")} onClick={() => { setQuery(''); searchRef.current?.focus(); }}>
               <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 2l6 6M8 2l-6 6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
             </button>
           )}
         </div>
-        <div className="mcp-scroll" role="group" aria-label="Servers">
+        <div className="mcp-scroll" role="group" aria-label={tr("Servers")}>
           {[true, false].map((active) => {
             const items = shown.filter((r) => (live ? (r.active ?? (r.state === 'connected' && !r.pending)) : r.on) === active);
             return items.length ? (
               <Fragment key={String(active)}>
-                <div className="mcp-gh" role="presentation"><span>{active ? (live ? 'Active in this session' : 'Selected for this session') : live ? 'Not active' : 'Available'}</span></div>
+                <div className="mcp-gh" role="presentation"><span>{tr(active ? (live ? 'Active in this session' : 'Selected for this session') : live ? 'Not active' : 'Available')}</span></div>
                 {items.map((r) => {
                   const view = mcpView(r, live, phase, applying.includes(r.key), auth?.[r.key], flash[r.key]?.word);
                   // A staged row keeps its status line, so the rows under the pointer do not move.
@@ -793,19 +794,19 @@ function McpPop({ summary }: { summary: SessionSummary }) {
               </Fragment>
             ) : null;
           })}
-          {!shown.length && <div className="mcp-empty">{q ? `No server matches “${query.trim()}”` : 'No servers'}</div>}
+          {!shown.length && <div className="mcp-empty">{q ? tr('No server matches “{query}”', { query: query.trim() }) : tr('No servers')}</div>}
         </div>
         <div className="mcp-apply">
-          <span role="status">{pending.length ? `${pending.length} ${pending.length === 1 ? 'change' : 'changes'} ready to apply`
-            : rows.some((r) => r.pending) ? 'Applied changes are pending' : 'No unapplied changes'}</span>
+          <span role="status">{pending.length ? tr(pending.length === 1 ? '{n} change ready to apply' : '{n} changes ready to apply', { n: pending.length })
+            : rows.some((r) => r.pending) ? tr('Applied changes are pending') : tr('No unapplied changes')}</span>
           {/* The footer below says when a pending change lands; this line says what Apply does. */}
-          <small>{pending.some(restarts) && live ? 'Claude Code restarts; your chat is kept.' : 'A default applies to new sessions; open sessions keep their choices.'}</small>
-          <div><button type="button" disabled={!!phase || !pending.length} onClick={() => apply(false)}>Apply to this session</button>
-          <button type="button" disabled={!!phase || !pending.length} onClick={() => apply(true)}>Apply and keep as default</button></div>
+          <small>{tr(pending.some(restarts) && live ? 'Claude Code restarts; your chat is kept.' : 'A default applies to new sessions; open sessions keep their choices.')}</small>
+          <div><button type="button" disabled={!!phase || !pending.length} onClick={() => apply(false)}>{tr("Apply to this session")}</button>
+          <button type="button" disabled={!!phase || !pending.length} onClick={() => apply(true)}>{tr("Apply and keep as default")}</button></div>
         </div>
         {list && <McpFoot live={live} phase={phase} error={list.error} done={!!flash['']} onStart={start} />}
         {builtins.length > 0 && (
-          <div className="mcp-built" title="The app needs these, so they stay on">Built-in, always on: {builtins.map((b) => b.key).join(', ')}</div>
+          <div className="mcp-built" title={tr("The app needs these, so they stay on")}>{tr('Built-in, always on: {servers}', { servers: builtins.map((b) => b.key).join(', ') })}</div>
         )}
       </div>, document.body)}
     </>
@@ -817,22 +818,22 @@ function McpFoot({ live, phase, error, done, onStart }: { live: boolean; phase?:
   if (phase) {
     const text = phase === 'waiting' ? 'Waiting for this reply to end before restarting Claude Code. The chat continues.'
       : phase === 'restarting' ? 'Restarting Claude Code to apply your change. The chat continues.' : 'Starting Claude Code…';
-    return <div className="mcp-foot" role="status"><span className="mcp-mk"><Led size="sm" pattern="calm" /></span><span>{text}</span></div>;
+    return <div className="mcp-foot" role="status"><span className="mcp-mk"><Led size="sm" pattern="calm" /></span><span>{tr(text)}</span></div>;
   }
   if (error) {
     return (
       <div className="mcp-foot bad" role="alert">
         <span title={error}>{error}</span>
-        <button type="button" onClick={onStart}>Check connection</button>
+        <button type="button" onClick={onStart}>{tr("Check connection")}</button>
       </div>
     );
   }
-  if (done) return <div className="mcp-foot ok" role="status"><span className="mcp-mk"><Check /></span><span>Applied. Same conversation, fresh Claude Code.</span></div>;
+  if (done) return <div className="mcp-foot ok" role="status"><span className="mcp-mk"><Check /></span><span>{tr("Applied. Same conversation, fresh Claude Code.")}</span></div>;
   if (live) return null;
   return (
     <div className="mcp-foot">
-      <span>Claude Code isn't running here yet, so connections are unchecked.</span>
-      <button type="button" onClick={onStart}>Check now</button>
+      <span>{tr("Claude Code isn't running here yet, so connections are unchecked.")}</span>
+      <button type="button" onClick={onStart}>{tr("Check now")}</button>
     </div>
   );
 }
@@ -855,8 +856,8 @@ function McpItem({ row, view, auth, selected, disabled, onToggle, onSignIn, onCh
   // A row staged off offers no sign-in.
   const needsAuth = row.on && selected && row.state === 'needs-auth' && !row.pending;
   let action: ReactNode = null;
-  if (needsAuth && (!auth || auth.error)) action = <button type="button" className="mcp-act" onClick={(e) => { stop(e); onSignIn(row); }}>{auth ? 'Try again' : 'Sign in'}</button>;
-  else if (needsAuth && auth?.step === 'waiting' && auth.manual) action = <button type="button" className="mcp-act" onClick={(e) => { stop(e); onCheck(row.key); }}>Check</button>;
+  if (needsAuth && (!auth || auth.error)) action = <button type="button" className="mcp-act" onClick={(e) => { stop(e); onSignIn(row); }}>{tr(auth ? 'Try again' : 'Sign in')}</button>;
+  else if (needsAuth && auth?.step === 'waiting' && auth.manual) action = <button type="button" className="mcp-act" onClick={(e) => { stop(e); onCheck(row.key); }}>{tr("Check")}</button>;
   // The tab may have been blocked, and claude.ai keeps its own connector settings.
   // Stopped here, so the app's shared link listener never sees it; the desktop app opens it in the system browser itself.
   const stopLink = (e: MouseEvent<HTMLAnchorElement>) => {
@@ -865,17 +866,17 @@ function McpItem({ row, view, auth, selected, disabled, onToggle, onSignIn, onCh
     e.preventDefault();
     openExternal(e.currentTarget.href);
   };
-  const link = needsAuth && auth?.step === 'waiting' && auth.url ? <a href={auth.url} target="_blank" rel="noopener noreferrer" onClick={stopLink}>Reopen</a>
-    : needsAuth && auth?.error && row.group === 'claudeai' ? <a href={CONNECTORS_URL} target="_blank" rel="noopener noreferrer" onClick={stopLink}>Connect on claude.ai</a> : null;
+  const link = needsAuth && auth?.step === 'waiting' && auth.url ? <a href={auth.url} target="_blank" rel="noopener noreferrer" onClick={stopLink}>{tr("Reopen")}</a>
+    : needsAuth && auth?.error && row.group === 'claudeai' ? <a href={CONNECTORS_URL} target="_blank" rel="noopener noreferrer" onClick={stopLink}>{tr("Connect on claude.ai")}</a> : null;
   return (
     <div className={`mcp-row${row.locked ? ' locked' : ''}`} onClick={() => onToggle(row)} title={row.error}>
       <span className="mcp-nm">
-        <span className="mcp-id"><span id={id} title={mcpLabel(row)}>{mcpLabel(row)}</span><span className="mcp-source">{GROUP_NAME[row.group]}</span></span>
-        {MCP_INFO[row.key] && <span className="mcp-inf" title={MCP_INFO[row.key]}>{MCP_INFO[row.key]}</span>}
+        <span className="mcp-id"><span id={id} title={mcpLabel(row)}>{mcpLabel(row)}</span><span className="mcp-source">{tr(GROUP_NAME[row.group])}</span></span>
+        {MCP_INFO[row.key] && <span className="mcp-inf" title={tr(MCP_INFO[row.key])}>{tr(MCP_INFO[row.key])}</span>}
       </span>
       <span className="mcp-st">
         {view.mark && <span className="mcp-mk">{MARK[view.mark]}</span>}
-        {view.word && <span className={`mcp-w${view.mark === 'done' ? ' ok' : ''}`}>{view.word}</span>}
+        {view.word && <span className={`mcp-w${view.mark === 'done' ? ' ok' : ''}`}>{tr(view.word)}</span>}
         {action}
       </span>
       <button
@@ -885,7 +886,7 @@ function McpItem({ row, view, auth, selected, disabled, onToggle, onSignIn, onCh
         <i></i>
       </button>
       {(view.sub || link) && (
-        <small className={`mcp-sub${view.tone ? ` ${view.tone}` : ''}`}>{view.sub}{view.sub && link ? ' · ' : ''}{link}</small>
+        <small className={`mcp-sub${view.tone ? ` ${view.tone}` : ''}`}>{view.sub && tr(view.sub)}{view.sub && link ? ' · ' : ''}{link}</small>
       )}
     </div>
   );

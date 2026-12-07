@@ -34,7 +34,8 @@ export const replayOpen = (key: string) => `<earlier-conversation-${key}-`;
 // A <task-notification>'s summary line names what finished: `Agent "x" finished`, `Background command "x" completed (exit code 0)`.
 export const NOTE_START = /^\s*<task-notification>/;
 const NOTE_SUMMARY = /<summary>([\s\S]*?)<\/summary>/;
-const NOTE_WHO = /^(Agent|Claude agent|Codex agent|Background command|Monitor event:) "([\s\S]+?)"(?=\s+(?:\(|completed|failed|finished|was|is)\b|\s*$)/;
+// The app's own agents write theirs in either language (agentSummary in modelText.ts); the CLI's stay English.
+const NOTE_WHO = /^(Agent|Claude agent|Codex agent|Agente Claude|Agente Codex|Background command|Monitor event:) "([\s\S]+?)"(?=\s+(?:\(|completed|failed|finished|was|is)\b|\s*$)/;
 export function wakeOfSummary(summary: string): Wake | null {
   const s = summary.trim();
   if (!s) return null;

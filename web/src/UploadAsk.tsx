@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useEffectEvent, useRef, useState, type DragEvent } from 'react';
 import { ASK_UPLOAD_MAX, IMAGE_MIMES, ROUND_CANCELLED, acceptsFile, uploadProblem, type RichDetail, type Upload } from '../../server/protocol.ts';
 import { onNotice, useSession, useStore, type RichItem } from './store.ts';
@@ -61,7 +62,7 @@ function UploadDone({ item, d }: { item: RichItem; d: Detail }) {
   if (r.error) {
     return (
       <div className="say old aqd rnd-done" data-id={item.id}>
-        <div className="rnd-t">{d.prompt}{d.prompt ? ' · ' : ''}{cancelled(r.error) ? <span className="pick-none">No files sent</span> : <span className="rnd-err">{r.error}</span>}</div>
+        <div className="rnd-t">{d.prompt}{d.prompt ? ' · ' : ''}{cancelled(r.error) ? <span className="pick-none">{tr('No files sent')}</span> : <span className="rnd-err">{r.error}</span>}</div>
       </div>
     );
   }
@@ -70,8 +71,8 @@ function UploadDone({ item, d }: { item: RichItem; d: Detail }) {
     <div className="frame upl" data-id={item.id}>
       <div className="fh">
         <span className="tool mono">ask_upload</span>
-        <span className="n" title={d.prompt}>{d.prompt || 'Files'}</span>
-        <span className="end">{files.length} file{files.length === 1 ? '' : 's'} sent</span>
+        <span className="n" title={d.prompt}>{d.prompt || tr('Files')}</span>
+        <span className="end">{tr(files.length === 1 ? '{n} file sent' : '{n} files sent', { n: files.length })}</span>
       </div>
       <ul className="upl-list">
         {files.map((f) => (
@@ -105,9 +106,9 @@ export function UploadAsk({ item }: { item: RichItem }) {
   // A lost frame, a closed socket or a refused answer would otherwise leave "Sending…" up for good.
   useEffect(() => {
     if (!waiting || item.result) return;
-    if (!useStore.getState().connected) return release('Connection lost. Try again.');
-    const t = setTimeout(() => release('No answer from the server. Try again.'), SENT_WAIT_MS);
-    const offSocket = useStore.subscribe((s, old) => old.connected && !s.connected && release('Connection lost. Try again.'));
+    if (!useStore.getState().connected) return release(tr('Connection lost. Try again.'));
+    const t = setTimeout(() => release(tr('No answer from the server. Try again.')), SENT_WAIT_MS);
+    const offSocket = useStore.subscribe((s, old) => old.connected && !s.connected && release(tr('Connection lost. Try again.')));
     const offNotice = onNotice((m) => m.startsWith('Files not sent:') && release(m));
     return () => {
       clearTimeout(t);
@@ -131,19 +132,19 @@ export function UploadAsk({ item }: { item: RichItem }) {
     const now = picked.get(item.id) ?? [];
     update([...now, ...ok].slice(0, ASK_UPLOAD_MAX));
     const why = [
-      ...(off.length ? [`Not accepted: ${names(off)} (this asks for ${d.accept.join(', ')})`] : []),
-      ...(skipped.length ? [`Can't use ${skipped.join(', ')}: only images, PDFs and text files`] : []),
-      ...(now.length + ok.length > ASK_UPLOAD_MAX ? [`${ASK_UPLOAD_MAX} files max, ${now.length + ok.length - ASK_UPLOAD_MAX} not added`] : []),
+      ...(off.length ? [tr('Not accepted: {files} (this asks for {types})', { files: names(off), types: d.accept.join(', ') })] : []),
+      ...(skipped.length ? [tr("Can't use {files}: only images, PDFs and text files", { files: skipped.join(', ') })] : []),
+      ...(now.length + ok.length > ASK_UPLOAD_MAX ? [tr('{max} files max, {n} not added', { max: ASK_UPLOAD_MAX, n: now.length + ok.length - ASK_UPLOAD_MAX })] : []),
     ];
     if (why.length) setNote(why.join('. '));
   };
   const answer = (out: Upload[]) => {
     if (item.partial || !sessionId || waiting) return;
-    if (out.reduce((n, u) => n + u.data.length, 0) > SEND_MAX) return setNote('These files are too large to send together. Remove some and try again.');
+    if (out.reduce((n, u) => n + u.data.length, 0) > SEND_MAX) return setNote(tr('These files are too large to send together. Remove some and try again.'));
     const bad = out.map(uploadProblem).find(Boolean);
-    if (bad) return setNote(`${bad}. Remove it and try again.`);
-    if (!send({ type: 'upload-answer', sessionId, id: item.id, ...(out.length ? { files: out } : {}) })) return setNote('Not connected. Try again in a moment.');
-    const line = out.length ? `Sending ${out.length} file${out.length > 1 ? 's' : ''}…` : 'Cancelling…';
+    if (bad) return setNote(tr('{error}. Remove it and try again.', { error: bad }));
+    if (!send({ type: 'upload-answer', sessionId, id: item.id, ...(out.length ? { files: out } : {}) })) return setNote(tr('Not connected. Try again in a moment.'));
+    const line = out.length ? tr(out.length === 1 ? 'Sending {n} file…' : 'Sending {n} files…', { n: out.length }) : tr('Cancelling…');
     remember(item.id, []);
     sent.set(item.id, line);
     if (sent.size > PICKED_MAX) sent.delete(sent.keys().next().value!);
@@ -169,10 +170,10 @@ export function UploadAsk({ item }: { item: RichItem }) {
 
   return (
     <div className="frame choice aq upl" data-id={item.id}>
-      <div className="fh"><span className="n">{d.prompt || 'Files requested'}</span></div>
+      <div className="fh"><span className="n">{d.prompt || tr('Files requested')}</span></div>
       <div className={`upl-drop${over ? ' over' : ''}`} onDragEnter={onOver} onDragOver={onOver} onDragLeave={onLeave} onDrop={onDrop}>
-        <span>Drop files here, or</span>
-        <button type="button" className="opt upl-pick" disabled={waiting !== null || busy || files.length >= ASK_UPLOAD_MAX} onClick={() => input.current?.click()}>Choose files</button>
+        <span>{tr('Drop files here, or')}</span>
+        <button type="button" className="opt upl-pick" disabled={waiting !== null || busy || files.length >= ASK_UPLOAD_MAX} onClick={() => input.current?.click()}>{tr('Choose files')}</button>
         {d.accept.length > 0 && <small className="mono">{d.accept.join(', ')}</small>}
         <input
           ref={input} type="file" multiple hidden accept={d.accept.join(',') || undefined}
@@ -192,10 +193,10 @@ export function UploadAsk({ item }: { item: RichItem }) {
       )}
       {note && <p className="upl-note">{note}</p>}
       <div className="cf">
-        {waiting ? <Pending text={waiting} /> : <span className="rnd-count">{busy ? 'Reading…' : `${files.length} of ${ASK_UPLOAD_MAX} files`}</span>}
+        {waiting ? <Pending text={waiting} /> : <span className="rnd-count">{busy ? tr('Reading…') : tr('{n} of {max} files', { n: files.length, max: ASK_UPLOAD_MAX })}</span>}
         <span className="rnd-acts">
-          <button type="button" className="opt" disabled={item.partial || waiting !== null} onClick={() => answer([])}>Cancel</button>
-          <button type="button" className="go2" disabled={item.partial || waiting !== null || busy || !files.length} onClick={() => answer(files.map((f) => f.upload))}>Send files</button>
+          <button type="button" className="opt" disabled={item.partial || waiting !== null} onClick={() => answer([])}>{tr('Cancel')}</button>
+          <button type="button" className="go2" disabled={item.partial || waiting !== null || busy || !files.length} onClick={() => answer(files.map((f) => f.upload))}>{tr('Send files')}</button>
         </span>
       </div>
     </div>

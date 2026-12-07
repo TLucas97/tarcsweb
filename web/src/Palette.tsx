@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
-import { folderTabs, setPalette, useStore, type PaletteMode } from './store.ts';
+import { displayNotice, folderTabs, setPalette, useStore, type PaletteMode } from './store.ts';
 import { openSession, send, showStart } from './socket.ts';
 import { closeSession, confirmBusy, deleteSession, listDirs, newKey, openNew, renameSession, resumeKey, resumeSession, setArchived } from './actions.ts';
 import {
@@ -10,6 +10,7 @@ import { activityOf } from './led.tsx';
 import type { DockState, PastSession, SessionSummary } from '../../server/protocol.ts';
 import { WidgetButton } from './widgets/WidgetButton.tsx';
 import { Skeleton } from './skeleton/Reveal.tsx';
+import { tr, trx } from './i18n.ts';
 
 const closeBusy = (id: string) => confirmBusy(id, 'Press again to stop it and close') && closeSession(id);
 
@@ -61,7 +62,7 @@ const Ent = () => <kbd className="ent">↵</kbd>;
 // The skeleton's shape while a folder level is being listed.
 const FOLDERS_SAMPLE = (
   <>
-    <div className="pg3">Folders</div>
+    <div className="pg3">{tr('Folders')}</div>
     {['documents', 'projects', 'work', 'downloads'].map((n) => (
       <div key={n} className="prow"><FolderIcon /><span className="pn">{n}</span><span className="pr"><span className="tm">main</span></span></div>
     ))}
@@ -73,7 +74,7 @@ const Snippet = ({ text }: { text: string }) => text.split('\u0002').map((part, 
   if (!i || end < 0) return <Fragment key={i}>{part.replace('\u0003', '')}</Fragment>;
   return <Fragment key={i}><mark>{part.slice(0, end)}</mark>{part.slice(end + 1)}</Fragment>;
 });
-const count = (n: number) => `${n} session${n === 1 ? '' : 's'}`;
+const count = (n: number) => tr(n === 1 ? '{n} session' : '{n} sessions', { n });
 const stop = (fn: () => void) => (e: MouseEvent) => {
   e.stopPropagation();
   fn();
@@ -119,13 +120,13 @@ function useRows(
   const live = shownPast.filter((x) => !x.archived);
   const rank = (id: string, st: DockState) => (id === current ? 1 : RANK[st]);
   const openOrder = (a: SessionSummary, b: SessionSummary) => tier(a.name) - tier(b.name) || rank(a.id, a.state) - rank(b.id, b.state);
-  const sessText = (x: { name: string; branch: string | null }) => `${x.name} ${x.branch ?? ''}`;
+  const sessText = (x: { name: string; branch: string | null; kind?: SessionSummary['kind'] }) => `${x.name} ${x.branch ?? ''}${x.kind === 'commander' ? ` ${tr(x.name)}` : ''}`;
   const openRow = (x: SessionSummary, sub = false): Row => {
     const cur = x.id === current;
     return {
       key: `o:${x.id}`, act: { go: x.id }, sess: { id: x.id, name: x.name, open: true, archived: false, codex: x.provider === 'codex' }, sub,
-      icon: <Glyph state={x.state} pattern={cur ? curPattern : undefined} background={x.background} />, name: x.name, meta: x.branch, warn: x.state === 'waiting',
-      side: cur ? <span className="chip2">current</span> : x.state === 'working' ? '' : x.state === 'waiting' ? 'needs approval' : ago(x.lastActive),
+      icon: <Glyph state={x.state} pattern={cur ? curPattern : undefined} background={x.background} />, name: x.kind === 'commander' ? tr(x.name) : x.name, meta: x.branch, warn: x.state === 'waiting',
+      side: cur ? <span className="chip2">{tr('current')}</span> : x.state === 'working' ? '' : x.state === 'waiting' ? tr('needs approval') : ago(x.lastActive),
     };
   };
   const pastRow = (x: PastSession, section?: string, sub = false, withPath = true): Row => ({
@@ -149,7 +150,7 @@ function useRows(
     hits.forEach((h, i) => {
       const open = openIds.has(h.id);
       rows.push({
-        key: `c:${h.id}`, act: open ? { go: h.id } : { resume: h.id }, section: i === 0 ? `Found in conversations${searched.indexing ? ' · still indexing' : ''}` : undefined,
+        key: `c:${h.id}`, act: open ? { go: h.id } : { resume: h.id }, section: i === 0 ? (searched.indexing ? 'Found in conversations · still indexing' : 'Found in conversations') : undefined,
         sess: { id: h.id, name: h.name, open, archived: h.archived, codex: h.provider === 'codex' }, icon: <HistIcon />, name: h.name, snip: h.snippet,
         side: <><span>{baseName(h.cwd)}</span><span>{ago(h.lastModified)}</span></>,
       });
@@ -158,7 +159,7 @@ function useRows(
   };
 
   if (page) {
-    rows.push({ key: 'here-new', act: { path: page }, icon: <PlusIcon />, name: <span style={{ color: 'var(--muted)' }}>New session in {baseName(page)}</span> });
+    rows.push({ key: 'here-new', act: { path: page }, icon: <PlusIcon />, name: <span style={{ color: 'var(--muted)' }}>{tr('New session in {folder}', { folder: baseName(page) })}</span> });
     roster.filter((x) => x.cwd === page && has(sessText(x))).sort(openOrder).forEach((x) => rows.push(openRow(x)));
     byTier(live.filter((x) => x.cwd === page && has(sessText(x)))).forEach((x, i) => rows.push(pastRow(x, i === 0 ? 'Earlier' : undefined, false, false)));
     const hint = addHits();
@@ -216,7 +217,7 @@ function useRows(
       const exact = dirs.filter((d) => fold(d.name) === q);
       const toRow = (d: (typeof dirs)[number], i: number, section: string): Row => ({
         key: `f:${d.path}`, act: { path: d.path }, section: i === 0 ? section : undefined,
-        icon: <FolderIcon />, name: d.name, meta: tilde(d.path, home), side: d.branch ? <span className="mono">{d.branch}</span> : 'new session',
+        icon: <FolderIcon />, name: d.name, meta: tilde(d.path, home), side: d.branch ? <span className="mono">{d.branch}</span> : tr('new session'),
       });
       rows.unshift(...exact.map((d, i) => toRow(d, i, 'Start in this folder')));
       if (exact.length && rows.length > exact.length) rows[exact.length].section ??= 'Sessions';
@@ -228,12 +229,12 @@ function useRows(
     hint = addHits();
   }
   if (mode === 'switch') {
-    if (current && has('Back to Start home')) {
-      rows.push({ key: 'start', act: { start: true }, icon: <HomeIcon />, name: <span style={{ color: 'var(--muted)' }}>Back to Start</span> });
+    if (current && has(`Back to Start home ${tr('Back to Start')}`)) {
+      rows.push({ key: 'start', act: { start: true }, icon: <HomeIcon />, name: <span style={{ color: 'var(--muted)' }}>{tr('Back to Start')}</span> });
     }
     rows.push({
       key: 'new', act: { folder: true }, icon: <PlusIcon />,
-      name: <span style={{ color: 'var(--muted)' }}>New session{q ? ` “${query.trim()}”` : ''}</span>,
+      name: <span style={{ color: 'var(--muted)' }}>{q ? tr('New session “{query}”', { query: query.trim() }) : tr('New session')}</span>,
       side: <><kbd style={{ margin: 0 }}>alt</kbd><kbd style={{ margin: 0 }}>N</kbd></>,
     });
     return { rows, hint };
@@ -265,19 +266,19 @@ function useRows(
       hits.filter((d) => !exact.includes(d)).forEach((d, i) => rows.push(hitRow(d, i === 0 ? 'Found in home' : undefined)));
     }
     const roots = [...(home ? [{ path: home, name: 'Home' }] : []), { path: '/', name: 'Computer' }];
-    roots.filter((b) => has(`${b.name} ${b.path}`)).forEach((b, i) =>
-      rows.push({ key: `b:${b.path}`, act: { path: b.path }, section: i === 0 ? 'Browse' : undefined, enter: b.path, icon: <FolderIcon />, name: b.name, meta: tilde(b.path, home) }),
+    roots.filter((b) => has(`${b.name} ${tr(b.name)} ${b.path}`)).forEach((b, i) =>
+      rows.push({ key: `b:${b.path}`, act: { path: b.path }, section: i === 0 ? 'Browse' : undefined, enter: b.path, icon: <FolderIcon />, name: tr(b.name), meta: tilde(b.path, home) }),
     );
     return { rows };
   }
 
   if (listing && 'error' in listing) return { rows, error: listing.error };
   if (!q) {
-    rows.push({ key: 'here', act: { path: level }, icon: <HereIcon />, name: 'Start here', meta: tilde(level, home), side: listing?.branch && <span className="mono">{listing.branch}</span> });
+    rows.push({ key: 'here', act: { path: level }, icon: <HereIcon />, name: tr('Start here'), meta: tilde(level, home), side: listing?.branch && <span className="mono">{listing.branch}</span> });
     // The folder on screen shows its latest sessions under "Start here"; its page has them all.
     const here = picking ? [] : live.filter((x) => x.cwd === level);
     here.slice(0, HERE_MAX).forEach((x, i) => rows.push(pastRow(x, i === 0 ? 'Sessions here' : undefined, false, false)));
-    if (here.length > HERE_MAX) rows.push({ key: 'here-all', act: { page: level }, icon: <HistIcon />, name: <span style={{ color: 'var(--muted)' }}>All {count(here.length)}</span> });
+    if (here.length > HERE_MAX) rows.push({ key: 'here-all', act: { page: level }, icon: <HistIcon />, name: <span style={{ color: 'var(--muted)' }}>{tr('All {n} sessions', { n: here.length })}</span> });
   }
   const withSessions = rows.length > 1;
   for (const d of listing?.dirs ?? []) {
@@ -319,7 +320,7 @@ function useAi(base: Row[], query: string, page: string | null, offer: boolean):
   const at = rows.findIndex((r) => r.key === 'start' || r.key === 'new');
   rows.splice(at < 0 ? rows.length : at, 0, {
     key: 'ai', act: { ai: true }, icon: <SparkIcon />,
-    name: <span className="ai-ask">{mine?.pending ? 'Asking AI…' : `Ask AI: “${q}”`}</span>,
+    name: <span className="ai-ask">{mine?.pending ? tr('Asking AI…') : tr('Ask AI: “{query}”', { query: q })}</span>,
     side: <><kbd style={{ margin: 0 }}>ctrl</kbd><kbd style={{ margin: 0 }}>↵</kbd></>,
   });
   return { rows, note: mine && !mine.pending && !picks.length ? (mine.error ?? 'No session fits') : undefined };
@@ -330,12 +331,12 @@ function Acts({ s, onRename, onArchive, onDelete }: { s: Sess; onRename: () => v
     <span className="acts">
       {/* A closed session's palette closes once the server reopens it. */}
       {!s.archived && <WidgetButton id={s.id} open={s.open} onDone={() => s.open && setPalette(null)} />}
-      {s.open && <button tabIndex={-1} aria-label="Close" title="Close (alt W)" onClick={stop(() => closeBusy(s.id))}><XIcon /></button>}
-      <button tabIndex={-1} aria-label="Rename" title="Rename (alt R)" onClick={stop(onRename)}><PencilIcon /></button>
+      {s.open && <button tabIndex={-1} aria-label={tr('Close')} title={tr('Close (alt W)')} onClick={stop(() => closeBusy(s.id))}><XIcon /></button>}
+      <button tabIndex={-1} aria-label={tr('Rename')} title={tr('Rename (alt R)')} onClick={stop(onRename)}><PencilIcon /></button>
       {s.archived
-        ? <button className="txt" tabIndex={-1} title="Unarchive (alt A)" onClick={stop(onArchive)}><UnarchiveIcon />Unarchive</button>
-        : <button tabIndex={-1} aria-label="Archive" title="Archive (alt A)" onClick={stop(onArchive)}><ArchiveIcon /></button>}
-      <button tabIndex={-1} aria-label="Delete" title="Delete (alt ⌫, twice)" onClick={stop(onDelete)}><TrashIcon /></button>
+        ? <button className="txt" tabIndex={-1} title={tr('Unarchive (alt A)')} onClick={stop(onArchive)}><UnarchiveIcon />{tr('Unarchive')}</button>
+        : <button tabIndex={-1} aria-label={tr('Archive')} title={tr('Archive (alt A)')} onClick={stop(onArchive)}><ArchiveIcon /></button>}
+      <button tabIndex={-1} aria-label={tr('Delete')} title={tr('Delete (alt ⌫, twice)')} onClick={stop(onDelete)}><TrashIcon /></button>
     </span>
   );
 }
@@ -666,66 +667,66 @@ export function Palette() {
   };
 
   const placeholder = page
-    ? `Search sessions in ${baseName(page)}…`
+    ? tr('Search sessions in {folder}…', { folder: baseName(page) })
     : folder
-    ? level ? `Filter ${levelLabel(level, home)}, or type a path…` : 'Pick a folder, or type a path…'
-    : showArchived ? 'Search archived…' : 'Switch session…';
+    ? level ? tr('Filter {folder}, or type a path…', { folder: levelLabel(level, home) }) : tr('Pick a folder, or type a path…')
+    : tr(showArchived ? 'Search archived…' : 'Switch session…');
 
   return (
     <dialog
-      className={`pal${folder ? ' folder' : ''}`} ref={dialogRef} closedby="any" aria-label="Sessions"
+      className={`pal${folder ? ' folder' : ''}`} ref={dialogRef} closedby="any" aria-label={tr('Sessions')}
       onPointerMove={(e) => (e.movementX || e.movementY) && delete e.currentTarget.dataset.keys}
     >
       <div className="pal-top">
-        <span className="crumb">{transferFrom ? 'Take to a new session' : 'New session'}</span>
+        <span className="crumb">{tr(transferFrom ? 'Take to a new session' : 'New session')}</span>
         <input
           ref={inputRef} role="combobox" aria-expanded="true" aria-controls="palList" aria-autocomplete="list" autoComplete="off" spellCheck={false}
           aria-label={placeholder} placeholder={placeholder} aria-activedescendant={rows.length ? `po${selected}` : ''}
           value={query} onChange={(e) => onQuery(e.target.value)} onKeyDown={onKeyDown}
         />
         {!folder && !page && !showArchived && (
-          <button className="afilt" aria-pressed={byFolder} onClick={toggleFolders} title="Group sessions by folder">
-            <FolderIcon />Folders
+          <button className="afilt" aria-pressed={byFolder} onClick={toggleFolders} title={tr('Group sessions by folder')}>
+            <FolderIcon />{tr('Folders')}
           </button>
         )}
         {!folder && !page && !showArchived && (
-          <button className="afilt" onClick={() => run({ folder: true })} title="Start a session in a folder (alt N)">
-            <PlusIcon />New
+          <button className="afilt" onClick={() => run({ folder: true })} title={tr('Start a session in a folder (alt N)')}>
+            <PlusIcon />{tr('New')}
           </button>
         )}
         {!folder && !page && (archivedCount > 0 || showArchived) && (
-          <button className="afilt" aria-pressed={showArchived} onClick={toggleArchived} title="Show archived sessions">
-            <ArchiveIcon />Archived<span className="k">{archivedCount}</span>
+          <button className="afilt" aria-pressed={showArchived} onClick={toggleArchived} title={tr('Show archived sessions')}>
+            <ArchiveIcon />{tr('Archived')}<span className="k">{archivedCount}</span>
           </button>
         )}
-        <button className="sh-x" aria-label="Close" onClick={() => setPalette(null)}><kbd>esc</kbd></button>
+        <button className="sh-x" aria-label={tr('Close')} onClick={() => setPalette(null)}><kbd>esc</kbd></button>
       </div>
       {transferFrom && (
         <form className="pal-transfer" onSubmit={(e) => {
           e.preventDefault();
           if (!transferFolder || !focus.trim()) return;
           if (!send({ type: 'request-session', sessionId: transferFrom, folder: transferFolder, instruction: focus.trim() })) {
-            useStore.setState({ notice: 'Not connected', noticeInfo: false });
+            useStore.setState({ notice: tr('Not connected'), noticeInfo: false });
             return;
           }
           openSession(transferFrom);
           setPalette(null);
         }}>
           <label className="set-fl">
-            <span>Focus for the new session</span>
-            <textarea className="set-in" maxLength={16000} value={focus} onChange={(e) => setFocus(e.target.value)} placeholder="For example, take the deploy work there" />
+            <span>{tr('Focus for the new session')}</span>
+            <textarea className="set-in" maxLength={16000} value={focus} onChange={(e) => setFocus(e.target.value)} placeholder={tr('For example, take the deploy work there')} />
           </label>
           <div className="pal-transfer-row">
-            <span>{transferFolder ? <>Folder <span className="mono">{tilde(transferFolder, home)}</span></> : 'Pick its folder in the list below'}</span>
-            <button type="submit" className="set-btn" disabled={!transferFolder || !focus.trim()}>Write handoff and open session</button>
+            <span>{transferFolder ? trx('Folder {path}', { path: <span className="mono">{tilde(transferFolder, home)}</span> }) : tr('Pick its folder in the list below')}</span>
+            <button type="submit" className="set-btn" disabled={!transferFolder || !focus.trim()}>{tr('Write handoff and open session')}</button>
           </div>
         </form>
       )}
       <div className="pal-body" ref={bodyRef}>
         {page ? (
           <div className="fhead">
-            <button className="back" aria-label="Back" title="Back (←)" onClick={() => leavePage(true)}><ChevLeft /></button>
-            <nav className="crumbs" aria-label="Folder">
+            <button className="back" aria-label={tr('Back')} title={tr('Back (←)')} onClick={() => leavePage(true)}><ChevLeft /></button>
+            <nav className="crumbs" aria-label={tr('Folder')}>
               <span className="cr" aria-current="location" title={tilde(page, home)}>{baseName(page)}</span>
               <span className="csep" aria-hidden="true">·</span>
               <span className="cpath mono">{tilde(page, home)}</span>
@@ -733,8 +734,8 @@ export function Palette() {
           </div>
         ) : level && (
           <div className="fhead">
-            <button className="back" aria-label="Back" title="Back (←)" onClick={() => up(true)}><ChevLeft /></button>
-            <nav className="crumbs" aria-label="Folder path">
+            <button className="back" aria-label={tr('Back')} title={tr('Back (←)')} onClick={() => up(true)}><ChevLeft /></button>
+            <nav className="crumbs" aria-label={tr('Folder path')}>
               {levels.map((p, i) => (
                 <Fragment key={p}>
                   {i > 0 && <span className="csep" aria-hidden="true">›</span>}
@@ -746,25 +747,25 @@ export function Palette() {
             </nav>
           </div>
         )}
-        <div className="pal-list" id="palList" role="listbox" aria-label="Sessions" ref={listRef} onScroll={fades}>
-          {notice && <div className="pal-empty err" role="alert">{notice}</div>}
+        <div className="pal-list" id="palList" role="listbox" aria-label={tr('Sessions')} ref={listRef} onScroll={fades}>
+          {notice && <div className="pal-empty err" role="alert">{displayNotice(notice)}</div>}
           {error && <div className="pal-empty err" role="alert">{error}</div>}
-          {aiNote && <div className="pal-hint ai-note" role="status">{aiNote}</div>}
+          {aiNote && <div className="pal-hint ai-note" role="status">{tr(aiNote)}</div>}
           {rows.map((r, k) => {
             const isArmed = !!r.sess && armed === r.sess.id;
             const spin = !!pending && pending === pendingKeyOf(r.act);
-            const icon = spin ? <span className="g spin" role="status" aria-label="Opening"></span> : r.icon;
+            const icon = spin ? <span className="g spin" role="status" aria-label={tr('Opening')}></span> : r.icon;
             return (
               <Fragment key={r.key}>
-                {r.section && <div className="pg3">{r.section}</div>}
+                {r.section && <div className="pg3">{tr(r.section)}</div>}
                 <div
                   className={`prow${isArmed ? ' armed' : ''}${r.sub ? ' sub' : ''}${r.snip !== undefined ? ' hit' : ''}`} role="option" id={`po${k}`} aria-selected={k === selected}
                   onMouseMove={() => k !== selected && setSel(k)} onClick={() => run(r.act)}
                 >
                   {r.group ? (
                     <button
-                      className="gfold" tabIndex={-1} aria-expanded={r.group.open} aria-label={`${r.group.open ? 'Collapse' : 'Expand'} ${baseName(r.group.cwd)}`}
-                      title={r.group.open ? 'Collapse' : 'Expand'} disabled={!!query.trim()} onClick={stop(() => toggleGroup(r.group!.cwd))}
+                      className="gfold" tabIndex={-1} aria-expanded={r.group.open} aria-label={tr(r.group.open ? 'Collapse {folder}' : 'Expand {folder}', { folder: baseName(r.group.cwd) })}
+                      title={tr(r.group.open ? 'Collapse' : 'Expand')} disabled={!!query.trim()} onClick={stop(() => toggleGroup(r.group!.cwd))}
                     >
                       {icon}<ChevRight />
                     </button>
@@ -777,17 +778,17 @@ export function Palette() {
                   ) : <span className="pn" dir="auto">{r.name}</span>}
                   {r.sess?.codex && <CodexTag />}
                   {isArmed
-                    ? <span className="pb">also gone from claude --resume</span>
+                    ? <span className="pb">{tr('also gone from claude --resume')}</span>
                     : r.snip !== undefined ? <span className="pb snip"><Snippet text={r.snip} /></span> : <span className="pb mono">{r.meta}</span>}
                   <span className={`pr${r.warn ? ' w' : ''}`}>
                     {r.side !== undefined && <span className="tm">{r.side}</span>}
                     {r.newHere && (
-                      <button className="newh" tabIndex={-1} title={`New session in ${baseName(r.newHere)}`} onClick={stop(() => run({ path: r.newHere! }))}>
-                        {pending === newKey(r.newHere) ? <span className="g spin" role="status" aria-label="Opening"></span> : <PlusIcon />}New
+                      <button className="newh" tabIndex={-1} title={tr('New session in {folder}', { folder: baseName(r.newHere) })} onClick={stop(() => run({ path: r.newHere! }))}>
+                        {pending === newKey(r.newHere) ? <span className="g spin" role="status" aria-label={tr('Opening')}></span> : <PlusIcon />}{tr('New')}
                       </button>
                     )}
                     {r.sess && (isArmed
-                      ? <button className="arm" tabIndex={-1} onClick={stop(() => press(r.sess!.id) && deleteSession(r.sess!.id))}>Delete forever?</button>
+                      ? <button className="arm" tabIndex={-1} onClick={stop(() => press(r.sess!.id) && deleteSession(r.sess!.id))}>{tr('Delete forever?')}</button>
                       : <Acts s={r.sess} {...sessionActs(r.sess)} />)}
                     <Ent />
                   </span>
@@ -795,7 +796,7 @@ export function Palette() {
                     <span className="go-slot">
                       {r.enter && (
                         <button
-                          className="go" tabIndex={-1} aria-label={`${folder && !page ? 'Show folders in' : 'Sessions in'} ${typeof r.name === 'string' ? r.name : 'this folder'}`}
+                          className="go" tabIndex={-1} aria-label={tr(folder && !page ? 'Show folders in {folder}' : 'Sessions in {folder}', { folder: typeof r.name === 'string' ? r.name : tr('this folder') })}
                           onPointerEnter={() => folder && !page && !dirs[r.enter!] && listDirs(r.enter!)}
                           onClick={stop(() => (folder && !page ? enter(r.enter!, true) : openPage(r.enter!, true)))}
                         ><ChevRight /></button>
@@ -806,18 +807,18 @@ export function Palette() {
               </Fragment>
             );
           })}
-          {level && !page && !dirs[level] && <Skeleton label="Loading folders…" sample={FOLDERS_SAMPLE} />}
-          {hint && <div className="pal-hint">{hint}</div>}
-          {!rows.length && !error && empty !== undefined && <div className="pal-empty">{empty}</div>}
-          {!rows.length && !error && empty === undefined && !level && !hint && <div className="pal-empty">Nothing matches</div>}
+          {level && !page && !dirs[level] && <Skeleton label={tr('Loading folders…')} sample={FOLDERS_SAMPLE} />}
+          {hint && <div className="pal-hint">{tr(hint)}</div>}
+          {!rows.length && !error && empty !== undefined && <div className="pal-empty">{tr(empty)}</div>}
+          {!rows.length && !error && empty === undefined && !level && !hint && <div className="pal-empty">{tr('Nothing matches')}</div>}
         </div>
       </div>
       <div className="pal-foot">
         {page
-          ? <><kbd>↑↓</kbd>pick<kbd>↵</kbd>open<kbd>←</kbd>back</>
+          ? <><kbd>↑↓</kbd>{tr('pick')}<kbd>↵</kbd>{tr('open')}<kbd>←</kbd>{tr('back')}</>
           : folder
-          ? <><kbd>↑↓</kbd>pick<kbd>→</kbd>browse{level && <><kbd>←</kbd>up</>}<kbd>↵</kbd>start<kbd>esc</kbd>{canBack ? 'back' : 'close'}</>
-          : <><kbd>↵</kbd>open{!showArchived && <><kbd>alt W</kbd>close</>}<kbd>alt R</kbd>rename<kbd>alt A</kbd>{showArchived ? 'unarchive' : 'archive'}<kbd>alt ⌫</kbd>delete</>}
+          ? <><kbd>↑↓</kbd>{tr('pick')}<kbd>→</kbd>{tr('browse')}{level && <><kbd>←</kbd>{tr('up')}</>}<kbd>↵</kbd>{tr('start')}<kbd>esc</kbd>{tr(canBack ? 'back' : 'close')}</>
+          : <><kbd>↵</kbd>{tr('open')}{!showArchived && <><kbd>alt W</kbd>{tr('close')}</>}<kbd>alt R</kbd>{tr('rename')}<kbd>alt A</kbd>{tr(showArchived ? 'unarchive' : 'archive')}<kbd>alt ⌫</kbd>{tr('delete')}</>}
       </div>
     </dialog>
   );

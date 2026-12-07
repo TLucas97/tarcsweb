@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useId, useRef, useState } from 'react';
 import type { SessionSummary, WorkRoot } from '../../server/protocol.ts';
 import { baseName, BranchIcon, Check, Chev } from './bits.tsx';
@@ -6,7 +7,7 @@ import { send } from './socket.ts';
 import { selectViewRoot, useStore } from './store.ts';
 
 function label(root: WorkRoot) {
-  return `${baseName(root.path)} · ${root.branch ?? 'Detached HEAD'}`;
+  return `${baseName(root.path)} · ${root.branch ?? tr('Detached HEAD')}`;
 }
 
 export function WorkRootChip({ session, roots, selected }: {
@@ -47,12 +48,12 @@ export function WorkRootChip({ session, roots, selected }: {
   );
   return (
     <>
-      <button ref={trigger} type="button" className="br mono ttl-repo ttl-root" title="Choose panel folder" aria-label="Choose panel folder"
+      <button ref={trigger} type="button" className="br mono ttl-repo ttl-root" title={tr("Choose panel folder")} aria-label={tr("Choose panel folder")}
         aria-haspopup="menu" aria-expanded={open} data-selected={!!selected} popoverTarget={id}>
         <span aria-hidden="true">↳</span><span className="bt">{selected ? baseName(session.cwd) : label(root)}</span>
         <Chev />
       </button>
-      <div id={id} ref={menu} className="pop ctx ttl-root-menu" popover="auto" role="menu" aria-label="Panel folder" onKeyDown={roveMenu}>
+      <div id={id} ref={menu} className="pop ctx ttl-root-menu" popover="auto" role="menu" aria-label={tr("Panel folder")} onKeyDown={roveMenu}>
         {row(undefined, original, !selected, session.cwd)}
         {roots.map((r) => row(r.path, label(r), r.path === selected?.path, r.path))}
         <div className="sep" role="separator" />
@@ -60,7 +61,7 @@ export function WorkRootChip({ session, roots, selected }: {
           menu.current?.hidePopover();
           send({ type: 'continue-in-worktree', sessionId: session.id, viewRoot: root.path });
         }}>
-          <span className="nm2"><BranchIcon />Continue in worktree</span>
+          <span className="nm2"><BranchIcon />{tr("Continue in worktree")}</span>
         </button>
       </div>
     </>

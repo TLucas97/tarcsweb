@@ -1,5 +1,7 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { authBinary, cliCommand, connect, firstLine } from './connect.ts';
+import { tr } from './i18n.ts';
+import { authBinary, cliCommand, Connect, connect, firstLine, sdkBinary } from './connect.ts';
+import { accountEnv } from './claudeAccounts.ts';
 import type { LoginState } from './protocol.ts';
 
 const TIMEOUT_MS = 10 * 60_000;
@@ -7,10 +9,12 @@ const TIMEOUT_MS = 10 * 60_000;
 const PROMPT = /Paste code here if prompted\s*>\s*/;
 const HAPPY = /^(Opening browser|If the browser didn't open)/;
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
-const NO_CLI = 'The claude CLI is not installed';
+const noCli = () => tr('The claude CLI is not installed');
 
 // One `claude auth login` at a time, driven from the UI. The URL and the code are never logged.
-class Login {
+export class Login {
+  readonly connection: Connect;
+  constructor(connection = connect) { this.connection = connection; }
   state: LoginState = { state: 'idle', url: null, error: null };
   private child: ChildProcessWithoutNullStreams | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -36,12 +40,13 @@ class Login {
   async start() {
     if (this.phase() !== 'idle') return;
     this.set({ state: 'starting', url: null, error: null });
-    const bin = await authBinary();
+    const bin = this.connection === connect ? await authBinary() : sdkBinary() ?? await authBinary();
     // Cancelled while the binary was being looked up.
     if (this.phase() !== 'starting') return;
-    if (!bin) return this.set({ state: 'idle', error: NO_CLI });
+    if (!bin) return this.set({ state: 'idle', error: noCli() });
     const command = cliCommand(bin, ['auth', 'login']);
-    const child = spawn(command.file, command.args, { ...command.options, stdio: ['pipe', 'pipe', 'pipe'] });
+    const env = accountEnv(this.connection.accountId);
+    const child = spawn(command.file, command.args, { ...command.options, env, cwd: this.connection === connect ? undefined : env.CLAUDE_CONFIG_DIR, stdio: ['pipe', 'pipe', 'pipe'] });
     this.child = child;
     this.buf = '';
     this.last = null;
@@ -51,7 +56,7 @@ class Login {
     child.stdin.on('error', () => {});
     child.on('error', (e) => this.finish(child, null, firstLine(e.message)));
     child.on('close', (code) => this.finish(child, code, null));
-    this.timer = setTimeout(() => this.stop(child, 'Sign-in timed out. Try again.'), TIMEOUT_MS);
+    this.timer = setTimeout(() => this.stop(child, tr('Sign-in timed out. Try again.')), TIMEOUT_MS);
   }
 
   private read(chunk: string) {
@@ -87,10 +92,10 @@ class Login {
     clearTimeout(this.timer);
     if (code === 0) {
       this.set({ state: 'idle', url: null, error: null });
-      void connect.recheck();
+      void this.connection.recheck();
       return;
     }
-    this.set({ state: 'idle', url: null, error: error ?? this.last ?? `Sign-in failed (exit ${code})` });
+    this.set({ state: 'idle', url: null, error: error ?? this.last ?? tr('Sign-in failed (exit {code})', { code: String(code) }) });
   }
 
   private stop(child: ChildProcessWithoutNullStreams | null, error: string | null) {
@@ -109,14 +114,15 @@ class Login {
   async logout() {
     if (this.state.state !== 'idle') return;
     this.set({ state: 'signing-out', url: null, error: null });
-    const bin = await authBinary();
+    const bin = this.connection === connect ? await authBinary() : sdkBinary() ?? await authBinary();
     const error = bin
       ? await new Promise<string | null>((done) => {
           const command = cliCommand(bin, ['auth', 'logout']);
-          execFile(command.file, command.args, { ...command.options, timeout: 20_000 }, (e, _out, err) => done(e ? firstLine(String(err) || e.message) : null));
+          const env = accountEnv(this.connection.accountId);
+          execFile(command.file, command.args, { ...command.options, env, cwd: this.connection === connect ? undefined : env.CLAUDE_CONFIG_DIR, timeout: 20_000 }, (e, _out, err) => done(e ? firstLine(String(err) || e.message) : null));
         })
-      : NO_CLI;
-    await connect.recheck();
+      : noCli();
+    await this.connection.recheck();
     this.set({ state: 'idle', error });
   }
 

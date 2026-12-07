@@ -1,4 +1,5 @@
 import { Card } from './card.tsx';
+import { tr } from '../i18n.ts';
 import { defineUi } from './define.ts';
 import { schema, type Data } from './diagram.schema.ts';
 import { draw, fade, pop, type Stage } from './motion.ts';
@@ -277,7 +278,7 @@ function Outline({ b }: { b: Data }) {
           return (
             <li key={n.id}>
               {n.label}{n.sub ? ` (${n.sub})` : ''}
-              {out.length > 0 && `: leads to ${out.map((e) => `${e.t.label}${e.label ? ` (${e.label})` : ''}`).join(', ')}`}
+              {out.length > 0 && tr(': leads to {nodes}', { nodes: out.map((e) => `${e.t.label}${e.label ? ` (${e.label})` : ''}`).join(', ') })}
             </li>
           );
         })}
@@ -289,11 +290,11 @@ function Outline({ b }: { b: Data }) {
 function Diagram({ b }: { b: Data }) {
   const [ref, room] = useRoom();
   return (
-    <Card title={b.title} label="Diagram" stage={enter} className="ub-dg">
+    <Card title={b.title} label={tr('Diagram')} stage={enter} className="ub-dg">
       <div ref={ref} className="ub-dw">{room > 0 && <Drawing b={b} room={room} />}</div>
       <Outline b={b} />
     </Card>
   );
 }
 
-export const diagram = defineUi({ schema, Component: Diagram, label: 'Drawing diagram…' });
+export const diagram = defineUi({ schema, Component: Diagram, label: tr('Drawing diagram…') });

@@ -6,6 +6,7 @@ import { afterFrames, reach, release, showRow } from './convWindow.ts';
 import { pushEscape } from './escape.ts';
 import { useStore } from './store.ts';
 import { reduceMotion } from './perf.ts';
+import { locale, tr } from './i18n.ts';
 
 // A radio group drawn as segments; it applies on click, arrows move and apply too. small: the compact size for menus.
 export function Seg<T extends string>({ labelledBy, label, value, options, onPick, small, disabledOption }: { labelledBy?: string; label?: string; value: T; options: [T, string][]; onPick: (v: T) => void; small?: boolean; disabledOption?: T }) {
@@ -20,13 +21,13 @@ export function Seg<T extends string>({ labelledBy, label, value, options, onPic
     e.currentTarget.querySelector<HTMLElement>(`[data-v="${next}"]`)?.focus();
   };
   return (
-    <div className={`set-seg${small ? ' sm' : ''}`} role="radiogroup" aria-labelledby={labelledBy} aria-label={label} onKeyDown={onKeyDown}>
+    <div className={`set-seg${small ? ' sm' : ''}`} role="radiogroup" aria-labelledby={labelledBy} aria-label={label === undefined ? undefined : tr(label)} onKeyDown={onKeyDown}>
       {options.map(([v, n]) => (
         <button
           key={v} type="button" role="radio" data-v={v} aria-checked={v === value} tabIndex={v === focusValue ? 0 : -1} disabled={v === disabledOption}
           onClick={() => v !== value && onPick(v)}
         >
-          {n}
+          {tr(n)}
         </button>
       ))}
     </div>
@@ -275,7 +276,7 @@ export function Glyph({ state, pattern, background, tile, color }: { state: Dock
     return <span className="g gled"><Robot size={GLYPH} tile={tile} tint={color} state={state === 'waiting' ? 'needs' : pattern ?? 'think'} /></span>;
   }
   // The main thread is idle but subagents still run (the roster's flag ignores processes).
-  if (background) return <span className="g gled" title="Agents running in the background"><Robot size={GLYPH} tile={tile} tint={color} state="delegating" /></span>;
+  if (background) return <span className="g gled" title={tr('Agents running in the background')}><Robot size={GLYPH} tile={tile} tint={color} state="delegating" /></span>;
   return <span className={`g dot${state === 'done' ? ' d' : ''}`}></span>;
 }
 
@@ -299,9 +300,9 @@ export function CopyBtn({ text, what = 'message', label = true }: { text: string
       timer.current = window.setTimeout(() => setDone(false), 1400);
     });
   return (
-    <button type="button" className={`cpb${done ? ' done' : ''}`} aria-label={done ? 'Copied' : `Copy ${what}`} title={`Copy ${what}`} onClick={copy}>
+    <button type="button" className={`cpb${done ? ' done' : ''}`} aria-label={done ? tr('Copied') : tr('Copy {what}', { what: tr(what) })} title={tr('Copy {what}', { what: tr(what) })} onClick={copy}>
       {done ? <Check /> : <CopyIcon />}
-      {label && <span>{done ? 'Copied' : typeof label === 'string' ? label : 'Copy'}</span>}
+      {label && <span>{tr(done ? 'Copied' : typeof label === 'string' ? label : 'Copy')}</span>}
     </button>
   );
 }
@@ -315,16 +316,19 @@ export const BranchIcon = () => (
 );
 
 // "12m", "3h", "yesterday", "Oct 8", like the mockup's palette.
-export function ago(ms: number) {
+export function ago(ms: number, relative = false) {
   const min = Math.floor((Date.now() - ms) / 60_000);
-  if (min < 1) return 'now';
-  if (min < 60) return `${min}m`;
+  if (min < 1) return tr(relative ? 'just now' : 'now');
+  if (min < 60) return relative ? tr('{time} ago', { time: `${min}m` }) : `${min}m`;
   const then = new Date(ms);
   const today = new Date();
-  if (then.toDateString() === today.toDateString()) return `${Math.floor(min / 60)}h`;
+  if (then.toDateString() === today.toDateString()) {
+    const time = `${Math.floor(min / 60)}h`;
+    return relative ? tr('{time} ago', { time }) : time;
+  }
   today.setDate(today.getDate() - 1);
-  if (then.toDateString() === today.toDateString()) return 'yesterday';
-  return then.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  if (then.toDateString() === today.toDateString()) return tr('yesterday');
+  return then.toLocaleDateString(locale, { month: 'short', day: 'numeric' });
 }
 
 export function tilde(path: string, home: string) {
@@ -334,8 +338,8 @@ export function tilde(path: string, home: string) {
 export const baseName = (path: string) => path.split('/').filter(Boolean).pop() || 'home';
 
 // Marks a session that runs on Codex or OpenCode; Claude, the default, gets none.
-export const CodexTag = () => <span className="prov" title="Runs on Codex">Codex</span>;
-export const OpencodeTag = () => <span className="prov" title="Runs on OpenCode">OpenCode</span>;
+export const CodexTag = () => <span className="prov" title={tr('Runs on Codex')}>Codex</span>;
+export const OpencodeTag = () => <span className="prov" title={tr('Runs on OpenCode')}>OpenCode</span>;
 export const ProviderTag = ({ p }: { p: Provider | undefined }) => (p === 'codex' ? <CodexTag /> : p === 'opencode' ? <OpencodeTag /> : null);
 
 const icon = (d: string, size = 14) => () => (
@@ -413,7 +417,7 @@ export function RenameInput({ value, className, onDone }: { value: string; class
   };
   return (
     <input
-      ref={ref} className={className} defaultValue={value} aria-label="Session name" maxLength={80} spellCheck={false} autoComplete="off"
+      ref={ref} className={className} defaultValue={value} aria-label={tr('Session name')} maxLength={80} spellCheck={false} autoComplete="off"
       onKeyDown={(e) => {
         // Keeps Esc from stopping a turn or closing the palette.
         e.stopPropagation();

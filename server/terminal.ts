@@ -8,6 +8,7 @@ import type { PermissionUpdate } from '@anthropic-ai/claude-agent-sdk';
 import { CACHE_DIR } from './config.ts';
 import { cardCommand, diffDetail, summarizeFor, toolName } from './tools.ts';
 import { oneLine } from './text.ts';
+import { say } from './modelText.ts';
 import { guard } from './session/util.ts';
 import type { DockState, TerminalAsk, TerminalSession } from './protocol.ts';
 
@@ -95,7 +96,7 @@ class TerminalSessions {
       const a = r.asks.find((x) => x.card.id === id);
       if (!a) continue;
       const decision = !allow
-        ? { behavior: 'deny', message: 'The user denied this action.' }
+        ? { behavior: 'deny', message: say('The user denied this action.', 'O usuário negou esta ação.') }
         : { behavior: 'allow', ...(always && a.suggestions.length ? { updatedPermissions: a.suggestions } : {}) };
       return a.settle(decision);
     }

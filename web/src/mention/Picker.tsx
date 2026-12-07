@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import type { MentionEntry } from '../../../server/protocol.ts';
@@ -29,7 +30,7 @@ export default function Picker({ sessionId, anchor, onPick, onClose }: {
     setFilter('');
     void askMentions({ type: 'mention-list', sessionId, path }).then((r) => {
       if (n !== seq.current) return;
-      if (!r || r.error || r.abs === undefined) return setList({ error: r?.error ?? 'No answer from the server' });
+      if (!r || r.error || r.abs === undefined) return setList({ error: r?.error ?? tr('No answer from the server') });
       setList({ abs: r.abs, base: r.base ?? '', entries: r.entries, more: r.more });
       setField(r.abs);
     });
@@ -73,11 +74,11 @@ export default function Picker({ sessionId, anchor, onPick, onClose }: {
   const hidden = ok ? ok.entries.length - rows.length : 0;
 
   return createPortal(
-    <div className="pop mnp" popover="auto" ref={popRef} role="dialog" aria-label="Reference files or folders">
+    <div className="pop mnp" popover="auto" ref={popRef} role="dialog" aria-label={tr('Reference files or folders')}>
       <div className="mnp-bar">
-        <button type="button" className="mnp-btn" title="Up one folder" aria-label="Up one folder" disabled={!ok || ok.abs === '/'} onClick={() => ok && go(`${ok.abs}/..`)}><UpIcon /></button>
+        <button type="button" className="mnp-btn" title={tr('Up one folder')} aria-label={tr('Up one folder')} disabled={!ok || ok.abs === '/'} onClick={() => ok && go(`${ok.abs}/..`)}><UpIcon /></button>
         <input
-          className="mnp-path" value={field} aria-label="Folder path" spellCheck={false} autoComplete="off" placeholder="Path, like ~/projects or /etc"
+          className="mnp-path" value={field} aria-label={tr('Folder path')} spellCheck={false} autoComplete="off" placeholder={tr('Path, like ~/projects or /etc')}
           onChange={(e) => setField(e.currentTarget.value)}
           onKeyDown={(e) => {
             if (e.key !== 'Enter') return;
@@ -85,14 +86,14 @@ export default function Picker({ sessionId, anchor, onPick, onClose }: {
             go(field);
           }}
         />
-        <button type="button" className="mnp-btn txt" title="The session folder" onClick={() => go('')}>Session</button>
-        <button type="button" className="mnp-btn txt" title="Your home folder" onClick={() => go('~')}>Home</button>
+        <button type="button" className="mnp-btn txt" title={tr('The session folder')} onClick={() => go('')}>{tr('Session')}</button>
+        <button type="button" className="mnp-btn txt" title={tr('Your home folder')} onClick={() => go('~')}>{tr('Home##folder')}</button>
       </div>
-      <input className="mnp-filter" value={filter} placeholder="Filter (start with . for hidden files)" aria-label="Filter" spellCheck={false} autoComplete="off" onChange={(e) => setFilter(e.currentTarget.value)} />
-      <div className="mnp-list" role="listbox" aria-multiselectable="true" aria-label="Files and folders">
-        {!list && <div className="sl-empty">Loading…</div>}
+      <input className="mnp-filter" value={filter} placeholder={tr('Filter (start with . for hidden files)')} aria-label={tr('Filter')} spellCheck={false} autoComplete="off" onChange={(e) => setFilter(e.currentTarget.value)} />
+      <div className="mnp-list" role="listbox" aria-multiselectable="true" aria-label={tr('Files and folders')}>
+        {!list && <div className="sl-empty">{tr('Loading…')}</div>}
         {list && 'error' in list && <div className="sl-empty">{list.error}</div>}
-        {ok && !rows.length && <div className="sl-empty">{f ? 'Nothing here matches' : 'Empty folder'}</div>}
+        {ok && !rows.length && <div className="sl-empty">{tr(f ? 'Nothing here matches' : 'Empty folder')}</div>}
         {rows.map((e) => (
           <div key={e.path} className="mnp-row" role="option" aria-selected={isPicked(e)} onDoubleClick={() => e.dir && go(`${ok!.abs}/${e.name}`)}>
             <label>
@@ -100,16 +101,16 @@ export default function Picker({ sessionId, anchor, onPick, onClose }: {
               {e.dir ? <FolderIcon /> : <FileIcon />}
               <span className="mnp-nm">{e.name}{e.dir ? '/' : ''}</span>
             </label>
-            {e.dir && <button type="button" className="mnp-open" title={`Open ${e.name}`} aria-label={`Open ${e.name}`} onClick={() => go(`${ok!.abs}/${e.name}`)}>›</button>}
+            {e.dir && <button type="button" className="mnp-open" title={tr('Open {name}', { name: e.name })} aria-label={tr('Open {name}', { name: e.name })} onClick={() => go(`${ok!.abs}/${e.name}`)}>›</button>}
           </div>
         ))}
-        {ok && (ok.more || hidden > 0) && <div className="sl-empty">{ok.more ? 'Long folder: only the first entries show. ' : ''}{hidden > 0 ? `${hidden} hidden by the filter or as dot files` : ''}</div>}
+        {ok && (ok.more || hidden > 0) && <div className="sl-empty">{ok.more ? tr('Long folder: only the first entries show. ') : ''}{hidden > 0 ? tr('{n} hidden by the filter or as dot files', { n: hidden }) : ''}</div>}
       </div>
       <div className="mnp-foot">
-        <span className="mnp-count" title={picked.map((p) => p.path).join('\n')}>{picked.length ? `${picked.length} selected` : 'Tick files or folders'}</span>
-        {picked.length > 0 && <button type="button" className="mnp-btn txt" onClick={() => setPicked([])}>Clear</button>}
-        <button type="button" className="mnp-btn txt" onClick={() => popRef.current?.hidePopover()}>Cancel</button>
-        <button type="button" className="mnp-go" disabled={!picked.length} onClick={done}>Reference</button>
+        <span className="mnp-count" title={picked.map((p) => p.path).join('\n')}>{picked.length ? tr('{n} selected', { n: picked.length }) : tr('Tick files or folders')}</span>
+        {picked.length > 0 && <button type="button" className="mnp-btn txt" onClick={() => setPicked([])}>{tr('Clear')}</button>}
+        <button type="button" className="mnp-btn txt" onClick={() => popRef.current?.hidePopover()}>{tr('Cancel')}</button>
+        <button type="button" className="mnp-go" disabled={!picked.length} onClick={done}>{tr('Reference')}</button>
       </div>
     </div>,
     document.body,

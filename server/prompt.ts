@@ -1,3 +1,4 @@
+// The English prompts; prompt.pt-BR.ts holds the same exports in Portuguese, so a change here goes there too.
 // Two variants share the block catalog: claude (Claude Code tabs, XML-sectioned, reasons over absolutes) and gpt (Codex, fallback-safe core first).
 export type PromptFamily = 'claude' | 'gpt';
 // An OpenCode tab goes by its model id; families we have no variant for get the gpt one, the most self-contained.
@@ -200,7 +201,7 @@ User: "Why does this effect run twice?"
 It runs twice because the component mounts twice in development. React's Strict Mode runs each effect, cleans it up, and runs it again to expose missing cleanups. Your effect adds a listener and never removes it, so the second run leaves a second listener behind. Return a function from the effect that removes the listener and the duplicate goes away. Production builds mount once, which is why you never saw it there.
 (Reasoning the user asked for stays prose, at the length it needs.)`;
 
-const tagged = (tag: string, body: string) => `<${tag}>\n${body.trim()}\n</${tag}>`;
+export const tagged = (tag: string, body: string) => `<${tag}>\n${body.trim()}\n</${tag}>`;
 
 // Claude variant: XML sections keep rules, reference and examples apart. opencode: the agents part, when not Claude Code's own.
 const claudeBody = (rules: string, agents: string) =>
@@ -319,7 +320,7 @@ An agent sees only the text you send it. When the user attached an image for the
 When the last background agent you were waiting on reports, deliver the combined result in that same turn instead of ending it silently.`;
 
 // OpenCode exposes an MCP tool as <server>_<tool>; the app's servers on a tab are named <prefix>_<server>.
-const opencodeNames = (text: string, prefix: string) => text.replace(/mcp__([\w-]+)__(\*|\w+)/g, (_, server: string, tool: string) => `${prefix}_${server}_${tool}`);
+export const opencodeNames = (text: string, prefix: string) => text.replace(/mcp__([\w-]+)__(\*|\w+)/g, (_, server: string, tool: string) => `${prefix}_${server}_${tool}`);
 const OPENCODE_TOOL_NAMES = (prefix: string) => `
 
 ## Tool names in this app
@@ -339,19 +340,27 @@ export const opencodePrompt = (language: 'en' | 'pt-BR', prefix: string, codex =
 // Codex's per-turn reminder names the fence; the render_ui boundary lives in that tool's description (modTools.ts).
 // Self-contained, since the instructions it would point to may be cut from a fallback injection.
 export const codexReminder = (language: 'en' | 'pt-BR') =>
-  `This reply renders in the web UI, which draws \`\`\`ui fenced blocks: one strict-JSON object per fence, closing fence alone on its own line. Where part of the reply is a status, a how-to, a risk, 2-4 options, measured numbers, a hierarchy or a system flow, write that part as a checklist, steps, callout, compare, stats, tree or diagram block (up to three). A yes or no, one fact, small talk and reasoning the user asked for stay prose.${language === 'pt-BR' ? ' Reply in pt-BR.' : ''}`;
+  `This reply renders in the web UI, which draws \`\`\`ui fenced blocks: one strict-JSON object per fence, closing fence alone on its own line. Where part of the reply is a status, a how-to, a risk, 2-4 options, measured numbers, a hierarchy or a system flow, write that part as a checklist, steps, callout, compare, stats, tree or diagram block (up to three). A yes or no, one fact, small talk and reasoning the user asked for stay prose. ${REPLY_IN[language]}`;
 
 // Sent with every user message: an instruction late in the context outweighs one buried in the system prompt.
-export const VISUAL_REMINDER = 'This answer renders in the web UI. Before you send it, match each part against "Which block" and use the blocks that fit (up to three), even in a short answer: status → checklist, a plan or how-to → steps, a risk → callout, options → compare, numbers → stats, a hierarchy → tree, a flow → diagram. Put each closing ui fence alone on its own line, never after the JSON. A bold lead over bullets is usually a missed block. A yes or no, one fact or small talk gets no block. Reply in the language the user writes in, including short notes between tool calls.';
-const SHORT_REMINDER = 'This answer renders in the web UI: where a part of it matches "Which block", write that part as its block (up to three), with each closing ui fence alone on its own line. Reply in the language the user writes in, including short notes between tool calls.';
+export const VISUAL_REMINDER = 'This answer renders in the web UI. Before you send it, match each part against "Which block" and use the blocks that fit (up to three), even in a short answer: status → checklist, a plan or how-to → steps, a risk → callout, options → compare, numbers → stats, a hierarchy → tree, a flow → diagram. Put each closing ui fence alone on its own line, never after the JSON. A bold lead over bullets is usually a missed block. A yes or no, one fact or small talk gets no block.';
+const SHORT_REMINDER = 'This answer renders in the web UI: where a part of it matches "Which block", write that part as its block (up to three), with each closing ui fence alone on its own line.';
+
+// The language picked in Settings wins over the one the user happens to type in.
+const REPLY_IN: Record<'en' | 'pt-BR', string> = {
+  en: 'Reply in English, whatever language the user writes in, including short notes between tool calls.',
+  'pt-BR': 'Responda em português do Brasil, seja qual for o idioma em que o usuário escrever, inclusive nas notas curtas entre chamadas de ferramentas.',
+};
+export const languagePrompt = (language: 'en' | 'pt-BR') => `# Language\n\n${LANGUAGE[language]} ${REPLY_IN[language]}`;
 
 // Haiku and low effort drift in a long system prompt, so they keep the full nudge; larger models retain the rule from the system prompt.
-export const claudeReminder = (model: string | null | undefined, effort?: string | null) =>
-  /haiku/i.test(model ?? '') || effort === 'low' ? VISUAL_REMINDER : SHORT_REMINDER;
+// No language: the user picked none in Settings.
+export const claudeReminder = (model: string | null | undefined, effort?: string | null, language?: 'en' | 'pt-BR') =>
+  [/haiku/i.test(model ?? '') || effort === 'low' ? VISUAL_REMINDER : SHORT_REMINDER, language ? REPLY_IN[language] : 'Reply in the language the user writes in, including short notes between tool calls.'].join(' ');
 
 // An OpenCode tab's per-turn note, matched to the family of its current model.
 export const opencodeReminder = (language: 'en' | 'pt-BR', model: string | null | undefined, effort?: string | null) =>
-  promptFamily(model) === 'claude' ? claudeReminder(model, effort) : codexReminder(language);
+  promptFamily(model) === 'claude' ? claudeReminder(model, effort, language) : codexReminder(language);
 
 // Appended when Settings' tutor is on; TUTOR_OFF replaces it when off, since the skill still shows in the skill list.
 export const TUTOR_PROMPT = `# Teaching
@@ -359,10 +368,12 @@ export const TUTOR_PROMPT = `# Teaching
 When the user wants to understand or learn something (a PR or diff, a feature, how some code or system works, a concept), load the tarcs-tutor skill and follow it. It teaches by asking: mcp__app__ask_predict shows a picture of the situation with one question, and a render_ui animation reveals the outcome once the answer is right.
 - Use it when asked ("me ensina", "quero entender", "teach me", "quiz me", "walk me through this").
 - When the user wants a plain answer or is busy with other work, answer directly. If the point is one they will need to hold (a tricky mechanism, a PR they must review or merge), end that answer with one line offering to go through it with the tutor.
-- "só me fala" or "just tell me" means a direct answer for that point; the questions resume after it.`;
+- "só me fala" or "just tell me" means a direct answer for that point; the questions resume after it.
+- After a tutor explanation of something the user will need to hold, offer a practice block with mcp__app__practice_offer and end your turn; never start practice unasked. When they click it, open the block with practice_open and write its questions with practice_item.
+- Call mcp__app__learning_profile before practice_open whenever the topic may already be saved, and reuse its topic and concept ids.`;
 export const TUTOR_OFF = `# Teaching
 
-The tarcs-tutor skill and mcp__app__ask_predict are turned off in this app's Settings. Explain and teach directly, in your own words and visuals.`;
+The tarcs-tutor skill, mcp__app__ask_predict and practice mode are turned off in this app's Settings. Explain and teach directly, in your own words and visuals.`;
 
 // Appended after VISUAL_PROMPT when the reader picked stretch replies. Based on cc-stretch's GUIDE (MIT, https://github.com/pro-vi/cc-stretch).
 export const STRETCH_GUIDE = `# Stretchtext replies

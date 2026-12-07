@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { Suspense, lazy, useEffect } from 'react';
 import { useBrowserRun, watchBrowser } from './activity.ts';
 import { toggleBrowser, useBrowserOpen } from './open.ts';
@@ -12,15 +13,15 @@ export const BrowserIcon = () => (
   </svg>
 );
 
-const WHY = { panel: 'the panel is open', session: 'a session is using it', recording: 'a recording is running', idle: 'stops soon if unused' } as const;
+const WHY = { panel: tr("the panel is open"), session: tr("a session is using it"), recording: tr("a recording is running"), idle: tr("stops soon if unused") } as const;
 
 // The header menu's Browser entry: whether Chrome runs, and the hover title that says why.
 export function useBrowserState() {
   const run = useBrowserRun();
   const live = run.status === 'live';
   const going = live || run.status === 'starting';
-  const state = going ? `Chrome ${live ? 'is running' : 'is starting'}${run.why ? ` (${WHY[run.why]})` : ''}` : '';
-  return { live, going, title: state || 'Browser panel' };
+  const state = going ? tr(live ? "Chrome is running" : "Chrome is starting") + (run.why ? ` (${WHY[run.why]})` : '') : '';
+  return { live, going, title: state || tr("Browser panel") };
 }
 export { toggleBrowser };
 

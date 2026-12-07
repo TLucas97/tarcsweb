@@ -2,8 +2,9 @@ import { create } from 'zustand';
 import { park, send } from './socket.ts';
 import { setDefaults, useStore } from './store.ts';
 import { OPENCODE_DEFAULT, codexDefault, providerOf, registerClaudeModels } from '../../server/protocol.ts';
-import type { ClaudeModel, CodexLoginFlow, CodexLoginState, CodexModel, CodexStatus, ConnectStatus, LoginState, OpenMode, OpencodeModel, OpencodeStatus, ServerMessage, SettingsPatch, SettingsView } from '../../server/protocol.ts';
+import type { ClaudeAccount, ClaudeAccountView, ClaudeModel,CodexLoginFlow, CodexLoginState, CodexModel, CodexStatus, ConnectStatus, LoginState, OpenMode, OpencodeModel, OpencodeStatus, ServerMessage, SettingsPatch, SettingsView } from '../../server/protocol.ts';
 import { closeWindow, inTauri, openExternal } from './tauri.ts';
+import { followLanguage, tr } from './i18n.ts';
 
 type CodexAgentFast = Extract<ServerMessage, { type: 'codex-agent-fast' }>;
 type Setup = {
@@ -15,6 +16,8 @@ type Setup = {
   voicePreviewUsable: boolean;
   voicePreview: Extract<ServerMessage, { type: 'voice-preview' }> | null;
   claudeModels: ClaudeModel[] | null; claudeModelsError: string | null;
+  // Main first; null until asked for, and with a server that has no accounts.
+  accounts: ClaudeAccountView[] | null; accountLogins: Record<string, LoginState | undefined>;
   // Another view engine took over; this page shows the close-this-tab screen.
   engineAway: OpenMode | null;
 };
@@ -25,6 +28,7 @@ export const useSetup = create<Setup>(() => ({
   codexAgentFastDefault: null, codexAgentFastSession: null,
   status: null, checking: false, login: IDLE, settings: null, codex: null, codexChecking: false, codexLogin: CODEX_IDLE, codexModels: null, codexModelsError: null, callVoices: null, claudeModels: null, claudeModelsError: null,
   opencode: null, opencodeChecking: false, opencodeModels: null, opencodeModelsError: null,
+  accounts: null, accountLogins: {},
   engineAway: null,
 }));
 
@@ -57,11 +61,13 @@ const waiting = new Map<string, (error: string | null) => void>();
 const switching = new Map<string, (r: { error: string | null; later: boolean }) => void>();
 let seq = 0;
 
-export type SetupMessage = Extract<ServerMessage, { type: 'connect-status' | 'settings' | 'login' | 'codex-status' | 'codex-login' | 'codex-models' | 'codex-agent-fast' | 'claude-models' | 'opencode-status' | 'opencode-models' | 'call-voices' | 'voice-preview-status' | 'voice-preview' | 'open-surface-result' | 'engine-switch-result' | 'engine-opened' }>;
+export type SetupMessage = Extract<ServerMessage, { type: 'connect-status' | 'settings' | 'login' | 'codex-status' | 'codex-login' | 'codex-models' | 'codex-agent-fast' | 'claude-models' | 'opencode-status' | 'opencode-models' | 'call-voices' | 'voice-preview-status' | 'voice-preview' | 'open-surface-result' | 'engine-switch-result' | 'engine-opened' | 'claude-accounts' | 'claude-account-login' }>;
 
 export function applySetup(msg: SetupMessage) {
   if (msg.type === 'voice-preview-status') return useSetup.setState({ voicePreviewUsable: msg.usable });
   if (msg.type === 'voice-preview') return useSetup.setState({ voicePreview: msg });
+  if (msg.type === 'claude-accounts') return useSetup.setState({ accounts: msg.accounts });
+  if (msg.type === 'claude-account-login') return useSetup.setState((s) => ({ accountLogins: { ...s.accountLogins, [msg.accountId]: msg.login } }));
   if (msg.type === 'connect-status') {
     const moved = useSetup.getState().status?.loggedIn !== msg.status.loggedIn;
     useSetup.setState({ status: msg.status, checking: false, ...(moved ? { claudeModels: null, claudeModelsError: null } : {}) });
@@ -120,6 +126,7 @@ export function applySetup(msg: SetupMessage) {
     waiting.get(msg.reply.id)?.(msg.reply.error);
     waiting.delete(msg.reply.id);
   }
+  followLanguage(msg.settings.language);
 }
 
 export function checkAgain() {
@@ -136,7 +143,30 @@ export function logout() {
   if (send({ type: 'logout' })) useSetup.setState({ login: { state: 'signing-out', url: null, error: null } });
 }
 // Called when the socket drops; on reconnect the server re-sends a flow that is still running.
-export const resetLogin = () => useSetup.setState({ login: IDLE, codexLogin: CODEX_IDLE, codexAgentFastDefault: null, codexAgentFastSession: null, voicePreviewUsable: false, voicePreview: null });
+export const resetLogin = () => useSetup.setState({ accounts: null, accountLogins: {}, login: IDLE,codexLogin: CODEX_IDLE, codexAgentFastDefault: null, codexAgentFastSession: null, voicePreviewUsable: false, voicePreview: null });
+
+export const loadAccounts = () => send({ type: 'claude-accounts-list' });
+export const createAccount = (name: string, folders: string[]) => send({ type: 'claude-account-create', name, folders });
+export function editAccount(accountId: string, patch: Partial<Omit<ClaudeAccount, 'id'>>) {
+  if (!send({ type: 'claude-account-edit', accountId, patch })) return;
+  useSetup.setState((s) => ({ accounts: s.accounts?.map((a) => (a.id === accountId ? { ...a, ...patch } : a)) ?? null }));
+}
+export const removeAccount = (accountId: string) => send({ type: 'claude-account-remove', accountId });
+export const accountLogin = (accountId: string) => send({ type: 'claude-account-login-start', accountId });
+export const accountLoginCode = (accountId: string, code: string) => send({ type: 'claude-account-login-code', accountId, code });
+export const accountLoginCancel = (accountId: string) => send({ type: 'claude-account-login-cancel', accountId });
+export const accountLogout = (accountId: string) => void send({ type: 'claude-account-logout', accountId });
+
+// The account the composer's chip asked Settings to show; Settings takes it when it opens.
+let wanted: string | null = null;
+export const wantAccount = (id: string) => void (wanted = id);
+export const accountWanted = () => wanted !== null;
+export function takeAccount() {
+  const id = wanted;
+  // Cleared after this render, so a repeated initial render reads the same id.
+  queueMicrotask(() => { wanted = null; });
+  return id;
+}
 
 export function checkCodex() {
   if (send({ type: 'codex-check' })) useSetup.setState({ codexChecking: true });
@@ -178,11 +208,11 @@ export const loadCallVoices = () => send({ type: 'call-voices-load' });
 // Resolves with the server's error, or null once the file is written.
 export function saveSettings(patch: SettingsPatch): Promise<string | null> {
   const id = `s${++seq}`;
-  if (!send({ type: 'settings-set', id, patch })) return Promise.resolve('Not connected to the server');
+  if (!send({ type: 'settings-set', id, patch })) return Promise.resolve(tr('Not connected to the server'));
   return new Promise((done) => {
     const timer = setTimeout(() => {
       waiting.delete(id);
-      done('The server did not answer');
+      done(tr('The server did not answer'));
     }, 8000);
     waiting.set(id, (error) => {
       clearTimeout(timer);
@@ -194,12 +224,12 @@ export function saveSettings(patch: SettingsPatch): Promise<string | null> {
 // Opens tarcsweb in that mode (path: a page such as /?resume=<id>); resolves with the server's error, or null once it opened.
 export function openSurface(mode: OpenMode, path?: string): Promise<string | null> {
   const id = `o${++seq}`;
-  if (!send({ type: 'open-surface', id, mode, ...(path ? { path } : {}) })) return Promise.resolve('Not connected to the server');
+  if (!send({ type: 'open-surface', id, mode, ...(path ? { path } : {}) })) return Promise.resolve(tr('Not connected to the server'));
   // Starting Chrome can take a few seconds on a cold disk.
   return new Promise((done) => {
     const timer = setTimeout(() => {
       waiting.delete(id);
-      done('The server did not answer');
+      done(tr('The server did not answer'));
     }, 15_000);
     waiting.set(id, (error) => {
       clearTimeout(timer);
@@ -212,11 +242,11 @@ export function openSurface(mode: OpenMode, path?: string): Promise<string | nul
 // The server waits up to 30 s for the new client, so this waits a little longer.
 export function switchEngine(mode: OpenMode, path?: string): Promise<{ error: string | null; later: boolean }> {
   const id = `e${++seq}`;
-  if (!send({ type: 'engine-switch', id, mode, ...(path ? { path } : {}) })) return Promise.resolve({ error: 'Not connected to the server', later: false });
+  if (!send({ type: 'engine-switch', id, mode, ...(path ? { path } : {}) })) return Promise.resolve({ error: tr('Not connected to the server'), later: false });
   return new Promise((done) => {
     const timer = setTimeout(() => {
       switching.delete(id);
-      done({ error: 'The server did not answer', later: false });
+      done({ error: tr('The server did not answer'), later: false });
     }, 40_000);
     switching.set(id, (r) => {
       clearTimeout(timer);
@@ -229,7 +259,7 @@ export function switchEngine(mode: OpenMode, path?: string): Promise<{ error: st
 export const hereEngine = (): OpenMode | null => inTauri() ? 'desktop' : matchMedia('(display-mode: standalone)').matches ? 'chrome-app' : 'chrome-tab';
 
 // A launch error such as "spawn xdg-open ENOENT" reads as one plain sentence; the raw text stays for a tooltip.
-export const plainOpenError = (raw: string) => (/\b(spawn|E[A-Z]{3,})\b/.test(raw) ? 'The browser could not be started on this computer.' : raw);
+export const plainOpenError = (raw: string) => (/\b(spawn|E[A-Z]{3,})\b/.test(raw) ? tr('The browser could not be started on this computer.') : raw);
 
 // The page this window shows, so another surface opens on the same session.
 export const herePath = () => {

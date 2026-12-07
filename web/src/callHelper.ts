@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import type { CallMessage, ServerMessage } from '../../server/protocol.ts';
 import type { CallView } from './call.ts';
 import { send } from './socket.ts';
@@ -48,11 +49,11 @@ export class CallHelper {
       report: null, full: true, busy: false, acts: [], usage: null, ...(capability?.available ? { transport: 'helper' } : {}),
     });
     if (!capability?.available) {
-      this.ui.patch({ state: 'ended', noRtc: true, ...(capability?.reason === 'chrome-missing' ? { error: 'Chrome was not found.' } : {}) });
+      this.ui.patch({ state: 'ended', noRtc: true, ...(capability?.reason === 'chrome-missing' ? { error: tr("Chrome was not found.") } : {}) });
       return;
     }
     this.known = send({ type: 'call-helper-start', sessionId, callId: id });
-    if (!this.known) return this.fail('Not connected to tarcsweb. Try again when the connection returns.');
+    if (!this.known) return this.fail(tr("Not connected to tarcsweb. Try again when the connection returns."));
     if (this.orbOn) send({ type: 'call-meter', callId: id, on: true });
   }
 
@@ -80,10 +81,10 @@ export class CallHelper {
     const v = this.ui.get();
     if (!v || !active(v) || v.mutePending || v.ending) return;
     const seq = ++this.seq;
-    if (!send({ type: 'call-mute', callId: v.id, muted: !v.muted, seq })) return this.fail('The microphone control could not be sent.');
+    if (!send({ type: 'call-mute', callId: v.id, muted: !v.muted, seq })) return this.fail(tr("The microphone control could not be sent."));
     this.ui.patch({ mutePending: true });
     this.muteTimer = window.setTimeout(() => {
-      if (this.ui.get()?.id === v.id && this.ui.get()?.mutePending) this.fail('The microphone control was not confirmed. The call ended.');
+      if (this.ui.get()?.id === v.id && this.ui.get()?.mutePending) this.fail(tr("The microphone control was not confirmed. The call ended."));
     }, 5000);
   }
 
@@ -166,9 +167,9 @@ export class CallHelper {
     if (!v) return;
     this.release();
     this.ui.patch({
-      ...(active(v) ? { state: 'error', error: 'The connection to tarcsweb dropped, so the call ended.', fallback: 'browser' } : {}),
+      ...(active(v) ? { state: 'error', error: tr("The connection to tarcsweb dropped, so the call ended."), fallback: 'browser' } : {}),
       ending: false, busy: false, mutePending: false, file: null,
-      report: v.report?.state === 'working' ? { state: 'failed', error: 'The connection to tarcsweb dropped.' } : v.report,
+      report: v.report?.state === 'working' ? { state: 'failed', error: tr("The connection to tarcsweb dropped.") } : v.report,
     });
   }
 }

@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import {
   BOARD_API, BOARD_DEFAULT, CONTEXT_BYTES_MAX, CONTEXT_MAX, OVERVIEW_PX_MAX, REGION_PX_MAX, type BoardContext, type JobEvent, type ModelsReply, type SubmitBody,
 } from '../../../server/board/api.ts';
@@ -74,7 +75,7 @@ let models: Promise<ModelsReply> | null = null;
 export function loadModels(): Promise<ModelsReply> {
   models ??= fetch(`${BOARD_API}/models`)
     .then((r) => r.json() as Promise<ModelsReply>)
-    .catch(() => ({ models: [], default: BOARD_DEFAULT, error: 'Could not reach the server' }))
+    .catch(() => ({ models: [], default: BOARD_DEFAULT, error: tr("Could not reach the server") }))
     .then((r) => {
       if (r.error) models = null;
       return r;
@@ -88,7 +89,7 @@ export const selectionEmpty = (eng: BoardEngine) => eng.selection()?.inside.leng
 async function post<T>(path: string, body: BodyInit, type: string, signal?: AbortSignal): Promise<T> {
   const r = await fetch(path, { method: 'POST', body, headers: { 'content-type': type }, signal });
   const data = await r.json().catch(() => null);
-  if (!r.ok) throw new Error(data?.error ?? `The server answered ${r.status}`);
+  if (!r.ok) throw new Error(data?.error ?? tr("The server answered {status}", { status: r.status }));
   return data as T;
 }
 
@@ -241,7 +242,7 @@ export async function refine(eng: BoardEngine, prompt: string, pick: ModelPick, 
   };
   job = j;
   if (!exp.ok) return fail(j, exp.error);
-  show({ phase: 'running', text: 'Sending the selection' });
+  show({ phase: 'running', text: tr("Sending the selection") });
   try {
     const png = await regionPng(region, doc);
     if (job !== j) return;
@@ -257,7 +258,7 @@ export async function refine(eng: BoardEngine, prompt: string, pick: ModelPick, 
     if (job !== j) return void cancelOnServer(id);
     listen(j);
   } catch (e) {
-    if (job === j) fail(j, e instanceof TypeError || !(e as Error).message ? 'Could not reach the server' : (e as Error).message);
+    if (job === j) fail(j, e instanceof TypeError || !(e as Error).message ? tr("Could not reach the server") : (e as Error).message);
   }
 }
 
@@ -285,13 +286,13 @@ function listen(j: Job) {
   es.onerror = () => {
     if (es.readyState !== EventSource.CLOSED || job !== j || j.es !== es) return;
     j.es = null;
-    fail(j, 'Lost the connection to the server');
+    fail(j, tr("Lost the connection to the server"));
   };
 }
 
 function result(j: Job, json: string) {
   const parsed = fromJSON(withoutContext(json), j.target, () => 0);
-  if (!parsed.ok) return fail(j, `The result was not valid board elements. ${parsed.error.split('\n')[0]}`);
+  if (!parsed.ok) return fail(j, tr("The result was not valid board elements. {error}", { error: parsed.error.split('\n')[0] }));
   apply(j, json, false);
 }
 
@@ -357,11 +358,11 @@ function apply(j: Job, json: string, force: boolean) {
   j.pending = null;
   if (!force && changed(j, eng)) {
     j.json = json;
-    return show({ phase: 'stale', text: 'The drawing changed.' });
+    return show({ phase: 'stale', text: tr("The drawing changed.") });
   }
   const els = build(j, eng, json, !force);
   if (typeof els === 'string') return fail(j, els);
-  if (!eng.replaceRegion(j.region, els)) return fail(j, 'Board is busy');
+  if (!eng.replaceRegion(j.region, els)) return fail(j, tr("Board is busy"));
   end(j);
 }
 
@@ -409,7 +410,7 @@ export function retryJob() {
   end(j);
   if (!region) {
     restorePrompt(j.prompt);
-    return notice('Select what to refine, then try again');
+    return notice(tr("Select what to refine, then try again"));
   }
   void refine(eng, j.prompt, j.pick, region);
 }

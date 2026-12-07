@@ -1,3 +1,4 @@
+import { tr, locale } from '../i18n.ts';
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { currentSummary, useStore } from '../store.ts';
 import { usePref } from '../prefs.ts';
@@ -52,16 +53,15 @@ function saveSeen(sid: string, w: number) {
 // "3 steps done · 2 agents returned, 1 failed · 1 error · 7 files changed · tsc ok"; '' when nothing happened.
 function catchText(c: CatchUp) {
   const out: string[] = [];
-  const n = (k: number, w: string) => `${k} ${w}${k === 1 ? '' : 's'}`;
-  if (c.steps.length) out.push(`${n(c.steps.length, 'step')} done`);
+  if (c.steps.length) out.push(tr(c.steps.length === 1 ? "{n} step done" : "{n} steps done", { n: c.steps.length }));
   let ok = 0, bad = 0, stop = 0;
   for (const a of c.agents) a.fin === 'failed' ? bad++ : a.fin === 'stopped' ? stop++ : ok++;
-  const ag = [ok && `${n(ok, 'agent')} returned`, bad && (ok ? `${bad} failed` : `${n(bad, 'agent')} failed`), stop && `${stop} stopped`].filter(Boolean);
+  const ag = [ok && tr(ok === 1 ? "{n} agent returned" : "{n} agents returned", { n: ok }), bad && (ok ? tr(bad === 1 ? "{n} failed##singular" : "{n} failed", { n: bad }) : tr(bad === 1 ? "{n} agent failed" : "{n} agents failed", { n: bad })), stop && tr(stop === 1 ? "{n} stopped##singular" : "{n} stopped", { n: stop })].filter(Boolean);
   if (ag.length) out.push(ag.join(', '));
-  if (c.errors.length) out.push(n(c.errors.length, 'error'));
-  if (c.files.length) out.push(`${n(c.files.length, 'file')} changed`);
+  if (c.errors.length) out.push(tr(c.errors.length === 1 ? "{n} error" : "{n} errors", { n: c.errors.length }));
+  if (c.files.length) out.push(tr(c.files.length === 1 ? "{n} file changed" : "{n} files changed", { n: c.files.length }));
   for (const k of latestChecks(c.checks)) out.push(checkText(k));
-  if (!out.length && c.actions) out.push(n(c.actions, 'action'));
+  if (!out.length && c.actions) out.push(tr(c.actions === 1 ? "{n} action" : "{n} actions", { n: c.actions }));
   return out.join(' · ');
 }
 
@@ -84,14 +84,14 @@ function storyNow(m: WatchModel, w: World, T: number) {
   for (const p of w.poses) {
     if (out.length >= 3 || p.s !== 'running' || !p.act || T - p.act.t > 12) continue;
     const ph = actionPhrase(p.act);
-    out.push(`${p.e.p?.name || p.lane.row.label || 'Agent'} ${ph[0].toLowerCase()}${ph.slice(1)}`);
+    out.push(`${p.e.p?.name || p.lane.row.label || tr("Agent")} ${ph[0].toLowerCase()}${ph.slice(1)}`);
   }
   return out.join(' · ');
 }
 
 const hhmm = (w: number) => {
   const d = new Date(w * 1000), p = (v: number) => String(v).padStart(2, '0'), t = `${p(d.getHours())}:${p(d.getMinutes())}`;
-  return d.toDateString() === new Date().toDateString() ? t : `${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} ${t}`;
+  return d.toDateString() === new Date().toDateString() ? t : `${d.toLocaleDateString(locale, { month: 'short', day: 'numeric' })} ${t}`;
 };
 
 // Columns over a floor line: the Overview.
@@ -109,7 +109,7 @@ const BOTTOM = 64;
 // The robot's canvas reach around its 512 box, in units: room for hops, the flip and the tumble.
 const REACH = { l: 200, t: 200, w: 912, h: 912 };
 const SPEEDS = [0.5, 1, 2] as const;
-const PHASE_WORD: Record<string, string> = { explore: 'Exploring', build: 'Building', check: 'Checking' };
+const PHASE_WORD: Record<string, string> = { explore: tr("Exploring"), build: tr("Building"), check: tr("Checking") };
 // Pan: px of travel before a press becomes a drag, ms of quiet before the camera goes back to him, rubber reach in view widths.
 const DEAD = 6;
 const IDLE = 3000;
@@ -524,7 +524,7 @@ class Stage {
     const text = catchText(m.catchUp(this.seen0, wallNow()));
     if (!text) return;
     this.catchFrom = this.seen0;
-    this.hud.catchT.textContent = this.hud.catchT.title = `Since ${hhmm(this.seen0)}: ${text}`;
+    this.hud.catchT.textContent = this.hud.catchT.title = tr("Since {time}: {text}", { time: hhmm(this.seen0), text });
     this.root.toggleAttribute('data-catch', true);
   }
 
@@ -656,7 +656,7 @@ class Stage {
   private step(dt: number, T: number) {
     const m = this.m, w = this.w, r = this.rig;
     if (!r || !m.stations.length) {
-      this.set(this.hud.now, 'now', m.source === 'wait' ? 'Loading the session…' : '');
+      this.set(this.hud.now, 'now', m.source === 'wait' ? tr("Loading the session…") : '');
       return false;
     }
     const scrub = this.mode === 'scrub';
@@ -1015,9 +1015,9 @@ class Stage {
 
   private labelAt(t: number) {
     const m = this.m, s = m.stations[Math.max(0, legAt(m, t))];
-    if (m.before !== null && t < m.startT + 20) return m.loadingOlder ? 'Loading earlier work…' : 'Earlier work loads here';
-    const when = t < m.openT ? 'Before watch' : ago(this.behind(t));
-    const what = !s || s.kind === 'start' ? 'Start' : s.kind === 'ask' ? `You asked: ${s.label}` : s.kind === 'step' ? `Step ${s.num + 1} · ${s.label}` : s.label || 'Working';
+    if (m.before !== null && t < m.startT + 20) return tr(m.loadingOlder ? "Loading earlier work…" : "Earlier work loads here");
+    const when = t < m.openT ? tr("Before watch") : ago(this.behind(t));
+    const what = !s || s.kind === 'start' ? tr("Start##timeline") : s.kind === 'ask' ? tr("You asked: {text}", { text: s.label }) : s.kind === 'step' ? tr("Step {n} · {title}", { n: s.num + 1, title: s.label }) : s.label || tr("Working");
     return `${when} · ${what}`;
   }
 
@@ -1110,21 +1110,21 @@ class Stage {
     if (this.set(h.prompt, 'prompt', obj)) h.prompt.title = obj;
     let run = 0;
     for (const p of this.w.poses) if (p.s === 'running') run++;
-    if (this.set(h.agentsN, 'agents', run ? `${run} agent${run > 1 ? 's' : ''} running` : '')) h.agents.toggleAttribute('data-on', run > 0);
-    this.set(h.step, 'step', !st ? '' : st.kind === 'step' ? `Step ${st.num + 1} of ${st.plan?.texts.length ?? '?'}` : st.kind === 'phase' ? PHASE_WORD[st.phase ?? ''] ?? 'Working' : '');
+    if (this.set(h.agentsN, 'agents', run ? tr(run === 1 ? "{n} agent running" : "{n} agents running", { n: run }) : '')) h.agents.toggleAttribute('data-on', run > 0);
+    this.set(h.step, 'step', !st ? '' : st.kind === 'step' ? tr("Step {current} of {total}", { current: st.num + 1, total: st.plan?.texts.length ?? '?' }) : st.kind === 'phase' ? PHASE_WORD[st.phase ?? ''] ?? tr("Working") : '');
     const act = m.activityAt(T);
     const rev = this.mode !== 'live';
     const k = rev ? 'behind' : act === 'needs' ? 'needs' : act === 'fault' ? 'fault' : act === 'idle' ? 'idle' : 'working';
     if (h.pill.dataset.k !== k) h.pill.dataset.k = k;
-    this.set(h.pill, 'pill', { behind: 'Reviewing', needs: 'Needs you', fault: 'Error', idle: 'Idle', working: 'Working' }[k]);
+    this.set(h.pill, 'pill', { behind: tr("Reviewing"), needs: tr("Needs you"), fault: tr("Error"), idle: tr("Idle##watch"), working: tr("Working") }[k]);
     const n = st && !moving ? visibleRows(st, T) : 0;
     const row = n ? st.rows[n - 1] : null;
     const story = this.w.tree && !moving ? storyNow(m, this.w, T) : '';
-    this.set(h.now, 'now', moving ? `Walking to ${st?.label || 'the next station'}` : story || (row ? `${row.cmd && row.cmd !== row.label ? '' : VERB[row.kind] ?? ''}${row.label}` : st?.kind === 'ask' ? 'Reading your prompt' : ''));
+    this.set(h.now, 'now', moving ? st?.label ? tr("Walking to {title}", { title: st.label }) : tr("Walking to the next station") : story || (row ? `${row.cmd && row.cmd !== row.label ? '' : VERB[row.kind] ?? ''}${row.label}` : st?.kind === 'ask' ? tr("Reading your prompt") : ''));
     if (story && h.now.title !== story) h.now.title = story;
     const lt = this.liveT(), behind = ago(this.behind(T));
     this.set(h.when, 'when', rev ? behind : '');
-    const vt = rev ? `${behind.slice(1)} behind live` : 'Live';
+    const vt = rev ? tr("{duration} behind live", { duration: behind.slice(1) }) : tr("Live");
     if (vt !== this.text.vt) {
       this.text.vt = vt;
       const el = this.track.el;
@@ -1139,7 +1139,7 @@ class Stage {
         const s = m.stations[i];
         if (s.kind !== 'step' && s.kind !== 'phase') continue;
         const li = document.createElement('li');
-        li.textContent = `${s.label || 'Working'}: ${!Number.isNaN(s.done) && T >= s.done ? 'done' : i < m.routeLen && T >= s.arr ? 'in progress' : 'next'}`;
+        li.textContent = `${s.label || tr("Working")}: ${tr(!Number.isNaN(s.done) && T >= s.done ? "done##process" : i < m.routeLen && T >= s.arr ? "in progress" : "next")}`;
         items.push(li);
       }
       h.sr.replaceChildren(...items.reverse());
@@ -1196,7 +1196,7 @@ class Stage {
 }
 
 const now = () => performance.now();
-const VERB: Record<string, string> = { file: '', search: 'Searching ', run: '$ ', agent: 'Agent: ', needs: 'Asked you: ', fault: 'Error: ' };
+const VERB: Record<string, string> = { file: '', search: tr("Searching "), run: '$ ', agent: tr("Agent: "), needs: tr("Asked you: "), fault: tr("Error: ") };
 
 // Seconds since the newest thing appeared, arrived, finished or got its outcome on the floor; past ~0.9 s nothing animates.
 // Only the stations around view time T are looked at, so it costs the same at any point of a long history.
@@ -1311,40 +1311,36 @@ export default function Watch() {
   useEscape(true, () => setWatch(false));
 
   return (
-    <div ref={root} className="wt" role="dialog" aria-modal="true" aria-label="Watch mode" tabIndex={-1} data-ov={ov ? '' : undefined}>
+    <div ref={root} className="wt" role="dialog" aria-modal="true" aria-label={tr("Watch mode")} tabIndex={-1} data-ov={ov ? '' : undefined}>
       <div className="wt-sky" aria-hidden="true" />
       <canvas className="wt-world" aria-hidden="true" />
       <div className="wt-bot" aria-hidden="true" />
       <canvas className="wt-fly" aria-hidden="true" />
       <i className="wt-edge l" aria-hidden="true" />
       <i className="wt-edge r" aria-hidden="true" />
-      <button type="button" className="wt-btn wt-off l" title="Go to this agent" onClick={() => stage.current?.toOff('l')} />
-      <button type="button" className="wt-btn wt-off r" title="Go to this agent" onClick={() => stage.current?.toOff('r')} />
+      <button type="button" className="wt-btn wt-off l" title={tr("Go to this agent")} onClick={() => stage.current?.toOff('l')} />
+      <button type="button" className="wt-btn wt-off r" title={tr("Go to this agent")} onClick={() => stage.current?.toOff('r')} />
       <header className="wt-top">
-        <div className="wt-brand"><b>Watch</b><span title={name}>{name}</span></div>
+        <div className="wt-brand"><b>{tr("Watch")}</b><span title={name}>{name}</span></div>
         <div className="wt-prompt" />
         <div className="wt-state">
           <span className="wt-step" />
           <span className="wt-pill" data-k="working" />
           <span className="wt-now mono" />
         </div>
-        <button type="button" className="wt-btn wt-agents" title="Open the next running agent" onClick={() => stage.current?.nextAgent()}>
+        <button type="button" className="wt-btn wt-agents" title={tr("Open the next running agent")} onClick={() => stage.current?.nextAgent()}>
           <i aria-hidden="true" />
           <span />
         </button>
-        <div className="wt-seg wt-view" role="group" aria-label="Station view">
-          <button type="button" aria-pressed={tree} title="Each station as a tree of the folders, files and agents it touched" onClick={() => pickView(true)}>Tree</button>
-          <button type="button" aria-pressed={!tree} title="Each station as a sculpture of cells" onClick={() => pickView(false)}>Cells</button>
+        <div className="wt-seg wt-view" role="group" aria-label={tr("Station view")}>
+          <button type="button" aria-pressed={tree} title={tr("Each station as a tree of the folders, files and agents it touched")} onClick={() => pickView(true)}>{tr("Tree")}</button>
+          <button type="button" aria-pressed={!tree} title={tr("Each station as a sculpture of cells")} onClick={() => pickView(false)}>{tr("Cells")}</button>
         </div>
-        <button type="button" className="wt-btn wt-filesbtn" title="Files each agent read or edited, up to the playhead" aria-pressed={pan?.k === 'files'} onClick={() => stage.current?.toggleFiles()}>
-          <FilesIcon />
-          Files
-        </button>
-        <button type="button" className="wt-btn wt-ovbtn" title="Every step of this turn on one screen" aria-pressed={!!ov} onClick={() => openOv(!ov)}>
-          <OverviewIcon />
-          Overview
-        </button>
-        <button type="button" className="wt-btn" title="Exit watch (esc)" onClick={() => setWatch(false)}>Exit watch</button>
+        <button type="button" className="wt-btn wt-filesbtn" title={tr("Files each agent read or edited, up to the playhead")} aria-pressed={pan?.k === 'files'} onClick={() => stage.current?.toggleFiles()}>
+          <FilesIcon />{tr("Files")}</button>
+        <button type="button" className="wt-btn wt-ovbtn" title={tr("Every step of this turn on one screen")} aria-pressed={!!ov} onClick={() => openOv(!ov)}>
+          <OverviewIcon />{tr("Overview")}</button>
+        <button type="button" className="wt-btn" title={tr("Exit watch (esc)")} onClick={() => setWatch(false)}>{tr("Exit watch")}</button>
       </header>
       {ov && (
         <Suspense fallback={null}>
@@ -1358,30 +1354,26 @@ export default function Watch() {
       )}
       <div className="wt-catch" role="status">
         <span className="wt-catch-t" />
-        <button type="button" className="wt-btn wt-catch-go" onClick={() => stage.current?.replayCatch()}>Replay from there</button>
-        <button type="button" className="wt-btn wt-offer-x" title="Dismiss" aria-label="Dismiss" onClick={() => stage.current?.dismissCatch()}>
+        <button type="button" className="wt-btn wt-catch-go" onClick={() => stage.current?.replayCatch()}>{tr("Replay from there")}</button>
+        <button type="button" className="wt-btn wt-offer-x" title={tr("Dismiss")} aria-label={tr("Dismiss")} onClick={() => stage.current?.dismissCatch()}>
           <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><path d="M2 2l6 6M8 2 2 8" /></svg>
         </button>
       </div>
       <div className="wt-offer">
         <button type="button" className="wt-btn" onClick={() => openOv(true)}>
-          <OverviewIcon />
-          Turn finished · See the overview
-        </button>
-        <button type="button" className="wt-btn wt-offer-x" title="Dismiss" aria-label="Dismiss" onClick={() => stage.current?.dismissOffer()}>
+          <OverviewIcon />{tr("Turn finished · See the overview")}</button>
+        <button type="button" className="wt-btn wt-offer-x" title={tr("Dismiss")} aria-label={tr("Dismiss")} onClick={() => stage.current?.dismissOffer()}>
           <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><path d="M2 2l6 6M8 2 2 8" /></svg>
         </button>
       </div>
-      <button type="button" className="wt-btn wt-follow" data-dir="c" title="Follow the robot (F)" onClick={() => stage.current?.follow()}>
+      <button type="button" className="wt-btn wt-follow" data-dir="c" title={tr("Follow the robot (F)")} onClick={() => stage.current?.follow()}>
         <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path className="wt-follow-c" d="M6 1.5v2M6 8.5v2M1.5 6h2M8.5 6h2" /><circle className="wt-follow-c" cx="6" cy="6" r="1.3" />
           <path className="wt-follow-a" d="M4.5 2.5 8 6l-3.5 3.5" />
-        </svg>
-        Follow
-      </button>
+        </svg>{tr("Follow")}</button>
       <footer className="wt-foot">
         <span className="wt-when mono" aria-hidden="true" />
-        <div className="wt-track" role="slider" tabIndex={0} aria-label="Session timeline" aria-valuemin={0} aria-valuetext="Live">
+        <div className="wt-track" role="slider" tabIndex={0} aria-label={tr("Session timeline")} aria-valuemin={0} aria-valuetext={tr("Live")}>
           <canvas aria-hidden="true" />
           <i className="wt-ahead" aria-hidden="true" />
           <i className="wt-hov" aria-hidden="true" />
@@ -1389,21 +1381,20 @@ export default function Watch() {
           <div className="wt-tip mono" aria-hidden="true" />
         </div>
         <div className="wt-side">
-          <span className="wt-calm" aria-hidden="true"><i />Live</span>
+          <span className="wt-calm" aria-hidden="true"><i />{tr("Live")}</span>
           <div className="wt-review">
-            <div className="wt-seg" role="group" aria-label="Speed">
+            <div className="wt-seg" role="group" aria-label={tr("Speed")}>
               {SPEEDS.map((v) => (
                 <button key={v} type="button" data-v={v} onClick={() => stage.current?.setSpeed(v)}>{v}×</button>
               ))}
             </div>
-            <button type="button" className="wt-btn wt-live" title="Back to live (end)" onClick={() => stage.current?.goLive()}>
-              <i aria-hidden="true" />Live
-            </button>
+            <button type="button" className="wt-btn wt-live" title={tr("Back to live (end)")} onClick={() => stage.current?.goLive()}>
+              <i aria-hidden="true" />{tr("Live")}</button>
           </div>
         </div>
       </footer>
       <div className="wt-card" role="tooltip" />
-      <ol className="sr" aria-label="Stations" />
+      <ol className="sr" aria-label={tr("Stations")} />
     </div>
   );
 }

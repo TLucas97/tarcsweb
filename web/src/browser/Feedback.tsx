@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { useEffect, useRef, useState, type PointerEvent } from 'react';
 import type { BrowserFeedback, BrowserVideo } from '../../../server/protocol.ts';
 import { drawEl } from '../board/render.ts';
@@ -9,6 +10,7 @@ import { useStore } from '../store.ts';
 
 // A capture waiting in the panel's tray. marks: the user's drawings, kept between edits. at: a frame's time in its recording.
 export type Capture = BrowserFeedback & { marks: El[]; at?: number };
+const captureLabel = (c: Capture) => c.at === undefined ? c.name : tr('Frame {time}s', { time: c.at.toFixed(3) });
 
 type Tool = 'stroke' | 'arrow' | 'rect' | 'ellipse' | 'text';
 const palette = { ink: '#e23d35', grid: '#fff', accent: '#e23d35' };
@@ -26,7 +28,7 @@ const PlayIcon = glyph('M4.5 2.8v8.4L11 7z');
 const PauseIcon = glyph('M5 3v8M9 3v8');
 const CheckIcon = glyph('M3.2 7.3 5.8 9.8 10.8 4.2');
 const TOOLS: [Tool, string, typeof PencilIcon][] = [
-  ['stroke', 'Draw', PencilIcon], ['arrow', 'Arrow', ArrowIcon], ['rect', 'Rectangle', RectIcon], ['ellipse', 'Ellipse', EllipseIcon], ['text', 'Text note', TextIcon],
+  ['stroke', tr("Draw"), PencilIcon], ['arrow', tr("Arrow"), ArrowIcon], ['rect', tr("Rectangle"), RectIcon], ['ellipse', tr("Ellipse"), EllipseIcon], ['text', tr("Text note"), TextIcon],
 ];
 
 const load = async (src: string) => {
@@ -52,7 +54,7 @@ async function flatten(c: Capture) {
   return cv;
 }
 
-const png = (cv: HTMLCanvasElement) => new Promise<Blob>((ok, no) => cv.toBlob((b) => (b ? ok(b) : no(new Error('Could not encode an image'))), 'image/png'));
+const png = (cv: HTMLCanvasElement) => new Promise<Blob>((ok, no) => cv.toBlob((b) => (b ? ok(b) : no(new Error(tr("Could not encode an image")))), 'image/png'));
 const safe = (s: string) => s.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) || 'Capture';
 const notesOf = (c: Capture) => c.marks.flatMap((m) => (m.kind === 'text' && m.text.trim() ? [JSON.stringify(m.text.trim())] : []));
 
@@ -89,7 +91,7 @@ async function attachCaptures(owner: string, captures: Capture[], sheet: boolean
   const frames = captures.filter((c) => c.at !== undefined).sort((a, b) => a.at! - b.at!);
   const groups = sheet && frames.length > 1 ? [...captures.filter((c) => c.at === undefined).map((c) => [c]), frames] : captures.map((c) => [c]);
   if (groups.length + 1 > MESSAGE_FILES) {
-    return `That makes ${groups.length + 1} files and a message takes ${MESSAGE_FILES}. Remove some captures${frames.length > 1 && !sheet ? ' or put the frames in one image' : ''}.`;
+    return tr(frames.length > 1 && !sheet ? "That makes {n} files and a message takes {limit}. Remove some captures or put the frames in one image." : "That makes {n} files and a message takes {limit}. Remove some captures.", { n: groups.length + 1, limit: MESSAGE_FILES });
   }
   const files: File[] = [];
   const text = ['Visual feedback from the Browser panel. Red marks and notes on the images were drawn by the user.'];
@@ -139,7 +141,7 @@ export default function Editor({ item, n, onChange, onClose, onRemove }: { item:
       c.width = img.naturalWidth;
       c.height = img.naturalHeight;
       setSize({ w: img.naturalWidth, h: img.naturalHeight });
-    }, () => live && setError('Could not load this capture. Capture it again.'));
+    }, () => live && setError(tr("Could not load this capture. Capture it again.")));
     return () => {
       live = false;
       image.current = null;
@@ -170,28 +172,28 @@ export default function Editor({ item, n, onChange, onClose, onRemove }: { item:
   };
 
   return (
-    <div ref={box} className="brw-fbe" role="dialog" aria-label={`Annotate capture ${n}`} tabIndex={-1}>
+    <div ref={box} className="brw-fbe" role="dialog" aria-label={tr("Annotate capture {n}", { n })} tabIndex={-1}>
       <div className="brw-play-bar">
-        <b title={item.name}>{n}. {item.name}</b>
-        <button type="button" className="brw-lib-btn" title="Remove this capture" onClick={onRemove}>Remove</button>
-        <button type="button" className="set-btn" title="Back to the captures (esc)" onClick={onClose}>Done</button>
+        <b title={captureLabel(item)}>{n}. {captureLabel(item)}</b>
+        <button type="button" className="brw-lib-btn" title={tr("Remove this capture")} onClick={onRemove}>{tr("Remove")}</button>
+        <button type="button" className="set-btn" title={tr("Back to the captures (esc)")} onClick={onClose}>{tr("Done")}</button>
       </div>
-      <div className="brw-fbe-tools" role="toolbar" aria-label="Drawing tools">
+      <div className="brw-fbe-tools" role="toolbar" aria-label={tr("Drawing tools")}>
         {TOOLS.map(([t, name, Icon]) => (
           <button type="button" key={t} className="brw-nav" aria-pressed={tool === t} aria-label={name} title={name} onClick={() => setTool(t)}><Icon /></button>
         ))}
         <i aria-hidden="true"></i>
-        <button type="button" className="brw-nav" aria-label="Undo" title="Undo" disabled={!elements.length} onClick={() => onChange(elements.slice(0, -1))}><UndoIcon /></button>
-        <button type="button" className="brw-nav" aria-label="Clear drawings" title="Clear drawings" disabled={!elements.length} onClick={() => onChange([])}><TrashIcon /></button>
+        <button type="button" className="brw-nav" aria-label={tr("Undo")} title={tr("Undo")} disabled={!elements.length} onClick={() => onChange(elements.slice(0, -1))}><UndoIcon /></button>
+        <button type="button" className="brw-nav" aria-label={tr("Clear drawings")} title={tr("Clear drawings")} disabled={!elements.length} onClick={() => onChange([])}><TrashIcon /></button>
       </div>
       {tool === 'text' && (
         <div className="brw-url brw-fbe-note">
-          <input ref={noteRef} autoFocus value={note} maxLength={1000} aria-label="Note" placeholder="Type a note, then click where it goes" onChange={(e) => setNote(e.target.value)} />
+          <input ref={noteRef} autoFocus value={note} maxLength={1000} aria-label={tr("Note")} placeholder={tr("Type a note, then click where it goes")} onChange={(e) => setNote(e.target.value)} />
         </div>
       )}
       <div className="brw-fbe-canvas">
         <canvas
-          ref={canvas} aria-label="Drawing canvas" style={size ? { maxWidth: size.w * 3, maxHeight: size.h * 3 } : undefined}
+          ref={canvas} aria-label={tr("Drawing canvas")} style={size ? { maxWidth: size.w * 3, maxHeight: size.h * 3 } : undefined}
           onPointerDown={(e) => {
             if (!size || e.button !== 0 || elements.length >= 200) return;
             if (tool === 'text' && !note.trim()) return void noteRef.current?.focus();
@@ -221,7 +223,7 @@ export default function Editor({ item, n, onChange, onClose, onRemove }: { item:
         />
         {error && <p role="alert">{error}</p>}
       </div>
-      <button type="button" className="brw-fbe-more" aria-expanded={details} onClick={() => setDetails(!details)}><Chev />Details sent with it</button>
+      <button type="button" className="brw-fbe-more" aria-expanded={details} onClick={() => setDetails(!details)}><Chev />{tr("Details sent with it")}</button>
       {details && <pre className="brw-fbe-details">{item.text}</pre>}
     </div>
   );
@@ -245,13 +247,13 @@ export function Tray({ captures, owner, sheet, onSheet, onEdit, onRemove, onClea
   // Captures taken with no session open follow the one shown, as the head says.
   const target = owner ?? current;
   const targetName = useStore((s) => (target ? s.roster.find((r) => r.id === target)?.name ?? null : null));
-  const currentName = useStore((s) => s.roster.find((r) => r.id === s.current)?.name ?? 'another session');
+  const currentName = useStore((s) => s.roster.find((r) => r.id === s.current)?.name ?? tr("another session"));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const frames = captures.filter((c) => c.at !== undefined).length;
   const gone = !!target && targetName === null;
   const away = !!current && target !== current;
-  const why = !target ? 'Open a session to attach these' : gone ? 'Its session is closed' : away ? `Open ${targetName} to attach these` : '';
+  const why = !target ? tr("Open a session to attach these") : gone ? tr("Its session is closed") : away ? tr("Open {name} to attach these", { name: targetName! }) : '';
 
   const attach = async () => {
     setBusy(true);
@@ -261,49 +263,47 @@ export function Tray({ captures, owner, sheet, onSheet, onEdit, onRemove, onClea
       if (failed) setError(failed);
       else onAttached();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not attach the captures');
+      setError(e instanceof Error ? e.message : tr("Could not attach the captures"));
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className="brw-fbt" role="region" aria-label="Captures">
+    <div className="brw-fbt" role="region" aria-label={tr("Captures")}>
       <div className="brw-fbt-head">
-        <b>{captures.length} {captures.length === 1 ? 'capture' : 'captures'}</b>
-        <span title={targetName ?? undefined}>{!target ? 'no session open' : gone ? 'for a closed session' : `for ${targetName}`}</span>
-        <button type="button" className="brw-lib-btn" title="Remove all captures" onClick={onClear}>Clear</button>
+        <b>{tr(captures.length === 1 ? "{n} capture" : "{n} captures", { n: captures.length })}</b>
+        <span title={targetName ?? undefined}>{!target ? tr("no session open") : gone ? tr("for a closed session") : tr("for {name}", { name: targetName! })}</span>
+        <button type="button" className="brw-lib-btn" title={tr("Remove all captures")} onClick={onClear}>{tr("Clear")}</button>
       </div>
       {(away || gone) && current && (
         <div className="brw-fbt-away" role="status">
-          <span title={currentName}>{gone ? 'That session is closed.' : `You're viewing ${currentName}.`}</span>
-          {!gone && target && <button type="button" className="brw-lib-btn" title={`Open ${targetName}`} onClick={() => openSession(target)}>Switch back</button>}
-          <button type="button" className="brw-lib-btn" title={`Attach these to ${currentName} instead`} onClick={() => onOwner(current)}>Move here</button>
+          <span title={currentName}>{gone ? tr("That session is closed.") : tr("You're viewing {name}.", { name: currentName })}</span>
+          {!gone && target && <button type="button" className="brw-lib-btn" title={tr("Open {name}", { name: targetName! })} onClick={() => openSession(target)}>{tr("Switch back")}</button>}
+          <button type="button" className="brw-lib-btn" title={tr("Attach these to {name} instead", { name: currentName })} onClick={() => onOwner(current)}>{tr("Move here")}</button>
         </div>
       )}
       <div className="brw-fbt-row">
         <ol className="brw-fbt-list">
           {captures.map((c, i) => (
             <li key={c.id}>
-              <button type="button" className={`brw-fbt-chip${c.marks.length ? ' marked' : ''}`} title={`${c.name} · draw on it`} aria-label={`${i + 1}. ${c.name}. Draw on it`} onClick={() => onEdit(c.id)}>
+              <button type="button" className={`brw-fbt-chip${c.marks.length ? ' marked' : ''}`} title={tr("{name} · draw on it", { name: captureLabel(c) })} aria-label={tr("{n}. {name}. Draw on it", { n: i + 1, name: captureLabel(c) })} onClick={() => onEdit(c.id)}>
                 <img src={c.src} alt="" decoding="async" />
                 <i aria-hidden="true">{i + 1}</i>
               </button>
-              <button type="button" className="brw-x" aria-label={`Remove ${i + 1}. ${c.name}`} title="Remove" onClick={() => onRemove(c.id)}><XIcon /></button>
+              <button type="button" className="brw-x" aria-label={tr("Remove {n}. {name}", { n: i + 1, name: captureLabel(c) })} title={tr("Remove")} onClick={() => onRemove(c.id)}><XIcon /></button>
             </li>
           ))}
         </ol>
-        <button type="button" className="set-btn" disabled={busy || !!why} title={why || 'Add to your message with their details. Nothing is sent yet.'} onClick={attach}>
-          {busy ? 'Attaching…' : 'Attach to message'}
+        <button type="button" className="set-btn" disabled={busy || !!why} title={why || tr("Add to your message with their details. Nothing is sent yet.")} onClick={attach}>
+          {tr(busy ? "Attaching…" : "Attach to message")}
         </button>
       </div>
       {(frames > 1 || error) && (
         <div className="brw-fbt-foot">
           {frames > 1 && (
             <label className="brw-fbt-sheet">
-              <button type="button" role="switch" className="mcp-sw" aria-checked={sheet} onClick={() => onSheet(!sheet)}><i></i></button>
-              Frames as one image
-            </label>
+              <button type="button" role="switch" className="mcp-sw" aria-checked={sheet} onClick={() => onSheet(!sheet)}><i></i></button>{tr("Frames as one image")}</label>
           )}
           {error && <span role="alert">{error}</span>}
         </div>
@@ -318,7 +318,7 @@ type FramesProps = { video: BrowserVideo; picked: Capture[]; full: boolean; onAd
 export function Frames({ video, picked, full, onAdd, onRemove }: FramesProps) {
   const ref = useRef<HTMLVideoElement>(null);
   const [previews, setPreviews] = useState<{ src: string; time: number }[]>([]);
-  const [status, setStatus] = useState('Loading frames…');
+  const [status, setStatus] = useState(tr("Loading frames…"));
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -340,7 +340,7 @@ export function Frames({ video, picked, full, onAdd, onRemove }: FramesProps) {
       setPreviews((f) => [...f, frame]);
       if (index < 12) next(); else setStatus('');
     };
-    v.onerror = () => setStatus('Could not load recording frames');
+    v.onerror = () => setStatus(tr("Could not load recording frames"));
     v.src = video.src;
     return () => { live = false; v.onloadeddata = v.onseeked = v.onerror = null; v.removeAttribute('src'); v.load(); };
   }, [video.src]);
@@ -354,7 +354,7 @@ export function Frames({ video, picked, full, onAdd, onRemove }: FramesProps) {
   const has = (t: number) => picked.some((c) => c.id === idAt(t));
   const toggle = async (t: number) => {
     if (has(t)) return onRemove(idAt(t));
-    if (full) return setStatus('The tray is full. Attach or remove captures first.');
+    if (full) return setStatus(tr("The tray is full. Attach or remove captures first."));
     const v = ref.current!;
     const ac = new AbortController();
     setBusy(true);
@@ -375,7 +375,7 @@ export function Frames({ video, picked, full, onAdd, onRemove }: FramesProps) {
       onAdd({ id: idAt(t), src: c.toDataURL('image/png'), name: `Frame ${stamp}s`, marks: [], at: t,
         text: `Frame at ${stamp} s of the recording ${video.title ? `"${video.title}" ` : ''}(${video.path})` });
     } catch {
-      setStatus('Could not read this frame');
+      setStatus(tr("Could not read this frame"));
     } finally {
       ac.abort();
       setBusy(false);
@@ -389,17 +389,17 @@ export function Frames({ video, picked, full, onAdd, onRemove }: FramesProps) {
         <video
           ref={ref} src={video.src} muted playsInline preload="auto"
           onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)} onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
-          onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onError={() => setStatus('Could not decode this recording')}
+          onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onError={() => setStatus(tr("Could not decode this recording"))}
         />
       </div>
       <div className="brw-frames-bar">
-        <button type="button" className="brw-nav" aria-label={playing ? 'Pause' : 'Play'} title={playing ? 'Pause' : 'Play'} onClick={() => (playing ? ref.current!.pause() : void ref.current!.play())}>
+        <button type="button" className="brw-nav" aria-label={tr(playing ? "Pause" : "Play")} title={tr(playing ? "Pause" : "Play")} onClick={() => (playing ? ref.current!.pause() : void ref.current!.play())}>
           {playing ? <PauseIcon /> : <PlayIcon />}
         </button>
         <div className="hpl-bar">
           <i style={{ transform: `scaleX(${duration ? time / duration : 0})` }}></i>
           <input
-            type="range" min={0} max={duration || 0} step="any" value={time} aria-label="Position" aria-valuetext={`${time.toFixed(3)} seconds`}
+            type="range" min={0} max={duration || 0} step="any" value={time} aria-label={tr("Position")} aria-valuetext={`${time.toFixed(3)} seconds`}
             onChange={(e) => {
               const v = ref.current!;
               v.pause();
@@ -409,16 +409,16 @@ export function Frames({ video, picked, full, onAdd, onRemove }: FramesProps) {
           />
         </div>
         <time>{time.toFixed(3)}s</time>
-        <button type="button" className="brw-lib-btn" aria-pressed={on} disabled={busy} onClick={() => toggle(time)}>{on ? 'Remove frame' : 'Add frame'}</button>
+        <button type="button" className="brw-lib-btn" aria-pressed={on} disabled={busy} onClick={() => toggle(time)}>{tr(on ? "Remove frame" : "Add frame")}</button>
       </div>
-      <ol className="brw-frames-grid" aria-label="Frames">
+      <ol className="brw-frames-grid" aria-label={tr("Frames")}>
         {previews.map((f) => {
           const sel = has(f.time);
           return (
             <li key={f.time}>
               <button
-                type="button" className="brw-frame" aria-pressed={sel} aria-label={`Frame at ${f.time.toFixed(3)} seconds`} disabled={busy}
-                title={sel ? 'Remove this frame from the captures' : 'Add this frame to the captures'} onClick={() => toggle(f.time)}
+                type="button" className="brw-frame" aria-pressed={sel} aria-label={tr("Frame at {time} seconds", { time: f.time.toFixed(3) })} disabled={busy}
+                title={tr(sel ? "Remove this frame from the captures" : "Add this frame to the captures")} onClick={() => toggle(f.time)}
               >
                 <img src={f.src} alt="" />
                 <span>{f.time.toFixed(3)}s</span>
@@ -428,7 +428,7 @@ export function Frames({ video, picked, full, onAdd, onRemove }: FramesProps) {
           );
         })}
       </ol>
-      <p className="brw-frames-note" role="status">{status || 'Click frames to add them, or drag the bar to an exact moment.'}</p>
+      <p className="brw-frames-note" role="status">{status || tr("Click frames to add them, or drag the bar to an exact moment.")}</p>
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { tr } from './i18n.ts';
 import { access, constants, mkdir, realpath } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -111,14 +112,14 @@ class Stt {
     if (Stt.is(this.owner, c, id) || Stt.is(this.pending, c, id)) return;
     const t = { c, id };
     if ((this.owner && this.owner.c !== c) || (this.pending && this.pending.c !== c)) {
-      return this.tell(t, { state: this.state, error: 'Voice input is in use in another window' });
+      return this.tell(t, { state: this.state, error: tr('Voice input is in use in another window') });
     }
     // One take per client: an older one still recording stops and gets its own answer; an older queued one is dropped.
     if (this.owner && this.state === 'recording') this.write('stop', this.run);
     if (this.pending) this.tell(this.pending, { state: this.state, cancelled: true });
     this.pending = null;
     this.ensure();
-    if (this.state === 'unavailable') return this.tell(t, { state: 'unavailable', error: this.reason ?? 'Voice input is unavailable' });
+    if (this.state === 'unavailable') return this.tell(t, { state: 'unavailable', error: this.reason ?? tr('Voice input is unavailable') });
     this.pending = t;
     this.next();
     // Booting, or finishing the take before this one: the client shows it as waiting.
@@ -180,11 +181,11 @@ class Stt {
   }
 
   private async unavailableWhy(): Promise<string | null> {
-    if (process.platform === 'win32') return 'Voice input needs a Unix pseudo-terminal and is unavailable on Windows';
-    if (!(await findPython())) return 'Voice input needs python3 on the PATH';
+    if (process.platform === 'win32') return tr('Voice input needs a Unix pseudo-terminal and is unavailable on Windows');
+    if (!(await findPython())) return tr('Voice input needs python3 on the PATH');
     const s = connect.status ?? (await connect.check());
-    if (!sdkBinary()) return 'Voice input needs the Claude Code binary that ships with the SDK';
-    if (!s.loggedIn || s.method !== 'claude.ai') return 'Voice input needs Claude Code signed in with a claude.ai account';
+    if (!sdkBinary()) return tr('Voice input needs the Claude Code binary that ships with the SDK');
+    if (!s.loggedIn || s.method !== 'claude.ai') return tr('Voice input needs Claude Code signed in with a claude.ai account');
     return null;
   }
 
@@ -215,7 +216,7 @@ class Stt {
     await mkdir(WORK, { recursive: true });
     const py = await findPython();
     if (boot !== this.boot) return;
-    if (!py) return this.unavailable('Voice input needs python3 on the PATH');
+    if (!py) return this.unavailable(tr('Voice input needs python3 on the PATH'));
     this.lang = sttLanguage();
     this.fatal = null;
     const child = spawn(py, ['-I', ENGINE, WORK, this.lang, sdkBinary()!], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -233,7 +234,7 @@ class Stt {
       const now = Date.now();
       this.crashes = [...this.crashes.filter((t) => now - t < CRASH_WINDOW_MS), now];
       console.error(`voice input engine exited ${code}`);
-      if (this.crashes.length >= MAX_CRASHES) return this.unavailable('The voice engine keeps crashing');
+      if (this.crashes.length >= MAX_CRASHES) return this.unavailable(tr('The voice engine keeps crashing'));
       this.release('The voice engine restarted. Hold Space again');
       this.state = 'idle';
       this.ensure();

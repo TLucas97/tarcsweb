@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::{
     protocol::{
         ClientMessage, ConfigLanguage, DockState, LimitKey, PerfProfile, ReplyStyle, SettingsPatch,
@@ -226,7 +227,7 @@ impl Pane {
         Some(match name {
             "general" => Self::General,
             "appearance" | "controls" => Self::Appearance,
-            "account" => Self::Account,
+            "account" | "account:open" | "account:add" => Self::Account,
             "language" => Self::Language,
             "sessions" => Self::NewSessions,
             "context" => Self::Context,
@@ -262,6 +263,7 @@ impl Pane {
 pub(super) struct SettingsDialog {
     pub(super) desktop: Entity<Desktop>,
     pub(super) login_code: Entity<InputState>,
+    pub(super) accounts_ui: super::claude_accounts::AccountsUi,
     pane: Pane,
     pane_focus: Vec<FocusHandle>,
     tour_focus: [FocusHandle; 13],
@@ -405,6 +407,7 @@ impl Desktop {
             SettingsDialog {
                 desktop,
                 login_code,
+                accounts_ui: super::claude_accounts::AccountsUi::new(self.panel_ui.account_wanted.take(), window, cx),
                 pane: self.panel_ui.settings_pane.get(),
                 pane_focus,
                 tour_focus: std::array::from_fn(|_| cx.focus_handle()),
@@ -560,7 +563,7 @@ impl Desktop {
                 .is_err()
             {
                 let _ = fs::remove_file(pending);
-                self.store.notice = Some("Desktop preferences could not be saved.".into());
+                self.store.notice = Some(tr("Desktop preferences could not be saved.").into());
             }
         }
     }
@@ -609,10 +612,10 @@ impl Desktop {
         let enabled = settings.is_some_and(|s| !s.link_relay_forced.unwrap_or(false))
             && self.store.connected() && self.stress.is_none() && self.panel_ui.settings_request.is_none();
         Some(div().flex().flex_col().gap(px(8.))
-            .child(div().text_size(self.text_scale.size(TypeRole::Body)).child("Link relay"))
+            .child(div().text_size(self.text_scale.size(TypeRole::Body)).child(tr("Link relay")))
             .child(div().flex().items_center().gap(px(8.))
-                .child(div().flex_1().min_w_0().child(Input::new(input).w_full().readonly(!enabled).aria_label("Link relay")))
-                .child(Button::new("save-link-relay").primary().child("Save")
+                .child(div().flex_1().min_w_0().child(Input::new(input).w_full().readonly(!enabled).aria_label(tr("Link relay"))))
+                .child(Button::new("save-link-relay").primary().child(tr("Save"))
                     .disabled(!enabled || input.read(cx).value().trim() == relay)
                     .on_click(save))))
     }
@@ -634,7 +637,7 @@ impl Desktop {
                 let _ = this.update(cx, |app, cx| {
                     if app.panel_ui.settings_request.as_ref() == Some(&id) {
                         app.panel_ui.settings_request = None;
-                        app.panel_ui.settings_result = Some("The server did not answer".to_owned());
+                        app.panel_ui.settings_result = Some(tr("The server did not answer").to_owned());
                         cx.notify();
                     }
                 });
@@ -652,7 +655,7 @@ impl Desktop {
             return;
         }
         let Ok(patch) = serde_json::from_value::<SettingsPatch>(value) else {
-            self.panel_ui.settings_result = Some("This setting could not be saved.".to_owned());
+            self.panel_ui.settings_result = Some(tr("This setting could not be saved.").to_owned());
             cx.notify();
             return;
         };
@@ -669,7 +672,7 @@ impl Desktop {
                 let _ = this.update(cx, |app, cx| {
                     if app.panel_ui.settings_request.as_ref() == Some(&id) {
                         app.panel_ui.settings_request = None;
-                        app.panel_ui.settings_result = Some("The server did not answer".to_owned());
+                        app.panel_ui.settings_result = Some(tr("The server did not answer").to_owned());
                         app.request(ClientMessage::SettingsLoad);
                         cx.notify();
                     }
@@ -691,6 +694,7 @@ fn settings_overshoot(opened: Option<Instant>, cx: &gpui::App) -> f32 {
 
 impl Render for SettingsDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_accounts(window, cx);
         let app = self.desktop.read(cx);
         let p = app.palette;
         let progress = self
@@ -701,10 +705,10 @@ impl Render for SettingsDialog {
             window.request_animation_frame();
         }
         let progress = crate::dock::css_out(progress);
-        let title = PANES
+        let title = tr(PANES
             .iter()
             .find(|(pane, _)| *pane == self.pane)
-            .map_or("Settings", |(_, label)| *label);
+            .map_or("Settings", |(_, label)| *label));
         // Narrow panes need more room for wrapped subtitles.
         let compact_header = window.viewport_size().width >= px(800. + 32.)
             && matches!(
@@ -714,7 +718,7 @@ impl Render for SettingsDialog {
         div()
             .id("settings")
             .role(Role::Group)
-            .aria_label("Settings")
+            .aria_label(tr("Settings"))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .flex()
             .relative()
@@ -725,7 +729,7 @@ impl Render for SettingsDialog {
                 div()
                     .id("settings-panes")
                     .role(Role::TabList)
-                    .aria_label("Settings panes")
+                    .aria_label(tr("Settings panes"))
                     .w(px(212.))
                     .px(px(12.))
                     .py(px(18.))
@@ -743,7 +747,7 @@ impl Render for SettingsDialog {
                             .mb(px(10.))
                             .text_size(px(16.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Settings"),
+                            .child(tr("Settings")),
                     )
                     .children(PANES.iter().enumerate().map(|(index, (pane, label))| {
                         let pane = *pane;
@@ -751,7 +755,7 @@ impl Render for SettingsDialog {
                         div()
                             .id(*label)
                             .role(Role::Tab)
-                            .aria_label(*label)
+                            .aria_label(tr(label))
                             .aria_selected(selected)
                             .track_focus(&self.pane_focus[index])
                             .tab_stop(true)
@@ -780,7 +784,7 @@ impl Render for SettingsDialog {
                                         pane.icon().size(px(16.)),
                                     ),
                             )
-                            .child(*label)
+                            .child(tr(label))
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.switch_pane(pane, cx);
                             }))
@@ -885,7 +889,7 @@ impl Render for SettingsDialog {
                                         app.panel_ui
                                             .settings_request
                                             .is_some()
-                                            .then(|| "Saving…".to_owned())
+                                            .then(|| tr("Saving…").to_owned())
                                             .or_else(|| app.panel_ui.settings_result.clone())
                                             .map(|text| {
                                                 div()
@@ -906,7 +910,7 @@ impl Render for SettingsDialog {
                 .ghost().size(px(30.)).absolute().top(px(14.)).right(px(14.))
                 .text_color(p.muted)
                 .child(crate::dock::path_icon(14, "M4 4l6 6m0-6-6 6").size(px(14.)))
-                .accessibility_label("Close")
+                .accessibility_label(tr("Close"))
                 .on_click(|_, window, cx| window.close_dialog(cx)))
     }
 }
@@ -928,6 +932,7 @@ impl SettingsDialog {
             self.desktop.update(cx, |app, _| app.panel_ui.integrations.clear_preview());
         }
         self.sign_out_account = None;
+        self.accounts_ui.reset();
         self.pane = pane;
         self.pane_changed = Some(std::time::Instant::now());
         self.pane_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -938,8 +943,8 @@ impl SettingsDialog {
     fn sound_volume(&self, bus: SoundBus, app: &Desktop, cx: &Context<Self>) -> impl IntoElement {
         let enabled = app.stress.is_none() && !app.lite_mode();
         let (label, slider, id) = match bus {
-            SoundBus::Work => ("Work sound volume", &self.work_volume, "work-sound-preview"),
-            SoundBus::Voice => ("Voice volume", &self.voice_volume, "voice-sound-preview"),
+            SoundBus::Work => (tr("Work sound volume"), &self.work_volume, "work-sound-preview"),
+            SoundBus::Voice => (tr("Voice volume"), &self.voice_volume, "voice-sound-preview"),
         };
         let SliderValue::Single(volume) = slider.read(cx).value() else {
             unreachable!()
@@ -953,7 +958,7 @@ impl SettingsDialog {
                 app,
                 label,
                 if bus == SoundBus::Voice {
-                    "Also sets voice recaps and sound effects."
+                    tr("Also sets voice recaps and sound effects.")
                 } else {
                     ""
                 },
@@ -967,7 +972,7 @@ impl SettingsDialog {
                         div()
                             .id((id, 0usize))
                             .role(Role::Group)
-                            .aria_label(format!("Adjust {label}"))
+                            .aria_label(trf("Adjust {label}", &[("label", &label)]))
                             .rounded(px(5.))
                             .when(enabled, |row| {
                                 let slider = slider.clone();
@@ -1027,9 +1032,9 @@ impl SettingsDialog {
                             .size(px(28.))
                             .bg(app.palette.soft)
                             .accessibility_label(if playing {
-                                format!("Stop {label} preview")
+                                trf("Stop {voice} preview", &[("voice", &label)])
                             } else {
-                                format!("Preview {label}")
+                                trf("Preview {label}", &[("label", &label)])
                             })
                             .child(if playing { "■" } else { "▶" })
                             .disabled(!enabled)
@@ -1075,12 +1080,12 @@ impl SettingsDialog {
             .gap(px(8.))
             .child(self.field(
                 app,
-                "Background",
+                tr("Background"),
                 match (lite, plain) {
-                    (true, true) => "Off in Lite",
-                    (true, false) => "A still grid in Lite.",
-                    (_, true) => "Just the theme color. Nothing runs behind the app.",
-                    _ => "A faint grid that lights up under the mouse.",
+                    (true, true) => tr("Off in Lite"),
+                    (true, false) => tr("A still grid in Lite."),
+                    (_, true) => tr("Just the theme color. Nothing runs behind the app."),
+                    _ => tr("A faint grid that lights up under the mouse."),
                 },
             ))
             .child(
@@ -1117,7 +1122,7 @@ impl SettingsDialog {
                                 })
                                 .relative()
                                 .child(self.in_view(&focus))
-                                .aria_label(format!("{name} background"))
+                                .aria_label(trf("{name} background", &[("name", &tr(name))]))
                                 .flex_1()
                                 .border_1()
                                 .border_color(if selected { p.accent } else { p.line })
@@ -1149,7 +1154,7 @@ impl SettingsDialog {
                                         .py(px(5.))
                                         .text_size(app.text_scale.size(TypeRole::Body) / 0.9)
                                         .text_color(if selected { p.ink } else { p.muted })
-                                        .child(name)
+                                        .child(tr(name))
                                         .child(Self::tile_badge(p, selected)),
                                 )
                                 .on_click(move |_, window, cx| pick(index, window, cx))
@@ -1241,17 +1246,17 @@ impl SettingsDialog {
             .gap(px(9.))
             .child(self.field(
                 app,
-                "Replies",
+                tr("Replies"),
                 match style {
-                    ReplyStyle::Summary => "Full answers, with a TL;DR on top of long ones.",
-                    _ => "Short answers. Click an underlined phrase to grow it in place.",
+                    ReplyStyle::Summary => tr("Full answers, with a TL;DR on top of long ones."),
+                    _ => tr("Short answers. Click an underlined phrase to grow it in place."),
                 },
             ))
             .child(
                 div()
                     .id("reply-style")
                     .role(Role::Group)
-                    .aria_label("Reply style")
+                    .aria_label(tr("Reply style"))
                     .flex()
                     .gap(px(2.))
                     .p(px(3.))
@@ -1304,7 +1309,7 @@ impl SettingsDialog {
                             div()
                                 .id(label)
                                 .role(Role::RadioButton)
-                                .aria_label(label)
+                                .aria_label(tr(label))
                                 .aria_toggled(if selected {
                                     gpui::accesskit::Toggled::True
                                 } else {
@@ -1329,7 +1334,7 @@ impl SettingsDialog {
                                     button.bg(p.surface).border_1().border_color(p.line)
                                 })
                                 .when(writable, |button| button.cursor_pointer())
-                                .child(label)
+                                .child(tr(label))
                                 .on_click(move |_, window, cx| pick(index, window, cx))
                         }),
                     ),
@@ -1351,6 +1356,7 @@ impl SettingsDialog {
             match self.pane {
                 Pane::Account => {
                     for request in [
+                        ClientMessage::ClaudeAccountsList,
                         ClientMessage::ConnectCheck,
                         ClientMessage::CodexCheck,
                         ClientMessage::OpencodeCheck,
@@ -1415,9 +1421,9 @@ impl SettingsDialog {
                                 app,
                                 "Lite mode",
                                 if settings.is_some_and(|s| s.perf_forced) {
-                                    "Set by CW_PROFILE when the server started."
+                                    tr("Set by CW_PROFILE when the server started.")
                                 } else {
-                                    "Turns off extras so the app stays fast on slower machines. Applies to every window."
+                                    tr("Turns off extras so the app stays fast on slower machines. Applies to every window.")
                                 },
                                 lite,
                                 enabled && !settings.is_some_and(|s| s.perf_forced),
@@ -1426,8 +1432,8 @@ impl SettingsDialog {
                     )
                     .child(self.appearance_tiles(app, theme, true))
                     .child(div().flex().flex_col().gap(px(2.))
-                        .child(div().font_weight(gpui::FontWeight::MEDIUM).text_size(px(15.)).child("Font"))
-                        .child(panes::hint(app, "Messages covers replies, your messages and the composer. Code stays monospace.")))
+                        .child(div().font_weight(gpui::FontWeight::MEDIUM).text_size(px(15.)).child(tr("Font")))
+                        .child(panes::hint(app, tr("Messages covers replies, your messages and the composer. Code stays monospace."))))
                     .child(div().flex().gap(px(10.)).text_size(app.text_scale.size(TypeRole::Meta)).text_color(app.palette.muted).child(self.font_options(
                         "App",
                         prefs.app_font_choice().label,
@@ -1437,7 +1443,7 @@ impl SettingsDialog {
                     .child(self.font_options(
                         "Messages",
                         FontChoice::find(prefs.message_font.as_deref())
-                            .map_or("Same as app", |choice| choice.label),
+                            .map_or(tr("Same as app"), |choice| choice.label),
                         true,
                         app.stress.is_none(),
                     )))
@@ -1450,7 +1456,7 @@ impl SettingsDialog {
                             .child(self.appearance_switch(
                                 app,
                                 "Click ripple",
-                                if lite { "Off in Lite" } else { "A faint ring where you click. Buttons and links get a warmer one, and close buttons a ring that shrinks." },
+                                if lite { tr("Off in Lite") } else { tr("A faint ring where you click. Buttons and links get a warmer one, and close buttons a ring that shrinks.") },
                                 app.click_ripples_enabled(),
                                 app.stress.is_none() && !lite,
                                 |app, on, cx| {
@@ -1468,7 +1474,7 @@ impl SettingsDialog {
                 .child(panes::card(app).child(self.appearance_switch(
                     app,
                     "Keep the computer awake while agents work",
-                    "While a session or its agents are working, tarcsweb keeps the screen on and stops the computer from sleeping. Normal power settings return once everything is idle.",
+                    tr("While a session or its agents are working, tarcsweb keeps the screen on and stops the computer from sleeping. Normal power settings return once everything is idle."),
                     settings.and_then(|s| s.keep_awake).unwrap_or(true),
                     enabled,
                     |app, on, cx| app.set_server_setting("keepAwake", json!(on), cx),
@@ -1476,7 +1482,7 @@ impl SettingsDialog {
                 .when_some(settings.and_then(|s| s.engines.as_ref()), |content, engines| {
                     let current = settings
                         .and_then(|s| s.open_mode.as_ref())
-                        .map_or("Not chosen", crate::engine::label);
+                        .map_or(tr("Not chosen"), crate::engine::label);
                     let options = engines
                         .iter()
                         .filter(|engine| engine.available)
@@ -1498,14 +1504,14 @@ impl SettingsDialog {
                                 format!(
                                     "{}: {}",
                                     crate::engine::label(&engine.mode),
-                                    engine.reason.as_deref().unwrap_or("Not available here.")
+                                    engine.reason.as_deref().unwrap_or(tr("Not available here."))
                                 ),
                             )
                         }))
                         .child(panes::card(app).child(self.appearance_switch(
                             app,
                             "Ask which engine to use at startup",
-                            "The desktop app shows the engine chooser each time it starts, instead of opening the saved engine.",
+                            tr("The desktop app shows the engine chooser each time it starts, instead of opening the saved engine."),
                             settings.and_then(|s| s.ask_engine).unwrap_or(false),
                             enabled,
                             |app, on, cx| app.set_server_setting("askEngine", json!(on), cx),
@@ -1522,25 +1528,26 @@ impl SettingsDialog {
                     .map(|(_, usage)| usage);
                 let context = usage.and_then(|usage| usage.ctx.as_ref());
                 let mut usage_rows = content
+                    .children(line(tr("Context used"), context.map(|ctx| {
+                        trf("{pct}% · {used} / {max} tokens", &[
+                            ("pct", &format!("{:.0}", ctx.pct)),
+                            ("used", &format!("{:.0}", ctx.used)),
+                            ("max", &format!("{:.0}", ctx.max)),
+                        ])
+                    })))
                     .children(line(
-                        "Context used",
-                        context.map(|ctx| {
-                            format!("{:.0}% · {:.0} / {:.0} tokens", ctx.pct, ctx.used, ctx.max)
-                        }),
-                    ))
-                    .children(line(
-                        "API-equivalent cost",
+                        tr("API-equivalent cost"),
                         usage
                             .and_then(|usage| usage.cost)
                             .map(|cost| format!("${cost:.2}")),
                     ))
                     .children(line(
-                        "Session tokens",
+                        tr("Session tokens"),
                         usage
                             .and_then(|usage| usage.tokens)
                             .map(|tokens| format!("{tokens:.0}")),
                     ));
-                if let Some(limits) = &app.panel_ui.limits {
+                if let Some(limits) = app.current_limits() {
                     for (key, window) in &limits.windows {
                         let label = match key {
                             LimitKey::FiveHour => "Claude · 5 hours",
@@ -1550,7 +1557,7 @@ impl SettingsDialog {
                             _ => continue,
                         };
                         usage_rows = usage_rows
-                            .children(line(label, window.pct.map(|pct| format!("{pct:.0}% used"))));
+                                    .children(line(tr(label), window.pct.map(|pct| trf("{pct}% used", &[("pct", &format!("{pct:.0}"))]))));
                     }
                 }
                 if let Some(limits) = app
@@ -1563,22 +1570,22 @@ impl SettingsDialog {
                         let label = window.window_mins.map_or_else(
                             || "Codex".to_owned(),
                             |minutes| if minutes >= 1440. {
-                                format!("Codex · {:.0} days", minutes / 1440.)
+                                trf("Codex · {n} days", &[("n", &format!("{:.0}", minutes / 1440.))])
                             } else {
-                                format!("Codex · {:.0} hours", minutes / 60.)
+                                trf("Codex · {n} hours", &[("n", &format!("{:.0}", minutes / 60.))])
                             },
                         );
                         usage_rows = usage_rows.children(line(
                             label,
-                            Some(format!("{:.0}% used", window.used_percent)),
+                            Some(trf("{pct}% used", &[("pct", &format!("{:.0}", window.used_percent))])),
                         ));
                     }
                 }
                 let empty = usage.is_none()
-                    && app.panel_ui.limits.is_none()
+                    && app.current_limits().is_none()
                     && app.panel_ui.codex.as_ref().and_then(|status| status.limits.as_ref()).is_none();
                 usage_rows.when(empty, |rows| {
-                    rows.child(panes::hint(app, "No usage yet. Numbers show up once the open session has run."))
+                    rows.child(panes::hint(app, tr("No usage yet. Numbers show up once the open session has run.")))
                 })
             }
             Pane::Language => content.child(self.language(app, enabled)),
@@ -1610,7 +1617,7 @@ impl SettingsDialog {
                 content = content
                     .gap(px(18.))
                     .child(div().flex().flex_col().gap(px(9.))
-                        .child(self.field(app, "While agents work", if lite { "Off in Lite" } else { work.hint() }))
+                        .child(self.field(app, tr("While agents work"), if lite { tr("Off in Lite") } else { work.hint() }))
                         .child(div().flex().items_center().gap(px(8.))
                             .child(Button::new("working-sound").cursor_pointer()
                                 .outline()
@@ -1619,8 +1626,8 @@ impl SettingsDialog {
                                 .text_size(app.text_scale.size(TypeRole::Body) / 0.9)
                                 .justify_between()
                                 .dropdown_caret(true)
-                                .label(work.label())
-                                .accessibility_label(format!("While agents work, {}", work.label()))
+                                .label(tr(work.label()))
+                                .accessibility_label(trf("While agents work, {sound}", &[("sound", &tr(work.label()))]))
                                 .disabled(!sounds)
                                 .dropdown_menu(move |menu, _, _| {
                                     WorkSound::CHOICES.into_iter().fold(menu, |menu, choice| {
@@ -1632,12 +1639,12 @@ impl SettingsDialog {
                                             });
                                             let preview = preview.clone();
                                             div().flex().items_center().justify_between().gap(px(8.))
-                                                .child(choice.label())
+                                                .child(tr(choice.label()))
                                                 .when(choice == WorkSound::Classic || choice.is_soundscape(), |row| {
                                                     row.child(Button::new(("work-menu-preview", choice as usize)).cursor_pointer()
                                                         .small().ghost().rounded_full().size(px(24.))
                                                         .icon(if playing { IconName::Square } else { IconName::Play })
-                                                        .accessibility_label(format!("{} {}", if playing { "Stop" } else { "Play" }, choice.label()))
+                                                        .accessibility_label(trf(if playing { "Stop {sample}" } else { "Play {sample}" }, &[("sample", &tr(choice.label()))]))
                                                         .on_click(move |_, _, cx| {
                                                             cx.stop_propagation();
                                                             let _ = preview.update(cx, |app, cx| app.preview_sound(SoundBus::Work, Some(choice), cx));
@@ -1656,7 +1663,7 @@ impl SettingsDialog {
                                 }))
                             .when(!lite && work.is_soundscape(), |row| {
                                 row.child(Button::new("preview-work-choice").cursor_pointer().outline().h(px(38.))
-                                    .label(if playing { "Stop" } else { "Preview" })
+                                    .label(if playing { tr("Stop") } else { tr("Preview") })
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.desktop.update(cx, |app, cx| app.preview_sound(SoundBus::Work, Some(work), cx));
                                     })))
@@ -1665,7 +1672,7 @@ impl SettingsDialog {
                     .child(card().child(self.appearance_switch(
                     app,
                     "Robot voice",
-                    if lite { "Off in Lite" } else { "A short spoken line when work finishes or needs you." },
+                    if lite { tr("Off in Lite") } else { tr("A short spoken line when work finishes or needs you.") },
                     prefs.sound_voice,
                     sounds,
                     |app, on, cx| {
@@ -1679,7 +1686,7 @@ impl SettingsDialog {
                 .child(self.appearance_switch(
                     app,
                     "Other sound effects",
-                    if lite { "Off in Lite" } else { "Message sent and the needs-you chime." },
+                    if lite { tr("Off in Lite") } else { tr("Message sent and the needs-you chime.") },
                     prefs.sound_effects,
                     sounds,
                     |app, on, cx| {
@@ -1692,7 +1699,7 @@ impl SettingsDialog {
                 .child(card().child(self.appearance_switch(
                     app,
                     "Desktop notifications",
-                    "While this window is in the background: a session finishes or needs you, an agent fails, or all of a session's agents end.",
+                    tr("While this window is in the background: a session finishes or needs you, an agent fails, or all of a session's agents end."),
                     prefs.desktop_notifications,
                     app.stress.is_none(),
                     |app, on, cx| {
@@ -1700,11 +1707,11 @@ impl SettingsDialog {
                         app.save_native_preferences();
                         cx.notify();
                     },
-                )).child(hint("Manage tarcsweb notification permissions in your system settings.")))
+                )).child(hint(tr("Manage tarcsweb notification permissions in your system settings."))))
                 .child(card().child(self.appearance_switch(
                     app,
                     "Push to my phone",
-                    "When a session waits for you, or a long turn ends.",
+                    tr("When a session waits for you, or a long turn ends."),
                     settings.is_some_and(|s| s.ntfy.is_some()),
                     enabled,
                     |app, on, cx| app.set_server_setting("ntfy", json!(on), cx),
@@ -1714,18 +1721,18 @@ impl SettingsDialog {
                     let url = format!("{}/{}", ntfy.server.trim_end_matches('/'), topic);
                     div()
                         .flex().flex_col().items_start().gap(px(8.))
-                        .child(hint("Install the ntfy app on your phone and subscribe to this topic:"))
+                        .child(hint(tr("Install the ntfy app on your phone and subscribe to this topic:")))
                         .child(div().flex().items_center().gap(px(6.))
                             .rounded(px(8.)).bg(p.soft).pl(px(10.)).pr(px(3.)).py(px(3.))
                             .child(div().font_family(CODE_FONT).text_size(px(14.)).truncate().child(topic.clone()))
                             .child(Button::new("copy-notification-topic").cursor_pointer()
                                 .small().ghost().icon(IconName::Copy)
                                 .text_color(p.muted)
-                                .child(div().text_size(px(13.)).child("Copy"))
-                                .accessibility_label("Copy topic")
+                                .child(div().text_size(px(13.)).child(tr("Copy")))
+                                .accessibility_label(tr("Copy topic"))
                                 .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(topic.clone())))))
                         .child(Button::new("open-notification-topic").cursor_pointer()
-                            .small().link().label("Open on your phone ↗")
+                            .small().link().label(tr("Open on your phone ↗"))
                             .text_color(p.ink)
                             .on_click(move |_, _, cx| cx.open_url(&url)))
                 })));
@@ -1763,16 +1770,16 @@ impl SettingsDialog {
             .gap(px(6.))
             .child(self.field(
                 app,
-                if themes { "Theme" } else { "Text size" },
+                if themes { tr("Theme") } else { tr("Text size") },
                 if themes {
                     match current {
-                        "Light" => "Warm paper",
-                        "Dark" => "Matte dark",
-                        "Carbon" => "Cool, near-black",
-                        _ => "Follows this device",
+                        "Light" => tr("Warm paper"),
+                        "Dark" => tr("Matte dark"),
+                        "Carbon" => tr("Cool, near-black"),
+                        _ => tr("Follows this device"),
                     }
                 } else {
-                    "Conversation, composer and reader."
+                    tr("Conversation, composer and reader.")
                 },
             ))
             .child(
@@ -1873,7 +1880,7 @@ impl SettingsDialog {
                         div()
                             .id(name)
                             .role(Role::RadioButton)
-                            .aria_label(name)
+                            .aria_label(tr(name))
                             .aria_toggled(if selected {
                                 gpui::Toggled::True
                             } else {
@@ -1915,7 +1922,7 @@ impl SettingsDialog {
                                     .py(px(3.))
                                     .text_size(app.text_scale.size(TypeRole::Body) / 0.9)
                                     .text_color(if selected { p.ink } else { p.muted })
-                                    .child(name)
+                                    .child(tr(name))
                                     .child(Self::tile_badge(p, selected)),
                             )
                             .on_click(move |_, window, cx| pick(index, window, cx))
@@ -1931,7 +1938,7 @@ impl SettingsDialog {
         enabled: bool,
     ) -> AnyElement {
         let options = messages
-            .then_some(("Same as app".to_owned(), json!("app")))
+            .then_some((tr("Same as app").to_owned(), json!("app")))
             .into_iter()
             .chain(FONT_CHOICES.iter().map(|choice| (choice.label.to_owned(), json!(choice.id))))
             .collect();
@@ -2026,13 +2033,13 @@ impl RenderOnce for SettingsSwitch {
         div()
             .id(self.label)
             .role(Role::Switch)
-            .aria_label(self.label)
+            .aria_label(tr(self.label))
             .aria_toggled(if on {
                 gpui::accesskit::Toggled::True
             } else {
                 gpui::accesskit::Toggled::False
             })
-            .when(!enabled, |row| row.aria_description("Unavailable"))
+            .when(!enabled, |row| row.aria_description(tr("Unavailable")))
             .when(enabled, |row| row.track_focus(&focus))
             .relative()
             .flex()
@@ -2048,7 +2055,7 @@ impl RenderOnce for SettingsSwitch {
                     .items_baseline()
                     .gap_x(px(10.))
                     .gap_y(px(2.))
-                    .child(div().text_size(self.body).line_height(px(22.)).child(self.label))
+                    .child(div().text_size(self.body).line_height(px(22.)).child(tr(self.label)))
                     .child(
                         div()
                             .min_w_0()
@@ -2144,7 +2151,7 @@ fn picker(
         .when(font, |row| row.flex_col().flex_1().min_w_0().gap(px(6.)))
         .when(!font, |row| row.items_center().gap(px(12.)))
         .justify_between()
-        .child(label)
+        .child(tr(label))
         .child(
             Button::new(label).cursor_pointer()
                 .small()
@@ -2153,7 +2160,7 @@ fn picker(
                     button.w_full().h(px(40.)).dropdown_caret(true)
                 })
                 .label(current.clone())
-                .accessibility_label(format!("{label}, {current}"))
+                .accessibility_label(format!("{}, {current}", tr(label)))
                 .disabled(!enabled)
                 .dropdown_menu(move |menu, _, _| {
                     options.iter().fold(menu, |menu, (name, value)| {
@@ -2275,7 +2282,7 @@ fn active_voice(settings: Option<&SettingsView>, recap: bool) -> &str {
 }
 
 fn voice_options(app: &Desktop) -> Vec<(String, Value)> {
-    let mut voices = vec![("Default".to_owned(), Value::Null)];
+    let mut voices = vec![(tr("Default").to_owned(), Value::Null)];
     voices.extend(
         app.panel_ui
             .call_voices
@@ -2286,6 +2293,9 @@ fn voice_options(app: &Desktop) -> Vec<(String, Value)> {
 }
 
 fn voice_label(value: &str) -> String {
+    if value == "Default" {
+        return tr("Default").to_owned();
+    }
     let mut chars = value.chars();
     chars.next().map_or_else(String::new, |first| format!("{}{}", first.to_uppercase(), chars.as_str()))
 }

@@ -1,5 +1,6 @@
 import { createReadStream } from 'node:fs';
 import { open, readFile, readdir, stat } from 'node:fs/promises';
+import { accountEnv } from './claudeAccounts.ts';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -9,7 +10,7 @@ import { fileDelta } from './agents.ts';
 import { displayPath, failBrief, oneLine, replayOpen } from './text.ts';
 import { FILE_TEXT, NOISE, slashOf, type Block } from './history.ts';
 import { readOrigin } from './sessionOrigin.ts';
-import { PROGRESS_NOTE } from './session/util.ts';
+import { withoutProgressNote } from './session/util.ts';
 
 // Entries kept per session (oldest dropped first), entries per watch-load reply, and calls awaiting a result.
 const KEEP = 20_000;
@@ -36,23 +37,23 @@ type Line = {
   timestamp?: string; message?: { id?: string; model?: string; content?: unknown }; toolUseResult?: unknown; attachment?: unknown;
 };
 
-export const projectsDir = () => join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'projects');
+export const projectsDir = (accountId = 'main') => join(accountEnv(accountId).CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'projects');
 
 // The CLI names a project folder after its cwd with every non-alphanumeric character as '-'; long paths get hashed, so search then.
-export async function transcriptPath(cwd: string, id: string) {
+export async function transcriptPath(cwd: string, id: string, accountId = 'main') {
   const file = `${id}.jsonl`;
-  const direct = join(projectsDir(), cwd.replace(/[^a-zA-Z0-9]/g, '-'), file);
+  const direct = join(projectsDir(accountId), cwd.replace(/[^a-zA-Z0-9]/g, '-'), file);
   if (await stat(direct).then(() => true, () => false)) return direct;
-  for (const dir of await readdir(projectsDir()).catch(() => [] as string[])) {
-    const p = join(projectsDir(), dir, file);
+  for (const dir of await readdir(projectsDir(accountId)).catch(() => [] as string[])) {
+    const p = join(projectsDir(accountId), dir, file);
     if (await stat(p).then(() => true, () => false)) return p;
   }
   return null;
 }
 
 // The first cwd a transcript records. The SDK reads only the file's head, so a big pasted image there hides it.
-export async function transcriptCwd(id: string) {
-  const path = await transcriptPath('', id);
+export async function transcriptCwd(id: string, accountId = 'main') {
+  const path = await transcriptPath('', id, accountId);
   if (!path) return undefined;
   const input = createReadStream(path, { encoding: 'utf8' });
   try {
@@ -85,9 +86,9 @@ const HEAD_BYTES = 256 << 10;
 const FILE_TOOL = /"name":"(Read|Edit|MultiEdit|Write|NotebookEdit)"/;
 const CALL = /"type":"tool_use","id":"([^"]+)","name":"([^"]+)"/g;
 
-async function subFiles(cwd: string, sessionId: string, agentId: string) {
+async function subFiles(cwd: string, sessionId: string, agentId: string, accountId = 'main') {
   if (!/^[\w-]+$/.test(agentId)) return null;
-  const main = await transcriptPath(cwd, sessionId);
+  const main = await transcriptPath(cwd, sessionId, accountId);
   if (!main) return null;
   const base = join(main.replace(/\.jsonl$/, ''), 'subagents', `agent-${agentId}`);
   return { meta: `${base}.meta.json`, log: `${base}.jsonl` };
@@ -96,7 +97,7 @@ async function subFiles(cwd: string, sessionId: string, agentId: string) {
 const promptOf = (o: Line) => {
   const c = o.message?.content;
   const text = typeof c === 'string' ? c : Array.isArray(c) ? (c as Block[]).map((b) => b.text ?? '').join('\n') : '';
-  return text.endsWith(PROGRESS_NOTE) ? text.slice(0, -PROGRESS_NOTE.length) : text;
+  return withoutProgressNote(text);
 };
 
 // The first line from a bounded head; null when it runs past HEAD_BYTES (a huge prompt).
@@ -114,8 +115,8 @@ async function headLine(path: string) {
 
 // Whether a subagent of this session ever saw the progress tool (its prompt, a resume message or its own calls), by a byte search.
 // null: no such subagent, or not found within REC_BYTES.
-export async function subNoted(cwd: string, sessionId: string, agentId: string) {
-  const f = await subFiles(cwd, sessionId, agentId);
+export async function subNoted(cwd: string, sessionId: string, agentId: string, accountId = 'main') {
+  const f = await subFiles(cwd, sessionId, agentId, accountId);
   const fh = f && (await open(f.log, 'r').catch(() => null));
   if (!fh) return null;
   const want = Buffer.from(PROGRESS_TOOL);
@@ -142,8 +143,8 @@ export async function subNoted(cwd: string, sessionId: string, agentId: string) 
 }
 
 // Read once, when a subagent this server never saw spawn is resumed; parses only progress and file tool lines.
-export async function readSubRecord(cwd: string, sessionId: string, agentId: string): Promise<SubRecord | null> {
-  const f = await subFiles(cwd, sessionId, agentId);
+export async function readSubRecord(cwd: string, sessionId: string, agentId: string, accountId = 'main'): Promise<SubRecord | null> {
+  const f = await subFiles(cwd, sessionId, agentId, accountId);
   if (!f) return null;
   const meta = await readFile(f.meta, 'utf8').then((s) => obj(JSON.parse(s)), () => null);
   const size = await stat(f.log).then((s) => s.size, () => -1);
@@ -253,8 +254,10 @@ export class WatchTimeline {
 
   // A commander's conversation only: the key of its replay blocks, which are not prompts.
   readonly replayKey: string | undefined;
+  private readonly accountId: string;
 
-  constructor(cwd: string, id: string, subPath?: string, replayKey?: string) {
+  constructor(cwd: string, id: string, subPath?: string, replayKey?: string, accountId = 'main') {
+    this.accountId = accountId;
     this.replayKey = replayKey;
     this.cwd = cwd;
     this.id = id;
@@ -291,7 +294,7 @@ export class WatchTimeline {
       if (!path) continue;
       let t = this.subs.get(aid);
       if (!t) {
-        this.subs.set(aid, (t = new WatchTimeline(this.cwd, aid, path)));
+        this.subs.set(aid, (t = new WatchTimeline(this.cwd, aid, path, undefined, this.accountId)));
         if (this.subs.size > SUBS_MAX) this.subs.delete(this.subs.keys().next().value!);
       }
       await t.synced().catch(() => {});
@@ -312,7 +315,7 @@ export class WatchTimeline {
   private scan() {
     if (Date.now() - this.scanAt < SCAN_MS) return Promise.resolve();
     this.scanning ??= (async () => {
-      this.path ??= await transcriptPath(this.cwd, this.id);
+      this.path ??= await transcriptPath(this.cwd, this.id, this.accountId);
       if (!this.path) return;
       const dir = join(this.path.replace(/\.jsonl$/, ''), 'subagents');
       const names = await readdir(dir).catch(() => [] as string[]);
@@ -346,7 +349,7 @@ export class WatchTimeline {
   }
 
   private async sync() {
-    this.path ??= await transcriptPath(this.cwd, this.id);
+    this.path ??= await transcriptPath(this.cwd, this.id, this.accountId);
     if (!this.path) return;
     const size = (await stat(this.path)).size;
     if (size < this.offset) this.reset();

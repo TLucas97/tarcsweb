@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef } from 'react';
 import { useStore, type ConfirmAsk } from './store.ts';
+import { tr } from './i18n.ts';
 
 const close = () => useStore.setState({ confirm: null });
 
@@ -18,11 +19,11 @@ export default function ConfirmDialog({ ask }: { ask: ConfirmAsk }) {
       close();
       ask.run();
     }}>
-      <h2 id={title}>{ask.title}</h2>
-      <p className="set-hint">{ask.body}</p>
+      <h2 id={title}>{tr(ask.title)}</h2>
+      <p className="set-hint">{tr(ask.body)}</p>
       <div className="qd-acts">
-        <button type="button" className="set-clear" onClick={close} autoFocus>Cancel</button>
-        <button type="submit" className={`set-btn${ask.danger ? ' danger' : ''}`}>{ask.action}</button>
+        <button type="button" className="set-clear" onClick={close} autoFocus>{tr('Cancel')}</button>
+        <button type="submit" className={`set-btn${ask.danger ? ' danger' : ''}`}>{tr(ask.action)}</button>
       </div>
     </form>
   </dialog>;

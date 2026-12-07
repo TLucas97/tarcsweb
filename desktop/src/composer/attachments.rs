@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 mod annotate;
 
 use super::Draft;
@@ -80,11 +81,37 @@ pub(super) struct Tray {
     pastes: Vec<Paste>,
     links: Vec<Link>,
     #[serde(skip)]
-    note: Option<String>,
+    note: Option<Vec<AttachmentIssue>>,
     #[serde(skip)]
     reading: usize,
     #[serde(skip)]
     picker_open: bool,
+}
+
+#[derive(Clone)]
+pub(crate) enum AttachmentIssue {
+    Message(&'static str),
+    File { key: &'static str, name: String },
+    Limit { max: usize, count: usize },
+    Server(String),
+}
+
+impl AttachmentIssue {
+    pub(crate) fn file(key: &'static str, name: &str) -> Self {
+        Self::File { key, name: name.to_owned() }
+    }
+
+    pub(crate) fn display(&self) -> String {
+        match self {
+            Self::Message(key) => tr(key).to_owned(),
+            Self::File { key, name } => trf(key, &[("name", name)]),
+            Self::Limit { max, count } => trf("{max} files max, {n} not added", &[("max", max), ("n", count)]),
+            Self::Server(message) => message.strip_prefix("Files not sent: ").map_or_else(
+                || message.clone(),
+                |error| trf("Files not sent: {error}", &[("error", &error)]),
+            ),
+        }
+    }
 }
 
 impl Tray {
@@ -273,7 +300,7 @@ enum Source {
 }
 
 impl Source {
-    fn read(self, svg: &SvgRenderer) -> Result<File, String> {
+    fn read(self, svg: &SvgRenderer) -> Result<File, AttachmentIssue> {
         let (upload, preview) = match self {
             Self::Path(path) => {
                 let name = path
@@ -281,7 +308,7 @@ impl Source {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 if name.is_empty() || name.encode_utf16().count() > 300 {
-                    return Err("A file name is empty or too long".into());
+                    return Err(AttachmentIssue::Message("A file name is empty or too long"));
                 }
                 let extension = path
                     .extension()
@@ -297,20 +324,20 @@ impl Source {
                     1_500_000
                 };
                 if !path.metadata().is_ok_and(|metadata| metadata.is_file()) {
-                    return Err(format!("{name} is not a regular file"));
+                    return Err(AttachmentIssue::file("{name} is not a regular file", &name));
                 }
                 let mut bytes = Vec::new();
                 std::fs::File::open(path)
                     .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
-                    .map_err(|_| format!("{name} could not be read"))?;
+                    .map_err(|_| AttachmentIssue::file("{name} could not be read", &name))?;
                 if bytes.len() as u64 > limit {
-                    return Err(format!("{name} is too large"));
+                    return Err(AttachmentIssue::file("{name} is too large", &name));
                 }
                 if let Some(format) = format {
                     Self::image(name, &Image::from_bytes(format, bytes), svg)?
                 } else if extension == "pdf" {
                     if bytes.is_empty() {
-                        return Err(format!("{name} is empty"));
+                        return Err(AttachmentIssue::file("{name} is empty", &name));
                     }
                     (
                         Upload {
@@ -323,10 +350,10 @@ impl Source {
                     )
                 } else {
                     if bytes.iter().take(8192).any(|b| *b == 0) {
-                        return Err(format!("{name} is not a text file"));
+                        return Err(AttachmentIssue::file("{name} is not a text file", &name));
                     }
                     let data = String::from_utf8(bytes)
-                        .map_err(|_| format!("{name} is not a UTF-8 text file"))?;
+                        .map_err(|_| AttachmentIssue::file("{name} is not a UTF-8 text file", &name))?;
                     (
                         Upload {
                             name,
@@ -355,9 +382,9 @@ impl Source {
         mut name: String,
         image: &Image,
         svg: &SvgRenderer,
-    ) -> Result<(Upload, Option<Arc<RenderImage>>), String> {
+    ) -> Result<(Upload, Option<Arc<RenderImage>>), AttachmentIssue> {
         let converted = prepare_upload_image(image, svg)
-            .ok_or_else(|| format!("{name} could not be decoded or resized"))?;
+            .ok_or_else(|| AttachmentIssue::file("{name} could not be decoded or resized", &name))?;
         if converted.is_some() {
             name = format!(
                 "{}.png",
@@ -367,7 +394,7 @@ impl Source {
         }
         let image = converted.as_ref().unwrap_or(image);
         let preview =
-            thumbnail(image, svg).ok_or_else(|| format!("{name} could not be decoded"))?;
+            thumbnail(image, svg).ok_or_else(|| AttachmentIssue::file("{name} could not be decoded", &name))?;
         Ok((
             Upload {
                 name,
@@ -578,7 +605,7 @@ fn group_thousands(n: usize) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, ch) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
+            out.push(if crate::i18n::pt_br() { '.' } else { ',' });
         }
         out.push(ch);
     }
@@ -764,9 +791,9 @@ impl Desktop {
     ) {
         let tray = &mut self.composer_ui.draft.tray;
         tray.note = if tray.pastes.len() >= MAX_PASTES {
-            Some("20 pasted text attachments max".into())
+            Some(vec![AttachmentIssue::Message("20 pasted text attachments max")])
         } else if text.encode_utf16().count() > 2_000_000 {
-            Some("Pasted text is too large".into())
+            Some(vec![AttachmentIssue::Message("Pasted text is too large")])
         } else {
             let key = rand::random();
             tray.pastes.push(Paste { key, text });
@@ -793,7 +820,7 @@ impl Desktop {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Attach files".into()),
+            prompt: Some(tr("Attach files").into()),
         });
         cx.spawn_in(window, async move |weak, cx| {
             let response = response.await;
@@ -813,7 +840,7 @@ impl Desktop {
                     _ => {
                         if app.is_selected(&session) {
                             app.composer_ui.draft.tray.note =
-                                Some("Could not open the file picker".into());
+                                Some(vec![AttachmentIssue::Message("Could not open the file picker")]);
                             cx.notify();
                         }
                     }
@@ -885,9 +912,9 @@ impl Desktop {
                 ) && lost > 0
                 {
                     app.store.notice = Some(if lost == 1 {
-                        "A file could not be added back".into()
+                        tr("A file could not be added back").into()
                     } else {
-                        format!("{lost} files could not be added back").into()
+                        trf("{n} files could not be added back", &[("n", &lost)]).into()
                     });
                 }
                 cx.notify();
@@ -907,7 +934,7 @@ impl Desktop {
         }
         let tray = &mut self.composer_ui.draft.tray;
         if tray.files.len() + tray.reading >= MAX_FILES {
-            tray.note = Some("10 files max".into());
+            tray.note = Some(vec![AttachmentIssue::Message("10 files max")]);
             cx.notify();
             return false;
         }
@@ -939,7 +966,7 @@ impl Desktop {
     ) -> bool {
         let tray = &mut self.composer_ui.draft_mut(&session).tray;
         if tray.files.len() + tray.reading >= MAX_FILES {
-            tray.note = Some("10 files max".into());
+            tray.note = Some(vec![AttachmentIssue::Message("10 files max")]);
             cx.notify();
             return false;
         }
@@ -972,8 +999,8 @@ impl Desktop {
             .filter(|ch| !ch.is_control() && !matches!(ch, '/' | '\\')).take(80).collect();
         let name = if label.is_empty() { format!("Capture {id}.png") } else { format!("{id} - {label}.png") };
         let image = Image::from_bytes(ImageFormat::Png, bytes);
-        let (upload, preview) = Source::image(name, &image, svg)?;
-        preview.map(|preview| (upload, preview)).ok_or_else(|| "The screenshot could not be loaded.".into())
+        let (upload, preview) = Source::image(name, &image, svg).map_err(|issue| issue.display())?;
+        preview.map(|preview| (upload, preview)).ok_or_else(|| tr("The screenshot could not be loaded.").into())
     }
 
     pub(crate) fn attach_browser_captures(
@@ -985,11 +1012,11 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
         if !self.can_write() || !self.store.roster.iter().any(|row| row.id == session) {
-            return Err("The captures could not be added to their session.");
+            return Err(tr("The captures could not be added to their session."));
         }
         let tray = &mut self.composer_ui.draft_mut(session).tray;
         if tray.files.len() + tray.reading + images.len() + 1 > MAX_FILES {
-            return Err("10 files max");
+            return Err(tr("10 files max"));
         }
         tray.files.extend(images.map(|(upload, preview)| File { key: rand::random(), upload, preview: Some(preview) }));
         tray.files.push(File {
@@ -1123,7 +1150,7 @@ impl Desktop {
         let slots = MAX_FILES.saturating_sub(tray.files.len() + tray.reading);
         let reserved = sources.len().min(slots);
         if reserved == 0 {
-            tray.note = Some("10 files max".into());
+            tray.note = Some(vec![AttachmentIssue::Message("10 files max")]);
             cx.notify();
             return;
         }
@@ -1135,7 +1162,7 @@ impl Desktop {
             let mut errors = Vec::new();
             for source in sources {
                 if files.len() == reserved {
-                    errors.push("10 files max".into());
+                    errors.push(AttachmentIssue::Message("10 files max"));
                     break;
                 }
                 match source.read(&svg) {
@@ -1171,7 +1198,7 @@ impl Desktop {
                         .into_iter()
                         .take(MAX_FILES.saturating_sub(tray.files.len())),
                 );
-                tray.note = (!errors.is_empty()).then(|| errors.join(". "));
+                tray.note = (!errors.is_empty()).then_some(errors);
                 if active {
                     app.warm_composer();
                     app.save_composer_draft(window, cx);
@@ -1199,7 +1226,7 @@ impl Desktop {
                 .update(cx, |editor, cx| editor.set_selected_range(end..end, cx));
         } else {
             self.composer_ui.draft.tray.note =
-                Some("Select words in the message to link this attachment".into());
+                Some(vec![AttachmentIssue::Message("Select words in the message to link this attachment")]);
         }
         self.focus_composer(window, cx);
         self.save_composer_draft(window, cx);
@@ -1271,7 +1298,7 @@ impl Desktop {
             let _ = desktop.update(cx, |app, cx| {
                 let tray = &mut app.composer_ui.draft_mut(&session).tray;
                 if value.encode_utf16().count() > 2_000_000 {
-                    tray.note = Some("Pasted text is too large".into());
+                    tray.note = Some(vec![AttachmentIssue::Message("Pasted text is too large")]);
                     cx.notify();
                     return;
                 }
@@ -1295,7 +1322,7 @@ impl Desktop {
         };
         let input = editor.clone();
         let overlay = FocusOverlay::new(
-            "Edit pasted text", palette, FocusMode::Editor, move |stage, _, _| {
+            tr("Edit pasted text"), palette, FocusMode::Editor, move |stage, _, _| {
                 let font_size = stage.text_size.unwrap_or(px(27.));
                 div()
                     .id("pasted-text-editor")
@@ -1308,7 +1335,7 @@ impl Desktop {
                     })
                     .child(
                         Textarea::new(&editor)
-                            .aria_label("Pasted text")
+                            .aria_label(tr("Pasted text"))
                             .appearance(false)
                             .size_full()
                             .text_size(font_size)
@@ -1568,18 +1595,18 @@ impl Desktop {
             let range = range.clone();
             tools = tools
                 .role(gpui::Role::Dialog)
-                .aria_label("Linked text")
+                .aria_label(tr("Linked text"))
                 .child(
                     label()
-                        .child("Linked to")
+                        .child(tr("Linked to"))
                         .child(attachment_badge(index))
                         .child(short_attachment_name(name)),
                 )
                 .child(separator())
                 .child(
                     action("remove-text-link".into())
-                        .label("Remove link")
-                        .accessibility_label(format!("Remove text link to {name}"))
+                        .label(tr("Remove link"))
+                        .accessibility_label(trf("Remove text link to {name}", &[("name", &name)]))
                         .on_click(cx.listener(move |app, _, window, cx| {
                             app.composer_ui
                                 .draft
@@ -1597,19 +1624,19 @@ impl Desktop {
             let selection = self.composer_selection(cx)?;
             tools = tools
                 .role(gpui::Role::Toolbar)
-                .aria_label("Selected text")
+                .aria_label(tr("Selected text"))
                 .when(!tray.is_empty(), |tools| {
                     tools
                         .child(
                             label()
                                 .text_color(palette.on_fill.opacity(0.75))
-                                .child("Link to"),
+                                .child(tr("Link to")),
                         )
                         .child(
                             div()
                                 .id("composer-link-picks")
                                 .role(gpui::Role::Group)
-                                .aria_label("Link to")
+                                .aria_label(tr("Link to"))
                                 .min_w_0()
                                 .flex()
                                 .items_center()
@@ -1620,13 +1647,13 @@ impl Desktop {
                                         action(("select-attachment", index).into())
                                             .pl(px(4.))
                                             .pr(px(6.))
-                                            .accessibility_label(format!(
-                                                "Link to attachment {}, {name}",
-                                                index + 1
+                                            .accessibility_label(trf(
+                                                "Link to attachment {n}, {name}",
+                                                &[("n", &(index + 1)), ("name", &name)],
                                             ))
-                                            .tooltip(format!(
-                                                "Link the selection to attachment {}: {name}",
-                                                index + 1
+                                            .tooltip(trf(
+                                                "Link the selection to attachment {n}: {name}",
+                                                &[("n", &(index + 1)), ("name", &name)],
                                             ))
                                             .child(
                                                 div()
@@ -1662,8 +1689,8 @@ impl Desktop {
                 })
                 .child(
                     action("move-selected-text".into())
-                        .label("Move to attachment")
-                        .tooltip("Take the selected text out of the message and attach it instead")
+                        .label(tr("Move to attachment"))
+                        .tooltip(tr("Take the selected text out of the message and attach it instead"))
                         .on_click(cx.listener(|app, _, window, cx| {
                             if let Some(selection) = app.composer_selection(cx)
                                 && app.composer_ui.draft.tray.pastes.len() < MAX_PASTES
@@ -1723,7 +1750,7 @@ impl Desktop {
                             .small()
                             .ghost()
                             .icon(IconName::Close)
-                            .accessibility_label(format!("Remove skill {}", skill.name))
+                            .accessibility_label(trf("Remove skill {name}", &[("name", &skill.name)]))
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 if index < app.composer_ui.draft.skills.len() {
                                     app.composer_ui.draft.skills.remove(index);
@@ -1759,8 +1786,8 @@ impl Desktop {
                     .size(px(20.))
                     .rounded(px(5.))
                     .icon(IconName::Close)
-                    .accessibility_label(format!("Remove {name}"))
-                    .tooltip("Remove")
+                    .accessibility_label(trf("Remove {name}", &[("name", &name)]))
+                    .tooltip(tr("Remove"))
                     .custom(if on_image {
                         // Stays light over the photo, so its icon stays dark.
                         gpui_component::button::ButtonCustomVariant::new(cx)
@@ -1800,19 +1827,19 @@ impl Desktop {
                         .clamp(64., max_width);
                     chip.p(px(3.))
                         .tooltip({
-                            let name = format!("Attachment {num}: {name}");
+                            let name = trf("Attachment {n}: {name}", &[("n", &num), ("name", &name)]);
                             move |window, cx| gpui_component::tooltip::Tooltip::new(name.clone()).build(window, cx)
                         })
                         .child(
                             div()
                                 .id(("draw-attachment", key))
                                 .role(gpui::Role::Button)
-                                .aria_label(format!("Draw on {name}"))
+                                .aria_label(trf("Draw on {name}", &[("name", &name)]))
                                 .focusable()
                                 .tab_stop(true)
                                 .cursor_pointer()
                                 .tooltip(|window, cx| {
-                                    gpui_component::tooltip::Tooltip::new("Draw on this image").build(window, cx)
+                                    gpui_component::tooltip::Tooltip::new(tr("Draw on this image")).build(window, cx)
                                 })
                                 .rounded(px(6.))
                                 .focus_visible(|style| style.border_2().border_color(palette.accent))
@@ -1834,9 +1861,9 @@ impl Desktop {
                 }
                 Some(file) => {
                     let kind = match file.upload.kind {
-                        FileKind::Image => "Image",
+                        FileKind::Image => tr("Image"),
                         FileKind::Pdf => "PDF",
-                        _ => "Text",
+                        _ => tr("Text"),
                     };
                     let name = file.upload.name.as_str();
                     chip.h(px(30.))
@@ -1846,7 +1873,7 @@ impl Desktop {
                         .max_w(px(260.))
                         .text_size(self.text_scale.reading_size(TypeRole::Meta))
                         .tooltip({
-                            let name = format!("Attachment {num}: {name}");
+                            let name = trf("Attachment {n}: {name}", &[("n", &num), ("name", &name)]);
                             move |window, cx| gpui_component::tooltip::Tooltip::new(name.clone()).build(window, cx)
                         })
                         .child(badge)
@@ -1874,23 +1901,23 @@ impl Desktop {
                         .gap(px(8.))
                         .text_size(self.text_scale.reading_size(TypeRole::Meta))
                         .role(gpui::Role::Button)
-                        .aria_label(format!("Attachment {num}: pasted text, {lines} lines"))
+                        .aria_label(trf("Attachment {n}: pasted text, {lines} lines", &[("n", &num), ("lines", &lines)]))
                         .focusable()
                         .tab_stop(true)
                         .cursor_pointer()
                         .hover(|style| style.bg(palette.hover))
                         .focus_visible(|style| style.border_2().border_color(palette.accent))
                         .tooltip(|window, cx| {
-                            gpui_component::tooltip::Tooltip::new("Edit the pasted text").build(window, cx)
+                            gpui_component::tooltip::Tooltip::new(tr("Edit the pasted text")).build(window, cx)
                         })
                         .on_click(cx.listener(move |app, _, window, cx| {
                             app.edit_paste_chip(key, window, cx)
                         }))
                         .child(badge)
-                        .child("Pasted text")
-                        .child(div().text_color(palette.muted).child(format!(
-                            "{lines} lines · {} chars",
-                            group_thousands(paste.text.encode_utf16().count())
+                        .child(tr("Pasted text"))
+                        .child(div().text_color(palette.muted).child(trf(
+                            "{lines} lines · {chars} chars",
+                            &[("lines", &lines), ("chars", &group_thousands(paste.text.encode_utf16().count()))],
                         )))
                         .child(
                             Button::new(("inline-paste", key)).cursor_pointer()
@@ -1899,17 +1926,17 @@ impl Desktop {
                                 .h(px(22.))
                                 .px(px(7.))
                                 .text_color(palette.muted)
-                                .accessibility_label("Put in message")
+                                .accessibility_label(tr("Put in message"))
                                 .child(div()
                                     .text_size(self.text_scale.reading_size(TypeRole::Meta))
-                                    .child("Put in message"))
-                                .tooltip("Put the text in the message, where you pasted it")
+                                    .child(tr("Put in message")))
+                                .tooltip(tr("Put the text in the message, where you pasted it"))
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     cx.stop_propagation();
                                     app.inline_paste_chip(key, window, cx)
                                 })),
                         )
-                        .child(remove("pasted text", false))
+                        .child(remove(tr("pasted text"), false))
                 }
             };
             chips = chips.child(element);
@@ -1931,7 +1958,7 @@ impl Desktop {
     pub(super) fn render_attachment_status(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
         let tray = &self.composer_ui.draft.tray;
         let p = self.palette;
-        let message = tray.note.clone().or_else(|| tray.is_reading().then(|| "Reading attachments…".into()))?;
+        let message = tray.note.as_ref().map(|issues| issues.iter().map(AttachmentIssue::display).collect::<Vec<_>>().join(". ")).or_else(|| tray.is_reading().then(|| tr("Reading attachments…").into()))?;
         Some(
             div()
                 .id("composer-attachment-status")
@@ -1960,8 +1987,8 @@ impl Desktop {
                             .size(px(22.))
                             .rounded(px(5.))
                             .icon(IconName::Close)
-                            .accessibility_label("Dismiss")
-                            .tooltip("Dismiss")
+                            .accessibility_label(tr("Dismiss"))
+                            .tooltip(tr("Dismiss"))
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.composer_ui.draft.tray.note = None;
                                 app.focus_composer(window, cx);

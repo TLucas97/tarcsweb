@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { Suspense, lazy, useEffect } from 'react';
 import { create } from 'zustand';
 import { currentSummary, currentViewRoot, useStore } from './store.ts';
@@ -62,8 +63,8 @@ function relOf(cwd: string, path: string) {
 
 function FilesBody() {
   return (
-    <ChunkGuard fallback={<div className="ft-empty">The file browser could not load. Reload the page.</div>}>
-      <Suspense fallback={<div className="ft-empty"><span className="spin"></span><span className="sr" role="status">Loading…</span></div>}>
+    <ChunkGuard fallback={<div className="ft-empty">{tr("The file browser could not load. Reload the page.")}</div>}>
+      <Suspense fallback={<div className="ft-empty"><span className="spin"></span><span className="sr" role="status">{tr("Loading…")}</span></div>}>
         <FilesPanel />
       </Suspense>
     </ChunkGuard>
@@ -72,7 +73,7 @@ function FilesBody() {
 
 function show(from: Element) {
   const tree = useTree.getState();
-  openPanel({ key: KEY, label: tilde(tree.cwd, useStore.getState().home), body: <FilesBody />, foot: 'Read only' }, from);
+  openPanel({ key: KEY, label: tilde(tree.cwd, useStore.getState().home), body: <FilesBody />, foot: tr("Read only") }, from);
 }
 
 // Opens the tree on a file of the current session, unfolding its folders; meant for file:line links later.

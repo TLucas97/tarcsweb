@@ -1,4 +1,5 @@
 import { createContext, useContext, type ReactNode } from 'react';
+import { tr } from '../i18n.ts';
 import { reduceMotion } from '../bits.tsx';
 import { FxBtn } from '../Focus.tsx';
 import { fenced, SendTextBtn } from '../SendToChat.tsx';
@@ -18,7 +19,7 @@ const REPLAY = (
 function ReplayBtn({ onReplay }: { onReplay: () => void }) {
   return (
     <button
-      type="button" className="ub-rp" aria-label="Replay" title="Replay"
+      type="button" className="ub-rp" aria-label={tr('Replay##verb')} title={tr('Replay##verb')}
       onClick={(e) => {
         e.stopPropagation();
         onReplay();
@@ -44,7 +45,7 @@ export function Card({ title, label, head, stage, className, children }: {
   const live = useContext(UiLive);
   const { ref, replay } = useEntrance<HTMLDivElement>(key, stage, live);
   const name = title || label;
-  const send = <SendTextBtn text={() => fenced(key, 'ui')} what="this visual" />;
+  const send = <SendTextBtn text={() => fenced(key, 'ui')} what={tr('this visual')} />;
   return (
     <div ref={ref} className={`frame ub ${className}`}>
       {head === false && !title ? (

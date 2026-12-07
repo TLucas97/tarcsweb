@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { tr } from '../i18n.ts';
 import { imageSize, localImageUrl, sameOrigin } from '../files.ts';
 import {
   BOARD_API, BOARD_DEFAULT, CONTEXT_BYTES_MAX, CONTEXT_MAX, PROMPT_MAX, REGION_BYTES_MAX, REGION_PX_MAX, SUBMIT_BYTES_MAX, type BoardContext, type JobEvent, type ModelsReply,
@@ -90,21 +91,29 @@ export async function serveBoard(req: IncomingMessage, res: ServerResponse): Pro
 
   if (post && parts.length === 1 && parts[0] === 'assets') {
     const png = await readBody(req, REGION_BYTES_MAX);
-    if (!png) return reply(413, { error: 'The region image is too large' }), true;
+    if (!png) return reply(413, { error: tr('The region image is too large') }), true;
     const wh = png[0] === 0x89 && png.toString('latin1', 1, 4) === 'PNG' ? imageSize(png) : null;
-    if (!wh || wh.w < 1 || wh.h < 1 || wh.w > REGION_PX_MAX || wh.h > REGION_PX_MAX) return reply(400, { error: 'Expected a PNG up to 2000 px per side' }), true;
+    if (!wh || wh.w < 1 || wh.h < 1 || wh.w > REGION_PX_MAX || wh.h > REGION_PX_MAX) return reply(400, { error: tr('Expected a PNG up to 2000 px per side') }), true;
     const { id, path: file } = await boardJobs.addAsset(png, wh.w, wh.h);
     return reply(200, { id, url: localImageUrl(file, wh.w, wh.h) }), true;
   }
 
   if (post && parts.length === 1 && parts[0] === 'jobs') {
     const raw = await readBody(req, SUBMIT_BYTES_MAX);
-    if (!raw) return reply(413, { error: 'The selection is too large to send' }), true;
+    if (!raw) return reply(413, { error: tr('The selection is too large to send') }), true;
     let body: SubmitBody | null = null;
     try {
-      body = parseSubmit(JSON.parse(raw.toString('utf8')));
+      let sessionContent = false;
+      const data = JSON.parse(raw.toString('utf8'), (key, value) => {
+        if (value != null && (key === 'sessionId' || key === 'accountId' && value !== 'main')) sessionContent = true;
+        return value;
+      });
+      if (sessionContent) {
+        return reply(400, { error: tr('Session content cannot be submitted to a sessionless board.') }), true;
+      }
+      body = parseSubmit(data);
     } catch {}
-    if (!body) return reply(400, { error: 'Bad job request' }), true;
+    if (!body) return reply(400, { error: tr('Bad job request') }), true;
     try {
       return reply(200, { id: boardJobs.submit(body) }), true;
     } catch (e) {
@@ -140,7 +149,7 @@ export async function serveBoard(req: IncomingMessage, res: ServerResponse): Pro
       return reply(e instanceof JobError ? e.status : 500, { error: (e as Error).message }), true;
     }
     // Finished jobs replay their end and close right away.
-    if (!off) send(`data: ${JSON.stringify({ type: 'failed', error: 'This job is gone; the server may have restarted' } satisfies JobEvent)}\n\n`, true);
+    if (!off) send(`data: ${JSON.stringify({ type: 'failed', error: tr('This job is gone; the server may have restarted') } satisfies JobEvent)}\n\n`, true);
     else if (res.writableEnded) off();
     else req.on('close', off);
     return true;

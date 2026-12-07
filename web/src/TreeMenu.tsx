@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 export type MenuItem = { label: string; run: () => void };
@@ -89,7 +90,7 @@ export function TreeMenu({ at, caption, items, onClose }: { at: MenuAt; caption?
 
   return (
     <div
-      ref={ref} className="ft-menu" role="menu" tabIndex={-1} aria-label={caption ?? 'Actions'} style={pos}
+      ref={ref} className="ft-menu" role="menu" tabIndex={-1} aria-label={caption ?? tr("Actions")} style={pos}
       aria-activedescendant={active >= 0 ? `ft-mi-${active}` : undefined}
       onContextMenu={(e) => e.preventDefault()}
       onPointerLeave={() => picked < 0 && setActive(-1)}

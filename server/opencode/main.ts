@@ -3,7 +3,10 @@ import { basename, resolve } from 'node:path';
 import type { Effort, Mode, ServerEvent, Upload } from '../protocol.ts';
 import { cardCommand, relText, resultText } from '../tools.ts';
 import { displayPath, oneLine } from '../text.ts';
+import { tr } from '../i18n.ts';
+import { say } from '../modelText.ts';
 import { changeDetail, changeTexts, type CodexAsk } from '../codex/agents.ts';
+import { serverDown } from '../codex/main.ts';
 import type { ApprovalDecision } from '../codex/threads.ts';
 import type { FileUpdateChange } from '../codex/types.ts';
 import type { RoundInput, RoundSent } from '../appTools.ts';
@@ -23,7 +26,6 @@ const REASONING_MAX = 2000;
 // Session-wide "always" grants; OpenCode's own always would save the rule past this session.
 const GRANTS_MAX = 100;
 const CATALOG_MS = 60_000;
-const OWN_SERVERS: Record<string, string> = { app: 'questions, tables, plans and agents', visual: 'pictures', replay: 'replays', 'agents-panel': 'progress updates' };
 // Marks sessions this app created, so the session list shows only those.
 export const MAIN_MARK = { tarcsweb: 'main' };
 
@@ -37,6 +39,7 @@ export const mcpKey = (tabId: string) => `tarcsweb_${createHash('sha256').update
 
 // What the driver needs from its Session; the log, panel, ChangeLog and chapters stay there.
 export type OpencodeHost = {
+  accountId: string;
   cwd: string;
   tabId: string;
   model: () => string;
@@ -134,7 +137,7 @@ export class OpencodeMain {
     try {
       body = segs ? (await Promise.all(segs.map((s) => ('file' in s ? this.fileNote(s.file) : s.text)))).join('\n\n') : [...(await Promise.all(files.map((f) => this.fileNote(f)))), text].filter((t) => t.trim()).join('\n\n');
     } catch (e) {
-      return this.host.notSent([id], `The attachment could not be saved (${errText(e)}).`);
+      return this.host.notSent([id], tr('The attachment could not be saved ({error}).', { error: errText(e) }));
     }
     if (this.closed) return;
     const msg = { id, text: body };
@@ -165,7 +168,7 @@ export class OpencodeMain {
     try {
       await this.thread.interrupt();
     } catch (e) {
-      this.host.push({ type: 'error', message: `Interrupt failed: ${errText(e)}` });
+      this.host.push({ type: 'error', message: tr('Interrupt failed: {error}', { error: errText(e) }) });
     }
   }
 
@@ -201,12 +204,12 @@ export class OpencodeMain {
     if (f.kind === 'text') return `File ${f.name}:\n\n${f.data}`;
     const name = f.kind === 'image' ? `image.${f.mime === 'image/jpeg' ? 'jpg' : f.mime.slice(6)}` : basename(f.name).replace(/[^\w.-]+/g, '_');
     const path = await saveUpload(`opencode-${this.host.tabId}`, name, f.data);
-    return f.kind === 'image' ? `The user attached the image ${oneLine(f.name, 120)}, saved at ${path}. Open it with your file-reading tool.` : pdfNote(path);
+    return f.kind === 'image' ? say(`The user attached the image ${oneLine(f.name, 120)}, saved at ${path}. Open it with your file-reading tool.`, `O usuário anexou a imagem ${oneLine(f.name, 120)}, salva em ${path}. Abra-a com a sua ferramenta de leitura de arquivos.`) : pdfNote(path);
   }
 
   private enqueue(msg: Msg) {
     if (this.queue.length >= QUEUE_MAX) {
-      this.host.notSent([msg.id], `${QUEUE_MAX} messages are already waiting for OpenCode.`);
+      this.host.notSent([msg.id], tr('{n} messages are already waiting for {agent}.', { n: QUEUE_MAX, agent: 'OpenCode' }));
       return false;
     }
     this.queue.push(msg);
@@ -272,7 +275,7 @@ export class OpencodeMain {
     this.host.push({ type: 'error', message: errText(e) });
     this.host.turnEnded(false, 'error_during_execution', null, null, false);
     const left = this.queue.splice(0);
-    if (left.length) this.host.notSent(left.map((m) => m.id), 'OpenCode could not start the turn, so the messages waiting for it were dropped.');
+    if (left.length) this.host.notSent(left.map((m) => m.id), tr('{agent} could not start the turn, so the messages waiting for it were dropped.', { agent: 'OpenCode' }));
   }
 
   // The catalog decides: an unknown model fails with a clear message, a variant the model lacks falls back to its default.
@@ -282,12 +285,12 @@ export class OpencodeMain {
     let model = this.host.model();
     if (model === OPENCODE_PREFIX) {
       const d = (await opencode.defaultModel(location)).data;
-      if (!d) throw new Error('OpenCode has no default model. Connect a provider with `opencode auth login`, or pick a model in the model menu.');
+      if (!d) throw new Error(tr('OpenCode has no default model. Connect a provider with `opencode auth login`, or pick a model in the model menu.'));
       model = `${OPENCODE_PREFIX}${d.providerID}/${d.id}`;
       this.host.resolved(model);
     }
     const m = this.catalog.list.find((x) => `${OPENCODE_PREFIX}${x.providerID}/${x.id}` === model);
-    if (!m) throw new Error(`OpenCode has no model named ${model.slice(OPENCODE_PREFIX.length)}. Pick another one in the model menu.`);
+    if (!m) throw new Error(tr('{agent} has no model named {model}. Pick another one in the model menu.', { agent: 'OpenCode', model: model.slice(OPENCODE_PREFIX.length) }));
     const variants = m.variants.map((v) => v.id);
     const effort: string = this.host.effort();
     return { model, effort: variants.includes(effort) ? effort : variants.find((v) => v === 'medium' || v === 'high') ?? variants[0] };
@@ -316,21 +319,21 @@ export class OpencodeMain {
     try {
       await opencodeServer.start();
     } catch (e) {
-      throw new Error(`OpenCode could not start: ${oneLine(errText(e), 300)}. Check it in Settings > Account.`);
+      throw new Error(tr('OpenCode could not start: {error}. Check it in Settings > Account.', { error: oneLine(errText(e), 300) }));
     }
     const { model, effort } = await this.modelAndEffort();
     const key = mcpKey(this.host.tabId);
     const grant = this.host.tools();
     const mcp = { name: key, url: '', authorization: grant.authorization, servers: Object.entries(grant.urls).map(([s, url]) => ({ name: `${key}_${s}`, url })) };
     const prompt = this.host.instructions();
-    const opts = { cwd: this.host.cwd, model, effort, mode: this.host.mode(), instructions: prompt, mcp, subagents: false, metadata: MAIN_MARK };
+    const opts = { accountId: this.host.accountId, cwd: this.host.cwd, model, effort, mode: this.host.mode(), instructions: prompt, mcp, subagents: false, metadata: MAIN_MARK };
     const saved = this.host.savedId();
     // Sending to an archived session brings it back, as on the other providers.
     if (saved) await opencode.updateSession(saved, { archived: false }).catch(() => {});
     const thread = saved ? await resumeThread(saved, opts) : await startThread(opts);
     if (this.closed) {
       void thread.close();
-      throw new Error('The session closed');
+      throw new Error(tr('The session closed'));
     }
     this.thread = thread;
     this.sentPrompt = prompt;
@@ -412,7 +415,7 @@ export class OpencodeMain {
     if (type === 'session.compaction.ended' || type === 'session.compaction.failed') {
       this.compactingNow = false;
       this.host.compacting(false);
-      if (type === 'session.compaction.failed') this.host.push({ type: 'error', message: `OpenCode could not compact the conversation: ${oneLine(str(obj(data.error).message) || 'unknown error', 300)}` });
+      if (type === 'session.compaction.failed') this.host.push({ type: 'error', message: tr('OpenCode could not compact the conversation: {error}', { error: oneLine(str(obj(data.error).message) || tr('unknown error'), 300) }) });
       return void this.flushSteer();
     }
     if (type === 'session.retry.scheduled') return this.host.activity(`Retrying: ${oneLine(str(obj(data.error).message) || 'provider error', 80)}`);
@@ -430,7 +433,7 @@ export class OpencodeMain {
           const name = s.name.startsWith(key) ? s.name.slice(key.length) : '';
           if (s.status.status !== 'failed' || !TOOL_SERVERS.includes(name) || this.mcpFailed.has(name) || this.closed) continue;
           this.mcpFailed.add(name);
-          this.host.push({ type: 'error', message: `The app's ${name} tools (${OWN_SERVERS[name] ?? 'visuals, questions, progress'}) are unavailable on this tab. OpenCode could not start them${s.status.error ? `: ${oneLine(s.status.error, 200)}` : '.'}` });
+          this.host.push({ type: 'error', message: serverDown(name, 'OpenCode', s.status.error) });
         }
       }, () => {});
     }, 1500);
@@ -464,8 +467,8 @@ export class OpencodeMain {
   private async patchDone(id: string, t: Tool) {
     const files = diffsOf(t.metadata);
     const cards = patchCards(this.host.cwd, id, files);
-    const error = t.status === 'completed' ? null : oneLine(t.error ?? 'Failed', 200);
-    if (!cards.length) cards.push({ type: 'tool', id, name: 'Edit', verb: 'edit', summary: 'a patch' });
+    const error = t.status === 'completed' ? null : oneLine(t.error ?? tr('Failed'), 200);
+    if (!cards.length) cards.push({ type: 'tool', id, name: 'Edit', verb: 'edit', summary: tr('a patch') });
     for (const c of cards) {
       this.host.tool(c);
       this.host.push({ type: 'tool-result', id: c.id, error });
@@ -484,13 +487,13 @@ export class OpencodeMain {
     if (files.length || t.name !== 'write' || typeof input.content !== 'string' || !str(input.path)) return;
     const created = /^Created/.test(resultText(t.output));
     const after = input.content;
-    this.host.edited(resolve(this.host.cwd, str(input.path)), created ? '' : null, after, created ? null : 'Diff not available', lineCount(after), 0);
+    this.host.edited(resolve(this.host.cwd, str(input.path)), created ? '' : null, after, created ? null : tr('Diff not available'), lineCount(after), 0);
   }
 
   private turnDone(status: 'succeeded' | 'failed' | 'interrupted', error: string | null) {
     if (!this.active) return;
     this.active = false;
-    if (status === 'failed') this.host.push({ type: 'error', message: errorMessage(error ?? 'the turn failed') });
+    if (status === 'failed') this.host.push({ type: 'error', message: errorMessage(error ?? tr('the turn failed')) });
     const text = this.lastText;
     this.lastText = null;
     this.reasoning = '';
@@ -510,7 +513,7 @@ export class OpencodeMain {
     this.afterSteer(() => {
       if (this.closed || !this.active) return;
       this.active = false;
-      this.host.push({ type: 'error', message: 'OpenCode stopped: the session closed.' });
+      this.host.push({ type: 'error', message: tr('OpenCode stopped: the session closed.') });
       const next = this.queue.splice(0);
       this.host.turnEnded(false, 'error_during_execution', null, null, next.length > 0);
       if (next.length) void this.run(next);
@@ -533,7 +536,7 @@ export class OpencodeMain {
     const title = `OpenCode${r.message ? ` — ${oneLine(r.message, 160)}` : ''}`;
     let a: CodexAsk;
     if (r.action === 'shell') {
-      const command = str(meta.command) || r.resources.join(' ') || 'a command';
+      const command = str(meta.command) || r.resources.join(' ') || tr('a command');
       a = {
         agentId: 'main', tool: 'Bash', summary: oneLine(relText(cwd, command), 300), title, detail: null, signal: r.signal,
         command: cardCommand(cwd, 'Bash', { command }), facts: { tool: 'Bash', command, cwd: str(meta.workdir) || cwd },
@@ -545,12 +548,12 @@ export class OpencodeMain {
       const detail = files.length === 1 ? changeDetail(cwd, changeOf(files[0])) : null;
       a = { agentId: 'main', tool, summary: paths.map((p) => displayPath(cwd, p)).join(', ') || 'files', title, detail, signal: r.signal, facts: { tool, paths } };
     } else {
-      const what = r.action === 'external_directory' ? 'Access outside this folder' : `${r.action} access`;
-      a = { agentId: 'main', tool: 'Permissions', summary: `${what}: ${oneLine(r.resources.join(', ') || 'unspecified', 200)}`, title, detail: null, signal: r.signal };
+      const what = r.action === 'external_directory' ? tr('Access outside this folder') : tr('{action} access', { action: r.action });
+      a = { agentId: 'main', tool: 'Permissions', summary: `${what}: ${oneLine(r.resources.join(', ') || tr('unspecified'), 200)}`, title, detail: null, signal: r.signal };
     }
     const d = await this.host.ask(a);
-    if (d === 'decline') return { decision: 'reject', message: 'The user declined this action. Do not retry it; continue without it or ask the user.' };
-    if (d === 'cancel') return { decision: 'reject', message: 'The approval was cancelled before the user answered. Do not retry it unless the user asks.' };
+    if (d === 'decline') return { decision: 'reject', message: say('The user declined this action. Do not retry it; continue without it or ask the user.', 'O usuário recusou esta ação. Não tente de novo; siga sem ela ou pergunte ao usuário.') };
+    if (d === 'cancel') return { decision: 'reject', message: say('The approval was cancelled before the user answered. Do not retry it unless the user asks.', 'A aprovação foi cancelada antes de o usuário responder. Não tente de novo, a menos que ele peça.') };
     if (d === 'acceptForSession') this.grant(r);
     return 'once';
   }
@@ -558,20 +561,20 @@ export class OpencodeMain {
   // String and multiselect fields as one question card: up to four options pick one, anything else is typed.
   private async form(f: FormInfo & { signal: AbortSignal }): Promise<FormAnswer | null> {
     if (f.fields.length > 5) {
-      this.host.push({ type: 'error', message: `OpenCode asked a form with ${f.fields.length} fields; question cards hold 5 at most, so it was dismissed.` });
+      this.host.push({ type: 'error', message: tr('OpenCode asked a form with {n} fields; question cards hold 5 at most, so it was dismissed.', { n: f.fields.length }) });
       return null;
     }
     const fields = f.fields.map((x) => {
       const options = Array.isArray(x.options) ? x.options : [];
       const choice = options.length >= 2 && options.length <= 4;
-      const list = !choice && options.length ? ` Options: ${options.map((o) => o.label).join(', ')}${x.type === 'multiselect' ? ' (comma-separated)' : ''}.` : '';
+      const list = !choice && options.length ? ` ${tr('Options: {list}', { list: options.map((o) => o.label).join(', ') })}${x.type === 'multiselect' ? ` ${tr('(comma-separated)')}` : ''}.` : '';
       const setup = `${str(x.description)}${list}`.trim();
       return {
         x, options,
         q: { title: oneLine(str(x.title) || x.key, 200), ...(setup ? { setup } : {}), kind: choice ? 'choice' : 'text', options: choice ? options.map((o) => ({ label: o.label })) : [] },
       };
     });
-    const round: RoundInput = { title: oneLine(f.title || 'OpenCode asks', 80), questions: fields.map((x) => x.q) };
+    const round: RoundInput = { title: oneLine(f.title || tr('OpenCode asks'), 80), questions: fields.map((x) => x.q) };
     const sent = await this.host.form(`oc:form:${f.id}`, round, f.signal);
     if (!sent) return null;
     const answer: FormAnswer = {};

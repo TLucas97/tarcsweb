@@ -1,5 +1,6 @@
 import { useRef, useState, type KeyboardEvent } from 'react';
 import { Card } from './card.tsx';
+import { tr } from '../i18n.ts';
 import { InlineText } from '../InlineText.tsx';
 import { INK } from './chart.tsx';
 import { defineUi } from './define.ts';
@@ -25,10 +26,10 @@ function parts(b: Data, it: Item) {
 function tipRows(b: Data, it: Item): TipRow[] {
   const m = maxOf(b, it);
   const u = unitOf(b, it);
-  const rows: TipRow[] = [{ color: FILL[it.tone ?? 'neutral'], value: withUnit(exact(it.value), u), name: `${pct(it.value, m)} of ${withUnit(plain(m), u)}` }];
+  const rows: TipRow[] = [{ color: FILL[it.tone ?? 'neutral'], value: withUnit(exact(it.value), u), name: tr('{value} of {max}', { value: pct(it.value, m), max: withUnit(plain(m), u) }) }];
   if (it.target !== undefined) {
     const gap = it.target - it.value;
-    rows.push({ color: 'transparent', value: withUnit(exact(it.target), u), name: gap > 0 ? `target, ${withUnit(plain(gap), u)} to go` : 'target, reached' });
+    rows.push({ color: 'transparent', value: withUnit(exact(it.target), u), name: gap > 0 ? tr('target, {gap} to go', { gap: withUnit(plain(gap), u) }) : tr('target, reached') });
   }
   return rows;
 }
@@ -58,7 +59,7 @@ function Num({ s, i }: { s: string; i: number }) {
   return (
     <b className="ub-pg-n">
       <span className="ub-ghost" aria-hidden="true">{s}</span>
-      <span className="ub-pg-cnt" data-i={i}>{s}</span>
+      <span className="ub-pg-cnt" data-i={i} data-formatted="">{s}</span>
     </b>
   );
 }
@@ -86,7 +87,7 @@ function Bars({ b }: { b: Data }) {
   return (
     <div
       className="ub-plot ub-pg" tabIndex={0} role="group"
-      aria-label={`${b.title || 'Progress'}. Arrow keys read the values.`}
+      aria-label={tr('{title}. Arrow keys read the values.', { title: b.title || tr('Progress') })}
       onKeyDown={onKey}
       onFocus={(e) => e.currentTarget.matches(':focus-visible') && active === null && pick(0)}
       onBlur={() => setActive(null)}
@@ -155,7 +156,7 @@ function Gauges({ b }: { b: Data }) {
             <span className="ub-pg-l" title={it.label}>{it.label}</span>
             {(p.of || it.target !== undefined) && (
               <small className="ub-pg-of" data-i={i}>
-                {[p.of.replace(/^\/ /, 'of '), it.target !== undefined && `target ${withUnit(plain(it.target), unitOf(b, it))}`].filter(Boolean).join(' · ')}
+                {[p.of.replace(/^\/ /, tr('of ')), it.target !== undefined && tr('target {value}', { value: withUnit(plain(it.target), unitOf(b, it)) })].filter(Boolean).join(' · ')}
               </small>
             )}
             {it.hint && <small className="ub-pg-h"><InlineText>{it.hint}</InlineText></small>}
@@ -170,12 +171,12 @@ function Progress({ b }: { b: Data }) {
   const gauge = b.kind === 'gauge';
   return (
     <Card
-      title={b.title} label="Progress" stage={enter}
+      title={b.title} label={tr('Progress')} stage={enter}
       className={`ub-pgf${gauge ? ` ub-ggf ub-n${Math.min(b.items.length, 4)}` : ''}`}
     >
       {gauge ? <Gauges b={b} /> : <Bars b={b} />}
       <div className="ub-sr"><table>
-        <thead><tr><th>Label</th><th>Value</th><th>Max</th><th>Target</th></tr></thead>
+        <thead><tr><th>{tr('Label')}</th><th>{tr('Value')}</th><th>{tr('Max')}</th><th>{tr('Target')}</th></tr></thead>
         <tbody>
           {b.items.map((it, i) => (
             <tr key={i}>
@@ -191,4 +192,4 @@ function Progress({ b }: { b: Data }) {
   );
 }
 
-export const progress = defineUi({ schema, Component: Progress, label: 'Building progress…' });
+export const progress = defineUi({ schema, Component: Progress, label: tr('Building progress…') });

@@ -6,6 +6,7 @@ import { NOTE_START, oneLine, wakeOfNote } from '../text.ts';
 import { readOrigin } from '../sessionOrigin.ts';
 import { linkWakeMark } from '../link/tools.ts';
 import { TOOL_SERVERS } from '../mcpHost.ts';
+import { tr } from '../i18n.ts';
 import { PANEL_SERVERS } from '../mcp.ts';
 import { changeDetail } from '../codex/agents.ts';
 import { opencode, type FileDiff, type Message } from './client.ts';
@@ -123,13 +124,13 @@ function eventsOf(messages: Message[], cwd: string, chapters: Chapters, tools: T
       const name = str(c.name);
       const failed = state.status === 'error';
       const input = obj(state.input);
-      const content = state.content ?? (failed ? [{ type: 'text', text: str(obj(state.error).message) || 'Failed' }] : []);
+      const content = state.content ?? (failed ? [{ type: 'text', text: str(obj(state.error).message) || tr('Failed') }] : []);
       if (name === 'patch') {
         const cards = patchCards(cwd, id, diffsOf(state.metadata));
         for (const e of cards) {
           chapters.tool();
           put(e, start);
-          put({ type: 'tool-result', id: e.id, error: failed ? 'Failed' : null }, end);
+          put({ type: 'tool-result', id: e.id, error: failed ? tr('Failed') : null }, end);
           if (!failed && e.detail?.kind === 'diff') chapters.edited(e.detail.path, e.detail.add, e.detail.rm);
         }
         return;

@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::{
     dock::WorkPulse,
     protocol::{ClientMessage, HandoffPhase, HandoffState, Status},
@@ -82,22 +83,15 @@ struct Elapsed {
 }
 
 impl Render for Elapsed {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        SharedString::from(dur(now_ms() - self.since))
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::display_time::render(window, cx, |_, _| {
+            SharedString::from(dur(crate::display_time::run_time(self.since, None, now_ms())))
+        })
     }
 }
 
 fn elapsed(since: f64, window: &mut Window, cx: &mut App) -> gpui::Entity<Elapsed> {
-    window.use_keyed_state(("handoff-elapsed", since.to_bits() as usize), cx, |_, cx| {
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            if this.update(cx, |_, cx| cx.notify()).is_err() {
-                break;
-            }
-        })
-        .detach();
-        Elapsed { since }
-    })
+    window.use_keyed_state(("handoff-elapsed", since.to_bits() as usize), cx, |_, _| Elapsed { since })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -134,16 +128,7 @@ impl RenderOnce for HandoffCard {
             return div().into_any_element();
         }
         if let Some(end) = deadline.filter(|_| !live) {
-            window.use_keyed_state(("handoff-expiry", end.to_bits() as usize), cx, |_, cx| {
-                let desktop = self.desktop.clone();
-                cx.spawn(async move |_, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis((end - now).max(0.) as u64 + 50))
-                        .await;
-                    let _ = desktop.update(cx, |_, cx| cx.notify());
-                })
-                .detach();
-            });
+            crate::display_time::redraw_at(end.ceil(), window, cx);
         }
         let faint = p.faint;
         let decor = p.appearance.color("--decor").unwrap_or(p.faint);
@@ -159,16 +144,16 @@ impl RenderOnce for HandoffCard {
         let caption = self.scale.reading_size(TypeRole::Caption);
 
         let title = match h.phase {
-            HandoffPhase::Done => "Context handed off",
-            HandoffPhase::Failed => "Handoff failed",
-            _ => "Context handoff",
+            HandoffPhase::Done => tr("Context handed off"),
+            HandoffPhase::Failed => tr("Handoff failed"),
+            _ => tr("Context handoff"),
         };
         let phase_name = match &h.phase {
-            HandoffPhase::Writing => "writing",
-            HandoffPhase::Compacting => "compacting",
-            HandoffPhase::Handing => "handing",
-            HandoffPhase::Done => "done",
-            HandoffPhase::Failed => "failed",
+            HandoffPhase::Writing => tr("writing"),
+            HandoffPhase::Compacting => tr("compacting"),
+            HandoffPhase::Handing => tr("handing"),
+            HandoffPhase::Done => tr("done"),
+            HandoffPhase::Failed => tr("failed"),
             HandoffPhase::Unknown(name) => name.as_str(),
         };
         let key = format!("handoff:{}:{}", self.session, h.started_at);
@@ -176,12 +161,12 @@ impl RenderOnce for HandoffCard {
         let requested = *state.read(cx);
         let close_label = if live {
             if h.held.is_empty() {
-                "Stop the handoff"
+                tr("Stop the handoff")
             } else {
-                "Stop the handoff and send waiting messages here"
+                tr("Stop the handoff and send waiting messages here")
             }
         } else {
-            "Hide this card"
+            tr("Hide this card")
         };
         let command = |retry: bool| {
             let desktop = self.desktop.clone();
@@ -213,7 +198,7 @@ impl RenderOnce for HandoffCard {
 
         let tokens = h.pre.map(|pre| match h.post {
             Some(post) => format!("{} → {}", tok(pre), tok(post)),
-            None => format!("{} tokens", tok(pre)),
+            None => trf("{n} tokens", &[("n", &tok(pre))]),
         });
         let timer = match h.ended_at {
             Some(end) => div().child(dur(end - h.started_at)),
@@ -300,7 +285,7 @@ impl RenderOnce for HandoffCard {
                 None => div().child(elapsed(from, window, cx)),
             });
             let label = div().font_family(CODE_FONT).whitespace_nowrap()
-                .h(px(20.)).line_height(px(20.)).child(*label);
+                .h(px(20.)).line_height(px(20.)).child(tr(label));
             let label = if step == Step::Now && self.animate_step && !cx.reduce_motion()
                 && window.is_visible() && from.is_some_and(|from| now - from < 300.)
             {
@@ -338,7 +323,7 @@ impl RenderOnce for HandoffCard {
             div()
                 .text_size(meta)
                 .text_color(p.red)
-                .child(format!("{error}{kept}. It retries after the next reply."))
+                .child(trf("{error}{kept}. It retries after the next reply.", &[("error", &error), ("kept", &kept)]))
         });
         let retry_disabled = !self.writable || self.busy || requested == Some(true);
         let act = failed.then(|| {
@@ -347,7 +332,7 @@ impl RenderOnce for HandoffCard {
                 .items_center()
                 .gap(px(10.))
                 .child(
-                    super::action("retry-handoff", "Try again")
+                    super::action("retry-handoff", tr("Try again"))
                         .flex_none()
                         .h(px(28.))
                         .px(px(12.))
@@ -355,21 +340,21 @@ impl RenderOnce for HandoffCard {
                         .bg(p.soft)
                         .text_size(ui)
                         .text_color(if retry_disabled { decor } else { p.ink })
-                        .label("Try again")
+                        .label(tr("Try again"))
                         .disabled(retry_disabled)
                         .on_click(command(true)),
                 )
                 .when(self.busy, |el| {
-                    el.child(div().text_size(meta).text_color(faint).child("Available once it finishes"))
+                    el.child(div().text_size(meta).text_color(faint).child(tr("Available once it finishes")))
                 })
         });
         let held = h.held.last().map(|last| {
             let lead = if !live {
-                "Sent your waiting message".to_owned()
+                tr("Sent your waiting message").to_owned()
             } else if h.held.len() == 1 {
-                "Your message waits and sends after the handoff".to_owned()
+                tr("Your message waits and sends after the handoff").to_owned()
             } else {
-                format!("{} messages wait and sends after the handoff", h.held.len())
+                trf("{n} messages wait and sends after the handoff", &[("n", &h.held.len())])
             };
             div()
                 .flex()
@@ -448,7 +433,7 @@ impl RenderOnce for HandoffCard {
         let outer = div()
             .id(SharedString::from(format!("context-handoff-{}", h.started_at)))
             .role(Role::Status)
-            .aria_label(format!("Context handoff: {phase_name}"))
+            .aria_label(trf("Context handoff: {phase_name}", &[("phase_name", &phase_name)]))
             .mx(px(16.))
             .my(px(4.))
             .max_w(px(560.));

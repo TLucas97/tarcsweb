@@ -8,11 +8,13 @@ mod popover;
 pub(crate) mod runbar;
 mod subsession;
 pub(crate) use appearance::{CardDrag, CardEdge, CardPlacement, DockLayout};
+pub(crate) use link::LinkReveal;
 pub(crate) use morph::{DockBounds, DockFlight, DockItem};
 pub(crate) use popover::{ChromeMenu, DockMotion, chrome_ease, css_ease, css_out, menu_bottom_fade};
 pub(crate) use subsession::bind_keys as bind_subsession_keys;
 
 use crate::{
+    i18n::{tr, trf},
     protocol::{AgentState, ClientMessage, DockState, SessionKind, SessionSummary},
     shell::Desktop,
     theme::{Palette, TypeRole},
@@ -123,17 +125,22 @@ impl gpui::Global for PulseClock {}
 
 /// The shared pulse step. Each window keeps one redraw in flight, armed only while a live pulse renders.
 pub(crate) fn pulse_step(window: &mut Window, cx: &mut App, period_ms: u64) -> u64 {
-    let id = window.window_handle().window_id();
-    let view = window.current_view();
     let clock = cx.default_global::<PulseClock>();
     let start = *clock.start.get_or_insert_with(std::time::Instant::now);
     let now = std::time::Instant::now();
     let step = (now.duration_since(start).as_millis() / u128::from(period_ms)) as u64;
     let next = start + std::time::Duration::from_millis((step + 1) * period_ms);
+    redraw_at(window, cx, next);
+    step
+}
+
+pub(crate) fn redraw_at(window: &mut Window, cx: &mut App, next: std::time::Instant) {
+    let id = window.window_handle().window_id();
+    let view = window.current_view();
+    let clock = cx.default_global::<PulseClock>();
     let due = clock.views.entry(id).or_default().entry(view).or_insert(next);
     *due = (*due).min(next);
     arm_pulse(window, cx, id);
-    step
 }
 
 fn arm_pulse(window: &mut Window, cx: &mut App, id: gpui::WindowId) {
@@ -300,7 +307,7 @@ impl Desktop {
         let narrow = window.viewport_size().width < px(720.);
         let compact = narrow && selected.is_some_and(|session| session.kind != Some(SessionKind::Commander));
         let path = selected.map(folder_path);
-        let folder = path.map_or("Sessions", basename);
+        let folder = path.map_or(tr("Sessions"), basename);
         let fixed = 370. + 96. + if width >= px(685.) { 34. } else { 0. };
         let fit = (1. + ((f32::from(width) - fixed - 170.) / 96.).floor()).clamp(3., 9.) as usize;
         let tab_ids = if narrow {
@@ -380,7 +387,7 @@ impl Desktop {
                     )
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_size(px(14.))
-                    .accessibility_label(format!("Sessions by folder, {folder}"))
+                    .accessibility_label(format!("{}, {folder}", tr("Sessions by folder")))
                     .when_some(
                         path.and_then(|path| self.folder_color(path)),
                         |button, tint| button.text_color(tint).bg(tint.opacity(0.12)),
@@ -418,7 +425,7 @@ impl Desktop {
                 div()
                     .id("dock-tabs")
                     .role(Role::TabList)
-                    .aria_label("Open sessions")
+                    .aria_label(tr("Open sessions"))
                     .flex()
                     .min_w_0()
                     .items_center()
@@ -443,15 +450,15 @@ impl Desktop {
             }))
             .children((!compact).then(|| self.place_dock_control(true, DockItem::All, self.all_sessions_button(&tab_ids, cx)
                 .w_auto().h(px(28.)).px(px(9.))
-                .when(expansion > 0., |button| button.child(Self::dock_hover_label("All", opacity, expansion))))))
+                .when(expansion > 0., |button| button.child(Self::dock_hover_label(tr("All"), opacity, expansion))))))
             .children((!compact).then(||
                 self.place_dock_control(true, DockItem::New, Button::new("new-session").cursor_pointer()
                     .ghost()
                     .small()
-                    .accessibility_label("New session")
+                    .accessibility_label(tr("New session"))
                     .h(px(28.)).px(px(9.))
                     .child(chrome_icon(IconName::Plus).size(px(14.)))
-                    .when(expansion > 0., |button| button.child(Self::dock_hover_label("New", opacity, expansion)))
+                    .when(expansion > 0., |button| button.child(Self::dock_hover_label(tr("New"), opacity, expansion)))
                     .text_color(p.muted)
                     .disabled(!self.store.connected() || self.stress.is_some())
                     .on_click(cx.listener(|app, _, window, cx| {
@@ -468,7 +475,7 @@ impl Desktop {
                     && !selected.is_some_and(|s| s.kind == Some(SessionKind::Commander)),
                 |dock| dock.child(self.place_dock_control(true, DockItem::Mode, self.dock_mode_button(false, cx)
                     .w_auto().h(px(28.)).px(px(9.))
-                    .when(expansion > 0., |button| button.child(Self::dock_hover_label("Sidebar", opacity, expansion))))),
+                    .when(expansion > 0., |button| button.child(Self::dock_hover_label(tr("Sidebar"), opacity, expansion))))),
             );
         // Coming back from the sidebar, the box and tabs fade in under the flying controls.
         let morph_opacity = self.dock_flight_to(true).map(DockFlight::frame_opacity);
@@ -498,11 +505,11 @@ impl Desktop {
         let armed = id.as_ref().is_some_and(|id| self.dock_motion.tab_close_armed.as_ref() == Some(id));
         let select_id = id.clone();
         let middle_id = id.clone();
-        let button = Button::new("commander-tab").cursor_pointer().ghost().small().tooltip("Commander")
+        let button = Button::new("commander-tab").cursor_pointer().ghost().small().tooltip(tr("Commander"))
             .size(px(if side { 36. } else { 28. }))
             .accessibility_label(commander.map_or_else(
-                || "Open the Commander session".to_owned(),
-                |row| format!("Commander, {}", crate::state::dock_status(&row.state)),
+                || tr("Open the Commander session").to_owned(),
+                |row| trf("Commander, {state}", &[("state", &crate::state::dock_status(&row.state))]),
             ))
             .disabled(!connected)
             .child(div().relative().child(commander_icon().size(px(14.)))
@@ -528,7 +535,7 @@ impl Desktop {
             .children(id.filter(|_| connected).map(|id| {
                 Button::new("close-commander").cursor_pointer().ghost().xsmall().absolute().right_0().top_0()
                     .size(px(18.)).bg(p.surface).text_color(if armed { p.red } else { p.muted })
-                    .icon(chrome_icon(IconName::Close).size(px(11.))).accessibility_label("Close Commander")
+                    .icon(chrome_icon(IconName::Close).size(px(11.))).accessibility_label(tr("Close Commander"))
                     .when(!armed, |button| button.invisible().group_hover("commander-control", |button| button.visible()))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         cx.stop_propagation();
@@ -547,7 +554,7 @@ impl Desktop {
                 .child(div().id("tab-close-confirmation").role(Role::Status)
                     .whitespace_nowrap().rounded(px(7.)).border_1().border_color(p.line)
                     .py(px(5.)).px(px(9.)).bg(p.surface).text_color(p.red)
-                    .text_size(self.text_scale.size(TypeRole::Meta)).child("Stop and close? Click again")),
+                    .text_size(self.text_scale.size(TypeRole::Meta)).child(tr("Stop and close? Click again"))),
         ).with_priority(2))
     }
 
@@ -642,11 +649,11 @@ impl Desktop {
                 div()
                     .id("folder-led")
                     .role(Role::Image)
-                    .aria_label(if need {
+                    .aria_label(tr(if need {
                         "Another folder needs you"
                     } else {
                         "Work is running in another folder"
-                    })
+                    }))
                     .p(px(4.5))
                     .child(if need {
                         div().size(px(7.)).rounded_full().bg(self.palette.amber).into_any_element()
@@ -704,7 +711,7 @@ impl Desktop {
                 .child(path_icon(14, "M7 2.2a4.8 4.8 0 1 0 0 9.6 4.8 4.8 0 0 0 0-9.6zM7 4.3v3l1.6 1").size(px(12.)))
                 .text_color(self.palette.muted)
                 .tooltip(session.name.clone())
-                .accessibility_label(format!("Reopen {}", session.name))
+                .accessibility_label(trf("Reopen {name}", &[("name", &session.name)]))
                 .on_click(
                     cx.listener(move |app, _, window, cx| app.open_session(id.clone(), window, cx)),
                 ),
@@ -747,8 +754,8 @@ impl Desktop {
             .small()
             .size(px(31.))
             .text_color(self.palette.muted)
-            .tooltip("All sessions")
-            .accessibility_label("All sessions")
+            .tooltip(tr("All sessions"))
+            .accessibility_label(tr("All sessions"))
             .child(
                 div()
                     .relative()
@@ -849,7 +856,7 @@ impl Desktop {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose a session folder".into()),
+            prompt: Some(tr("Choose a session folder").into()),
         });
         cx.spawn_in(window, async move |weak, cx| {
             let Ok(result) = chooser.await else { return };
@@ -862,7 +869,7 @@ impl Desktop {
                             }
                         }
                         Err(_) => {
-                            app.store.notice = Some("The folder picker could not open.".into())
+                            app.store.notice = Some(tr("The folder picker could not open.").into())
                         }
                         Ok(None) => {}
                     }
@@ -925,7 +932,7 @@ impl Desktop {
             div()
                 .id("tab-picker")
                 .role(Role::Group)
-                .aria_label("Sessions by folder")
+                .aria_label(tr("Sessions by folder"))
                 .flex()
                 .flex_col()
                 .gap(px(4.))
@@ -951,12 +958,12 @@ impl Desktop {
                                 .small()
                                 .ghost()
                                 .icon(chrome_icon(IconName::FolderPlus))
-                                .label("New in folder")
+                                .label(tr("New in folder"))
                                 .disabled(self.stress.is_some() || !self.store.connected())
                                 .dropdown_menu(move |mut menu, _, _| {
                                     let browse = desktop.clone();
                                     menu =
-                                        menu.item(PopupMenuItem::new("Choose folder…").on_click(
+                                        menu.item(PopupMenuItem::new(tr("Choose folder…")).on_click(
                                             move |_, window, cx| {
                                                 let _ = browse.update(cx, |app, cx| {
                                                     app.new_session(window, cx)
@@ -986,7 +993,7 @@ impl Desktop {
                                 .small()
                                 .ghost()
                                 .icon(IconName::RefreshCw)
-                                .accessibility_label("Refresh recent sessions")
+                                .accessibility_label(tr("Refresh recent sessions"))
                                 .disabled(!self.store.connected())
                                 .on_click(cx.listener(|app, _, _, cx| {
                                     app.request(ClientMessage::ListPast { fresh: Some(true) });
@@ -998,7 +1005,7 @@ impl Desktop {
                                 .small()
                                 .ghost()
                                 .icon(IconName::Close)
-                                .accessibility_label("Close sessions list")
+                                .accessibility_label(tr("Close sessions list"))
                                 .on_click(cx.listener(|app, _, _, cx| {
                                     app.dock_open = false;
                                     cx.notify();
@@ -1016,12 +1023,12 @@ impl Desktop {
                                     div()
                                         .id("terminal-sessions-heading")
                                         .role(Role::Heading)
-                                        .aria_label("In a terminal")
+                                        .aria_label(tr("In a terminal"))
                                         .text_size(px(12.))
                                         .text_color(self.palette.muted)
                                         .px(px(8.))
                                         .py(px(4.))
-                                        .child("In a terminal"),
+                                        .child(tr("In a terminal")),
                                 )
                                 .children(terminal.into_iter().map(|session| {
                                     let id = session.id.clone();
@@ -1052,11 +1059,11 @@ impl Desktop {
                                         .text_color(self.palette.muted)
                                         .px(px(8.))
                                         .py(px(4.))
-                                        .child(if current_folder.is_some() {
+                                        .child(tr(if current_folder.is_some() {
                                             "Recently closed"
                                         } else {
                                             "Recent sessions"
-                                        }),
+                                        })),
                                 )
                                 .children(
                                     recent
@@ -1157,7 +1164,7 @@ impl Desktop {
             .group("session-tile-row")
             .aria_label(name.clone())
             .aria_description(if running_agents > 0 {
-                format!("{status}, {running_agents} agents")
+                format!("{status}, {}", trf("{n} agents", &[("n", &running_agents)]))
             } else {
                 status.to_owned()
             })
@@ -1263,7 +1270,7 @@ impl Desktop {
                     .size(px(24.)).rounded(px(6.))
                     .bg(bg).text_color(color).opacity(opacity)
                     .icon(chrome_icon(IconName::Close).size(px(11.)))
-                    .accessibility_label(if armed { format!("Stop and close {}", session.name) } else { format!("Close {}", session.name) })
+                    .accessibility_label(trf(if armed { "Stop and close {session}" } else { "Close {session}" }, &[("session", &session.name)]))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         cx.stop_propagation();
                         app.close_tab_direct(&button_close_id, cx);
@@ -1300,11 +1307,11 @@ impl Desktop {
                                 .flex_none()
                                 .text_size(self.text_scale.size(TypeRole::Caption))
                                 .text_color(dot)
-                                .child(if session.needs_you {
+                                .child(tr(if session.needs_you {
                                     "needs you"
                                 } else {
                                     "done"
-                                }),
+                                })),
                         )
                     },
                 )

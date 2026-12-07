@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use crate::{
     protocol::{ClientMessage, UiNode},
     shell::Desktop,
@@ -126,7 +127,7 @@ impl Desktop {
             div()
                 .id("plugin-band")
                 .role(Role::Region)
-                .aria_label("Plugin notice")
+                .aria_label(tr("Plugin notice"))
                 .w_full()
                 .min_w_0()
                 .when(in_panel, |el| el.pt(px(4.)).pb(px(2.)).px(px(12.)))

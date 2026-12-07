@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { Component, lazy, Suspense, useEffect, useRef, useSyncExternalStore, type ReactNode } from 'react';
 import { useStore } from './store.ts';
 import { openSession } from './socket.ts';
@@ -45,7 +46,7 @@ export default function CallFull({ call }: { call: CallView }) {
   const done = callDone(call);
   return (
     <dialog
-      ref={ref} className="vc" aria-label="Voice call with Codex"
+      ref={ref} className="vc" aria-label={tr("Voice call with Codex")}
       onCancel={(e) => {
         e.preventDefault();
         minimize();
@@ -58,7 +59,7 @@ export default function CallFull({ call }: { call: CallView }) {
         <span role="status">{text}</span>
         {live && call.liveAt !== null && call.full && <Elapsed from={call.liveAt} />}
         <span className="vc-who" title={call.name}>Codex · {call.name}</span>
-        <button type="button" className="vc-min" title="Keep the call in the side panel (Esc)" onClick={minimize}><ExpandIcon out />Minimize</button>
+        <button type="button" className="vc-min" title={tr("Keep the call in the side panel (Esc)")} onClick={minimize}><ExpandIcon out />{tr("Minimize")}</button>
       </header>
       <div className="vc-main">
         <div className={`vc-orb${callActive(call) ? '' : ' off'}`}>
@@ -69,23 +70,21 @@ export default function CallFull({ call }: { call: CallView }) {
         {/* The orb stands alone during the call; the report flow comes in under it after End. */}
         {done && <div className="vc-out"><Outcome call={call} /></div>}
       </div>
-      <aside className="vc-side" aria-label="Codex's work">
+      <aside className="vc-side" aria-label={tr("Codex's work")}>
         {!done && call.error && <p className="vc-err" role="alert">{call.error}</p>}
         {waiting && (
           <div className="vc-wait" role="status">
-            <span>{call.name} is waiting for you in its tab.</span>
+            <span>{tr("{name} is waiting for you in its tab.", { name: call.name })}</span>
             <button
               type="button" onClick={() => {
                 setCallFull(false);
                 openSession(call.sessionId);
               }}
-            >
-              Open tab
-            </button>
+            >{tr("Open tab")}</button>
           </div>
         )}
         <section className="vc-act" aria-labelledby="vc-act-h">
-          <h2 id="vc-act-h" className="vc-h">What Codex is doing</h2>
+          <h2 id="vc-act-h" className="vc-h">{tr("What Codex is doing")}</h2>
           <Feed acts={call.acts} />
         </section>
         <Usage usage={call.usage} />

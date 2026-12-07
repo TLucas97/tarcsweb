@@ -230,6 +230,52 @@ pub struct ConnectStatusCli {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ClaudeSharing {
+    #[serde(rename = "instructions")]
+    pub instructions: bool,
+    #[serde(rename = "skills")]
+    pub skills: bool,
+    #[serde(rename = "agentsCommands")]
+    pub agents_commands: bool,
+    #[serde(rename = "hooks")]
+    pub hooks: bool,
+    #[serde(rename = "mcp")]
+    pub mcp: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ClaudeAccountView {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "folders")]
+    pub folders: Vec<String>,
+    #[serde(rename = "stayInside")]
+    pub stay_inside: bool,
+    #[serde(rename = "sharing")]
+    pub sharing: ClaudeSharing,
+    #[serde(rename = "loggedIn", deserialize_with = "Option::deserialize")]
+    pub logged_in: Option<bool>,
+    #[serde(rename = "email", deserialize_with = "Option::deserialize")]
+    pub email: Option<String>,
+    #[serde(rename = "plan", deserialize_with = "Option::deserialize")]
+    pub plan: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ClaudeAccountPatch {
+    #[serde(rename = "name", skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(rename = "folders", skip_serializing_if = "Option::is_none")]
+    pub folders: Option<Vec<String>>,
+    #[serde(rename = "stayInside", skip_serializing_if = "Option::is_none")]
+    pub stay_inside: Option<bool>,
+    #[serde(rename = "sharing", skip_serializing_if = "Option::is_none")]
+    pub sharing: Option<ClaudeSharing>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LoginState {
     #[serde(rename = "state")]
     pub state: LoginStateState,
@@ -1036,6 +1082,201 @@ pub struct RoundPick {
     pub note: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum PracticePhase {
+    #[serde(rename = "waiting")]
+    Waiting,
+    #[serde(rename = "open")]
+    Open,
+    #[serde(rename = "closing")]
+    Closing,
+    #[serde(rename = "closed")]
+    Closed,
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum PracticeDash {
+    #[serde(rename = "pending")]
+    Pending,
+    #[serde(rename = "ready")]
+    Ready,
+    #[serde(rename = "answered")]
+    Answered,
+    #[serde(rename = "returning")]
+    Returning,
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum PracticeMark {
+    #[serde(rename = "understood")]
+    Understood,
+    #[serde(rename = "again")]
+    Again,
+    #[serde(rename = "not-yet")]
+    NotYet,
+    #[serde(rename = "skipped")]
+    Skipped,
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PracticeItemView {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "question")]
+    pub question: String,
+    #[serde(rename = "options")]
+    pub options: Vec<String>,
+    #[serde(rename = "figure")]
+    pub figure: PracticeItemViewFigure,
+    #[serde(rename = "hints")]
+    pub hints: Vec<String>,
+    #[serde(rename = "cue")]
+    pub cue: String,
+    #[serde(rename = "missed")]
+    pub missed: Vec<f64>,
+    #[serde(rename = "picked", skip_serializing_if = "Option::is_none")]
+    pub picked: Option<PracticeItemViewPicked>,
+    #[serde(rename = "rule", skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(rename = "returning")]
+    pub returning: bool,
+    #[serde(rename = "teach", skip_serializing_if = "Option::is_none")]
+    pub teach: Option<String>,
+    #[serde(rename = "assisted")]
+    pub assisted: bool,
+    #[serde(rename = "reason", skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PracticeItemViewFigure {
+    #[serde(rename = "html")]
+    pub html: String,
+    #[serde(rename = "width")]
+    pub width: f64,
+    #[serde(rename = "height")]
+    pub height: f64,
+    #[serde(rename = "alt")]
+    pub alt: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PracticeItemViewPicked {
+    #[serde(rename = "option")]
+    pub option: f64,
+    #[serde(rename = "right")]
+    pub right: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PracticeClosing {
+    #[serde(rename = "rows")]
+    pub rows: Vec<PracticeClosingRowsItem>,
+    #[serde(rename = "unsolved")]
+    pub unsolved: Vec<PracticeClosingUnsolvedItem>,
+    #[serde(rename = "summary", skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(rename = "saved", skip_serializing_if = "Option::is_none")]
+    pub saved: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PracticeClosingRowsItem {
+    #[serde(rename = "concept")]
+    pub concept: String,
+    #[serde(rename = "title")]
+    pub title: String,
+    #[serde(rename = "mark")]
+    pub mark: PracticeMark,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PracticeClosingUnsolvedItem {
+    #[serde(rename = "question")]
+    pub question: String,
+    #[serde(rename = "answer")]
+    pub answer: String,
+    #[serde(rename = "explain")]
+    pub explain: String,
+    #[serde(rename = "review")]
+    pub review: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PracticeView {
+    #[serde(rename = "blockId")]
+    pub block_id: String,
+    #[serde(rename = "topic")]
+    pub topic: String,
+    #[serde(rename = "concepts")]
+    pub concepts: Vec<PracticeViewConceptsItem>,
+    #[serde(rename = "lang")]
+    pub lang: String,
+    #[serde(rename = "mode")]
+    pub mode: PracticeViewMode,
+    #[serde(rename = "phase")]
+    pub phase: PracticePhase,
+    #[serde(rename = "dashes")]
+    pub dashes: Vec<PracticeViewDashesItem>,
+    #[serde(rename = "step", skip_serializing_if = "Option::is_none")]
+    pub step: Option<PracticeViewStep>,
+    #[serde(rename = "item", skip_serializing_if = "Option::is_none")]
+    pub item: Option<PracticeItemView>,
+    #[serde(rename = "closing", skip_serializing_if = "Option::is_none")]
+    pub closing: Option<PracticeClosing>,
+    #[serde(rename = "startedAt")]
+    pub started_at: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PracticeViewConceptsItem {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "title")]
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum PracticeViewMode {
+    #[serde(rename = "practice")]
+    Practice,
+    #[serde(rename = "check")]
+    Check,
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PracticeViewDashesItem {
+    #[serde(rename = "state")]
+    pub state: PracticeDash,
+    #[serde(rename = "current")]
+    pub current: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PracticeViewStep {
+    #[serde(rename = "n")]
+    pub n: f64,
+    #[serde(rename = "stage", deserialize_with = "Option::deserialize")]
+    pub stage: Option<PracticeViewStepStage>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum PracticeViewStepStage {
+    Case1(LiteralInt<0>),
+    Case2(LiteralInt<1>),
+    Case3(LiteralInt<2>),
+    Unknown(Value),
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ProtoAnswer {
     #[serde(rename = "values")]
@@ -1161,6 +1402,26 @@ pub enum RichDetail {
         #[serde(rename = "round")]
         round: RoundSpec,
     },
+    #[serde(rename = "practice")]
+    Practice {
+        #[serde(rename = "blockId")]
+        block_id: String,
+        #[serde(rename = "topic")]
+        topic: String,
+        #[serde(rename = "concepts")]
+        concepts: Vec<RichDetailPracticeConceptsItem>,
+    },
+    #[serde(rename = "practice-offer")]
+    PracticeOffer {
+        #[serde(rename = "topic")]
+        topic: String,
+        #[serde(rename = "concept")]
+        concept: String,
+        #[serde(rename = "title")]
+        title: String,
+        #[serde(rename = "questions")]
+        questions: f64,
+    },
     #[serde(rename = "checklist")]
     Checklist {
         #[serde(rename = "checklist")]
@@ -1203,6 +1464,14 @@ pub struct RichDetailPrototypeVariantsItem {
     pub label: String,
     #[serde(rename = "html")]
     pub html: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RichDetailPracticeConceptsItem {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "title")]
+    pub title: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1293,6 +1562,26 @@ pub enum ToolDetail {
         #[serde(rename = "round")]
         round: RoundSpec,
     },
+    #[serde(rename = "practice")]
+    Practice {
+        #[serde(rename = "blockId")]
+        block_id: String,
+        #[serde(rename = "topic")]
+        topic: String,
+        #[serde(rename = "concepts")]
+        concepts: Vec<ToolDetailPracticeConceptsItem>,
+    },
+    #[serde(rename = "practice-offer")]
+    PracticeOffer {
+        #[serde(rename = "topic")]
+        topic: String,
+        #[serde(rename = "concept")]
+        concept: String,
+        #[serde(rename = "title")]
+        title: String,
+        #[serde(rename = "questions")]
+        questions: f64,
+    },
     #[serde(rename = "checklist")]
     Checklist {
         #[serde(rename = "checklist")]
@@ -1335,6 +1624,14 @@ pub struct ToolDetailPrototypeVariantsItem {
     pub label: String,
     #[serde(rename = "html")]
     pub html: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ToolDetailPracticeConceptsItem {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "title")]
+    pub title: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1650,6 +1947,8 @@ pub enum OwnEvent {
         theme: Option<OwnEventToolResultTheme>,
         #[serde(rename = "parent", skip_serializing_if = "Option::is_none")]
         parent: Option<String>,
+        #[serde(rename = "practice", skip_serializing_if = "Option::is_none")]
+        practice: Option<PracticeClosing>,
     },
     #[serde(rename = "permission")]
     Permission {
@@ -1934,6 +2233,8 @@ pub enum RelayedEvent {
         theme: Option<RelayedEventToolResultTheme>,
         #[serde(rename = "parent", skip_serializing_if = "Option::is_none")]
         parent: Option<String>,
+        #[serde(rename = "practice", skip_serializing_if = "Option::is_none")]
+        practice: Option<PracticeClosing>,
     },
     #[serde(rename = "permission")]
     Permission {
@@ -2161,6 +2462,8 @@ pub enum ServerEvent {
         theme: Option<ServerEventToolResultTheme>,
         #[serde(rename = "parent", skip_serializing_if = "Option::is_none")]
         parent: Option<String>,
+        #[serde(rename = "practice", skip_serializing_if = "Option::is_none")]
+        practice: Option<PracticeClosing>,
     },
     #[serde(rename = "permission")]
     Permission {
@@ -3085,6 +3388,8 @@ pub struct HeadsUp {
     pub claim_extracting: Option<bool>,
     #[serde(rename = "claimReplyId", skip_serializing_if = "Option::is_none")]
     pub claim_reply_id: Option<String>,
+    #[serde(rename = "linkDraft", skip_serializing_if = "Option::is_none")]
+    pub link_draft: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -3749,6 +4054,10 @@ pub struct SessionSummary {
     pub advisor: Option<bool>,
     #[serde(rename = "group", skip_serializing_if = "Option::is_none")]
     pub group: Option<SessionSummaryGroup>,
+    #[serde(rename = "accountId", skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(rename = "accountName", skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
     #[serde(rename = "kind", skip_serializing_if = "Option::is_none")]
     pub kind: Option<SessionKind>,
     #[serde(rename = "activity", skip_serializing_if = "Option::is_none")]
@@ -3959,6 +4268,10 @@ pub struct LinkFeedItem {
     pub delivered: Option<LiteralBool<true>>,
     #[serde(rename = "seen", skip_serializing_if = "Option::is_none")]
     pub seen: Option<LiteralBool<true>>,
+    #[serde(rename = "draft", skip_serializing_if = "Option::is_none")]
+    pub draft: Option<LiteralBool<true>>,
+    #[serde(rename = "live", skip_serializing_if = "Option::is_none")]
+    pub live: Option<LiteralBool<true>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -4035,10 +4348,24 @@ pub enum LinkState {
         sas: Vec<String>,
         #[serde(rename = "feed")]
         feed: Vec<LinkFeedItem>,
+        #[serde(rename = "agent")]
+        agent: LinkAgentMode,
         #[serde(rename = "wake", skip_serializing_if = "Option::is_none")]
         wake: Option<LiteralBool<true>>,
     },
     Unknown(Value),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum LinkAgentMode {
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "tell")]
+    Tell,
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -4051,6 +4378,8 @@ pub enum LinkStateCase1Phase {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LinkStateCase1Request {
+    #[serde(rename = "id")]
+    pub id: String,
     #[serde(rename = "name")]
     pub name: String,
     #[serde(rename = "sas")]
@@ -4549,6 +4878,46 @@ pub enum ServerMessage {
         #[serde(rename = "link", deserialize_with = "Option::deserialize")]
         link: Option<LinkState>,
     },
+    #[serde(rename = "practice")]
+    Practice {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "view", deserialize_with = "Option::deserialize")]
+        view: Option<PracticeView>,
+    },
+    #[serde(rename = "link-reveal")]
+    LinkReveal {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "itemId")]
+        item_id: String,
+        #[serde(rename = "value", deserialize_with = "Option::deserialize")]
+        value: Option<String>,
+    },
+    #[serde(rename = "link-env-result")]
+    LinkEnvResult {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "itemId")]
+        item_id: String,
+        #[serde(rename = "path")]
+        path: String,
+        #[serde(rename = "ok")]
+        ok: bool,
+        #[serde(rename = "message")]
+        message: String,
+        #[serde(rename = "confirm", skip_serializing_if = "Option::is_none")]
+        confirm: Option<ServerMessageLinkEnvResultConfirm>,
+    },
+    #[serde(rename = "link-secret-result")]
+    LinkSecretResult {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "ok")]
+        ok: bool,
+        #[serde(rename = "error", skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     #[serde(rename = "desktop-install")]
     DesktopInstall {
         #[serde(rename = "state")]
@@ -4927,6 +5296,8 @@ pub enum ServerMessage {
     Limits {
         #[serde(rename = "limits")]
         limits: Limits,
+        #[serde(rename = "accountId", skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
     },
     #[serde(rename = "replay")]
     Replay {
@@ -5072,6 +5443,18 @@ pub enum ServerMessage {
     },
     #[serde(rename = "login")]
     Login {
+        #[serde(rename = "login")]
+        login: LoginState,
+    },
+    #[serde(rename = "claude-accounts")]
+    ClaudeAccounts {
+        #[serde(rename = "accounts")]
+        accounts: Vec<ClaudeAccountView>,
+    },
+    #[serde(rename = "claude-account-login")]
+    ClaudeAccountLogin {
+        #[serde(rename = "accountId")]
+        account_id: String,
         #[serde(rename = "login")]
         login: LoginState,
     },
@@ -5514,6 +5897,14 @@ pub enum ServerMessageDirs {
         #[serde(rename = "error")]
         error: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum ServerMessageLinkEnvResultConfirm {
+    #[serde(rename = "replace")]
+    Replace,
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -6870,6 +7261,8 @@ pub enum ClientMessage {
         session_id: String,
         #[serde(rename = "accept")]
         accept: bool,
+        #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     #[serde(rename = "link-note")]
     LinkNote {
@@ -6906,6 +7299,13 @@ pub enum ClientMessage {
         #[serde(rename = "on")]
         on: bool,
     },
+    #[serde(rename = "link-agent")]
+    LinkAgent {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "mode")]
+        mode: LinkAgentMode,
+    },
     #[serde(rename = "link-move")]
     LinkMove {
         #[serde(rename = "sessionId")]
@@ -6917,6 +7317,8 @@ pub enum ClientMessage {
     LinkForwardAll {
         #[serde(rename = "sessionId")]
         session_id: String,
+        #[serde(rename = "itemIds", skip_serializing_if = "Option::is_none")]
+        item_ids: Option<Vec<String>>,
     },
     #[serde(rename = "link-env")]
     LinkEnv {
@@ -6926,6 +7328,24 @@ pub enum ClientMessage {
         item_id: String,
         #[serde(rename = "path")]
         path: String,
+        #[serde(rename = "replace", skip_serializing_if = "Option::is_none")]
+        replace: Option<LiteralBool<true>>,
+    },
+    #[serde(rename = "link-reveal")]
+    LinkReveal {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "itemId")]
+        item_id: String,
+    },
+    #[serde(rename = "link-draft")]
+    LinkDraft {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "itemId")]
+        item_id: String,
+        #[serde(rename = "send")]
+        send: bool,
     },
     #[serde(rename = "list-past")]
     ListPast {
@@ -7211,6 +7631,91 @@ pub enum ClientMessage {
         #[serde(rename = "extra", skip_serializing_if = "Option::is_none")]
         extra: Option<String>,
     },
+    #[serde(rename = "practice-start")]
+    PracticeStart {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "topic")]
+        topic: String,
+        #[serde(rename = "title")]
+        title: String,
+        #[serde(rename = "questions")]
+        questions: f64,
+        #[serde(rename = "check")]
+        check: bool,
+    },
+    #[serde(rename = "practice-answer")]
+    PracticeAnswer {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "blockId")]
+        block_id: String,
+        #[serde(rename = "itemId")]
+        item_id: String,
+        #[serde(rename = "option")]
+        option: f64,
+    },
+    #[serde(rename = "practice-hint")]
+    PracticeHint {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "blockId")]
+        block_id: String,
+        #[serde(rename = "itemId")]
+        item_id: String,
+    },
+    #[serde(rename = "practice-skip")]
+    PracticeSkip {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "blockId")]
+        block_id: String,
+        #[serde(rename = "itemId")]
+        item_id: String,
+    },
+    #[serde(rename = "practice-report")]
+    PracticeReport {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "blockId")]
+        block_id: String,
+        #[serde(rename = "itemId")]
+        item_id: String,
+    },
+    #[serde(rename = "practice-reason")]
+    PracticeReason {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "blockId")]
+        block_id: String,
+        #[serde(rename = "itemId")]
+        item_id: String,
+        #[serde(rename = "text")]
+        text: String,
+    },
+    #[serde(rename = "practice-next")]
+    PracticeNext {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "blockId")]
+        block_id: String,
+    },
+    #[serde(rename = "practice-end")]
+    PracticeEnd {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "blockId")]
+        block_id: String,
+    },
+    #[serde(rename = "practice-save")]
+    PracticeSave {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "blockId")]
+        block_id: String,
+        #[serde(rename = "save")]
+        save: bool,
+    },
     #[serde(rename = "proto-answer")]
     ProtoAnswer {
         #[serde(rename = "sessionId")]
@@ -7413,6 +7918,8 @@ pub enum ClientMessage {
         session_id: String,
         #[serde(rename = "style", skip_serializing_if = "Option::is_none")]
         style: Option<ReplyStyle>,
+        #[serde(rename = "spare", skip_serializing_if = "Option::is_none")]
+        spare: Option<bool>,
     },
     #[serde(rename = "tree-list")]
     TreeList {
@@ -7616,6 +8123,49 @@ pub enum ClientMessage {
     Logout,
     #[serde(rename = "login-code")]
     LoginCode {
+        #[serde(rename = "code")]
+        code: String,
+    },
+    #[serde(rename = "claude-accounts-list")]
+    ClaudeAccountsList,
+    #[serde(rename = "claude-account-create")]
+    ClaudeAccountCreate {
+        #[serde(rename = "name")]
+        name: String,
+        #[serde(rename = "folders")]
+        folders: Vec<String>,
+    },
+    #[serde(rename = "claude-account-edit")]
+    ClaudeAccountEdit {
+        #[serde(rename = "accountId")]
+        account_id: String,
+        #[serde(rename = "patch")]
+        patch: ClaudeAccountPatch,
+    },
+    #[serde(rename = "claude-account-remove")]
+    ClaudeAccountRemove {
+        #[serde(rename = "accountId")]
+        account_id: String,
+    },
+    #[serde(rename = "claude-account-login-start")]
+    ClaudeAccountLoginStart {
+        #[serde(rename = "accountId")]
+        account_id: String,
+    },
+    #[serde(rename = "claude-account-login-cancel")]
+    ClaudeAccountLoginCancel {
+        #[serde(rename = "accountId")]
+        account_id: String,
+    },
+    #[serde(rename = "claude-account-logout")]
+    ClaudeAccountLogout {
+        #[serde(rename = "accountId")]
+        account_id: String,
+    },
+    #[serde(rename = "claude-account-login-code")]
+    ClaudeAccountLoginCode {
+        #[serde(rename = "accountId")]
+        account_id: String,
         #[serde(rename = "code")]
         code: String,
     },

@@ -1,6 +1,8 @@
 import { Worker } from 'node:worker_threads';
 import { join } from 'node:path';
 import { CACHE_DIR } from '../config.ts';
+import { accountEnv, listClaudeAccounts } from '../claudeAccounts.ts';
+import { PROVIDERS } from '../protocol.ts';
 import { tuning } from '../profile.ts';
 import type { SearchHit } from '../protocol.ts';
 import { hiddenThreads } from '../codex/hidden.ts';
@@ -28,7 +30,8 @@ export function ftsQuery(input: string) {
 
 // A small young generation keeps an idle worker from holding tens of MB it only needed for a moment.
 const worker = (file: string) => {
-  const w = new Worker(new URL(file, import.meta.url), { workerData: { path: DB_PATH }, resourceLimits: { maxYoungGenerationSizeMb: 4 } });
+  const accounts = listClaudeAccounts().slice(1).map(a => ({ name: 'claude@' + a.id, root: join(accountEnv(a.id).CLAUDE_CONFIG_DIR!, 'projects') }));
+  const w = new Worker(new URL(file, import.meta.url), { workerData: { path: DB_PATH, accounts }, resourceLimits: { maxYoungGenerationSizeMb: 4 } });
   w.unref();
   return w;
 };
@@ -78,7 +81,7 @@ class SearchIndex {
     });
   }
 
-  private ask(fts: string | null, cwd: string | null, limit = LIMIT, recent = 0): Promise<Answer> {
+  private ask(fts: string | null, cwd: string | null, limit = LIMIT, recent = 0, sources: string[] = [...PROVIDERS]): Promise<Answer> {
     if (!this.reader) {
       const w = (this.reader = worker('./query.ts'));
       w.on('message', (a: Answer) => {
@@ -99,17 +102,26 @@ class SearchIndex {
     const reader = this.reader;
     return new Promise((done) => {
       this.calls.set(id, done);
-      reader.postMessage({ id, fts, cwd, limit, removed: [...this.removed], recent } satisfies Ask);
+      reader.postMessage({ id, fts, cwd, limit, removed: [...this.removed], recent, sources } satisfies Ask);
     });
   }
 
   // Answers from the index as it is now; a stale index rescans in the background for the next search.
-  async query(input: string, cwd: string | null = null): Promise<{ hits: SearchHit[]; indexing: boolean }> {
+  async query(input: string, cwd: string | null = null, accountId?: string): Promise<{ hits: SearchHit[]; indexing: boolean }> {
     if (Date.now() - this.scannedAt > STALE_MS) this.refresh();
     const fts = ftsQuery(input);
     if (!fts) return { hits: [], indexing: !this.scanned };
-    const a = await this.ask(fts, cwd);
-    return { hits: await shown(a.hits), indexing: !this.scanned && !a.ready };
+    const accounts = listClaudeAccounts().slice(1);
+    const sources = accountId ? PROVIDERS.map(p => accountId === 'main' ? p : p + '@' + accountId)
+      : [...PROVIDERS, ...accounts.flatMap(a => PROVIDERS.map(p => p + '@' + a.id))];
+    const a = await this.ask(fts, cwd, LIMIT, 0, sources);
+    const hits = await shown(a.hits);
+    const names = new Map(listClaudeAccounts().map(a => [a.id, a.name]));
+    return { hits: hits.flatMap(hit => {
+      const accountId = hit.accountId ?? 'main';
+      const accountName = names.get(accountId);
+      return !accountName ? [] : accounts.length ? [{ ...hit, accountId, accountName }] : [hit];
+    }), indexing: !this.scanned && !a.ready };
   }
 
   // Sessions an AI search picks from: the best matches for fts (any word), then the newest ones.

@@ -4,6 +4,8 @@ import { SourceMap } from 'node:module';
 import { join } from 'node:path';
 import { CACHE_DIR } from './config.ts';
 import { localUrl } from './files.ts';
+import { tr } from './i18n.ts';
+import { say } from './modelText.ts';
 import type { BrowserClientMessage, BrowserFeedback } from './protocol.ts';
 
 type Send = (method: string, params?: object) => Promise<any>;
@@ -105,16 +107,16 @@ function label(d: Details) {
 function report(d: Details) {
   const b = d.box;
   const lines = [
-    `Page: ${d.url}`,
-    `Element: <${d.tag}${d.id ? ` id="${d.id}"` : ''}${d.classes.length ? ` class="${d.classes.join(' ')}"` : ''}>`,
-    `Selector: ${d.selector}`,
-    ...(d.text.trim() ? [`Text: ${JSON.stringify(d.text.trim())}`] : []),
-    `Box: ${Math.round(b.width)}×${Math.round(b.height)} at x ${Math.round(b.x)}, y ${Math.round(b.y)} (CSS px in the viewport)`,
-    `Styles: ${Object.entries(d.computed).map(([k, v]) => `${k}: ${v}`).join('; ')}`,
+    `${say('Page', 'Página')}: ${d.url}`,
+    `${say('Element', 'Elemento')}: <${d.tag}${d.id ? ` id="${d.id}"` : ''}${d.classes.length ? ` class="${d.classes.join(' ')}"` : ''}>`,
+    `${say('Selector', 'Seletor')}: ${d.selector}`,
+    ...(d.text.trim() ? [`${say('Text', 'Texto')}: ${JSON.stringify(d.text.trim())}`] : []),
+    `${say('Box', 'Caixa')}: ${Math.round(b.width)}×${Math.round(b.height)} ${say('at', 'em')} x ${Math.round(b.x)}, y ${Math.round(b.y)} (${say('CSS px in the viewport', 'px CSS na área visível')})`,
+    `${say('Styles', 'Estilos')}: ${Object.entries(d.computed).map(([k, v]) => `${k}: ${v}`).join('; ')}`,
   ];
-  if (!d.components.length) lines.push('React: no component found (needs a React dev build)');
-  else lines.push('React components, nearest first; each location is the JSX in that component that leads to this element:', ...d.components.map((c) => `  ${c.name}${
-    c.source ? ` at ${c.source.file}:${c.source.line}:${c.source.column}` : c.at ? ` in ${shown(c.at.file, c.at.file)} (original line unavailable)` : ' (location unavailable)'}`));
+  if (!d.components.length) lines.push(say('React: no component found (needs a React dev build)', 'React: nenhum componente encontrado (precisa de um build de desenvolvimento do React)'));
+  else lines.push(say('React components, nearest first; each location is the JSX in that component that leads to this element:', 'Componentes React, do mais próximo ao mais distante; cada local é o JSX daquele componente que leva a este elemento:'), ...d.components.map((c) => `  ${c.name}${
+    c.source ? ` ${say('at', 'em')} ${c.source.file}:${c.source.line}:${c.source.column}` : c.at ? ` ${say('in', 'em')} ${shown(c.at.file, c.at.file)} ${say('(original line unavailable)', '(linha original indisponível)')}` : ` ${say('(location unavailable)', '(local indisponível)')}`}`));
   return lines.join('\n');
 }
 
@@ -135,7 +137,7 @@ export async function browserFeedback(cdp: Cdp, session: string, m: Extract<Brow
     const { object } = await send('DOM.resolveNode', { backendNodeId });
     try {
       const result = await send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: describe.toString(), returnByValue: true });
-      if (result.exceptionDetails) throw new Error('Could not inspect this element');
+      if (result.exceptionDetails) throw new Error(tr('Could not inspect this element'));
       details = result.result.value as Details;
     } finally { await send('Runtime.releaseObject', { objectId: object.objectId }); }
     // A page that blocks the fetches keeps its runtime locations, marked unavailable.
@@ -144,7 +146,7 @@ export async function browserFeedback(cdp: Cdp, session: string, m: Extract<Brow
   await send('Overlay.hideHighlight');
   const { cssContentSize, cssLayoutViewport: view } = await send('Page.getLayoutMetrics');
   const clip = details?.clip ?? { x: 0, y: 0, width: cssContentSize.width, height: cssContentSize.height, scale: 1 };
-  if (!clip.width || !clip.height) throw new Error('This element has no visible area');
+  if (!clip.width || !clip.height) throw new Error(tr('This element has no visible area'));
   // Bound raster memory even on very long pages; preserve the complete page at reduced resolution.
   clip.scale = Math.min(1, 4096 / Math.max(clip.width, clip.height));
   // Capturing beyond the viewport resizes it, which the page sees; an element on screen does not need that.
@@ -160,5 +162,5 @@ export async function browserFeedback(cdp: Cdp, session: string, m: Extract<Brow
   await Promise.all(files.slice(0, Math.max(0, files.length - 40)).map((n) => rm(join(dir, n), { force: true })));
   if (details) return { id, src: localUrl(path), name: label(details), text: report(details) };
   const { result } = await send('Runtime.evaluate', { expression: 'location.href', returnByValue: true });
-  return { id, src: localUrl(path), name: 'Full page', text: `Page: ${result?.value ?? 'unknown'}\nFull-page screenshot` };
+  return { id, src: localUrl(path), name: tr('Full page'), text: `${say('Page', 'Página')}: ${result?.value ?? say('unknown', 'desconhecida')}\n${say('Full-page screenshot', 'Captura da página inteira')}` };
 }

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { tr } from './i18n.ts';
 import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
@@ -51,7 +52,7 @@ function desktopBinary(): string | null {
 // Desktop stays pickable without the app and then waits for its next launch.
 export function engines(): EngineInfo[] {
   const list: EngineInfo[] = [{ mode: 'desktop', available: true }, { mode: 'chrome-app', available: true }, { mode: 'chrome-tab', available: true }];
-  if (nativePlatforms.includes(process.platform)) list.push(nativeBinary() ? { mode: 'native', available: true } : { mode: 'native', available: false, reason: 'The native client is not installed.' });
+  if (nativePlatforms.includes(process.platform)) list.push(nativeBinary() ? { mode: 'native', available: true } : { mode: 'native', available: false, reason: tr('The native client is not installed.') });
   return list;
 }
 
@@ -62,15 +63,15 @@ function spawnNative(gen?: number, exited?: (error: string) => void): string | n
     return null;
   }
   const bin = nativeBinary();
-  if (!bin) return 'The native client is not installed.';
+  if (!bin) return tr('The native client is not installed.');
   const env = { TARCSWEB_WS_URL: `ws://127.0.0.1:${PORT}/ws`, ...(gen !== undefined && { TARCSWEB_ENGINE_GEN: String(gen) }) };
   if (process.env.CW_LAUNCH_DRY_RUN === '1') {
     console.log(`launch (dry run): ${JSON.stringify([bin])} env ${JSON.stringify(env)}`);
     return null;
   }
   const child = spawn(bin, [], { detached: true, stdio: 'ignore', env: { ...process.env, ...env } });
-  child.on('error', (e) => exited?.(`Could not start the native client: ${e.message}`));
-  child.on('exit', (code, signal) => code !== 0 && exited?.(`The native client stopped (${signal ?? `exit ${code}`}).`));
+  child.on('error', (e) => exited?.(tr('Could not start the native client: {error}', { error: e.message })));
+  child.on('exit', (code, signal) => code !== 0 && exited?.(tr('The native client stopped ({reason}).', { reason: signal ?? tr('exit {code}', { code: String(code) }) })));
   child.unref();
   return null;
 }
@@ -111,7 +112,7 @@ const withGen = (path: string, gen: number) => {
 export function switchEngine(mode: OpenMode, path = '/', patch: { askEngine?: boolean } = {}): Promise<{ error: string | null; later?: boolean }> {
   const gen = ++generation;
   const job = chain.then(async (): Promise<{ error: string | null; later?: boolean }> => {
-    if (!engines().some((e) => e.mode === mode && e.available)) return { error: 'This view engine is not available here' };
+    if (!engines().some((e) => e.mode === mode && e.available)) return { error: tr('This view engine is not available here') };
     if (mode === 'desktop' && !IN_TAURI && !desktopBinary()) {
       const error = await saveSettings({ openMode: mode, ...patch });
       return error ? { error } : { error: null, later: true };
@@ -123,7 +124,7 @@ export function switchEngine(mode: OpenMode, path = '/', patch: { askEngine?: bo
         pending.delete(gen);
         done(error);
       };
-      const timer = setTimeout(() => finish(`${mode === 'native' ? 'The native client' : 'The new window'} did not open in time.`), READY_MS);
+      const timer = setTimeout(() => finish(tr(mode === 'native' ? 'The native client did not open in time.' : 'The new window did not open in time.')), READY_MS);
       fail = finish;
       pending.set(gen, { mode, finish });
     });

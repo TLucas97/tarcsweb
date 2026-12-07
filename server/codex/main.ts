@@ -4,6 +4,9 @@ import type { Effort, GenImage, Mode, ServerEvent, Upload } from '../protocol.ts
 import { cardCommand, relText } from '../tools.ts';
 import { imageSize, localImageUrl } from '../files.ts';
 import { displayPath, failBrief, oneLine } from '../text.ts';
+import { config } from '../config.ts';
+import { tr } from '../i18n.ts';
+import { say } from '../modelText.ts';
 import { codexAccount } from './account.ts';
 import { keepImage } from './images.ts';
 import { changeDetail, changePaths, changeTexts, describe, type CodexAsk } from './agents.ts';
@@ -38,11 +41,18 @@ const THREAD_CONFIG = {
   // Codex's own browser tools would skip the session's browser choice.
   'features.browser_use': false, 'features.browser_use_external': false, 'features.in_app_browser': false,
 };
-const USER_DOC_HEAD = "# The user's global instructions\n\nThe user's own instructions for every project, from their Claude Code CLAUDE.md. Follow them here too; where they name a Claude Code feature you lack, use your nearest equivalent.";
+const userDocHead = () => say("# The user's global instructions\n\nThe user's own instructions for every project, from their Claude Code CLAUDE.md. Follow them here too; where they name a Claude Code feature you lack, use your nearest equivalent.",
+  '# As instruções globais do usuário\n\nAs instruções do próprio usuário para todo projeto, do CLAUDE.md dele no Claude Code. Siga-as aqui também; onde elas citarem um recurso do Claude Code que você não tem, use o seu equivalente mais próximo.');
 const OWN_SERVERS: Record<string, string> = { app: 'questions, tables, plans and agents', visual: 'pictures', replay: 'replays', 'agents-panel': 'progress updates' };
+export const serverDown = (name: string, who: 'Codex' | 'OpenCode', error: string | null | undefined) => {
+  const vars = { server: name, what: tr(OWN_SERVERS[name] ?? 'visuals, questions, progress'), who };
+  return error ? tr("The app's {server} tools ({what}) are unavailable on this tab. {who} could not start them: {error}", { ...vars, error: oneLine(error, 200) })
+    : tr("The app's {server} tools ({what}) are unavailable on this tab. {who} could not start them.", vars);
+};
 // The handoff fork only writes text: nothing runs and nothing asks.
 const FORK_POLICY: CodexPolicy = { approvalPolicy: 'never', approvalsReviewer: 'user', sandbox: 'read-only', sandboxPolicy: { type: 'readOnly', networkAccess: false } };
-const FORK_NOTE = 'This is a throwaway copy of the conversation, made only to write a handoff document. Do not call any tool; answer with the document as plain Markdown.';
+const forkNote = () => say('This is a throwaway copy of the conversation, made only to write a handoff document. Do not call any tool; answer with the document as plain Markdown.',
+  'Esta é uma cópia descartável da conversa, feita só para escrever um documento de handoff. Não chame nenhuma ferramenta; responda com o documento em Markdown simples.');
 
 type ToolEvent = Extract<ServerEvent, { type: 'tool' }>;
 type ResultEvent = Extract<ServerEvent, { type: 'tool-result' }>;
@@ -50,6 +60,7 @@ type Msg = { id: string; input: UserInput[] };
 
 // What the driver needs from its Session; the shared machinery (log, panel, ChangeLog, chapters) stays there.
 export type MainHost = {
+  accountId: string;
   cwd: string;
   sessionId: string;
   // The commander passes attached images on by path, so its images are also saved and their paths told.
@@ -97,7 +108,8 @@ const cap = <K, V>(m: Map<K, V>, k: K, v: V) => {
   if (m.size > ITEMS_MAX) m.delete(m.keys().next().value!);
 };
 const devMessage = (text: string) => ({ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] });
-const resetText = (at: number | null) => (at ? ` It resets ${new Date(at).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' })}.` : '');
+export const resetText = (at: number | null) =>
+  (at ? ` ${tr('It resets {time}.', { time: new Date(at).toLocaleString(config.language === 'pt-BR' ? 'pt-BR' : 'en-US', { dateStyle: 'medium', timeStyle: 'short' }) })}` : '');
 
 // The reset time of the window that ran out, from the account's last rate limit read.
 function limitReset() {
@@ -109,16 +121,16 @@ function limitReset() {
 
 // Plain words for errors with a clear next step (codex-cli 0.166); the raw text is Codex's own message.
 const ERROR_TEXT: Record<string, (raw: string) => string> = {
-  modelNotFound: (raw) => `Codex can't use this model: ${raw.replace(/\.?$/, '.')} Pick another model.`,
-  flexUnavailable: () => 'Codex has no capacity on the flex tier right now. Try again later.',
-  policyCapacityUnavailable: () => 'Codex has no capacity for this request right now. Try again later.',
-  tooManyDenials: () => 'Codex stopped this turn because the auto-reviewer denied too many of its actions.',
+  modelNotFound: (raw) => tr("Codex can't use this model: {reason} Pick another model.", { reason: raw.replace(/\.?$/, '.') }),
+  flexUnavailable: () => tr('Codex has no capacity on the flex tier right now. Try again later.'),
+  policyCapacityUnavailable: () => tr('Codex has no capacity for this request right now. Try again later.'),
+  tooManyDenials: () => tr('Codex stopped this turn because the auto-reviewer denied too many of its actions.'),
   // 0.172+: spend caps on API-key sign-ins, and the policy refusals.
-  apiKeySpendLimitExceeded: () => 'This OpenAI API key reached its spend limit. Raise it on platform.openai.com or use another key.',
-  projectSpendLimitExceeded: () => 'This OpenAI project reached its spend limit. Raise it on platform.openai.com.',
-  organizationSpendLimitExceeded: () => 'This OpenAI organization reached its spend limit. An admin can raise it on platform.openai.com.',
-  cyberPolicy: (raw) => `Codex declined this request under its cybersecurity policy: ${raw}`,
-  bioPolicy: (raw) => `Codex declined this request under its biosecurity policy: ${raw}`,
+  apiKeySpendLimitExceeded: () => tr('This OpenAI API key reached its spend limit. Raise it on platform.openai.com or use another key.'),
+  projectSpendLimitExceeded: () => tr('This OpenAI project reached its spend limit. Raise it on platform.openai.com.'),
+  organizationSpendLimitExceeded: () => tr('This OpenAI organization reached its spend limit. An admin can raise it on platform.openai.com.'),
+  cyberPolicy: (raw) => tr('Codex declined this request under its cybersecurity policy: {reason}', { reason: raw }),
+  bioPolicy: (raw) => tr('Codex declined this request under its biosecurity policy: {reason}', { reason: raw }),
 };
 
 // Also used by reopened history, so it never reads live account state.
@@ -128,7 +140,7 @@ export function plainError(e: TurnError) {
 }
 
 export function errorMessage(e: TurnError) {
-  if (e.codexErrorInfo === 'usageLimitExceeded') return `Codex usage limit reached.${resetText(limitReset())}`;
+  if (e.codexErrorInfo === 'usageLimitExceeded') return `${tr('Codex usage limit reached.')}${resetText(limitReset())}`;
   return plainError(e) ?? `Codex: ${oneLine(e.message, 400)}${e.additionalDetails ? ` (${oneLine(e.additionalDetails, 200)})` : ''}`;
 }
 
@@ -186,7 +198,7 @@ export class CodexMain {
     try {
       input = segs ? (await Promise.all(segs.map(async (s) => ('file' in s ? this.fileInput(s.file) : [textInput(s.text)])))).flat() : await this.inputOf(text, files);
     } catch (e) {
-      return this.host.notSent([id], `The attachment could not be saved (${errText(e)}).`);
+      return this.host.notSent([id], tr('The attachment could not be saved ({error}).', { error: errText(e) }));
     }
     if (this.closed) return;
     const msg = { id, input };
@@ -219,17 +231,17 @@ export class CodexMain {
     try {
       await this.thread.interrupt();
     } catch (e) {
-      this.host.push({ type: 'error', message: `Interrupt failed: ${errText(e)}` });
+      this.host.push({ type: 'error', message: tr('Interrupt failed: {error}', { error: errText(e) }) });
     }
   }
 
   // A read-only fork of the thread writes the handoff, so the doc comes from the model's full context; the tab's thread is untouched.
   // ephemeral reports whether Codex kept the fork off disk; otherwise it is hidden from the session list and archived.
   async writeHandoff(prompt: string, signal: AbortSignal): Promise<{ text: string; ephemeral: boolean }> {
-    if (this.active) throw new Error('Session is busy, try again when it finishes');
-    if (!this.threadId) throw new Error('Nothing to hand off yet; send a message first');
+    if (this.active) throw new Error(tr('Session is busy, try again when it finishes'));
+    if (!this.threadId) throw new Error(tr('Nothing to hand off yet; send a message first'));
     const { model, effort } = await this.modelAndEffort();
-    const opts = { cwd: this.host.cwd, model, effort: effort === 'low' ? 'low' as const : 'medium' as const, mode: this.host.mode(), policy: FORK_POLICY, developerInstructions: FORK_NOTE };
+    const opts = { accountId: this.host.accountId, cwd: this.host.cwd, model, effort: effort === 'low' ? 'low' as const : 'medium' as const, mode: this.host.mode(), policy: FORK_POLICY, developerInstructions: forkNote() };
     let fork: Awaited<ReturnType<typeof forkThread>>;
     try {
       fork = await forkThread(this.threadId, { ...opts, ephemeral: true });
@@ -245,7 +257,7 @@ export class CodexMain {
     let unsub = () => {};
     const stop = () => void thread.interrupt().catch(() => {}).finally(() => void thread.close());
     try {
-      if (signal.aborted) throw new Error('Stopped');
+      if (signal.aborted) throw new Error(tr('Stopped'));
       signal.addEventListener('abort', stop, { once: true });
       const done = new Promise<void>((resolve, reject) => {
         unsub = thread.subscribe((e) => {
@@ -254,8 +266,8 @@ export class CodexMain {
             if (e.item.phase === 'commentary') note ||= e.item.text;
           } else if (e.type === 'turn-completed') {
             if (e.turn.status === 'completed') resolve();
-            else reject(new Error(e.turn.error ? errorMessage(e.turn.error) : `The handoff turn ended ${e.turn.status}`));
-          } else if (e.type === 'closed') reject(new Error(signal.aborted ? 'Stopped' : `Codex stopped: ${e.reason}`));
+            else reject(new Error(e.turn.error ? errorMessage(e.turn.error) : tr('The handoff turn ended {status}', { status: e.turn.status })));
+          } else if (e.type === 'closed') reject(new Error(signal.aborted ? tr('Stopped') : tr('Codex stopped: {reason}', { reason: e.reason })));
         });
       });
       done.catch(() => {});
@@ -268,7 +280,7 @@ export class CodexMain {
       if (!ephemeral) void archiveThread(thread.id).catch((e: unknown) => console.warn(`[codex] handoff fork not archived: ${errText(e)}`));
     }
     const text = answer.text ?? note;
-    if (!text.trim()) throw new Error('The handoff came back empty');
+    if (!text.trim()) throw new Error(tr('The handoff came back empty'));
     return { text, ephemeral };
   }
 
@@ -291,7 +303,7 @@ export class CodexMain {
   // A full queue refuses the new message instead of dropping an older one unseen.
   private enqueue(msg: Msg) {
     if (this.queue.length >= QUEUE_MAX) {
-      this.host.notSent([msg.id], `${QUEUE_MAX} messages are already waiting for Codex.`);
+      this.host.notSent([msg.id], tr('{n} messages are already waiting for {agent}.', { n: QUEUE_MAX, agent: 'Codex' }));
       return false;
     }
     this.queue.push(msg);
@@ -346,7 +358,7 @@ export class CodexMain {
       const ctx = await this.context(thread);
       const speed = this.host.speed();
       const catalogModel = codexAccount.cachedModels?.find((m) => m.id === model || m.model === model);
-      if (speed === 'fast' && catalogModel?.serviceTiers && !catalogModel.serviceTiers.some((t) => t.id === 'priority')) throw new Error('Fast is unavailable for this Codex model. Choose Standard.');
+      if (speed === 'fast' && catalogModel?.serviceTiers && !catalogModel.serviceTiers.some((t) => t.id === 'priority')) throw new Error(tr('Fast is unavailable for this Codex model. Choose Standard.'));
       await thread.startTurn(msgs.flatMap((m) => m.input), { model, effort, mode: this.host.mode(), additionalContext: ctx, serviceTierForTurn: speed === 'fast' ? 'priority' : 'default' });
     } catch (e) {
       this.afterSteer(() => this.runFailed(e, gen));
@@ -361,7 +373,7 @@ export class CodexMain {
     this.host.push({ type: 'error', message: errText(e) });
     this.host.turnEnded(false, 'error_during_execution', null, null, false);
     const left = this.queue.splice(0);
-    if (left.length) this.host.notSent(left.map((m) => m.id), 'Codex could not start the turn, so the messages waiting for it were dropped.');
+    if (left.length) this.host.notSent(left.map((m) => m.id), tr('{agent} could not start the turn, so the messages waiting for it were dropped.', { agent: 'Codex' }));
   }
 
   // The catalog decides: an unknown model fails with a clear message, an effort the model lacks falls back to its default.
@@ -370,7 +382,7 @@ export class CodexMain {
     const effort = this.host.effort();
     const list = await codexAccount.models().catch(() => null);
     const m = list?.find((x) => x.id === model || x.model === model);
-    if (list && !m) throw new Error(`Codex has no model named ${model}. Pick another one in the model menu.`);
+    if (list && !m) throw new Error(tr('{agent} has no model named {model}. Pick another one in the model menu.', { agent: 'Codex', model }));
     return { model, effort: m && !m.efforts.includes(effort) ? m.defaultEffort : effort };
   }
 
@@ -384,18 +396,18 @@ export class CodexMain {
     // An unload still unsubscribing would end the resumed thread object when it finishes.
     if (this.unloading) await this.unloading;
     const status = codexAccount.status?.signedIn ? codexAccount.status : await codexAccount.check();
-    if (!status.installed) throw new Error('The codex CLI is not installed on this machine. Install it, then sign in from Settings > Account.');
-    if (!status.signedIn) throw new Error(`Codex is not signed in${status.error ? ` (${status.error})` : ''}. Sign in from Settings > Account.`);
+    if (!status.installed) throw new Error(tr('The codex CLI is not installed on this machine. Install it, then sign in from Settings > Account.'));
+    if (!status.signedIn) throw new Error(tr('Codex is not signed in{reason}. Sign in from Settings > Account.', { reason: status.error ? ` (${status.error})` : '' }));
     // The user's own browser servers would open a Chrome window; the panel's packs come in through toolConfig.
     const config = { ...THREAD_CONFIG, ...(await browserMcpOff()), ...this.host.toolConfig() };
-    const opts = { cwd: this.host.cwd, model: this.host.model(), effort: this.host.effort(), mode: this.host.mode(), config };
+    const opts = { accountId: this.host.accountId, cwd: this.host.cwd, model: this.host.model(), effort: this.host.effort(), mode: this.host.mode(), config };
     const [thread, userDoc] = await Promise.all([
       this.threadId ? this.resume(this.threadId, opts) : startThread(opts),
-      claudeUserDoc().catch((e: unknown) => (console.warn(`[codex] CLAUDE.md not read: ${errText(e)}`), null)),
+      claudeUserDoc(this.host.accountId).catch((e: unknown) => (console.warn(`[codex] CLAUDE.md not read: ${errText(e)}`), null)),
     ]);
     if (this.closed) {
       void thread.close();
-      throw new Error('The session closed');
+      throw new Error(tr('The session closed'));
     }
     // A resumed thread starts without our instructions in view.
     if (this.threadId) this.sentPrompt = null;
@@ -407,7 +419,7 @@ export class CodexMain {
     for (const [name, s] of thread.mcp) this.mcpStatus(name, s);
     if (!status.versionOk && !this.versionNoted) {
       this.versionNoted = true;
-      this.host.push({ type: 'error', message: `Codex ${status.version ?? '(unknown version)'} is installed, but tarcsweb was tested with ${status.testedVersion}.x. Some parts of this tab may not work.` });
+      this.host.push({ type: 'error', message: tr('Codex {version} is installed, but tarcsweb was tested with {tested}.x. Some parts of this tab may not work.', { version: status.version ?? tr('(unknown version)'), tested: status.testedVersion }) });
     }
     thread.onApproval((a) => this.approve(a));
     if (this.name) void thread.setName(this.name).catch(() => {});
@@ -428,7 +440,7 @@ export class CodexMain {
   // Codex keeps only ~1k tokens (head and tail) of each additionalContext entry, so the full prompt goes in as an injected developer message.
   private async context(thread: CodexThread): Promise<AdditionalContext> {
     const app = this.host.instructions();
-    const user = this.userDoc ? `${USER_DOC_HEAD}\n\n${this.userDoc}` : null;
+    const user = this.userDoc ? `${userDocHead()}\n\n${this.userDoc}` : null;
     const full = user ? `${app}\n\n${user}` : app;
     const note = this.host.note();
     const ctx: AdditionalContext = {};
@@ -442,7 +454,7 @@ export class CodexMain {
       await thread.inject(items);
     } catch (e) {
       // The fallback below would cut a replay to ~1k tokens, so it stays owed and the turn fails where the user sees it.
-      if (replay) throw new Error(`Codex did not take the earlier conversation, so the message was not sent (${errText(e)}). Send it again.`);
+      if (replay) throw new Error(tr('Codex did not take the earlier conversation, so the message was not sent ({error}). Send it again.', { error: errText(e) }));
       console.warn(`[codex] instructions not injected (${errText(e)}); sending them as additionalContext, which Codex cuts to ~1k tokens per entry`);
       // Its own entry, so the app prompt's length does not cut the user's instructions away.
       if (fresh) ctx.tarcsweb_ui = { value: app, kind: 'application' };
@@ -494,7 +506,7 @@ export class CodexMain {
     const thread = await this.ensureThread();
     const name = f.kind === 'image' ? `image.${f.mime === 'image/jpeg' ? 'jpg' : f.mime.slice(6)}` : basename(f.name).replace(/[^\w.-]+/g, '_');
     const path = await saveUpload(thread.id, name, f.data);
-    return [...image, textInput(f.kind === 'image' ? `The attached image ${oneLine(f.name, 120)} is saved at ${path}.` : pdfNote(path))];
+    return [...image, textInput(f.kind === 'image' ? say(`The attached image ${oneLine(f.name, 120)} is saved at ${path}.`, `A imagem anexada ${oneLine(f.name, 120)} está salva em ${path}.`) : pdfNote(path))];
   }
 
   private on(e: CodexEvent) {
@@ -531,7 +543,8 @@ export class CodexMain {
         if (!e.willRetry) this.host.push({ type: 'error', message: errorMessage(e.error) });
         return;
       case 'status':
-        if (e.status.type === 'systemError') this.host.push({ type: 'error', message: 'Codex reported a system error on this thread.' });
+        // Both languages keep an opening ("Codex reported", "Codex:") the clients match to offer Continue.
+        if (e.status.type === 'systemError') this.host.push({ type: 'error', message: tr('Codex reported a system error on this thread.') });
         return;
       case 'mcp-status':
         return this.mcpStatus(e.name, e);
@@ -546,8 +559,7 @@ export class CodexMain {
   private mcpStatus(name: string, s: McpStartup) {
     if (s.status !== 'failed' || !TOOL_SERVERS.includes(name) || this.mcpFailed.has(name)) return;
     this.mcpFailed.add(name);
-    const why = s.error ? `: ${oneLine(s.error, 200)}` : '.';
-    this.host.push({ type: 'error', message: `The app's ${name} tools (${OWN_SERVERS[name] ?? 'visuals, questions, progress'}) are unavailable on this tab. Codex could not start them${why}` });
+    this.host.push({ type: 'error', message: serverDown(name, 'Codex', s.error) });
   }
 
   private turnDone(turn: Turn) {
@@ -576,7 +588,7 @@ export class CodexMain {
   private lostTurn(reason: string) {
     if (this.closed || !this.active) return;
     this.active = false;
-    this.host.push({ type: 'error', message: `Codex stopped: ${reason}` });
+    this.host.push({ type: 'error', message: tr('Codex stopped: {reason}', { reason }) });
     const next = this.queue.splice(0);
     this.host.turnEnded(false, 'error_during_execution', null, null, next.length > 0);
     if (next.length) void this.run(next);
@@ -633,7 +645,7 @@ export class CodexMain {
         return;
       }
       case 'webSearch': {
-        const q = item.query || item.action?.query || item.action?.url || 'the web';
+        const q = item.query || item.action?.query || item.action?.url || tr('the web');
         this.host.tool({ type: 'tool', id, name: 'WebSearch', verb: 'web', summary: oneLine(q) });
         return result(null);
       }
@@ -652,13 +664,13 @@ export class CodexMain {
       case 'imageGeneration': {
         const ms = Date.now() - (this.started.get(item.id) ?? Date.now());
         this.started.delete(item.id);
-        if (item.failure) return result(`Codex hit its image generation limit (${item.failure.limitId}).${resetText(item.failure.resetsAt ? item.failure.resetsAt * 1000 : null)}`, { ms });
+        if (item.failure) return result(`${tr('Codex hit its image generation limit ({limit}).', { limit: item.failure.limitId })}${resetText(item.failure.resetsAt ? item.failure.resetsAt * 1000 : null)}`, { ms });
         const kept = await keepImage(item).catch((e: unknown) => {
           console.warn(`[codex] image not copied to AI Images: ${errText(e)}`);
           return null;
         });
         const path = kept ?? item.savedPath;
-        if (!path) return result('Codex made no image file', { ms });
+        if (!path) return result(tr('Codex made no image file'), { ms });
         const size = await readFile(path).then(imageSize, () => null);
         const images: GenImage[] = [{ path, src: localImageUrl(path, size?.w ?? 0, size?.h ?? 0) }];
         return result(null, { images, ms });
@@ -686,9 +698,9 @@ export class CodexMain {
       const paths = changes.map((c) => displayPath(this.host.cwd, resolve(this.host.cwd, c.path)));
       const detail = changes.length === 1 ? changeDetail(this.host.cwd, changes[0]) : null;
       const tool = changes.length && changes.every((c) => c.kind.type === 'add') ? 'Write' : 'Edit';
-      return this.host.ask({ agentId: 'main', tool, summary: paths.join(', ') || a.grantRoot || 'files', title, detail, signal: a.signal, facts: { tool, paths: changePaths(this.host.cwd, changes), ...(a.grantRoot ? { grantRoot: a.grantRoot } : {}) } });
+      return this.host.ask({ agentId: 'main', tool, summary: paths.join(', ') || a.grantRoot || tr('files'), title, detail, signal: a.signal, facts: { tool, paths: changePaths(this.host.cwd, changes), ...(a.grantRoot ? { grantRoot: a.grantRoot } : {}) } });
     }
-    const want = Object.entries((a.permissions ?? {}) as Record<string, unknown>).filter(([, v]) => v != null).map(([k]) => (k === 'fileSystem' ? 'file system' : k));
-    return this.host.ask({ agentId: 'main', tool: 'Permissions', summary: `More access: ${want.join(', ') || 'unspecified'}`, title, detail: null, signal: a.signal });
+    const want = Object.entries((a.permissions ?? {}) as Record<string, unknown>).filter(([, v]) => v != null).map(([k]) => (k === 'fileSystem' ? tr('file system') : k));
+    return this.host.ask({ agentId: 'main', tool: 'Permissions', summary: tr('More access: {what}', { what: want.join(', ') || tr('unspecified') }), title, detail: null, signal: a.signal });
   }
 }

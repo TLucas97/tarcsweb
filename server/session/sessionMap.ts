@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { tr } from '../i18n.ts';
 import type { AdvisorTotals, ClaimClosing, CommanderRows, ContextUsage, HandoffState, HeadsUp, LimitKey, Limits, PeerAsk, PinnedAsk, SessionMap, SessionSummary, Status, Toast, UiNode } from '../protocol.ts';
 import type { SideCalls } from './sideCalls.ts';
 import { FG_SHOW_MS, type AgentTracker } from '../agents.ts';
@@ -16,7 +17,13 @@ const CTX_WARN = 60;
 // A window's reset time to the minute, so a second of jitter in the CLI's report keeps the same id.
 const minute = (ms: number | null) => (ms ? Math.round(ms / 60_000) : 0);
 const LIMIT_WARN = 80;
-const LIMIT_LABEL: Record<LimitKey, string> = { five_hour: '5-hour', seven_day: 'weekly', seven_day_opus: 'weekly Opus', seven_day_sonnet: 'weekly Sonnet', seven_day_overage_included: 'weekly Fable' };
+const LIMIT_LABEL: Record<LimitKey, () => string> = {
+  five_hour: () => tr('5-hour'),
+  seven_day: () => tr('weekly'),
+  seven_day_opus: () => tr('weekly Opus'),
+  seven_day_sonnet: () => tr('weekly Sonnet'),
+  seven_day_overage_included: () => tr('weekly Fable'),
+};
 const tok = (n: number) => (n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
 const clock = (ms: number) => new Date(ms).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' });
 
@@ -164,12 +171,12 @@ export class MapFeed {
   }
 
   private nowText(v: MapView) {
-    if (v.handoff?.phase === 'writing') return 'Writing the handoff';
-    if (v.handoff?.phase === 'handing') return 'Handing over';
-    if (v.compacting) return 'Compacting the conversation';
+    if (v.handoff?.phase === 'writing') return tr('Writing the handoff');
+    if (v.handoff?.phase === 'handing') return tr('Handing over');
+    if (v.compacting) return tr('Compacting the conversation');
     const ask = this.host.cards().values().next().value;
     if (ask) return waitingText(ask);
-    if (v.status === 'working') return v.activity || 'Thinking';
+    if (v.status === 'working') return v.activity || tr('Thinking');
     const { running } = this.host.tracker().procState();
     return running ? `Idle · ${running} process${running > 1 ? 'es' : ''} running` : 'Idle';
   }
@@ -179,20 +186,20 @@ export class MapFeed {
     const add = (h: Omit<HeadsUp, 'dismissable'>, dismissable = true) => out.push({ ...h, dismissable });
     for (const [id, a] of this.host.cards()) {
       if (a.tool === APP_TOOLS.round || a.tool === APP_TOOLS.predict || a.tool === APP_TOOLS.upload || a.tool === APP_TOOLS.prototype || a.tool === APP_TOOLS.checklist || a.tool === VISUAL_MODE) {
-        const text = a.tool === APP_TOOLS.round ? 'Some questions are waiting for you' : a.tool === APP_TOOLS.predict ? 'A question is waiting for you' : a.tool === APP_TOOLS.upload ? 'A file request is waiting for you'
-          : a.tool === APP_TOOLS.checklist ? 'A checklist is waiting for you' : a.tool === VISUAL_MODE ? 'Pick where to build a visual' : 'A prototype is waiting for you';
+        const text = a.tool === APP_TOOLS.round ? tr('Some questions are waiting for you') : a.tool === APP_TOOLS.predict ? tr('A question is waiting for you') : a.tool === APP_TOOLS.upload ? tr('A file request is waiting for you')
+          : a.tool === APP_TOOLS.checklist ? tr('A checklist is waiting for you') : a.tool === VISUAL_MODE ? tr('Pick where to build a visual') : tr('A prototype is waiting for you');
         add({ id: `choice:${id}`, need: true, text, detail: a.summary, action: { kind: 'review', target: id } }, false);
         continue;
       }
       const what = a.tool === 'Bash' ? 'A command' : EDIT_TOOLS.test(a.tool) ? 'A file edit' : toolName(a.tool);
-      add({ id: `perm:${id}`, need: true, text: `${what} is waiting for you`, detail: `${toolName(a.tool)} · ${a.summary}`, action: { kind: 'review', target: id } }, false);
+      add({ id: `perm:${id}`, need: true, text: what === 'A command' || what === 'A file edit' ? `${what} is waiting for you` : tr('{what} is waiting for you', { what }), detail: `${toolName(a.tool)} · ${a.summary}`, action: { kind: 'review', target: id } }, false);
     }
     if (v.claims) {
       const { id, items, why, checks, checkers, extracting, replyId } = v.claims;
       const n = items.length;
-      const description = `${n} claim${n === 1 ? '' : 's'}`;
+      const description = tr(n === 1 ? '{n} claim' : '{n} claims', { n });
       add({
-        id, need: false, text: extracting ? 'Finding checkable claims…' : replyId ? `Reply check · ${description}` : `${description} worth checking`, detail: items[0] ?? '',
+        id, need: false, text: extracting ? tr('Finding checkable claims…') : replyId ? tr('Reply check · {description}', { description }) : tr('{description} worth checking', { description }), detail: items[0] ?? '',
         action: { kind: 'challenge', target: this.host.id }, claims: items, claimWhy: why, checks,
         claimCheckers: checkers, claimExtracting: extracting, claimReplyId: replyId, codexReady: checkers.some((c) => c.provider === 'codex'),
       });
@@ -203,75 +210,88 @@ export class MapFeed {
       const resolved = items.filter((_, i) => checks.every((check) =>
         check.status === 'done' && check.verdicts.some((v) => v.claim === i + 1 && v.verdict === 'resolved'),
       )).length;
-      const text = running ? 'Closing the round…' : `Round closed: ${resolved} resolved, ${items.length - resolved} still open`;
+      const text = running ? tr('Closing the round…') : tr('Round closed: {resolved} resolved, {open} still open', { resolved, open: items.length - resolved });
       add({ id, need: false, text, detail: '', action: null, closing: { items, checks } });
     }
-    if (v.interrupted && !v.cutTurn) add({ id: 'interrupted', need: false, text: 'Interrupted by a server restart', detail: v.interrupted, action: null });
-    // Shown by the app alone: no agent turn starts when a note arrives.
-    const unread = links.unread(this.host.id);
+    if (v.interrupted && !v.cutTurn) add({ id: 'interrupted', need: false, text: tr('Interrupted by a server restart'), detail: v.interrupted, action: null });
+    // Shown by the app alone: no agent turn starts when a note arrives. Pinned above the composer, like an ask.
+    // Notes only: each live secret has its own card below.
+    const unread = links.unreadNotes(this.host.id);
     if (unread) {
-      const text = unread.count > 1 ? `${unread.name} sent ${unread.count} notes` : `${unread.name} sent a note`;
-      add({ id: `link-note:${unread.latest.id}`, need: false, text, detail: oneLine(linkNoteText(unread.latest, unread.name), 160), action: { kind: 'link', target: this.host.id } });
+      const text = unread.count > 1 ? tr('{name} sent {count} notes', { name: unread.name, count: unread.count }) : tr('{name} sent a note', { name: unread.name });
+      add({ id: `link-note:${unread.latest.id}`, need: true, text, detail: oneLine(linkNoteText(unread.latest, unread.name), 160), action: { kind: 'link', target: this.host.id } });
     }
-    // One per secret until it expires; the client copies the value it already holds, and the card names it only.
+    // A lone draft gets Send and Discard on the card (linkDraft); several are reviewed in the link view, so Send is never ambiguous.
+    const drafts = links.drafts(this.host.id);
+    if (drafts) {
+      const d = drafts.latest;
+      const one = drafts.count === 1;
+      const text = one ? tr('Your agent drafted a note to {name}', { name: drafts.name }) : tr('Your agent drafted {count} notes to {name}', { count: drafts.count, name: drafts.name });
+      const detail = !one ? '' : d.kind === 'secret' ? tr('Secret: {name}', { name: String(d.name) }) : oneLine(d.text, 160);
+      add({ id: `link-draft:${d.id}`, need: true, text, detail, action: { kind: 'link', target: this.host.id }, ...(one ? { linkDraft: d.id } : {}) });
+    }
+    // One card for every live secret; Open shows them in the link view, which fetches values with link-reveal.
     const live = links.liveSecrets(this.host.id);
-    for (const s of live?.secrets ?? []) {
-      add({ id: `link-secret:${s.id}`, need: false, text: `${live!.peer} sent ${s.name}`, detail: '', action: { kind: 'link-copy', target: s.id } });
+    if (live?.secrets.length) {
+      const n = live.secrets.length;
+      add({ id: `link-secrets:${live.secrets[0].id}`, need: true, text: n > 1 ? tr('{peer} sent {n} secrets', { peer: live.peer, n }) : tr('{peer} sent {name}', { peer: live.peer, name: live.secrets[0].name }), detail: '', action: { kind: 'link', target: this.host.id } });
     }
     if (v.stuck && (v.status === 'working' || v.turnOpen)) {
       add({
-        id: `stop-stuck:${v.turnNo}`, need: true, text: 'Claude Code is not responding',
-        detail: 'Force stop ends its process, and background agents stop with it. The conversation is kept.', action: { kind: 'force-stop', target: this.host.id },
+        id: `stop-stuck:${v.turnNo}`, need: true, text: tr('Claude Code is not responding'),
+        detail: tr('Force stop ends its process, and background agents stop with it. The conversation is kept.'), action: { kind: 'force-stop', target: this.host.id },
       });
     }
     // The commander shows other sessions through its pinned asks and conversation notes instead.
     const peers = this.host.commander ? [] : this.host.peers(this.host.id);
     for (const p of peers.filter((x) => x.interrupted)) {
-      add({ id: `peer:${p.id}:interrupted`, need: false, text: `${p.name} was interrupted`, detail: 'The server restarted while it was working', action: { kind: 'switch', target: p.id } });
+      add({ id: `peer:${p.id}:interrupted`, need: false, text: tr('{name} was interrupted', { name: p.name }), detail: tr('The server restarted while it was working'), action: { kind: 'switch', target: p.id } });
     }
     for (const p of peers.filter((x) => x.needsYou)) {
       const ask = this.host.peerAsk(p.id);
-      const detail = ask ? `${ask.tool} · ${ask.summary}` : 'Another session is waiting for a permission';
+      const detail = ask ? `${ask.tool} · ${ask.summary}` : tr('Another session is waiting for a permission');
       // Keyed by the ask, so dismissing one never hides the peer's next ask.
-      add({ id: `peer:${p.id}:waiting${ask ? `:${ask.id}` : ''}`, need: true, text: `${p.name} needs you`, detail, action: { kind: 'switch', target: p.id }, ...(ask ? { ask } : {}) });
+      add({ id: `peer:${p.id}:waiting${ask ? `:${ask.id}` : ''}`, need: true, text: tr('{name} needs you', { name: p.name }), detail, action: { kind: 'switch', target: p.id }, ...(ask ? { ask } : {}) });
     }
     const limits = this.host.limits();
     if (limits?.status === 'rejected' && limits.type === 'seven_day_overage_included') {
-      add({ id: `limit-rejected:${limits.type}:${minute(limits.resetsAt)}`, need: true, text: 'Fable weekly limit reached', detail: `${limits.resetsAt ? `Resets ${clock(limits.resetsAt)} · ` : ''}Other models are still available`, action: null });
+      add({ id: `limit-rejected:${limits.type}:${minute(limits.resetsAt)}`, need: true, text: tr('Fable weekly limit reached'), detail: limits.resetsAt ? tr('Resets {time} · Other models are still available', { time: clock(limits.resetsAt) }) : tr('Other models are still available'), action: null });
     } else if (limits?.status === 'rejected') {
-      const label = LIMIT_LABEL[limits.type as LimitKey] ?? 'usage';
-      add({ id: `limit-rejected:${limits.type}:${minute(limits.resetsAt)}`, need: true, text: 'Usage limit reached', detail: `The ${label} limit${limits.resetsAt ? ` resets ${clock(limits.resetsAt)}` : ' is used up'}`, action: null });
+      const label = LIMIT_LABEL[limits.type as LimitKey]?.() ?? tr('usage');
+      add({ id: `limit-rejected:${limits.type}:${minute(limits.resetsAt)}`, need: true, text: tr('Usage limit reached'), detail: limits.resetsAt ? tr('The {label} limit resets {time}', { label, time: clock(limits.resetsAt) }) : tr('The {label} limit is used up', { label }), action: null });
     }
     for (const p of this.host.tracker().procState().failed) {
       // A Codex or OpenCode agent handles its own quick failures; only a long command is worth a notice.
       const external = p.owner?.kind === 'codex' || p.owner?.kind === 'opencode';
       if (external && (p.ms ?? (p.endedAt ?? 0) - p.startedAt) < FG_SHOW_MS) continue;
-      const detail = [external ? oneLine(p.command, 80) : '', p.exit !== null ? `Exit code ${p.exit}` : '', p.summary ?? ''].filter(Boolean).join(' · ') || 'See the log';
-      const text = external ? `Command failed in ${p.owner!.label}` : `${oneLine(p.command, 60)} failed`;
+      const detail = [external ? oneLine(p.command, 80) : '', p.exit !== null ? tr('Exit code {code}', { code: p.exit }) : '', p.summary ?? ''].filter(Boolean).join(' · ') || tr('See the log');
+      const text = external ? tr('Command failed in {label}', { label: p.owner!.label }) : tr('{name} failed', { name: oneLine(p.command, 60) });
       add({ id: `proc:${p.id}`, need: false, text, detail, action: { kind: 'log', target: p.id } });
     }
     for (const a of this.host.failedAgents()) {
-      add({ id: `agent-failed:${a.id}:${a.endedAt}`, need: false, text: `${oneLine(a.name, 60)} failed`, detail: oneLine(a.error, 160), action: { kind: 'agent', target: a.id } });
+      add({ id: `agent-failed:${a.id}:${a.endedAt}`, need: false, text: tr('{name} failed', { name: oneLine(a.name, 60) }), detail: oneLine(a.error, 160), action: { kind: 'agent', target: a.id } });
     }
     if (v.slowFolder) {
       const id = `${FOREVER}${createHash('sha1').update(this.host.cwd).digest('hex').slice(0, 16)}`;
-      add({ id, need: false, text: 'Slow folder: move it into your Linux home', detail: 'This project is on the Windows drive, where file access from WSL is slow. Moving it into your Linux home folder makes everything faster.', action: null });
+      add({ id, need: false, text: tr('Slow folder: move it into your Linux home'), detail: tr('This project is on the Windows drive, where file access from WSL is slow. Moving it into your Linux home folder makes everything faster.'), action: null });
     }
     for (const p of peers.filter((x) => x.state === 'done')) {
-      add({ id: `peer:${p.id}:done:${p.doneAt}`, need: false, text: `${p.name} finished`, detail: 'A turn ended in another session', action: { kind: 'switch', target: p.id } });
+      add({ id: `peer:${p.id}:done:${p.doneAt}`, need: false, text: tr('{name} finished', { name: p.name }), detail: tr('A turn ended in another session'), action: { kind: 'switch', target: p.id } });
     }
-    if (v.compacting) add({ id: 'compacting', need: false, text: 'Compacting the conversation', detail: 'Older turns are being summarized', action: null }, false);
-    else if (v.compactError) add({ id: `compact-failed:${v.compactions}`, need: false, text: 'Compaction failed', detail: oneLine(v.compactError, 120), action: null });
+    if (v.compacting) add({ id: 'compacting', need: false, text: tr('Compacting the conversation'), detail: tr('Older turns are being summarized'), action: null }, false);
+    else if (v.compactError) add({ id: `compact-failed:${v.compactions}`, need: false, text: tr('Compaction failed'), detail: oneLine(v.compactError, 120), action: null });
     else if (v.lastCompact) {
       const c = v.lastCompact;
-      const how = c.trigger === 'handoff' ? 'with a handoff' : c.trigger === 'manual' ? 'by request' : 'automatic';
-      const detail = `${tok(c.pre)}${c.post !== null ? ` → ${tok(c.post)}` : ''} tokens · ${how}`;
-      add({ id: `compacted:${v.compactions}`, need: false, text: 'Context compacted', detail, action: null });
+      const how = c.trigger === 'handoff' ? tr('with a handoff') : c.trigger === 'manual' ? tr('by request') : tr('automatic');
+      const detail = tr('{before}{after} tokens · {how}', { before: tok(c.pre), after: c.post !== null ? ` → ${tok(c.post)}` : '', how });
+      add({ id: `compacted:${v.compactions}`, need: false, text: tr('Context compacted'), detail, action: null });
     }
     if (v.ctx && v.ctx.pct >= CTX_WARN) {
       const band = Math.floor(v.ctx.pct / 10) * 10;
-      const at = v.ctx.compactAt !== null ? ` · compacts at ${v.ctx.compactAt}%` : '';
-      add({ id: `ctx:${band}`, need: false, text: 'Context is filling up', detail: `${v.ctx.pct}% used${at}`, action: null });
+      const detail = v.ctx.compactAt !== null
+        ? tr('{pct}% used · compacts at {threshold}%', { pct: v.ctx.pct, threshold: v.ctx.compactAt })
+        : tr('{pct}% used', { pct: v.ctx.pct });
+      add({ id: `ctx:${band}`, need: false, text: tr('Context is filling up'), detail, action: null });
     }
     if (limits && limits.status !== 'rejected') {
       const near = (key: LimitKey) => {
@@ -282,10 +302,10 @@ export class MapFeed {
         if (!near(key)) continue;
         // The Fable-only window matters only to a session on Fable, and the overall weekly warning covers it.
         if (key === 'seven_day_overage_included' && (!/fable/.test(v.model) || near('seven_day'))) continue;
-        const pct = w.pct !== null ? `${Math.round(w.pct)}% used` : 'Getting close';
+        const pct = w.pct !== null ? tr('{pct}% used', { pct: Math.round(w.pct) }) : tr('Getting close');
         add({
-          id: `limit:${key}:${minute(w.resetsAt)}:${w.pct !== null ? Math.floor(w.pct / 10) : 'w'}`, need: false, text: `Close to the ${LIMIT_LABEL[key]} limit`,
-          detail: `${pct}${w.resetsAt ? ` · resets ${clock(w.resetsAt)}` : ''}`, action: key === 'seven_day_overage_included' ? { kind: 'model', target: this.host.id } : null,
+          id: `limit:${key}:${minute(w.resetsAt)}:${w.pct !== null ? Math.floor(w.pct / 10) : 'w'}`, need: false, text: tr('Close to the {label} limit', { label: LIMIT_LABEL[key]() }),
+          detail: w.resetsAt ? tr('{pct} · resets {time}', { pct, time: clock(w.resetsAt) }) : pct, action: key === 'seven_day_overage_included' ? { kind: 'model', target: this.host.id } : null,
         });
       }
     }

@@ -4,12 +4,13 @@ import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { CACHE_DIR } from './config.ts';
+import { tr } from './i18n.ts';
 import type { SessionGroup } from './protocol.ts';
 
 const DAY = 86400_000;
 export const SUMMARY_BYTES = 32768;
 const member = z.object({ id: z.string(), savedId: z.string().nullable(), name: z.string(), cwd: z.string(), provider: z.enum(['claude', 'codex', 'opencode']), worktree: z.object({ path: z.string(), repo: z.string(), branch: z.string(), sourceCwd: z.string().optional() }).nullable() });
-const group = z.object({ id: z.string(), main: member, children: z.array(member).max(100), entries: z.array(z.object({ seq: z.number(), author: z.string(), text: z.string(), at: z.number() })).max(200), revision: z.number(), read: z.number(), touchedAt: z.number() });
+const group = z.object({ id: z.string(), accountId: z.string().optional(), main: member, children: z.array(member).max(100), entries: z.array(z.object({ seq: z.number(), author: z.string(), text: z.string(), at: z.number() })).max(200), revision: z.number(), read: z.number(), touchedAt: z.number() });
 type Member = SessionGroup['main'];
 
 // Only summaries and membership live here; transcripts and worktrees are never removed by group cleanup.
@@ -30,27 +31,28 @@ export class GroupStore {
   of(id: string) { return this.groups.find((g) => [g.main, ...g.children].some((m) => m.id === id || m.savedId === id)); }
   canAdd(id: string) {
     const g = this.of(id);
-    if (g && g.main.id !== id) throw new Error('Sub-sessions cannot create sub-sessions.');
-    if (g && g.children.length >= 100) throw new Error('This group has reached its sub-session limit.');
-    if (!g && this.groups.length >= 500) throw new Error('Delete an unused group before creating another.');
+    if (g && g.main.id !== id) throw new Error(tr('Sub-sessions cannot create sub-sessions.'));
+    if (g && g.children.length >= 100) throw new Error(tr('This group has reached its sub-session limit.'));
+    if (!g && this.groups.length >= 500) throw new Error(tr('Delete an unused group before creating another.'));
   }
-  add(main: Member, child: Member) {
+  add(main: Member, child: Member, accountId = 'main') {
     this.canAdd(main.id);
     let g = this.of(main.id);
-    if (g && g.main.id !== main.id) throw new Error('Sub-sessions cannot create sub-sessions.');
-    if (this.of(child.id)) throw new Error('This session already belongs to a group.');
+    if (g && (g.accountId ?? 'main') !== accountId) throw new Error(tr('The target session is unavailable in this Claude account.'));
+    if (g && g.main.id !== main.id) throw new Error(tr('Sub-sessions cannot create sub-sessions.'));
+    if (this.of(child.id)) throw new Error(tr('This session already belongs to a group.'));
     if (!g) {
-      g = { id: randomUUID(), main, children: [], entries: [], revision: 0, read: 0, touchedAt: Date.now() };
+      g = { id: randomUUID(), ...(accountId !== 'main' && { accountId }), main, children: [], entries: [], revision: 0, read: 0, touchedAt: Date.now() };
       this.groups.push(g);
     }
     g.children.push(child);
     this.touch(g);
     return g;
   }
-  bind(id: string, savedId: string | null, patch: Pick<Member, 'name' | 'cwd' | 'provider'>) {
+  bind(id: string, savedId: string | null, patch: Pick<Member, 'name' | 'cwd' | 'provider'> & { accountId?: string }) {
     const g = this.of(id) ?? (savedId ? this.of(savedId) : undefined);
     const m = g && [g.main, ...g.children].find((m) => m.id === id || (savedId && m.savedId === savedId));
-    if (!m) return;
+    if (!m || (g?.accountId ?? 'main') !== (patch.accountId ?? 'main')) return;
     if (m.id === id && m.savedId === savedId && m.name === patch.name && m.cwd === patch.cwd && m.provider === patch.provider) return;
     m.name = patch.name;
     m.cwd = patch.cwd;
@@ -62,8 +64,8 @@ export class GroupStore {
   // author: who the entry is signed by when it is not the member itself (the commander writing into id's group).
   append(id: string, text: string, author = id) {
     const g = this.of(id);
-    if (!g) throw new Error('This session does not belong to a group.');
-    if (!text.trim() || Buffer.byteLength(JSON.stringify({ seq: g.revision + 1, author, text, at: Date.now() })) + 2 > SUMMARY_BYTES) throw new Error('Summary entries must fit in 32768 bytes.');
+    if (!g) throw new Error(tr('This session does not belong to a group.'));
+    if (!text.trim() || Buffer.byteLength(JSON.stringify({ seq: g.revision + 1, author, text, at: Date.now() })) + 2 > SUMMARY_BYTES) throw new Error(tr('Summary entries must fit in 32768 bytes.'));
     g.entries.push({ seq: ++g.revision, author, text, at: Date.now() });
     // The main session's own entry is not news to it, unless it still had unread ones.
     if (g.main.id === id && g.read === g.revision - 1) g.read = g.revision;

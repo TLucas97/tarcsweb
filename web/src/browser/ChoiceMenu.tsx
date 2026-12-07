@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { useEffect, useRef, useState } from 'react';
 import type { BrowserChoice } from '../../../server/protocol.ts';
 import { currentSummary, useStore } from '../store.ts';
@@ -8,9 +9,9 @@ import { roveMenu } from '../Menus.tsx';
 const POP = 'brwChoicePop';
 // null clears the pick, so the session's next browser call asks again.
 const ITEMS: [BrowserChoice | null, string, string][] = [
-  [null, 'Ask first', 'The next browser task asks you'],
-  ['background', 'Background', 'This panel, with no window and no focus taken'],
-  ['chrome', 'My Chrome', 'Your own Chrome, through Claude in Chrome'],
+  [null, tr("Ask first"), tr("The next browser task asks you")],
+  ['background', tr("Background##browser"), tr("This panel, with no window and no focus taken")],
+  ['chrome', tr("My Chrome"), tr("Your own Chrome, through Claude in Chrome")],
 ];
 
 // The header's pick for the current session: where its agents' browser work runs. Opens below, right-aligned to the
@@ -55,13 +56,13 @@ export function ChoiceMenu() {
     <>
       <button
         type="button" ref={btnRef} className="brw-agents" popoverTarget={POP} disabled={!id}
-        aria-haspopup="menu" aria-expanded={open} aria-label={`Browser for this session's agents: ${name}`}
-        title={id ? `Where this session's agents browse: ${name}` : 'Open a session first'}
+        aria-haspopup="menu" aria-expanded={open} aria-label={tr("Browser for this session's agents: {name}", { name })}
+        title={id ? tr("Where this session's agents browse: {name}", { name }) : tr("Open a session first")}
       >
         <AgentsIcon /><span className="v">{name}</span><Chev />
       </button>
-      <div className="pop ctx brw-choice-pop" id={POP} popover="auto" ref={popRef} role="menu" aria-label="Browser for this session" onKeyDown={roveMenu}>
-        <div className="pg"><span>Where this session's agents browse</span></div>
+      <div className="pop ctx brw-choice-pop" id={POP} popover="auto" ref={popRef} role="menu" aria-label={tr("Browser for this session")} onKeyDown={roveMenu}>
+        <div className="pg"><span>{tr("Where this session's agents browse")}</span></div>
         {ITEMS.map(([c, n, d]) => (
           <button key={c ?? 'ask'} type="button" className="mi" role="menuitemradio" aria-checked={c === choice} onClick={() => pick(c)}>
             <span className="nm2">{n}</span><small>{d}</small>

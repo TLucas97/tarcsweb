@@ -162,7 +162,15 @@ pub struct Store {
     pub voice_on: bool,
     // Session links by session id; a session without one has no key.
     pub links: HashMap<String, crate::protocol::LinkState>,
+    // Each session's practice block snapshot; null from the server removes it.
+    pub practice: HashMap<String, Practice>,
     cache: VecDeque<(String, SessionState)>,
+}
+
+pub struct Practice {
+    pub view: crate::protocol::PracticeView,
+    // The figure page, kept as one Arc so each frame's spec compare does not copy it.
+    pub figure: Option<Arc<str>>,
 }
 
 impl Store {
@@ -276,6 +284,7 @@ impl Store {
         self.session_settings
             .retain(|id, _| keep.contains(id.as_str()));
         self.links.retain(|id, _| keep.contains(id.as_str()));
+        self.practice.retain(|id, _| keep.contains(id.as_str()));
         roster.sort_by_key(|session| std::cmp::Reverse(session.last_active));
         self.roster = roster;
         let order = std::mem::take(&mut self.tab_order);
@@ -335,7 +344,23 @@ impl Store {
                     self.links.remove(&session_id);
                 }
             },
-            ServerMessage::Settings { settings, .. } => self.settings = Some(settings),
+            ServerMessage::Practice { session_id, view } => match view {
+                Some(view) => {
+                    let figure = view.item.as_ref().map(|item| item.figure.html.as_str());
+                    let kept = self.practice.get(&session_id).and_then(|old| {
+                        old.figure.clone().filter(|html| Some(&**html) == figure)
+                    });
+                    let figure = kept.or_else(|| figure.map(Arc::from));
+                    self.practice.insert(session_id, Practice { view, figure });
+                }
+                None => {
+                    self.practice.remove(&session_id);
+                }
+            },
+            ServerMessage::Settings { settings, .. } => {
+                crate::i18n::set_pt_br(settings.language == crate::protocol::ConfigLanguage::PtBr);
+                self.settings = Some(settings);
+            }
             ServerMessage::Perf { perf, .. } => self.perf = Some(perf),
             ServerMessage::VoiceOn { on, .. } => self.voice_on = on.unwrap_or(false),
             ServerMessage::SettingsResult {
@@ -485,10 +510,10 @@ fn merge_rows<T>(
 }
 
 pub fn dock_status(state: &DockState) -> &'static str {
-    match state {
+    crate::i18n::tr(match state {
         DockState::Working => "Working",
         DockState::Waiting => "Waiting",
         DockState::Done => "Done",
         _ => "Idle",
-    }
+    })
 }

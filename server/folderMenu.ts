@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { tr } from './i18n.ts';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, readFile, rmdir, unlink, writeFile } from 'node:fs/promises';
@@ -92,7 +93,7 @@ function gnome(): Plan {
       '',
     ].join('\n'),
   }));
-  return { note: 'They show under Scripts in the right-click menu.', files, dirs: [], keys: [], reg: null, regFile: null };
+  return { note: tr('They show under Scripts in the right-click menu.'), files, dirs: [], keys: [], reg: null, regFile: null };
 }
 
 const plist = (body: string) =>
@@ -185,7 +186,7 @@ function mac(): Plan {
     });
   }
   return {
-    note: 'They show under Quick Actions when a folder is selected, not on the window background.',
+    note: tr('They show under Quick Actions when a folder is selected, not on the window background.'),
     files, dirs, keys: [], reg: null, regFile: null,
   };
 }
@@ -197,13 +198,13 @@ const regStr = (s: string) => `"${s.replaceAll('\\', '\\\\').replaceAll('"', '\\
 // Explorer runs a hidden VBScript launcher (window style 0), so no console flashes; it calls wsl.exe into this distro.
 async function wsl(): Promise<Plan> {
   const distro = process.env.WSL_DISTRO_NAME;
-  if (!distro) throw new Error('WSL_DISTRO_NAME is not set, so the distro to call is unknown.');
+  if (!distro) throw new Error(tr('WSL_DISTRO_NAME is not set, so the distro to call is unknown.'));
   // Run from a Windows drive, so cmd.exe does not warn about a UNC working folder.
   const got = await run('cmd.exe', ['/d', '/c', 'echo %LOCALAPPDATA%'], '/mnt/c');
   const winBase = got.out.trim();
-  if (!got.ok || !winBase || winBase.includes('%')) throw new Error('Could not find the Windows profile folder (LOCALAPPDATA).');
+  if (!got.ok || !winBase || winBase.includes('%')) throw new Error(tr('Could not find the Windows profile folder (LOCALAPPDATA).'));
   const linBase = (await run('wslpath', ['-u', winBase])).out.trim();
-  if (!linBase) throw new Error(`Could not map ${winBase} to a WSL path.`);
+  if (!linBase) throw new Error(tr('Could not map {path} to a WSL path.', { path: winBase }));
   const winVbs = `${winBase}\\tarcsweb\\open-folder.vbs`;
   const q = (s: string) => `""${s}""`;
   const vbs = [
@@ -225,7 +226,7 @@ async function wsl(): Promise<Plan> {
     '',
   ].join('\r\n');
   return {
-    note: 'On Windows 11 they sit under Show more options.',
+    note: tr('On Windows 11 they sit under Show more options.'),
     files: [{ path: join(linBase, 'tarcsweb/open-folder.vbs'), text: vbs, mode: 0o644, utf16: true }],
     dirs: [join(linBase, 'tarcsweb')], keys: regKeys(), reg, regFile: `${winBase}\\tarcsweb\\folder-menu.reg`,
   };
@@ -279,7 +280,7 @@ export async function folderMenuView(): Promise<FolderMenuView> {
 async function install(p: Plan) {
   const st = await states(p);
   const foreign = st.find((s) => s.exists && !s.ours);
-  if (foreign) throw new Error(`${foreign.name} already exists and was not made by tarcsweb, so nothing was written.`);
+  if (foreign) throw new Error(tr('{name} already exists and was not made by tarcsweb, so nothing was written.', { name: foreign.name }));
   for (const f of p.files) {
     await mkdir(dirname(f.path), { recursive: true });
     await writeFile(f.path, encode(f), { mode: f.mode });
@@ -290,11 +291,11 @@ async function install(p: Plan) {
   await writeFile(regPath, encode({ path: regPath, text: p.reg, mode: 0o644, utf16: true }));
   const done = await run('reg.exe', ['import', p.regFile]);
   await unlink(regPath).catch(() => {});
-  if (!done.ok) throw new Error('reg.exe could not add the Explorer menu items.');
+  if (!done.ok) throw new Error(tr('reg.exe could not add the Explorer menu items.'));
 }
 
 async function uninstall(p: Plan) {
-  for (const k of p.keys) if ((await keyState(k)).ours && !(await run('reg.exe', ['delete', k, '/f'])).ok) throw new Error(`Could not remove ${k}.`);
+  for (const k of p.keys) if ((await keyState(k)).ours && !(await run('reg.exe', ['delete', k, '/f'])).ok) throw new Error(tr('Could not remove {key}.', { key: k }));
   for (const f of p.files) if ((await fileState(f)).ours) await unlink(f.path);
   // rmdir only removes empty folders, so anything else put in a bundle stays.
   for (const d of p.dirs) await rmdir(d).catch(() => {});
@@ -307,7 +308,7 @@ export function setFolderMenu(on: boolean): Promise<string | null> {
   const job = chain.then(async () => {
     try {
       const platform = await detect();
-      if (!platform) return 'This desktop has no supported file manager menu.';
+      if (!platform) return tr('This desktop has no supported file manager menu.');
       const p = await plan(platform);
       await (on ? install(p) : uninstall(p));
       return null;

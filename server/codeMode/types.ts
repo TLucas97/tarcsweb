@@ -37,6 +37,7 @@ export type SearchPathFilter = (path: string) => Promise<boolean>;
 export type Decision = { allow: true; input: Record<string, unknown>; context: string[]; searchPathAllowed?: SearchPathFilter; searchNote?: () => string | undefined } | { allow: false; message: string; context: string[] };
 
 export type GateContext = {
+  accountId?: string;
   cwd: string;
   mode: Mode;
   sessionId: string;

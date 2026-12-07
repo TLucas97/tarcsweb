@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useSyncExternalStore } from 'react';
 import type { MachineFacts } from '../../server/protocol.ts';
 import { isLite, perfChosen, subscribe as onPerf } from './perf.ts';
@@ -56,11 +57,11 @@ export function assess(): { score: number; reason: string } {
   const score = memory.points + cpu.points + (software ? POINTS.softwareGl : 0) + (rosetta ? POINTS.rosetta : 0);
 
   const has: string[] = [];
-  if (memory.points) has.push(`${gb(memory.value)} GB of memory`);
-  if (cpu.points) has.push(`${cpu.value} processor ${cpu.value === 1 ? 'core' : 'cores'}`);
-  if (software) has.push('no graphics acceleration');
-  const list = has.length > 1 ? `${has.slice(0, -1).join(', ')} and ${has.at(-1)}` : has[0];
-  const parts = [list && `This computer has ${list}.`, rosetta && 'tarcsweb is running through Rosetta.'].filter(Boolean);
+  if (memory.points) has.push(tr('{n} GB of memory', { n: gb(memory.value) }));
+  if (cpu.points) has.push(tr(cpu.value === 1 ? '{n} processor core' : '{n} processor cores', { n: cpu.value }));
+  if (software) has.push(tr('no graphics acceleration'));
+  const list = has.length > 1 ? tr('{items} and {last}', { items: has.slice(0, -1).join(', '), last: has[has.length - 1] }) : has[0];
+  const parts = [list && tr('This computer has {list}.', { list }), rosetta && tr('tarcsweb is running through Rosetta.')].filter(Boolean);
   return { score, reason: parts.join(' ') };
 }
 
@@ -124,7 +125,7 @@ function startMonitor() {
   // Loaded on demand: the observer and its listeners are not needed for anyone who never gets this far.
   void import('./lagMonitor.ts').then(({ watchLag }) => {
     if (stopped || !eligible()) return;
-    stopMonitor = watchLag(() => offer('tarcsweb has been stuttering on this computer.'));
+    stopMonitor = watchLag(() => offer(tr('tarcsweb has been stuttering on this computer.')));
   });
 }
 
@@ -149,6 +150,6 @@ if (force) {
   idle(() => {
     softwareGl = probeGl();
     const real = assess().reason;
-    setSuggestion(force === 'stutter' ? 'tarcsweb has been stuttering on this computer.' : real || 'This computer has 4 GB of memory and no graphics acceleration.');
+    setSuggestion(force === 'stutter' ? tr('tarcsweb has been stuttering on this computer.') : real || tr('This computer has 4 GB of memory and no graphics acceleration.'));
   });
 }

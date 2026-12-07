@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use super::menus::AiSearch;
 use crate::{
     conversation::local_time,
@@ -174,13 +175,13 @@ impl Desktop {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(if let Some(folder) = &folder {
-                    format!("Search sessions in {}…", basename(folder))
+                    trf("Search sessions in {folder}…", &[("folder", &basename(folder))])
                 } else if transfer.is_some() {
-                    "Pick a folder, or type a path…".to_owned()
+                    tr("Pick a folder, or type a path…").to_owned()
                 } else if folder_picker {
-                    "Choose a folder…".to_owned()
+                    tr("Choose a folder…").to_owned()
                 } else {
-                    "Switch session…".to_owned()
+                    tr("Switch session…").to_owned()
                 })
                 .default_value(query.clone())
         });
@@ -198,7 +199,7 @@ impl Desktop {
             focus: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(2, 6)
-                    .placeholder("For example, take the deploy work there")
+                    .placeholder(tr("For example, take the deploy work there"))
             }),
         });
         let view = cx.new(|cx: &mut Context<SessionSwitcher>| {
@@ -472,7 +473,7 @@ impl SessionSwitcher {
             .enumerate()
             .map(|(i, folder)| {
                 let name = basename(&folder.path);
-                pick(&folder.path, name, folder.branch.clone(), (i == 0).then_some("Recent folders"))
+                pick(&folder.path, name, folder.branch.clone(), (i == 0).then_some(tr("Recent folders")))
             })
             .collect();
         if !tokens.is_empty() {
@@ -487,7 +488,7 @@ impl SessionSwitcher {
                 .collect();
             with_sessions.sort_by_key(|cwd| tier(basename(cwd)));
             rows.extend(with_sessions.into_iter().enumerate().map(|(i, cwd)| {
-                pick(cwd, basename(cwd), None, (i == 0).then_some("Folders with sessions"))
+                pick(cwd, basename(cwd), None, (i == 0).then_some(tr("Folders with sessions")))
             }));
             let hits: Vec<_> = app
                 .panel_ui
@@ -500,11 +501,11 @@ impl SessionSwitcher {
             // A folder named exactly what was typed is the likely target, so it goes first.
             let (exact, rest): (Vec<_>, Vec<_>) = hits.into_iter().partition(|dir| fold(&dir.name) == query);
             let best = exact.into_iter().enumerate().map(|(i, dir)| {
-                pick(&dir.path, &dir.name, dir.branch.clone(), (i == 0).then_some("Best match"))
+                pick(&dir.path, &dir.name, dir.branch.clone(), (i == 0).then_some(tr("Best match")))
             });
             rows.splice(0..0, best.collect::<Vec<_>>());
             rows.extend(rest.into_iter().enumerate().map(|(i, dir)| {
-                pick(&dir.path, &dir.name, dir.branch.clone(), (i == 0).then_some("Found in home"))
+                pick(&dir.path, &dir.name, dir.branch.clone(), (i == 0).then_some(tr("Found in home")))
             }));
         }
         let computer = Path::new(home)
@@ -516,14 +517,15 @@ impl SessionSwitcher {
         let roots = [(home, "Home"), (computer, "Computer")];
         let roots: Vec<_> = roots
             .into_iter()
-            .filter(|(path, name)| Path::new(path).is_absolute() && has(&format!("{name} {path}")))
+            .filter(|(path, name)| Path::new(path).is_absolute() &&
+                (has(&format!("{name} {path}")) || has(&format!("{} {path}", tr(name)))))
             .collect();
         rows.extend(roots.into_iter().enumerate().map(|(i, (path, name))| Row::Pick {
             path: path.to_owned(),
-            name: name.to_owned(),
+            name: tr(name).to_owned(),
             branch: None,
             count: 0,
-            section: (i == 0).then_some("Browse"),
+            section: (i == 0).then_some(tr("Browse")),
         }));
         rows
     }
@@ -689,9 +691,9 @@ impl SessionSwitcher {
         let add_ai = |rows: &mut Vec<Row>| {
             if self.offers_ai() {
                 rows.push(Row::Ai(if self.waiting_for_ai {
-                    "Asking AI…".to_owned()
+                    tr("Asking AI…").to_owned()
                 } else {
-                    format!("Ask AI: “{}”", self.query)
+                    trf("Ask AI: “{query}”", &[("query", &self.query)])
                 }));
             }
         };
@@ -723,7 +725,7 @@ impl SessionSwitcher {
                 nested: false,
             }));
             add_ai(&mut rows);
-            if !self.archived && app.store.current.is_some() && matches("Back to Start", None, "") {
+            if !self.archived && app.store.current.is_some() && (matches("Back to Start", None, "") || matches(tr("Back to Start"), None, "")) {
                 rows.push(Row::BackToStart);
             }
             if !self.archived {
@@ -788,7 +790,7 @@ impl SessionSwitcher {
             nested: false,
         }));
         add_ai(&mut rows);
-        if app.store.current.is_some() && matches("Back to Start", None, "") {
+        if app.store.current.is_some() && (matches("Back to Start", None, "") || matches(tr("Back to Start"), None, "")) {
             rows.push(Row::BackToStart);
         }
         rows.push(Row::New);
@@ -862,12 +864,12 @@ impl SessionSwitcher {
         let placeholder = self
             .page
             .as_ref()
-            .map(|page| format!("Search sessions in {}…", basename(page)))
+            .map(|page| trf("Search sessions in {folder}…", &[("folder", &basename(page))]))
             .unwrap_or_else(|| {
                 if self.archived {
-                    "Search archived…".to_owned()
+                    tr("Search archived…").to_owned()
                 } else {
-                    "Switch session…".to_owned()
+                    tr("Switch session…").to_owned()
                 }
             });
         self.input.update(cx, |input, cx| {
@@ -949,15 +951,15 @@ impl SessionSwitcher {
                             });
                         }
                         RowAction::Archive => app.confirm_session_change(
-                            "Archive session?",
-                            "The session closes and its history moves to Archived.",
+                            tr("Archive session?"),
+                            tr("The session closes and its history moves to Archived."),
                             ClientMessage::Archive { id, archived: true },
                             window,
                             cx,
                         ),
                         RowAction::Delete => app.confirm_session_change(
-                            "Delete session forever?",
-                            "Its history is removed from the session list and resume.",
+                            tr("Delete session forever?"),
+                            tr("Its history is removed from the session list and resume."),
                             ClientMessage::Delete { id, worktree: None },
                             window,
                             cx,
@@ -1049,6 +1051,12 @@ impl SessionSwitcher {
 
 impl Render for SessionSwitcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::display_time::render(window, cx, |window, cx| self.render_content(window, cx))
+    }
+}
+
+impl SessionSwitcher {
+    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let transfer_ready = self.transfer_ready(cx);
         let app = self.desktop.read(cx);
         let p = app.palette;
@@ -1067,7 +1075,7 @@ impl Render for SessionSwitcher {
             .as_ref()
             .and_then(|ai| match ai.result.as_ref()? {
                 Err(error) => Some(error.clone()),
-                Ok(hits) if hits.is_empty() => Some("No session fits".to_owned()),
+                Ok(hits) if hits.is_empty() => Some(tr("No session fits").to_owned()),
                 _ => None,
             });
         let indexing = app.panel_ui.search.as_ref().is_some_and(|search| {
@@ -1114,7 +1122,7 @@ impl Render for SessionSwitcher {
             .id("session-switcher")
             .key_context("SessionSwitcher")
             .role(Role::Group)
-            .aria_label("Sessions")
+            .aria_label(tr("Sessions"))
             .bg(p.surface)
             .rounded(px(14.))
             .overflow_hidden()
@@ -1164,7 +1172,7 @@ impl Render for SessionSwitcher {
                                 .bg(p.soft)
                                 .text_size(meta_size)
                                 .text_color(p.muted)
-                                .child("Take to a new session"),
+                                .child(tr("Take to a new session")),
                         )
                     })
                     .child(
@@ -1173,10 +1181,10 @@ impl Render for SessionSwitcher {
                             .text_size(px(16.))
                             .flex_1()
                             .min_w_0()
-                            .aria_label(if self.folder_picker { "Search folders" } else { "Search sessions" }),
+                            .aria_label(if self.folder_picker { tr("Search folders") } else { tr("Search sessions") }),
                     )
                     .when(self.folder_picker && self.transfer.is_none(), |bar| bar.child(
-                        Button::new("browse-folders").cursor_pointer().ghost().small().label("Browse…")
+                        Button::new("browse-folders").cursor_pointer().ghost().small().label(tr("Browse…"))
                             .disabled(!writable)
                             .on_click(cx.listener(|view, _, window, cx| {
                                 window.close_dialog(cx);
@@ -1192,7 +1200,7 @@ impl Render for SessionSwitcher {
                                 .rounded(px(8.))
                                 .when(self.grouped, |b| b.custom(pressed()).bg(p.fill))
                                 .icon(IconName::Folder)
-                                .label("Folders")
+                                .label(tr("Folders"))
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.grouped = !view.grouped;
                                     view.desktop.update(cx, |app, _| {
@@ -1217,7 +1225,7 @@ impl Render for SessionSwitcher {
                                 .font_weight(gpui::FontWeight::NORMAL)
                                 .text_color(p.muted)
                                 .icon(IconName::Plus)
-                                .label("New")
+                                .label(tr("New"))
                                 .disabled(!writable)
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     window.close_dialog(cx);
@@ -1241,13 +1249,13 @@ impl Render for SessionSwitcher {
                                     .font_weight(gpui::FontWeight::NORMAL)
                                     .text_color(if self.archived { p.on_fill } else { p.muted })
                                     .icon(chrome_icon(IconName::Archive))
-                                    .accessibility_label(format!(
-                                        "Archived sessions, {archived_count}"
+                                    .accessibility_label(trf(
+                                        "Archived sessions, {count}", &[("count", &archived_count)],
                                     ))
                                     .when(self.archived, |b| {
                                         b.custom(pressed()).bg(p.fill).border_color(p.fill)
                                     })
-                                    .child("Archived")
+                                    .child(tr("Archived"))
                                     .child(
                                         div()
                                             .text_color(if self.archived {
@@ -1269,7 +1277,7 @@ impl Render for SessionSwitcher {
                             .small()
                             .ghost()
                             .child(kbd("esc"))
-                            .accessibility_label("Close")
+                            .accessibility_label(tr("Close"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     ),
             )
@@ -1284,8 +1292,8 @@ impl Render for SessionSwitcher {
                     .border_b_1()
                     .border_color(p.soft)
                     .child(kit::labeled(
-                        "Focus for the new session",
-                        kit::text_area(&transfer.focus, "Focus for the new session", false, p, window, cx)
+                        tr("Focus for the new session"),
+                        kit::text_area(&transfer.focus, tr("Focus for the new session"), false, p, window, cx)
                             .min_h(px(64.))
                             .max_h(px(160.)),
                         p,
@@ -1305,7 +1313,7 @@ impl Render for SessionSwitcher {
                                     .gap(px(4.))
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .children(transfer.folder.as_ref().map(|_| "Folder"))
+                                    .children(transfer.folder.as_ref().map(|_| tr("Folder")))
                                     .children(transfer.folder.as_ref().map(|folder| {
                                         div()
                                             .min_w_0()
@@ -1316,7 +1324,7 @@ impl Render for SessionSwitcher {
                                     })),
                             )
                             .child(
-                                kit::primary_button("handoff-open", "Write handoff and open session", p, cx)
+                                kit::primary_button("handoff-open", tr("Write handoff and open session"), p, cx)
                                     .flex_none()
                                     .h(px(30.))
                                     .px(px(12.))
@@ -1338,7 +1346,7 @@ impl Render for SessionSwitcher {
                             .small()
                             .ghost()
                             .icon(IconName::ChevronLeft)
-                            .accessibility_label("Back")
+                            .accessibility_label(tr("Back"))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.page = None;
                                 view.reset(window, cx);
@@ -1358,8 +1366,8 @@ impl Render for SessionSwitcher {
                     .id("switcher-rows")
                     .role(Role::ListBox)
                     .aria_label(self.page.as_ref().map_or_else(
-                        || "Sessions".to_owned(),
-                        |folder| format!("Sessions in {}", basename(folder)),
+                        || tr("Sessions").to_owned(),
+                        |folder| trf("Sessions in {folder}", &[("folder", &basename(folder))]),
                     ))
                     // Web `.pal` caps at 560px, so the transfer form takes its height from the list.
                     .max_h(px(if self.transfer.is_some() { 303. } else { 457. }))
@@ -1373,9 +1381,9 @@ impl Render for SessionSwitcher {
                                 .p(px(10.))
                                 .text_color(p.muted)
                                 .child(if self.archived {
-                                    "No archived sessions"
+                                    tr("No archived sessions")
                                 } else {
-                                    "Nothing matches"
+                                    tr("Nothing matches")
                                 }),
                         )
                     })
@@ -1384,34 +1392,34 @@ impl Render for SessionSwitcher {
                             return div()
                                 .id(("switcher-heading", i))
                                 .role(Role::Heading)
-                                .aria_label("AI picks")
+                                .aria_label(tr("AI picks"))
                                 .px(px(12.))
                                 .py(px(4.))
                                 .text_size(meta_size)
                                 .text_color(p.muted)
-                                .child("AI picks")
+                                .child(tr("AI picks"))
                                 .into_any_element();
                         }
                         let selected = i == index;
                         let pick = row.clone();
                         let name = match &row {
                             Row::Folder { path, count, .. } => {
-                                format!("{}, {count} sessions", basename(path))
+                                trf("{folder}, {count} sessions", &[("folder", &basename(path)), ("count", &count)])
                             }
                             Row::Session { entry, .. } => {
                                 let status = if entry.closed {
-                                    "Closed"
+                                    tr("Closed")
                                 } else {
                                     crate::state::dock_status(&entry.state)
                                 };
                                 format!("{}, {status}", entry.name)
                             }
-                            Row::Start(path) => format!("New session in {}", basename(path)),
+                            Row::Start(path) => trf("New session in {folder}", &[("folder", &basename(path))]),
                             Row::Pick { path, name, count, .. } => {
-                                format!("{name}, {}, {count} sessions", path_label(path, &home))
+                                trf("{name}, {path}, {count} sessions", &[("name", &name), ("path", &path_label(path, &home)), ("count", &count)])
                             }
-                            Row::BackToStart => "Back to Start".to_owned(),
-                            Row::New => "New session".to_owned(),
+                            Row::BackToStart => tr("Back to Start").to_owned(),
+                            Row::New => tr("New session").to_owned(),
                             Row::Ai(label) => label.clone(),
                             Row::AiHeading => unreachable!(),
                         };
@@ -1470,9 +1478,9 @@ impl Render for SessionSwitcher {
                                         .ghost()
                                         .icon(chrome_icon(IconName::Folder).text_color(tint))
                                         .accessibility_label(if opened {
-                                            "Collapse folder"
+                                            tr("Collapse folder")
                                         } else {
-                                            "Expand folder"
+                                            tr("Expand folder")
                                         })
                                         .disabled(!self.query.is_empty())
                                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -1503,9 +1511,8 @@ impl Render for SessionSwitcher {
                                         .text_color(p.muted)
                                         .child(path_label(&create, &home)),
                                 )
-                                .child(div().text_size(meta_size).text_color(muted).child(format!(
-                                    "{count} session{}",
-                                    if count == 1 { "" } else { "s" }
+                                .child(div().text_size(meta_size).text_color(muted).child(trf(
+                                    if count == 1 { "{n} session" } else { "{n} sessions" }, &[("n", &count)],
                                 )))
                                 .when(selected, |line| {
                                     line.child(
@@ -1520,7 +1527,7 @@ impl Render for SessionSwitcher {
                                             .border_color(p.line)
                                             .text_size(meta_size)
                                             .icon(IconName::Plus)
-                                            .label("New")
+                                            .label(tr("New"))
                                             .disabled(!writable)
                                             .on_click(cx.listener(move |view, _, window, cx| {
                                                 cx.stop_propagation();
@@ -1540,7 +1547,7 @@ impl Render for SessionSwitcher {
                                         .xsmall()
                                         .ghost()
                                         .icon(IconName::ChevronRight)
-                                        .accessibility_label("Show sessions in folder")
+                                        .accessibility_label(tr("Show sessions in folder"))
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             cx.stop_propagation();
                                             view.open_folder(enter.clone(), window, cx);
@@ -1573,7 +1580,7 @@ impl Render for SessionSwitcher {
                                 let side = if current {
                                     "current".to_owned()
                                 } else if entry.state == DockState::Waiting {
-                                    "needs approval".to_owned()
+                                    tr("needs approval").to_owned()
                                 } else if entry.state == DockState::Working {
                                     String::new()
                                 } else {
@@ -1587,18 +1594,18 @@ impl Render for SessionSwitcher {
                                     }
                                 });
                                 let actions = [
-                                    ("Close (alt W)", IconName::Close, RowAction::Close),
-                                    ("Rename (alt R)", IconName::Pencil, RowAction::Rename),
+                                    (tr("Close (alt W)"), IconName::Close, RowAction::Close),
+                                    (tr("Rename (alt R)"), IconName::Pencil, RowAction::Rename),
                                     (
                                         if entry.archived {
-                                            "Unarchive (alt A)"
+                                            tr("Unarchive (alt A)")
                                         } else {
-                                            "Archive (alt A)"
+                                            tr("Archive (alt A)")
                                         },
                                         IconName::Archive,
                                         RowAction::Archive,
                                     ),
-                                    ("Delete (alt Backspace)", IconName::Trash, RowAction::Delete),
+                                    (tr("Delete (alt Backspace)"), IconName::Trash, RowAction::Delete),
                                 ];
                                 let renaming = self.editing.as_ref().filter(|(id, _, _)| *id == entry.id);
                                 let spacer = renaming.is_none();
@@ -1616,7 +1623,7 @@ impl Render for SessionSwitcher {
                                             .id("rename-session")
                                             .flex_1()
                                             .min_w_0()
-                                            .child(Input::new(input).small().aria_label("Session name"))
+                                            .child(Input::new(input).small().aria_label(tr("Session name")))
                                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                             .into_any_element(),
                                         None => div()
@@ -1735,7 +1742,7 @@ impl Render for SessionSwitcher {
                                     .text_color(p.muted).child(path_label(&path, &home))),
                             Row::Start(path) => line
                                 .child(chrome_icon(IconName::Plus))
-                                .child(format!("New session in {}", basename(&path))),
+                                .child(trf("New session in {folder}", &[("folder", &basename(&path))])),
                             Row::Pick { path, name, branch, count, section } => {
                                 let tint = app.folder_color(&path).unwrap_or(p.muted);
                                 let again = Row::Pick { path: path.clone(), name: name.clone(), branch: branch.clone(), count, section };
@@ -1768,7 +1775,7 @@ impl Render for SessionSwitcher {
                                     }))
                                     .when(count > 0, |line| {
                                         line.child(div().flex_none().text_size(meta_size).text_color(muted).child(
-                                            format!("{count} session{}", if count == 1 { "" } else { "s" }),
+                                            trf(if count == 1 { "{n} session" } else { "{n} sessions" }, &[("n", &count)]),
                                         ))
                                     })
                                     .when(selected && count > 0, |line| {
@@ -1785,7 +1792,7 @@ impl Render for SessionSwitcher {
                                                 .text_size(meta_size)
                                                 .text_color(p.muted)
                                                 .icon(IconName::Plus)
-                                                .label("New")
+                                                .label(tr("New"))
                                                 .on_click(cx.listener(move |view, _, window, cx| {
                                                     cx.stop_propagation();
                                                     view.run(again.clone(), RowAction::Open, None, window, cx);
@@ -1796,15 +1803,15 @@ impl Render for SessionSwitcher {
                             }
                             Row::BackToStart => line
                                 .child(chrome_icon(IconName::ChevronLeft))
-                                .child("Back to Start"),
+                                .child(tr("Back to Start")),
                             Row::New => line
                                 .child(chrome_icon(IconName::Plus).text_color(p.muted))
                                 .child(
                                     div().flex_1().min_w_0().truncate().text_color(p.muted).child(
                                         if self.query.is_empty() {
-                                            "New session".to_owned()
+                                            tr("New session").to_owned()
                                         } else {
-                                            format!("New session “{}”", self.query)
+                                            trf("New session “{query}”", &[("query", &self.query)])
                                         },
                                     ),
                                 )
@@ -1835,7 +1842,7 @@ impl Render for SessionSwitcher {
                         } else if earlier == Some(i) {
                             div().child(div().id("earlier-heading").role(Role::Heading)
                                 .px(px(12.)).pt(px(8.)).pb(px(4.))
-                                .text_size(caption_size).text_color(muted).child("Earlier"))
+                                .text_size(caption_size).text_color(muted).child(tr("Earlier")))
                                 .child(line).into_any_element()
                         } else {
                             line
@@ -1861,7 +1868,7 @@ impl Render for SessionSwitcher {
                         .pb(px(5.))
                         .text_size(meta_size)
                         .text_color(p.muted)
-                        .child("Indexing past conversations…"),
+                        .child(tr("Indexing past conversations…")),
                 )
             })
             .child(
@@ -1907,7 +1914,7 @@ impl Render for SessionSwitcher {
                                 .gap(px(4.))
                                 .mr(px(2.))
                                 .child(kbd(key))
-                                .child(label)
+                                .child(tr(label))
                         }),
                     ),
             )
@@ -1955,8 +1962,32 @@ pub(super) fn clock(milliseconds: f64) -> Option<String> {
 
 pub(crate) fn relative_session_time(at: i64, now: i64) -> String {
     let minutes = now.saturating_sub(at) / 60_000;
+    let label = session_time_label(at, now);
+    if minutes < 60 {
+        crate::display_time::elapsed(at as f64, now as f64, 60_000.);
+    } else if minutes <= 50 * 60 {
+        let mut cursor = now;
+        let end = at.saturating_add(3001 * 60_000);
+        while cursor < end {
+            let mut next = local_time::next_midnight(cursor).unwrap_or(end).min(end);
+            if local_time::same_day(at as f64, cursor as f64) {
+                let hours = (cursor - at) / 3_600_000;
+                next = next.min(at.saturating_add((hours + 1) * 3_600_000));
+            }
+            if session_time_label(at, next) != label {
+                crate::display_time::change_at(next as f64);
+                break;
+            }
+            cursor = next;
+        }
+    }
+    label
+}
+
+fn session_time_label(at: i64, now: i64) -> String {
+    let minutes = now.saturating_sub(at) / 60_000;
     match minutes {
-        ..=0 => "now".to_owned(),
+        ..=0 => tr("now").to_owned(),
         1..=59 => format!("{minutes}m"),
         _ => {
             let at = local_time::month_day(at as f64);
@@ -1970,7 +2001,7 @@ pub(crate) fn relative_session_time(at: i64, now: i64) -> String {
                     at == local_time::month_day((now - (hour + 12) * 3_600_000) as f64)
                 })
             {
-                return "yesterday".to_owned();
+                return tr("yesterday").to_owned();
             }
             at.unwrap_or_else(|| format!("{}d", minutes / 1440))
         }

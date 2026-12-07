@@ -1,10 +1,14 @@
 use gpui::{Bounds, Corners, Pixels, RenderImage, Styled, Window, canvas};
-use image::{Frame, Rgba, RgbaImage};
+use image::{Frame, RgbaImage};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+/// Backdrops kept for recent window sizes, so resizing back or restoring skips the raster.
+const KEEP: usize = 3;
 
 #[derive(Default, Clone)]
 pub(crate) struct CarbonBackground {
-    root: Rc<RefCell<Option<Raster>>>,
+    /// Newest first; the first one is on screen and the only one in the sprite atlas.
+    root: Rc<RefCell<Vec<Raster>>>,
     // Top and bottom transcript fades, painted from the same pixels so they blend into the backdrop.
     fades: Rc<RefCell<[Option<Fade>; 2]>>,
 }
@@ -30,19 +34,26 @@ impl CarbonBackground {
             move |bounds, (), window, _| {
                 let scale = window.scale_factor();
                 let mut cached = cached.borrow_mut();
-                if cached
-                    .as_ref()
-                    .is_none_or(|raster| raster.bounds != bounds || raster.scale != scale)
-                {
-                    let Some(image) = raster(bounds, bounds, scale, None) else {
-                        return;
+                let hit = cached
+                    .iter()
+                    .position(|raster| raster.bounds == bounds && raster.scale == scale);
+                if hit != Some(0) {
+                    let next = match hit {
+                        Some(index) => cached.remove(index),
+                        None => {
+                            let Some(image) = raster(bounds, bounds, scale, None, None) else {
+                                return;
+                            };
+                            Raster { bounds, scale, image }
+                        }
                     };
-                    let image = Raster { bounds, scale, image };
-                    if let Some(previous) = cached.replace(image) {
-                        let _ = window.drop_image(previous.image);
+                    if let Some(previous) = cached.first() {
+                        let _ = window.drop_image(previous.image.clone());
                     }
+                    cached.insert(0, next);
+                    cached.truncate(KEEP);
                 }
-                if let Some(raster) = cached.as_ref() {
+                if let Some(raster) = cached.first() {
                     let _ = window.paint_image(
                         bounds,
                         bounds,
@@ -60,9 +71,11 @@ impl CarbonBackground {
 
     /// Paints `band` with the backdrop's own pixels, fading to clear; false until the backdrop has painted once.
     pub(crate) fn paint_fade(&self, band: Bounds<Pixels>, opaque_top: bool, window: &mut Window) -> bool {
-        let Some(root) = self.root.borrow().as_ref().map(|raster| raster.bounds) else {
+        let roots = self.root.borrow();
+        let Some(current) = roots.first() else {
             return false;
         };
+        let root = current.bounds;
         let scale = window.scale_factor();
         let slot = usize::from(!opaque_top);
         let mut fades = self.fades.borrow_mut();
@@ -70,7 +83,8 @@ impl CarbonBackground {
             .as_ref()
             .is_none_or(|fade| fade.band != band || fade.root != root || fade.scale != scale)
         {
-            let Some(image) = raster(root, band, scale, Some(opaque_top)) else {
+            let source = (current.scale == scale).then_some(&*current.image);
+            let Some(image) = raster(root, band, scale, Some(opaque_top), source) else {
                 return false;
             };
             if let Some(previous) = fades[slot].replace(Fade { band, root, scale, image }) {
@@ -85,7 +99,14 @@ impl CarbonBackground {
 }
 
 /// Rasterizes `area` of the backdrop laid out over `root`; `fade` ramps alpha to clear (Some(true) = opaque at top).
-fn raster(root: Bounds<Pixels>, area: Bounds<Pixels>, scale: f32, fade: Option<bool>) -> Option<Arc<RenderImage>> {
+/// `source`, the backdrop already rasterized over all of `root`, lends its pixels when it covers `area`.
+fn raster(
+    root: Bounds<Pixels>,
+    area: Bounds<Pixels>,
+    scale: f32,
+    fade: Option<bool>,
+    source: Option<&RenderImage>,
+) -> Option<Arc<RenderImage>> {
     let width = f32::from(root.size.width);
     let height = f32::from(root.size.height);
     let left = (f32::from(area.left()) * scale).round();
@@ -97,12 +118,37 @@ fn raster(root: Bounds<Pixels>, area: Bounds<Pixels>, scale: f32, fade: Option<b
     }
     let origin_x = left - (f32::from(root.left()) * scale).round();
     let origin_y = top - (f32::from(root.top()) * scale).round();
+    // Straight alpha: gpui premultiplies sprite samples itself.
+    let alpha = move |row: u32| {
+        fade.map_or(255, |opaque_top| {
+            let t = (row as f32 + 0.5) / rows as f32;
+            ((if opaque_top { 1. - t } else { t }) * 255.).round() as u8
+        })
+    };
+    let stride = columns as usize * 4;
+    let mut buffer = vec![0; stride * rows as usize];
+
+    let covered = source.filter(|source| {
+        let size = source.size(0);
+        origin_x >= 0. && origin_y >= 0.
+            && origin_x as u32 + columns <= size.width.0 as u32
+            && origin_y as u32 + rows <= size.height.0 as u32
+    });
+    if let Some((bytes, pitch)) = covered.and_then(|source| Some((source.as_bytes(0)?, source.size(0).width.0 as usize * 4))) {
+        for (row, line) in buffer.chunks_exact_mut(stride).enumerate() {
+            let start = (origin_y as usize + row) * pitch + origin_x as usize * 4;
+            line.copy_from_slice(&bytes[start..start + stride]);
+            let alpha = alpha(row as u32);
+            line.as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel[3] = alpha);
+        }
+        return Some(Arc::new(RenderImage::new([Frame::new(RgbaImage::from_raw(columns, rows, buffer)?)])));
+    }
 
     let (base_x, base_up) = 165_f32.to_radians().sin_cos();
     let (grain_x, grain_up) = 115_f32.to_radians().sin_cos();
     let base_length = base_x * width - base_up * height;
     let pixel = 1. / scale;
-    let bgra = RgbaImage::from_fn(columns, rows, |column, row| {
+    let paint = move |column: u32, row: u32| {
         let device_x = origin_x as u32 + column;
         let device_y = origin_y as u32 + row;
         let x = (device_x as f32 + 0.5) * pixel;
@@ -129,17 +175,28 @@ fn raster(root: Bounds<Pixels>, area: Bounds<Pixels>, scale: f32, fade: Option<b
             }
             color as u8
         };
-        // Straight alpha: gpui premultiplies sprite samples itself.
-        let alpha = fade.map_or(255, |opaque_top| {
-            let t = (row as f32 + 0.5) / rows as f32;
-            ((if opaque_top { 1. - t } else { t }) * 255.).round() as u8
-        });
-        Rgba([
+        [
             channel(20., 13., 16., 210.),
             channel(17., 11., 13., 190.),
             channel(15., 10., 12., 170.),
-            alpha,
-        ])
+            alpha(row),
+        ]
+    };
+    // Bands of rows on every core: a full-window raster blocks the frame it is drawn in.
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(rows as usize);
+    let band = (rows as usize).div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (index, chunk) in buffer.chunks_mut(band * stride).enumerate() {
+            let paint = &paint;
+            scope.spawn(move || {
+                for (offset, line) in chunk.chunks_exact_mut(stride).enumerate() {
+                    let row = (index * band + offset) as u32;
+                    for (column, out) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        *out = paint(column as u32, row);
+                    }
+                }
+            });
+        }
     });
-    Some(Arc::new(RenderImage::new([Frame::new(bgra)])))
+    Some(Arc::new(RenderImage::new([Frame::new(RgbaImage::from_raw(columns, rows, buffer)?)])))
 }

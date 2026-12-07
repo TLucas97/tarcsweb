@@ -162,9 +162,9 @@ impl Appearance {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Light => "Light",
-            Self::Dark => "Dark",
-            Self::Carbon => "Carbon",
+            Self::Light => crate::i18n::tr("Light"),
+            Self::Dark => crate::i18n::tr("Dark"),
+            Self::Carbon => crate::i18n::tr("Carbon"),
         }
     }
 

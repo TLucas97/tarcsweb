@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::{
     protocol::{ClientMessage, GroupState, SessionSummary},
     shell::Desktop,
@@ -106,7 +107,7 @@ impl Desktop {
                                 .find(|member| {
                                     member.id == id || member.saved_id.as_deref() == Some(id)
                                 })
-                                .map_or("Former session", |member| member.name.as_str());
+                                .map_or(tr("Former session"), |member| member.name.as_str());
                             format!("**{name}:** {rest}")
                         })
                         .collect::<Vec<_>>()
@@ -119,16 +120,16 @@ impl Desktop {
                     let text: gpui::SharedString = super::markdown::typed_source(&named).into();
                     frame(
                         "group-summary",
-                        "Shared summary",
+                        tr("Shared summary"),
                         excerpt,
-                        "Added since you last read it",
+                        tr("Added since you last read it"),
                         super::action("read-group-summary", "Read the shared summary")
-                            .label("Read")
+                            .label(tr("Read##verb"))
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 if app.is_selected(&session) {
                                     app.store.group_summaries.remove(&session);
                                     super::open_reader(
-                                        "Shared group summary",
+                                        tr("Shared group summary"),
                                         text.clone(),
                                         palette,
                                         scale,
@@ -143,11 +144,11 @@ impl Desktop {
                 .children(cleanup.map(|date| {
                     frame(
                         "group-cleanup",
-                        "Group cleanup",
+                        tr("Group cleanup"),
                         date,
-                        "Removes the group and shared summary. Keeps its sessions.",
+                        tr("Removes the group and shared summary. Keeps its sessions."),
                         super::action("keep-group", "Keep group")
-                            .label("Keep group")
+                            .label(tr("Keep group"))
                             .disabled(!self.can_write())
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 if app.can_write() {
@@ -181,7 +182,7 @@ impl Desktop {
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(format!("To agent {name}")),
+                            .child(trf("To agent {name}", &[("name", &name)])),
                     )
                     .child(super::markdown_view(
                         "agent-message",
@@ -206,13 +207,13 @@ impl Desktop {
             let path = rest.lines().next().unwrap_or_default();
             let path = path.strip_suffix('.').unwrap_or(path);
             let body = text.split_once("\n\n").map_or("", |(_, body)| note_body(body));
-            ("Handoff", Some(path), title_of(body, "Handoff"), body)
+            ("Handoff", Some(path), title_of(body, tr("Handoff")), body)
         } else if let Some(rest) = text.strip_prefix("This session was opened from another session, which had no conversation to hand off yet.") {
             let body = note_body(rest.trim());
             let body = body.strip_prefix("User instruction:\n").unwrap_or(body);
-            ("Task", None, title_of(body, "Task"), body)
+            ("Task", None, title_of(body, tr("Task")), body)
         } else if text.starts_with("This session is being continued from a previous conversation") {
-            ("Compaction summary", None, "Earlier turns were summarized".into(), text)
+            ("Compaction summary", None, tr("Earlier turns were summarized").into(), text)
         } else {
             return None;
         };
@@ -224,7 +225,7 @@ impl Desktop {
             div()
                 .id("transcript-note")
                 .role(Role::Note)
-                .aria_label(label)
+                .aria_label(tr(label))
                 .w_full()
                 .max_w(px(560.))
                 .rounded(px(12.))
@@ -258,7 +259,7 @@ impl Desktop {
                                 .text_size(caption_size)
                                 .line_height(caption_size * 1.4)
                                 .text_color(palette.muted)
-                                .child("From another session"),
+                                .child(tr("From another session")),
                         ))
                         .child(
                             div()
@@ -267,7 +268,7 @@ impl Desktop {
                                 .gap(px(8.))
                                 .text_size(title_size)
                                 .line_height(title_size * 1.4)
-                                .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(label))
+                                .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(tr(label)))
                                 .child(div().min_w_0().truncate().text_color(palette.muted).child(title)),
                         )
                         .children(path.filter(|path| !path.is_empty()).map(|path| {
@@ -288,7 +289,7 @@ impl Desktop {
                 .child(HistoricalRead {
                     button: super::reader_button(
                         "read-note",
-                        "Read",
+                        "Read##verb",
                         label,
                         body.to_owned().into(),
                         palette,

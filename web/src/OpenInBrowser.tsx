@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { TAB_BYTES_MAX, TAB_HTML_MAX, type ClientMessage } from '../../server/protocol.ts';
 import { useStore } from './store.ts';
 import { send } from './socket.ts';
@@ -20,11 +21,11 @@ export function OpenTabBtn({ className, page }: { className: string; page: () =>
     const msg: ClientMessage = 'url' in p ? { type: 'open-url', url: p.url } : { type: 'open-html', html: p.html, title: p.title };
     // The server's check and the socket's frame limit both drop a larger page without a word, so say it here.
     const big = 'html' in p && (p.html.length > TAB_HTML_MAX || new TextEncoder().encode(JSON.stringify(msg)).length > TAB_BYTES_MAX);
-    if (big) return notice('The page is too large to open in the browser');
-    if (!send(msg)) notice('Not connected');
+    if (big) return notice(tr("The page is too large to open in the browser"));
+    if (!send(msg)) notice(tr("Not connected"));
   };
   return (
-    <button type="button" className={className} aria-label="Open in browser" title="Open in browser" onClick={(e) => (e.stopPropagation(), open())}>
+    <button type="button" className={className} aria-label={tr("Open in browser")} title={tr("Open in browser")} onClick={(e) => (e.stopPropagation(), open())}>
       {ICON}
     </button>
   );

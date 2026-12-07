@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use super::DictationPhase;
 use crate::shell::Desktop;
 use gpui::{
@@ -257,11 +258,11 @@ impl Desktop {
         };
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path d="{path}" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#);
         let palette = self.palette;
-        let label = if expanded { "Exit focus mode" } else { "Expand composer" };
+        let label = if expanded { tr("Exit focus mode") } else { tr("Expand composer") };
         Button::new("composer-focus-toggle")
             .cursor_pointer()
             .accessibility_label(label)
-            .tooltip(if expanded { "Exit focus mode (Esc)" } else { label })
+            .tooltip(if expanded { tr("Exit focus mode (Esc)") } else { label })
             .small()
             .size(px(32.))
             .p_0()

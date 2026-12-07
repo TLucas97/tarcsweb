@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { tr } from './i18n.ts';
 import { chmod, copyFile, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -18,7 +19,10 @@ const quote = (s: string) => process.platform === 'win32'
   ? `"${s.replace(/[`"$]/g, '`$&')}"`
   : `'${s.replaceAll("'", `'\\''`)}'`;
 // The full Node path, since a claude started without nvm loaded has no node on PATH.
-const COMMAND = `${process.platform === 'win32' ? '& ' : ''}${quote(process.execPath)} ${quote(HOOK_SCRIPT)} ${quote(HOOK_DIR)}`;
+// The shell test skips Node in the app's own CLIs (CWEB_OWNED), where the script would only exit.
+const COMMAND = process.platform === 'win32'
+  ? `& ${quote(process.execPath)} ${quote(HOOK_SCRIPT)} ${quote(HOOK_DIR)}`
+  : `[ "$CWEB_OWNED" = 1 ] || exec ${quote(process.execPath)} ${quote(HOOK_SCRIPT)} ${quote(HOOK_DIR)}`;
 // PermissionRequest outlasts the hook's own 125 s wait. Tool results come often, so their hooks never block the turn.
 const EVENTS: [string, Record<string, unknown>][] = [
   ['PermissionRequest', { timeout: 130 }],
@@ -44,17 +48,17 @@ async function load(): Promise<{ text: string | null; data: Raw }> {
   try {
     text = await readFile(SETTINGS, 'utf8');
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`Could not read ${SETTINGS}: ${(e as Error).message}`);
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(tr('Could not read {path}: {error}', { path: SETTINGS, error: (e as Error).message }));
   }
   if (text === null || !text.trim()) return { text, data: {} };
   let data: unknown;
   try {
     data = JSON.parse(text);
   } catch (e) {
-    throw new Error(`${SETTINGS} is not valid JSON, so it was left alone: ${(e as Error).message}`);
+    throw new Error(tr('{path} is not valid JSON, so it was left alone: {error}', { path: SETTINGS, error: (e as Error).message }));
   }
-  if (!isObj(data)) throw new Error(`${SETTINGS} does not hold a JSON object, so it was left alone`);
-  if (data.hooks !== undefined && !isObj(data.hooks)) throw new Error(`"hooks" in ${SETTINGS} is not an object, so it was left alone`);
+  if (!isObj(data)) throw new Error(tr('{path} does not hold a JSON object, so it was left alone', { path: SETTINGS }));
+  if (data.hooks !== undefined && !isObj(data.hooks)) throw new Error(tr('"hooks" in {path} is not an object, so it was left alone', { path: SETTINGS }));
   return { text, data };
 }
 
@@ -150,7 +154,7 @@ export function setHooks(on: boolean, base: string): Promise<{ error: string | n
   const job = chain.then(async () => {
     try {
       const { text, data } = await load();
-      if (sha(text ?? '') !== base) return { error: 'settings.json changed since the preview. Review the change again.', backup: null };
+      if (sha(text ?? '') !== base) return { error: tr('settings.json changed since the preview. Review the change again.'), backup: null };
       const after = target(text, data, on);
       if (after === null || after === text) return { error: null, backup: null };
       let backup: string | null = null;

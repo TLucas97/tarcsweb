@@ -48,7 +48,7 @@ impl Desktop {
             let id = ask.id.clone();
             Button::new(("answer-terminal", label.len())).cursor_pointer()
                 .small()
-                .label(label)
+                .label(crate::i18n::tr(label))
                 .when(allow && !always, |button| button.primary())
                 .disabled(!self.store.connected())
                 .on_click(cx.listener(move |app, _, _, cx| {

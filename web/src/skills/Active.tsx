@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { useId, type SyntheticEvent } from 'react';
 import { useStore } from '../store.ts';
 import type { ActiveSkill } from '../../../server/protocol.ts';
@@ -5,11 +6,11 @@ import type { SkillRef } from './ref.tsx';
 
 const NONE: ActiveSkill[] = [];
 const SHOWN = 1;
-const HOW = { tool: 'Loaded by the agent', slash: 'Loaded with a /command', chip: 'Attached from the library' };
+const HOW = { tool: tr("Loaded by the agent"), slash: tr("Loaded with a /command"), chip: tr("Attached from the library") };
 
 function stateLine(s: ActiveSkill) {
-  if (s.lost) return 'Dropped by the last compaction.';
-  if (s.kept) return 'Kept after the compaction. A long skill comes back shortened.';
+  if (s.lost) return tr("Dropped by the last compaction.");
+  if (s.kept) return tr("Kept after the compaction. A long skill comes back shortened.");
   return null;
 }
 
@@ -38,8 +39,8 @@ function Badge({ skill: s, onAttach }: { skill: ActiveSkill; onAttach: (r: Skill
   const card = (
     <span className="skx-card" id={tip} role="tooltip">
       <b>{s.name}</b>
-      <span className="skx-d">{s.desc || s.path || 'No description'}</span>
-      <small>{HOW[s.how]}{state && <> · {state}</>}{s.lost && s.path && <> Click to attach it again.</>}</small>
+      <span className="skx-d">{s.desc || s.path || tr("No description")}</span>
+      <small>{HOW[s.how]}{state && <> · {state}</>}{s.lost && s.path && <>{" "}{tr("Click to attach it again.")}</>}</small>
     </span>
   );
   if (s.lost && s.path) {
@@ -57,17 +58,17 @@ export function ActiveSkills({ onAttach }: { onAttach: (r: SkillRef) => void }) 
   const order = [...skills].reverse().sort((a, b) => Number(!!a.lost) - Number(!!b.lost));
   const rest = order.slice(SHOWN);
   return (
-    <ul className="skx"aria-label="Skills in effect">
+    <ul className="skx"aria-label={tr("Skills in effect")}>
       {order.slice(0, SHOWN).map((s) => <Badge key={s.name} skill={s} onAttach={onAttach} />)}
       {rest.length > 0 && (
         <li>
-          <span className="skx-b" tabIndex={0} aria-label={`${rest.length} more skills`} {...peek}>
+          <span className="skx-b" tabIndex={0} aria-label={tr(rest.length === 1 ? "{n} more skills##singular" : "{n} more skills", { n: rest.length })} {...peek}>
             +{rest.length}
             <span className="skx-card" role="tooltip">
               {rest.map((s) => (
                 <span key={s.name} className={`skx-row${s.lost ? ' lost' : ''}`}>
                   <b>{s.name}</b>
-                  {(s.desc || s.lost) && <span className="skx-d">{s.lost ? 'Dropped by the last compaction.' : s.desc}</span>}
+                  {(s.desc || s.lost) && <span className="skx-d">{s.lost ? tr("Dropped by the last compaction.") : s.desc}</span>}
                 </span>
               ))}
             </span>

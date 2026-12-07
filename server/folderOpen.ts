@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { tr } from './i18n.ts';
 import { mkdir, realpath, stat, writeFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -115,7 +116,7 @@ class FolderOpen {
     const mode = body?.mode;
     if (typeof raw !== 'string' || raw.length > 4096 || !isAbsolute(raw) || (mode !== 'new' && mode !== 'continue')) return reply(400);
     const cwd = resolve(raw);
-    if (!(await stat(cwd).then((s) => s.isDirectory(), () => false))) return reply(404, { error: 'Not a folder' });
+    if (!(await stat(cwd).then((s) => s.isDirectory(), () => false))) return reply(404, { error: tr('Not a folder') });
     const resume = mode === 'continue' ? await latest(manager, cwd) : null;
     this.raiseUntil = Date.now() + RAISE_MS;
     const seat = [...this.seats].sort((a, b) => b.active - a.active)[0];

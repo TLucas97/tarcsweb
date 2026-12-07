@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { ExpandIcon } from './bits.tsx';
 import { setCallFull, useCall, type CallView } from './call.ts';
 import { Actions, Elapsed, Feed, Outcome, Usage, callDone, callStatus } from './CallPanel.tsx';
@@ -27,14 +28,13 @@ function Body({ call }: { call: CallView }) {
           </div>
           <p className="ct-who" title={call.name}>Codex · {call.name}</p>
         </div>
-        <button type="button" className="ct-full" title="Show the call full screen" onClick={() => setCallFull(true)}>
-          <ExpandIcon out={false} />Full screen
-        </button>
+        <button type="button" className="ct-full" title={tr("Show the call full screen")} onClick={() => setCallFull(true)}>
+          <ExpandIcon out={false} />{tr("Full screen")}</button>
       </div>
       <div className="ct-body">
         {!done && call.error && <p className="vc-err" role="alert">{call.error}</p>}
         <section className="ct-act" aria-labelledby="ct-act-h">
-          <h3 id="ct-act-h" className="vc-h">Latest activity</h3>
+          <h3 id="ct-act-h" className="vc-h">{tr("Latest activity")}</h3>
           <Feed acts={call.acts} compact />
         </section>
         <Usage usage={call.usage} />

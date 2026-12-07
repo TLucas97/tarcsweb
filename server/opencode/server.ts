@@ -2,6 +2,7 @@ import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { onPath } from '../connect.ts';
+import { tr } from '../i18n.ts';
 
 export type OpencodeBinary = { path: string | null; version: string | null; versionOk: boolean };
 export type OpencodeEndpoint = { url: string; authorization: string };
@@ -43,8 +44,8 @@ class OpencodeServer {
 
   private async boot(): Promise<OpencodeEndpoint> {
     const binary = await checkBinary();
-    if (!binary.path) throw new Error('The opencode CLI is not installed');
-    if (!binary.versionOk) throw new Error(`OpenCode 2.x is required; found ${binary.version ?? 'an unknown version'}`);
+    if (!binary.path) throw new Error(tr('The opencode CLI is not installed'));
+    if (!binary.versionOk) throw new Error(tr('OpenCode 2.x is required; found {version}', { version: binary.version ?? tr('an unknown version') }));
     const password = randomBytes(32).toString('hex');
     const env: NodeJS.ProcessEnv = { ...process.env, OPENCODE_PASSWORD: password };
     delete env.OPENCODE_SERVER_PASSWORD;
@@ -61,7 +62,7 @@ class OpencodeServer {
     child.stderr.on('data', collect);
     child.once('error', (error) => { state.failure = error; });
     child.once('exit', (code, signal) => {
-      state.failure = new Error(`OpenCode stopped (${signal ?? code})`);
+      state.failure = new Error(tr('OpenCode stopped ({code})', { code: String(signal ?? code) }));
       if (this.child === child) { this.child = null; this.ready = null; }
     });
     const authorization = `Basic ${Buffer.from(`opencode:${password}`, 'utf8').toString('base64')}`;
@@ -80,7 +81,7 @@ class OpencodeServer {
       }
       await delay(100);
     }
-    throw new Error(`OpenCode did not become ready within 30 seconds\n${this.tail}`);
+    throw new Error(`${tr('OpenCode did not become ready within 30 seconds')}\n${this.tail}`);
   }
 
   stop(): Promise<void> {

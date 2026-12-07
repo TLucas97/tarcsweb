@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { inkPad, piece } from './cut.ts';
 import { bboxOf, grow, pathLen, rangePts, splitRange, SweepMask, union, type Range } from './geom.ts';
 import { newId } from './pencil.ts';
@@ -93,7 +94,7 @@ export class Eraser implements Tool {
     this.touched = null;
     if (before.length) this.host.commit({ before, after });
     // An erased outline is open strokes, which cannot hold a fill.
-    if (before.some((el) => 'fill' in el && el.fill)) notice('Erasing a filled shape removes its fill · Ctrl+Z to undo');
+    if (before.some((el) => 'fill' in el && el.fill)) notice(tr("Erasing a filled shape removes its fill · Ctrl+Z to undo"));
   }
 
   cancel() {

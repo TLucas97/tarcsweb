@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { createContext, useContext } from 'react';
 import { create } from 'zustand';
 import type {
@@ -5,6 +6,7 @@ import type {
   AiHit, Attachment, DiffDetail, Dir, ExplainEvent, Folder, Limits, LogSource, LogSourceInfo, Panel, PastSession, ReplayInfo, RichDetail, SearchHit, SeqEvent, ServerMessage, SessionMap, SessionSummary,
   Settings, Status, VoiceClip, ReplayVoice, AskReply, Question, Mode, SlashItem, ChangeCard, McpRow, McpPhase, RoundPick, GenImage, BrowserVideo, Wake, TextLink,
   AskedFile, ProtoAnswer, ReplayPng, ChecklistAnswer, AgentState, ProcState, VisualModeAnswer, GhState, GhList, GhAction, FileDiff, LinkState,
+  PracticeClosing, PracticeMark, PracticeView,
 } from '../../server/protocol.ts';
 import { dropDiffs, dropSessionDiffs, putDiff, putGaps, putIndex, putReverted } from './diffs.ts';
 import { applyTree } from './tree.ts';
@@ -17,7 +19,7 @@ import { isPills, onPills } from './narrow.ts';
 export type McpAuth = { step: 'opening' | 'waiting' | 'checking'; url?: string; manual?: boolean; error?: string };
 export type McpList = { servers: McpRow[]; live: boolean; phase?: McpPhase; error?: string; auth?: Record<string, McpAuth> };
 
-export type ToolResult = { error: string | null; choice?: number | null; answer?: string; round?: RoundPick[] | null; roundExtra?: string; proto?: ProtoAnswer | null; checklist?: ChecklistAnswer | null; visualMode?: VisualModeAnswer | null; png?: string; img?: string; images?: GenImage[]; ms?: number; brief?: string; video?: BrowserVideo; uploads?: AskedFile[]; pagePngs?: ReplayPng[]; theme?: 'auto' };
+export type ToolResult = { error: string | null; choice?: number | null; answer?: string; round?: RoundPick[] | null; roundExtra?: string; proto?: ProtoAnswer | null; checklist?: ChecklistAnswer | null; visualMode?: VisualModeAnswer | null; png?: string; img?: string; images?: GenImage[]; ms?: number; brief?: string; video?: BrowserVideo; uploads?: AskedFile[]; pagePngs?: ReplayPng[]; theme?: 'auto'; practice?: PracticeClosing };
 // note: a plain explanation of why a failed Bash call failed.
 // group: the list this call sits in, so a change to the call also renews its group. desc: a Bash call's own description.
 // calls: the calls a code program made, nested under its row; parent: on each of those, the code call's id.
@@ -166,8 +168,8 @@ type State = Conv & {
   log: ProcLog | null;
   // Session map snapshots (chapters, heads-up, usage), by session id.
   maps: Record<string, SessionMap>;
-  // Plan limits, shared by every session; null until the first rate_limit_event.
-  limits: Limits | null;
+  // Plan limits by Claude account id; an account has none until its first rate_limit_event.
+  limits: Record<string, Limits>;
   // Loaded replay manifests by "sessionId:toolId", and the one open in the viewer.
   replays: Record<string, ReplayInfo>;
   replayView: ReplayView | null;
@@ -198,9 +200,15 @@ type State = Conv & {
   agentPick: { sessionId: string; id: string; n: number } | null;
   // Session links by session id; a session without one has no key.
   links: Record<string, LinkState>;
+  // Practice mode: the server's snapshot by session id (one block per session), and the blockId the learner left for chat.
+  practice: Record<string, PracticeView>;
+  practiceAway: Record<string, string>;
 };
 
 export type PendingSetting = { req: string; patch: Partial<Settings> };
+
+// The plan limits of the open session's Claude account.
+export const currentLimits = (s: State): Limits | undefined => s.limits[currentSummary(s)?.accountId ?? 'main'];
 
 const emptyConv = (loading = false): Conv => ({ order: [], items: {}, status: 'idle', lastSeq: 0, asks: 0, lastPlan: null, cardsOf: {}, notes: [], loading, older: null, orphans: [], innerOrphans: new Map(), streaming: null });
 const ORPHANS_MAX = 300;
@@ -246,7 +254,7 @@ export const useStore = create<State>(() => ({
   panelIdx: {},
   log: null,
   maps: {},
-  limits: null,
+  limits: {},
   replays: {},
   replayView: null,
   replayVoices: {},
@@ -266,7 +274,41 @@ export const useStore = create<State>(() => ({
   settingsPending: {},
   agentPick: null,
   links: {},
+  practice: {},
+  practiceAway: {},
 }));
+
+// A concept's outcome on the closing screen and in its chat row: symbol plus label, never colour alone.
+export const PRACTICE_MARKS: Record<PracticeMark, { sym: string; label: string }> = {
+  understood: { sym: '✓', label: 'Understood' },
+  again: { sym: '↻', label: 'Needs another pass' },
+  'not-yet': { sym: '○', label: 'Not yet' },
+  skipped: { sym: '', label: 'Skipped' },
+};
+
+// Whether practice mode covers the conversation column now; O(1), a primitive.
+export const practiceShown = (s: State) => {
+  const v = s.current ? s.practice[s.current] : undefined;
+  return !!v && v.phase !== 'closed' && s.practiceAway[s.current!] !== v.blockId;
+};
+// Back to chat: the block keeps running and its chat row reopens it.
+export function leavePractice(sessionId: string, blockId: string) {
+  useStore.setState((s) => ({ practiceAway: { ...s.practiceAway, [sessionId]: blockId } }));
+}
+export function reopenPractice(sessionId: string) {
+  useStore.setState((s) => {
+    if (!(sessionId in s.practiceAway)) return s;
+    const { [sessionId]: _gone, ...practiceAway } = s.practiceAway;
+    return { practiceAway };
+  });
+}
+// An offer chip opens the mode at once, in its wait state, until the server's snapshot for the new block lands.
+export function startPracticeLocal(sessionId: string, view: PracticeView) {
+  useStore.setState((s) => {
+    const { [sessionId]: _gone, ...practiceAway } = s.practiceAway;
+    return { practice: { ...s.practice, [sessionId]: view }, practiceAway };
+  });
+}
 
 // Conversations of sessions not on screen, so switching back is instant; least recently shown drop first.
 const CONV_CACHE_MAX = 5;
@@ -797,7 +839,7 @@ class Draft {
 const permKey = (d: Draft, id: string) => (d.items[id]?.kind === 'permission' ? id : `perm:${id}`);
 
 const resultOf = (e: Extract<RelayedEvent, { type: 'tool-result' }>): ToolResult =>
-  ({ error: e.error, choice: e.choice, answer: e.answer, round: e.round, roundExtra: e.roundExtra, proto: e.proto, checklist: e.checklist, visualMode: e.visualMode, png: e.png, img: e.img, images: e.images, ms: e.ms, brief: e.brief, video: e.video, uploads: e.uploads, pagePngs: e.pagePngs, theme: e.theme });
+  ({ error: e.error, choice: e.choice, answer: e.answer, round: e.round, roundExtra: e.roundExtra, proto: e.proto, checklist: e.checklist, visualMode: e.visualMode, png: e.png, img: e.img, images: e.images, ms: e.ms, brief: e.brief, video: e.video, uploads: e.uploads, pagePngs: e.pagePngs, theme: e.theme, practice: e.practice });
 
 // Only the touched item gets a new object, so only its row re-renders.
 function apply(d: Draft, e: SeqEvent) {
@@ -1215,7 +1257,7 @@ function dropGhActs() {
   const by = useGh.getState().by;
   const lost = Object.entries(by).filter(([, v]) => v.act && !v.act.done);
   if (!lost.length) return;
-  const error = 'The connection dropped before an answer came. Check the state, then try again.';
+  const error = tr('The connection dropped before an answer came. Check the state, then try again.');
   useGh.setState({ by: { ...by, ...Object.fromEntries(lost.map(([k, v]) => [k, { ...v, act: { ...v.act!, done: true, error } }])) } });
 }
 function pruneGh(gone: (id: string) => boolean) {
@@ -1236,6 +1278,13 @@ const noticeWaiters = new Set<(message: string) => void>();
 export function onNotice(fn: (message: string) => void) {
   noticeWaiters.add(fn);
   return () => void noticeWaiters.delete(fn);
+}
+
+export function displayNotice(message: string) {
+  const deletionPrefix = 'Delete failed: ';
+  if (message.startsWith(deletionPrefix)) return tr('Delete failed: {error}', { error: message.slice(deletionPrefix.length) });
+  if (message === 'Session reloaded' || message === 'Session is busy, try again when it finishes' || message === 'Agents are still running, try again later') return tr(message);
+  return message;
 }
 
 // Answers for any other thread (an older panel) are dropped.
@@ -1323,7 +1372,10 @@ function pruneClosed(s: State, roster: SessionSummary[]): Partial<State> {
   const keep = new Set(roster.map((r) => r.id));
   if (s.current) keep.add(s.current);
   const gone = (id: string) => !keep.has(id);
-  const closed = new Set([...Object.keys(s.panels), ...Object.keys(s.maps), ...Object.keys(s.commands), ...Object.keys(s.mcpLists), ...Object.keys(s.settingsPending), ...Object.keys(s.links)].filter(gone));
+  const closed = new Set([
+    ...Object.keys(s.panels), ...Object.keys(s.maps), ...Object.keys(s.commands), ...Object.keys(s.mcpLists), ...Object.keys(s.settingsPending), ...Object.keys(s.links),
+    ...Object.keys(s.practice), ...Object.keys(s.practiceAway),
+  ].filter(gone));
   for (const k of [...Object.keys(s.replays), ...Object.keys(s.replayVoices)]) if (gone(k.slice(0, k.indexOf(':')))) closed.add(k.slice(0, k.indexOf(':')));
   pruneGh(gone);
   if (!closed.size) return {};
@@ -1334,6 +1386,7 @@ function pruneClosed(s: State, roster: SessionSummary[]): Partial<State> {
   return {
     panels: strip(s.panels, self), panelIdx: strip(s.panelIdx, self), maps: strip(s.maps, self), commands: strip(s.commands, self), mcpLists: strip(s.mcpLists, self), settingsPending: strip(s.settingsPending, self),
     replays: strip(s.replays, head), replayVoices: strip(s.replayVoices, head), links: strip(s.links, self),
+    practice: strip(s.practice, self), practiceAway: strip(s.practiceAway, self),
   };
 }
 
@@ -1444,7 +1497,20 @@ export function applyMessage(msg: ServerMessage): string | void {
       return;
     }
     case 'limits':
-      useStore.setState({ limits: msg.limits });
+      useStore.setState((s) => ({ limits: { ...s.limits, [msg.accountId ?? 'main']: msg.limits } }));
+      return;
+    case 'practice':
+      useStore.setState((s) => {
+        const prev = s.practice[msg.sessionId]?.blockId;
+        // The waiting block's pending- id becomes practice_open's id; a learner who left it stays away.
+        if (msg.view && prev?.startsWith('pending-') && s.practiceAway[msg.sessionId] === prev && msg.view.blockId !== prev) {
+          return { practice: { ...s.practice, [msg.sessionId]: msg.view }, practiceAway: { ...s.practiceAway, [msg.sessionId]: msg.view.blockId } };
+        }
+        if (msg.view) return { practice: { ...s.practice, [msg.sessionId]: msg.view } };
+        if (!(msg.sessionId in s.practice)) return s;
+        const { [msg.sessionId]: _gone, ...practice } = s.practice;
+        return { practice };
+      });
       return;
     case 'replay': {
       const { type: _t, sessionId, id, ...info } = msg;
@@ -1469,6 +1535,8 @@ export function applyMessage(msg: ServerMessage): string | void {
       return;
     }
     // Handled in setup.ts and update.ts.
+    case 'claude-accounts':
+    case 'claude-account-login':
     case 'connect-status':
     case 'login':
     case 'settings':
@@ -1580,7 +1648,7 @@ export function applyMessage(msg: ServerMessage): string | void {
       const row = useStore.getState().mcpLists[msg.sessionId]?.servers.find((r) => r.key === msg.server);
       if (msg.checked) {
         // The list came first, so a row still needing sign-in means the user has not finished.
-        if (row?.state === 'needs-auth') setMcpAuth(msg.sessionId, msg.server, { ...prev, step: 'waiting', error: msg.error ?? 'Not signed in yet' });
+        if (row?.state === 'needs-auth') setMcpAuth(msg.sessionId, msg.server, { ...prev, step: 'waiting', error: msg.error ?? tr('Not signed in yet') });
         else setMcpAuth(msg.sessionId, msg.server, null);
       } else if (msg.error) setMcpAuth(msg.sessionId, msg.server, { step: 'waiting', error: msg.error });
       else if (msg.url) setMcpAuth(msg.sessionId, msg.server, { step: 'waiting', url: msg.url, manual: msg.manual });
@@ -1683,6 +1751,10 @@ export function applyMessage(msg: ServerMessage): string | void {
     case 'desktop-install':
     case 'desktop-shell':
     case 'desktop-shell-unavailable':
+    // linkReplies.ts takes these in socket.ts; they go to the asking socket only.
+    case 'link-reveal':
+    case 'link-env-result':
+    case 'link-secret-result':
       return;
     default:
       useStore.setState((s) => {

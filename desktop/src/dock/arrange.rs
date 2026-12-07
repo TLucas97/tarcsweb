@@ -1,5 +1,6 @@
 use super::{DockLayout, basename, chrome_icon, path_icon};
 use crate::{
+    i18n::{tr, trf},
     protocol::{DockState, SessionSummary},
     shell::Desktop,
     theme::TypeRole,
@@ -186,8 +187,8 @@ impl Desktop {
         }).cursor_pointer()
         .ghost()
             .when(opened, |button| button.bg(self.palette.soft))
-        .accessibility_label("Arrange sessions")
-        .tooltip("Arrange sessions")
+        .accessibility_label(tr("Arrange sessions"))
+        .tooltip(tr("Arrange sessions"))
         .when(sidebar, |button| {
             button.size(px(36.)).rounded(px(8.)).child(
                 path_icon(
@@ -206,7 +207,7 @@ impl Desktop {
             button
                 .small()
                 .icon(chrome_icon(IconName::ArrowUpDown))
-                .label("Arrange sessions")
+                .label(tr("Arrange sessions"))
         })
         .when_some(
             arrange.sidebar_focus.as_ref().filter(|_| sidebar),
@@ -349,7 +350,7 @@ impl Desktop {
         let popover = div()
             .id("arrange-sessions")
             .role(Role::Group)
-            .aria_label("Arrange sessions")
+            .aria_label(tr("Arrange sessions"))
             .track_focus(&menu.focus)
             .absolute()
             .left(left)
@@ -418,7 +419,7 @@ impl Desktop {
                             .text_size(self.text_scale.size(TypeRole::Caption))
                             .line_height(px(18.))
                             .text_color(p.faint)
-                            .child("Session order"),
+                            .child(tr("Session order")),
                     )
                     .children(
                         tabs.iter()
@@ -430,7 +431,7 @@ impl Desktop {
                             div()
                                 .p(px(10.))
                                 .text_color(p.muted)
-                                .child("No open sessions."),
+                                .child(tr("No open sessions.")),
                         )
                     })
                     .child(
@@ -444,7 +445,7 @@ impl Desktop {
                             .text_size(self.text_scale.size(TypeRole::Meta))
                             .line_height(self.text_scale.size(TypeRole::Meta) * 1.5)
                             .text_color(p.faint)
-                            .child("Alt+1–9 switches to that session"),
+                            .child(trf("{key}+1–9 switches to that session", &[("key", &"Alt")])),
                     ),
             );
         Some(gpui::deferred(popover).with_priority(2).into_any_element())
@@ -470,7 +471,7 @@ impl Desktop {
         let shift = reorder.shift(&id, false, motion, window);
         let held = reorder.is_source(&id);
         let tooltip = if pinned {
-            format!("{} · Pinned, stays on top", tab.name)
+            trf("{name} · Pinned, stays on top", &[("name", &tab.name)])
         } else {
             tab.name.clone()
         };

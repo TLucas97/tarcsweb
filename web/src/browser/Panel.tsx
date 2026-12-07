@@ -1,3 +1,4 @@
+import { tr, locale } from '../i18n.ts';
 import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent } from 'react';
 import type { BrowserButton, BrowserClientMessage, BrowserRecording, BrowserServerMessage, BrowserState, BrowserTab, BrowserTool, BrowserVideo } from '../../../server/protocol.ts';
 import { BROWSER_TEXT_MAX } from '../../../server/protocol.ts';
@@ -21,7 +22,7 @@ const Frames = lazy(() => import('./Feedback.tsx').then((m) => ({ default: m.Fra
 const Tray = lazy(() => import('./Feedback.tsx').then((m) => ({ default: m.Tray })));
 // The tray's limit; a message takes 10 files, and frames can share one image.
 const CAPTURES_MAX = 12;
-const TRAY_FULL = 'The tray is full. Attach or remove captures first.';
+const TRAY_FULL = tr("The tray is full. Attach or remove captures first.");
 // Closing the panel keeps its bounded draft; attaching or clearing removes it.
 let feedbackDraft: { owner: string | null; captures: Capture[]; sheet: boolean } = { owner: null, captures: [], sheet: false };
 
@@ -182,7 +183,7 @@ function toUrl(input: string) {
 
 function tabLabel(t: BrowserTab) {
   if (t.title && t.title !== t.url) return t.title;
-  if (blank(t.url)) return 'New tab';
+  if (blank(t.url)) return tr("New tab");
   try {
     return new URL(t.url).host || t.url;
   } catch {
@@ -236,7 +237,7 @@ const PlusIcon = () => (
 );
 
 // The layers that drive this Chrome. Claude in Chrome acts on the browser its session picked, which may be another one.
-const TOOLS = [['claude', 'Claude', 'Claude in Chrome'], ['playwright', 'Playwright', 'Playwright (panel)'], ['devtools', 'DevTools', 'Chrome DevTools (panel)']] as const;
+const TOOLS = [['claude', 'Claude', 'Claude in Chrome'], ['playwright', 'Playwright', tr("Playwright (panel)")], ['devtools', 'DevTools', tr("Chrome DevTools (panel)")]] as const;
 const LIT_MS = 1800;
 const DRIVE_LINGER_MS = 1500;
 
@@ -615,7 +616,7 @@ export default function BrowserPanel() {
   const shown = status === 'stopped' && !st?.held ? 'starting' : status;
   // The profile is open as a window on the desktop (ClaudeSetup), so the panel has no Chrome of its own meanwhile.
   const desk = status !== 'link' && !!st?.setupWindow;
-  const sub = desk ? 'Setup window open' : shown === 'link' ? 'Connecting…' : shown === 'starting' ? 'Starting…' : shown === 'stopped' ? 'Stopped' : shown === 'error' ? 'Could not start' : st?.engine ?? '';
+  const sub = desk ? tr("Setup window open") : shown === 'link' ? tr("Connecting…") : shown === 'starting' ? tr("Starting…") : shown === 'stopped' ? tr("Stopped") : shown === 'error' ? tr("Could not start") : st?.engine ?? '';
   const rec = st?.rec ?? null;
   const saved = st?.saved && st.saved.path !== dismissed ? st.saved : null;
   const recError = st?.recError && st.recError !== dismissed ? st.recError : null;
@@ -640,7 +641,7 @@ export default function BrowserPanel() {
           clearCaptures();
           // Full screen covers the composer they went into.
           if (full) fullscreen(false);
-          useStore.setState({ notice: 'Captures added to your message.', noticeInfo: true });
+          useStore.setState({ notice: tr("Captures added to your message."), noticeInfo: true });
         }}
       />
     </Suspense>
@@ -649,30 +650,30 @@ export default function BrowserPanel() {
   return (
     <>
       <section
-        ref={boxEl} className={`brw${full ? ' full' : ''}`} aria-label="Browser"
+        ref={boxEl} className={`brw${full ? ' full' : ''}`} aria-label={tr("Browser")}
         onFocus={(e) => setFocus(e.target === keysRef.current ? 'keys' : e.target instanceof HTMLInputElement && e.target.type === 'text' ? 'url' : null)}
         onBlur={() => setFocus(null)}
       >
         <div className="brw-top">
-          <b>Browser</b><small title={sub}>{sub}</small>
-          <span className="brw-tools" aria-label="Tools on this browser">
+          <b>{tr("Browser")}</b><small title={sub}>{sub}</small>
+          <span className="brw-tools" aria-label={tr("Tools on this browser")}>
             {TOOLS.map(([key, short, name]) => {
               const on = !!st?.tools.includes(key);
               const na = st?.unavailable?.[key];
               const unset = key === 'claude' && !!step;
-              const note = na ?? (lit === key ? 'acting now' : on ? 'on in a running session' : unset ? 'not set up in this browser' : 'off');
+              const note = na ?? (tr(lit === key ? "acting now" : on ? "on in a running session" : unset ? "not set up in this browser" : "off"));
               const cls = `brw-tool${on ? ' on' : ''}${lit === key ? ' lit' : ''}${na ? ' na' : ''}`;
               // With the setup card dismissed, the badge brings it back.
               if (unset && !setup) {
-                return <button key={key} type="button" className={`${cls} unset`} title={`${name} · ${note} · show setup`} onClick={() => showSetup(true)}><i aria-hidden="true"></i>{short}</button>;
+                return <button key={key} type="button" className={`${cls} unset`} title={tr("{name} · {note} · show setup", { name, note })} onClick={() => showSetup(true)}><i aria-hidden="true"></i>{short}</button>;
               }
               return <span key={key} className={`${cls}${unset ? ' unset' : ''}`} title={`${name} · ${note}`}><i aria-hidden="true"></i>{short}</span>;
             })}
           </span>
           <ChoiceMenu />
           <button
-            type="button" className="min brw-lib-open" aria-pressed={library} aria-label={`Recordings${recs?.length ? ` (${recs.length})` : ''}`}
-            title={library ? 'Close recordings (esc)' : `Recordings${recs?.length ? ` · ${recs.length}` : ''}`} onClick={() => setLibrary(!library)}
+            type="button" className="min brw-lib-open" aria-pressed={library} aria-label={recs?.length ? tr("Recordings ({n})", { n: recs.length }) : tr("Recordings")}
+            title={library ? tr("Close recordings (esc)") : recs?.length ? tr("Recordings · {n}", { n: recs.length }) : tr("Recordings")} onClick={() => setLibrary(!library)}
           >
             <FilmIcon />
             {!!recs?.length && <i aria-hidden="true">{recs.length > 99 ? '99+' : recs.length}</i>}
@@ -680,36 +681,36 @@ export default function BrowserPanel() {
           {rec ? (
             <button
               type="button" className={`brw-rec${rec.saving ? ' saving' : ''}`} disabled={rec.saving}
-              aria-label={rec.saving ? 'Saving the recording' : 'Stop recording'} title={rec.saving ? 'Saving the recording…' : `Stop recording${rec.title ? ` · ${rec.title}` : ''}`}
+              aria-label={tr(rec.saving ? "Saving the recording" : "Stop recording")} title={rec.saving ? tr("Saving the recording…") : rec.title ? tr("Stop recording · {title}", { title: rec.title }) : tr("Stop recording")}
               onClick={() => {
                 stopped.current = true;
                 send({ type: 'record', on: false });
               }}
             >
-              <i aria-hidden="true"></i>{rec.saving ? 'Saving…' : <Elapsed since={rec.since} />}
+              <i aria-hidden="true"></i>{rec.saving ? tr("Saving…") : <Elapsed since={rec.since} />}
             </button>
           ) : (
-            <button className="min" aria-label="Record a video of this tab" title={st?.recWhy ?? 'Record a video of this tab'} disabled={!live} onClick={() => send({ type: 'record', on: true })}>
+            <button className="min" aria-label={tr("Record a video of this tab")} title={st?.recWhy ?? tr("Record a video of this tab")} disabled={!live} onClick={() => send({ type: 'record', on: true })}>
               <RecIcon />
             </button>
           )}
-          <button className="min" aria-label={running ? 'Stop the browser' : 'Start the browser'} title={running ? 'Stop the browser' : 'Start the browser'} onClick={running ? stop : start}>
+          <button className="min" aria-label={tr(running ? "Stop the browser" : "Start the browser")} title={tr(running ? "Stop the browser" : "Start the browser")} onClick={running ? stop : start}>
             <PowerIcon />
           </button>
-          <button className="min expand" aria-pressed={full} aria-label={full ? 'Exit full screen' : 'Full screen'} title={full ? 'Exit full screen (esc)' : 'Full screen'} onClick={() => fullscreen(!full)}>
+          <button className="min expand" aria-pressed={full} aria-label={tr(full ? "Exit full screen" : "Full screen")} title={tr(full ? "Exit full screen (esc)" : "Full screen")} onClick={() => fullscreen(!full)}>
             <ExpandIcon out={full} />
           </button>
-          <button className="min" aria-label="Collapse the browser" title="Collapse" onClick={close}>
+          <button className="min" aria-label={tr("Collapse the browser")} title={tr("Collapse")} onClick={close}>
             <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" /></svg>
           </button>
         </div>
         <div className="brw-bar">
-          <button type="button" className="brw-nav" aria-label="Back" title="Back" disabled={!live || !st?.canBack} onClick={() => send({ type: 'back' })}><ChevLeft /></button>
-          <button type="button" className="brw-nav" aria-label="Forward" title="Forward" disabled={!live || !st?.canForward} onClick={() => send({ type: 'forward' })}><ChevRight /></button>
-          <button type="button" className={`brw-nav${st?.loading ? ' busy' : ''}`} aria-busy={!!st?.loading} aria-label="Reload" title="Reload" disabled={!live} onClick={() => send({ type: 'reload' })}><ReloadIcon /></button>
+          <button type="button" className="brw-nav" aria-label={tr("Back")} title={tr("Back")} disabled={!live || !st?.canBack} onClick={() => send({ type: 'back' })}><ChevLeft /></button>
+          <button type="button" className="brw-nav" aria-label={tr("Forward")} title={tr("Forward")} disabled={!live || !st?.canForward} onClick={() => send({ type: 'forward' })}><ChevRight /></button>
+          <button type="button" className={`brw-nav${st?.loading ? ' busy' : ''}`} aria-busy={!!st?.loading} aria-label={tr("Reload")} title={tr("Reload")} disabled={!live} onClick={() => send({ type: 'reload' })}><ReloadIcon /></button>
           <form className="brw-url" onSubmit={go}>
             <input
-              value={draft ?? (active && !blank(active.url) ? active.url : '')} placeholder="Search or enter address" aria-label="Address"
+              value={draft ?? (active && !blank(active.url) ? active.url : '')} placeholder={tr("Search or enter address")} aria-label={tr("Address")}
               spellCheck={false} autoComplete="off" disabled={!live}
               onChange={(e) => setDraft(e.target.value)}
               onFocus={(e) => {
@@ -726,8 +727,8 @@ export default function BrowserPanel() {
             />
           </form>
           <button
-            type="button" className="brw-nav" aria-pressed={picking} aria-label="Pick elements" disabled={!live || !!playing || library || !!editing || (!picking && trayFull)}
-            title={editing ? 'Close the editor to pick from the page' : playing || library ? 'Close recordings to pick from the page' : picking ? 'Stop picking (esc)' : trayFull ? TRAY_FULL : 'Pick elements to attach'}
+            type="button" className="brw-nav" aria-pressed={picking} aria-label={tr("Pick elements")} disabled={!live || !!playing || library || !!editing || (!picking && trayFull)}
+            title={editing ? tr("Close the editor to pick from the page") : playing || library ? tr("Close recordings to pick from the page") : picking ? tr("Stop picking (esc)") : trayFull ? TRAY_FULL : tr("Pick elements to attach")}
             onClick={() => {
               if (picking) return exitPick();
               setFeedbackStatus('');
@@ -737,8 +738,8 @@ export default function BrowserPanel() {
             <PickIcon />
           </button>
           <button
-            type="button" className="brw-nav" aria-label="Screenshot the page" disabled={!live || capturing || trayFull}
-            title={trayFull ? TRAY_FULL : 'Screenshot the whole page to attach'}
+            type="button" className="brw-nav" aria-label={tr("Screenshot the page")} disabled={!live || capturing || trayFull}
+            title={trayFull ? TRAY_FULL : tr("Screenshot the whole page to attach")}
             onClick={() => {
               if (picking) exitPick();
               setFeedbackStatus('');
@@ -756,25 +757,25 @@ export default function BrowserPanel() {
         {(saved || recError) && !rec && (
           <div className={`brw-saved${recError ? ' bad' : ''}`}>
             {recError ? (
-              <span title={recError}>Recording failed: {recError}</span>
+              <span title={recError}>{tr("Recording failed: {error}", { error: recError })}</span>
             ) : saved && (
               <>
-                <button type="button" className="brw-link" title="Pick frames from the recording to attach" onClick={() => setPlaying(saved)}>Review frames</button>
+                <button type="button" className="brw-link" title={tr("Pick frames from the recording to attach")} onClick={() => setPlaying(saved)}>{tr("Review frames")}</button>
                 <span className="mono" title={saved.path}>{tilde(saved.path, home)} · {clock(saved.ms)}</span>
               </>
             )}
-            <button type="button" className="brw-x" aria-label="Dismiss" title="Dismiss" onClick={() => setDismissed(recError ?? saved?.path ?? '')}><XIcon /></button>
+            <button type="button" className="brw-x" aria-label={tr("Dismiss")} title={tr("Dismiss")} onClick={() => setDismissed(recError ?? saved?.path ?? '')}><XIcon /></button>
           </div>
         )}
         {live && (
-          <div className="brw-tabs" role="tablist" aria-label="Tabs">
+          <div className="brw-tabs" role="tablist" aria-label={tr("Tabs")}>
             {st!.tabs.map((t) => (
               <div key={t.id} className={`brw-tab${t.id === st!.active ? ' on' : ''}`} title={t.url}>
                 <button type="button" role="tab" aria-selected={t.id === st!.active} onClick={() => send({ type: 'tab-select', id: t.id })}>{tabLabel(t)}</button>
-                <button type="button" className="brw-x" aria-label={`Close ${tabLabel(t)}`} title="Close tab" onClick={() => send({ type: 'tab-close', id: t.id })}><XIcon /></button>
+                <button type="button" className="brw-x" aria-label={tr("Close {name}", { name: tabLabel(t) })} title={tr("Close tab")} onClick={() => send({ type: 'tab-close', id: t.id })}><XIcon /></button>
               </div>
             ))}
-            <button type="button" className="brw-new" aria-label="New tab" title="New tab" onClick={() => send({ type: 'tab-new' })}><PlusIcon /></button>
+            <button type="button" className="brw-new" aria-label={tr("New tab")} title={tr("New tab")} onClick={() => send({ type: 'tab-new' })}><PlusIcon /></button>
           </div>
         )}
         <div ref={stageRef} className={`brw-stage${focus === 'keys' ? ' typing' : ''}${picking ? ' picking' : ''}`}>
@@ -796,22 +797,22 @@ export default function BrowserPanel() {
           {locked && framed && (
             <div className="brw-drive" role="status">
               <i aria-hidden="true"></i>
-              <span>Claude is using this tab</span>
-              <button type="button" className="brw-link" title="Use the page yourself while Claude works" onClick={() => setTook(true)}>Take over</button>
+              <span>{tr("Claude is using this tab")}</span>
+              <button type="button" className="brw-link" title={tr("Use the page yourself while Claude works")} onClick={() => setTook(true)}>{tr("Take over")}</button>
             </div>
           )}
           {/* Floats over the page, so starting to pick never moves what is about to be clicked. */}
           {(picking || capturing || feedbackStatus) && (
             <div className={`brw-hint${feedbackStatus ? ' bad' : ''}`} role="status">
-              <span>{capturing ? 'Capturing…' : feedbackStatus || 'Click an element to capture it. Shift+click to pick several.'}</span>
+              <span>{capturing ? tr("Capturing…") : feedbackStatus || tr("Click an element to capture it. Shift+click to pick several.")}</span>
               {feedbackStatus && !picking && (
-                <button type="button" className="brw-x" aria-label="Dismiss" title="Dismiss" onClick={() => setFeedbackStatus('')}><XIcon /></button>
+                <button type="button" className="brw-x" aria-label={tr("Dismiss")} title={tr("Dismiss")} onClick={() => setFeedbackStatus('')}><XIcon /></button>
               )}
             </div>
           )}
           {!playing && tray}
           <textarea
-            ref={keysRef} className="brw-keys" aria-label="Type into the page" tabIndex={-1} autoCapitalize="off" autoCorrect="off" spellCheck={false}
+            ref={keysRef} className="brw-keys" aria-label={tr("Type into the page")} tabIndex={-1} autoCapitalize="off" autoCorrect="off" spellCheck={false}
             onKeyDown={(e) => onKey(e, 'down')} onKeyUp={(e) => onKey(e, 'up')}
             onPaste={(e) => {
               e.preventDefault();
@@ -819,7 +820,7 @@ export default function BrowserPanel() {
               const text = e.clipboardData.getData('text/plain');
               if (locked) return;
               if (text.length > BROWSER_TEXT_MAX) {
-                useStore.setState({ notice: `That text is too long to paste into the browser (${text.length.toLocaleString()} characters; the limit is ${BROWSER_TEXT_MAX.toLocaleString()}).`, noticeInfo: false });
+                useStore.setState({ notice: tr("That text is too long to paste into the browser ({n} characters; the limit is {limit}).", { n: text.length.toLocaleString(locale), limit: BROWSER_TEXT_MAX.toLocaleString(locale) }), noticeInfo: false });
                 return;
               }
               if (text) send({ type: 'text', text });
@@ -843,21 +844,19 @@ export default function BrowserPanel() {
             />
           )}
           {playing && (
-            <div className="brw-play" role="dialog" aria-label="Recording">
+            <div className="brw-play" role="dialog" aria-label={tr("Recording")}>
               <div className="brw-play-bar">
-                <b title={playing.title ?? undefined}>{playing.title || 'Recording'}</b>
+                <b title={playing.title ?? undefined}>{playing.title || tr("Recording")}</b>
                 <button
-                  type="button" className="brw-link" title="Delete this recording from disk"
+                  type="button" className="brw-link" title={tr("Delete this recording from disk")}
                   onClick={() => {
                     deleteRec(playing.path);
                     setPlaying(null);
                   }}
-                >
-                  Delete
-                </button>
-                <button type="button" className="brw-x" aria-label="Close the recording" title="Close (esc)" onClick={() => setPlaying(null)}><XIcon /></button>
+                >{tr("Delete")}</button>
+                <button type="button" className="brw-x" aria-label={tr("Close the recording")} title={tr("Close (esc)")} onClick={() => setPlaying(null)}><XIcon /></button>
               </div>
-              <Suspense fallback={<p className="brw-frames-note">Loading frames…</p>}>
+              <Suspense fallback={<p className="brw-frames-note">{tr("Loading frames…")}</p>}>
                 <Frames key={playing.path} video={playing} picked={captures} full={trayFull} onAdd={addCapture} onRemove={removeCapture} />
               </Suspense>
               {tray}
@@ -867,25 +866,25 @@ export default function BrowserPanel() {
             <div className="brw-state" role="status">
               {desk ? (
                 <>
-                  <b>Finish setup in the Chrome window, then close it</b>
-                  <p>The browser comes back here once that window is closed.</p>
-                  <button type="button" className="brw-link" onClick={() => send({ type: 'setup-window', open: false })}>Close the window</button>
+                  <b>{tr("Finish setup in the Chrome window, then close it")}</b>
+                  <p>{tr("The browser comes back here once that window is closed.")}</p>
+                  <button type="button" className="brw-link" onClick={() => send({ type: 'setup-window', open: false })}>{tr("Close the window")}</button>
                 </>
               ) : shown === 'error' ? (
                 <>
-                  <b>Chrome could not start</b>
+                  <b>{tr("Chrome could not start")}</b>
                   {st?.error && <p>{st.error}</p>}
-                  <button type="button" className="set-btn" onClick={start}>Try again</button>
+                  <button type="button" className="set-btn" onClick={start}>{tr("Try again")}</button>
                 </>
               ) : shown === 'stopped' ? (
                 <>
-                  <b>The browser is stopped</b>
-                  <button type="button" className="set-btn" onClick={start}>Start</button>
+                  <b>{tr("The browser is stopped")}</b>
+                  <button type="button" className="set-btn" onClick={start}>{tr("Start##verb")}</button>
                 </>
               ) : (
                 <>
                   <Led size="sm" pattern="calm" />
-                  <span>{shown === 'link' ? 'Connecting…' : shown === 'starting' ? 'Starting Chrome…' : 'Loading…'}</span>
+                  <span>{tr(shown === 'link' ? "Connecting…" : shown === 'starting' ? "Starting Chrome…" : "Loading…")}</span>
                 </>
               )}
             </div>

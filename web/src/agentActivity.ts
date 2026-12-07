@@ -1,5 +1,25 @@
 import { create } from 'zustand';
 import type { AgentActivityMessage, ClientMessage, WatchEntry } from '../../server/protocol.ts';
+import { tr } from './i18n.ts';
+
+const TOOL_LABELS: Record<string, string> = {
+  read: tr('read##tool'),
+  write: tr('write##tool'),
+  edit: tr('edit##tool'),
+  run: tr('run##tool'),
+  search: tr('search##tool'),
+  fetch: tr('fetch##tool'),
+  web: tr('web'),
+  agent: tr('agent'),
+  todo: tr('todo##tool'),
+  image: tr('image'),
+  open: tr('open##tool'),
+  upload: tr('upload##tool'),
+  tool: tr('tool'),
+  error: tr('error'),
+};
+
+export const toolLabel = (verb: string) => Object.hasOwn(TOOL_LABELS, verb) ? TOOL_LABELS[verb] : verb;
 
 // The open agent detail's Activity, merged from agent-activity replies; capped in entries per agent and agents kept.
 const KEEP = 200;

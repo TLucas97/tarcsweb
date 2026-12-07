@@ -1,10 +1,12 @@
 import { query, type Options } from '@anthropic-ai/claude-agent-sdk';
+import { tr } from '../i18n.ts';
 import { CLAIMS_MODEL, claimAgent, isClaimCorrection, type ClaimAgent, type ClaimChecker, type ClaimCheck, type ClaimClosing, type ExplainEvent, type Provider, type ServerEvent } from '../protocol.ts';
 import { explainError, findClaims, resultText, tldr } from '../notes.ts';
 import { closeClaims, loadClaimCheckers, verifyClaims, type ClaimRoundItem } from '../claimVerify.ts';
 import { answerLight, explain, type ExplainRequest, type Fork } from '../explain.ts';
 import { fullText } from '../stretch.ts';
 import { oneLine } from '../text.ts';
+import { say } from '../modelText.ts';
 import { config } from '../config.ts';
 import { tuning } from '../profile.ts';
 import type { EventLog } from './eventLog.ts';
@@ -21,6 +23,7 @@ type ReplySnapshots = ReturnType<EventLog['turnReplies']> | null;
 type ClaimsCard = { id: string; replyId?: string; extracting?: boolean; items: string[]; why: string[]; checks: ClaimCheck[]; checkers: ClaimChecker[]; reply: string; tools: string[] };
 
 export type SideHost = {
+  accountId: string;
   id: string;
   provider: () => Provider;
   persisted: () => boolean;
@@ -65,7 +68,7 @@ export class SideCalls {
 
   toolDone(id: string, content: unknown, isError: boolean) {
     const call = this.turnTools.get(id);
-    if (call !== undefined) this.turnTools.set(id, `${call}\n  -> ${isError ? 'error: ' : ''}${oneLine(resultText(content), 1200)}`);
+    if (call !== undefined) this.turnTools.set(id, `${call}\n  -> ${isError ? say('error: ', 'erro: ') : ''}${oneLine(resultText(content), 1200)}`);
   }
 
   async finishClaimTurn(replies: ReplySnapshots, reply: string | null) {
@@ -88,7 +91,7 @@ export class SideCalls {
       const id = `claims:${this.claimRun}:closing`;
       this.claimClosing = { id, items: round.items.map((item) => item.text), checks: [] };
       const text = fullText(reply);
-      await this.runClaimChecks(round.checkers, (checker, signal) => closeClaims(checker, round.items, text, turnTools, this.host.cwd(), signal), (check) => {
+      await this.runClaimChecks(round.checkers, (checker, signal) => closeClaims(checker, round.items, text, turnTools, this.host.cwd(), signal, this.host.accountId), (check) => {
         if (this.claimClosing?.id !== id) return;
         this.claimClosing = { ...this.claimClosing, checks: [...this.claimClosing.checks.filter((k) => k.agent !== check.agent), check] };
         this.host.mapChanged();
@@ -103,7 +106,7 @@ export class SideCalls {
       const started = Date.now();
       const text = fullText(reply);
       const tools = [...earlier.flatMap((t) => t.tools), ...turnTools];
-      const items = await findClaims(text, { conversation: this.host.recentText(RECENT_CHARS), reports: this.host.agentReports(since), tools });
+      const items = await findClaims(text, { conversation: this.host.recentText(RECENT_CHARS), reports: this.host.agentReports(since), tools }, undefined, this.host.accountId);
       if (items) console.error(`claim check: ${items.length} claim(s) in ${Date.now() - started} ms`);
       // A prompt sent while the check ran makes its answer stale.
       if (run !== this.claimRun || !config.claimAutoCheck || !items?.length) return;
@@ -122,9 +125,9 @@ export class SideCalls {
       snapshot: (await replies)?.find((r) => r.replyId === replyId), tools,
     })));
     const turn = turns.findLast((t) => t.snapshot);
-    if (this.host.provider() !== 'claude' || !turn?.snapshot) return notice('This reply is not available to check.');
-    if (this.verifying) return notice('A reply check is already running.');
-    if (run !== this.claimRun) return notice('The conversation moved on. Check this reply again.');
+    if (this.host.provider() !== 'claude' || !turn?.snapshot) return notice(tr('This reply is not available to check.'));
+    if (this.verifying) return notice(tr('A reply check is already running.'));
+    if (run !== this.claimRun) return notice(tr('The conversation moved on. Check this reply again.'));
     this.dropClaims();
     const id = `claims:${this.claimRun}`;
     const reply = fullText(turn.snapshot.reply);
@@ -132,12 +135,12 @@ export class SideCalls {
     this.claims = { id, replyId, extracting: true, items: [], why: [], checks: [], checkers: [], reply, tools: turn.tools };
     this.host.mapChanged();
     try {
-      const items = await findClaims(reply, undefined, ctl.signal);
+      const items = await findClaims(reply, undefined, ctl.signal, this.host.accountId);
       if (ctl.signal.aborted) return;
-      if (!items) throw new Error('Claim extraction returned no usable answer');
+      if (!items) throw new Error(tr('Claim extraction returned no usable answer'));
       if (!items.length) {
         this.dropClaims();
-        return notice('No checkable claims in this reply.');
+        return notice(tr('No checkable claims in this reply.'));
       }
       const checkers = await loadClaimCheckers();
       if (ctl.signal.aborted) return;
@@ -148,7 +151,7 @@ export class SideCalls {
       if (ctl.signal.aborted) return;
       console.error(`claim extraction failed: ${err instanceof Error ? err.message : String(err)}`);
       this.dropClaims();
-      notice('Could not extract claims from this reply.');
+      notice(tr('Could not extract claims from this reply.'));
     }
   }
 
@@ -187,7 +190,7 @@ export class SideCalls {
     const checkers = c.checkers.filter((checker) => agents.includes(claimAgent(checker))
       || (agents.includes('haiku') && checker.provider === 'claude' && checker.model === CLAIMS_MODEL)
       || (agents.includes('codex') && checker.provider === 'codex'));
-    await this.runClaimChecks(checkers, (checker, signal) => verifyClaims(checker, c.items, c.reply, c.tools, this.host.cwd(), signal), (check) => {
+    await this.runClaimChecks(checkers, (checker, signal) => verifyClaims(checker, c.items, c.reply, c.tools, this.host.cwd(), signal, this.host.accountId), (check) => {
       if (this.claims?.id !== c.id) return;
       this.claims = { ...this.claims, checks: [...this.claims.checks.filter((k) => k.agent !== check.agent), check] };
       this.host.mapChanged();
@@ -215,7 +218,7 @@ export class SideCalls {
   // tldr mod: a long answer gets a short summary on top; never awaited.
   async summarize(textId: string, answer: string) {
     try {
-      const r = await tldr(fullText(answer), this.host.provider());
+      const r = await tldr(fullText(answer), this.host.provider(), this.host.accountId);
       if (r) this.host.push({ type: 'tldr', id: textId, ...r });
     } catch (err) {
       console.error(`tldr failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -238,7 +241,7 @@ export class SideCalls {
   }
 
   errorNote(id: string, command: string, output: string, provider: Provider) {
-    explainError(command, output, provider)
+    explainError(command, output, provider, this.host.accountId)
       .then((text) => text && this.host.push({ type: 'tool-note', id, text }))
       .catch((err) => console.error(`error note failed: ${err instanceof Error ? err.message : String(err)}`));
   }
@@ -248,8 +251,8 @@ export class SideCalls {
     const abort = new AbortController();
     this.forks.add(abort);
     try {
-      const answer: Fork = deep && this.host.provider() === 'claude' ? (prompt, a) => this.forkAnswer(prompt, a) : (prompt, a) => answerLight(this.host.recentText(), prompt, a);
-      await explain(this.host.id, req, answer, abort, reply);
+      const answer: Fork = deep && this.host.provider() === 'claude' ? (prompt, a) => this.forkAnswer(prompt, a) : (prompt, a) => answerLight(this.host.recentText(), prompt, a, this.host.accountId);
+      await explain(this.host.id, req, answer, abort, reply, this.host.accountId);
     } finally {
       this.forks.delete(abort);
     }
@@ -257,14 +260,14 @@ export class SideCalls {
 
   private async forkAnswer(prompt: string, abort: AbortController) {
     const resumeId = this.host.resumeId();
-    if (!this.host.persisted() || !resumeId) throw new Error('Nothing to explain yet: the conversation has not started');
+    if (!this.host.persisted() || !resumeId) throw new Error(tr('Nothing to explain yet: the conversation has not started'));
     const fork = query({
       prompt,
       options: {
         ...this.host.baseOptions(),
         // A fork inherits rules that may open with a tool call (e.g. a progress report); the denial plus a spare turn lets it answer.
         resume: resumeId, forkSession: true, persistSession: false, maxTurns: 3, abortController: abort, permissionMode: 'default',
-        canUseTool: async () => ({ behavior: 'deny', message: 'No tools in the explain panel. Answer in text only.' }),
+        canUseTool: async () => ({ behavior: 'deny', message: say('No tools in the explain panel. Answer in text only.', 'Sem ferramentas no painel de explicação. Responda só em texto.') }),
       },
     });
     const tried: string[] = [];
@@ -281,9 +284,9 @@ export class SideCalls {
       const text = fullText(m.subtype === 'success' && !m.is_error ? m.result.trim() || said : said);
       if (text.trim()) return text;
       console.error(`explain fork gave no text (${m.subtype}${tried.length ? `; tried ${tried.join(', ')}` : ''})`);
-      throw new Error(m.subtype === 'success' ? 'The answer came back empty' : m.subtype);
+      throw new Error(m.subtype === 'success' ? tr('The answer came back empty') : m.subtype);
     }
-    throw new Error(abort.signal.aborted ? 'Stopped' : 'No answer');
+    throw new Error(tr(abort.signal.aborted ? 'Stopped' : 'No answer'));
   }
 
   close() {

@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { PROTOCOL_VERSION, type CallMessage, type ClientMessage, type ServerMessage, type SttMessage, type VoiceAudioMessage } from '../../server/protocol.ts';
 import { markStale } from './Stale.tsx';
 import { applyMessage, cachedSeq, selectSession, setConnected, useStore } from './store.ts';
@@ -18,6 +19,7 @@ import { inTauri } from './tauri.ts';
 import { parkBrowserWatch } from './browser/activity.ts';
 import { onTheme } from './theme.ts';
 import { pageTheme } from './frameDoc.ts';
+import { applyLinkReply } from './linkReplies.ts';
 
 let ws: WebSocket | null = null;
 let retry = 0;
@@ -47,7 +49,7 @@ export function unpark() {
 }
 // The socket whose hello reply already flushed the outbox.
 let flushedOn: WebSocket | null = null;
-const SETUP = new Set<ServerMessage['type']>(['connect-status', 'settings', 'login', 'codex-status', 'codex-login', 'codex-models', 'codex-agent-fast', 'claude-models', 'opencode-status', 'opencode-models', 'call-voices', 'voice-preview-status', 'voice-preview', 'open-surface-result', 'engine-switch-result', 'engine-opened'] satisfies SetupMessage['type'][]);
+const SETUP = new Set<ServerMessage['type']>(['connect-status', 'settings', 'login', 'codex-status', 'codex-login', 'codex-models', 'codex-agent-fast', 'claude-models', 'opencode-status', 'opencode-models', 'call-voices', 'voice-preview-status', 'voice-preview', 'open-surface-result', 'engine-switch-result', 'engine-opened', 'claude-accounts', 'claude-account-login'] satisfies SetupMessage['type'][]);
 
 // Voice input registers here, so this module never imports dictation.ts (no cycle). null means the socket closed.
 let sttHandler: ((m: SttMessage | null) => void) | null = null;
@@ -186,7 +188,7 @@ export function connect() {
     if (msg.type === 'notice' && msg.unsent && msg.restore) {
       const back = restoreSend(msg.unsent);
       if (back === null) return;
-      if (back) return void useStore.setState({ notice: `${msg.message} It is back in the message box.`, noticeInfo: true });
+      if (back) return void useStore.setState({ notice: tr('{message} It is back in the message box.', { message: msg.message }), noticeInfo: true });
     }
     // The server had no session for this send; its row fails instead of a notice.
     else if (msg.type === 'notice' && msg.unsent && failSend(msg.unsent, 'closed')) return;
@@ -216,6 +218,7 @@ export function connect() {
     if (msg.type === 'voice-line') return voiceLineHandler?.(msg);
     if (SKILLS.has(msg.type)) return skillsHandlers.forEach((fn) => fn(msg as SkillsMessage));
     if (msg.type === 'mentions') return mentionHandler?.(msg);
+    if (msg.type === 'link-reveal' || msg.type === 'link-env-result' || msg.type === 'link-secret-result') return applyLinkReply(msg);
     if (msg.type === 'peek-events') {
       // A widget's own sends echo here.
       if (isTracking()) for (const e of msg.events) if (e.type === 'user') echoed(e.id);

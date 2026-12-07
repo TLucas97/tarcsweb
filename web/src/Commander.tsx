@@ -1,3 +1,4 @@
+import { locale, tr, trx } from './i18n.ts';
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { PROVIDER_LABEL, type CmdrAgents, type CmdrAnswerBy, type CmdrRef, type CmdrSide, type CommanderLogEntry, type PinnedAsk, type RelayFrom, type SessionSummary } from '../../server/protocol.ts';
@@ -18,7 +19,7 @@ import { DiffFrame } from './Tools.tsx';
 // The commander tab's own parts: the counters bar with the session list, the pinned asks and the notes in its conversation.
 // It loads with the commander's tab, and in a main session once a sub-session's card or ask reaches it.
 
-const clock = (t: number) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const clock = (t: number) => new Date(t).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
 // How long to wait for a session's tab before an agent pick for it is dropped.
 const AGENT_PICK_MS = 10_000;
 
@@ -26,7 +27,7 @@ const AGENT_PICK_MS = 10_000;
 type Named = Pick<CmdrRef, 'sessionId' | 'name'>;
 function goSession(r: Named) {
   if (useStore.getState().roster.some((x) => x.id === r.sessionId)) openSession(r.sessionId);
-  else useStore.setState({ notice: `${r.name} is closed`, noticeInfo: true });
+  else useStore.setState({ notice: tr('{name} is closed', { name: r.name }), noticeInfo: true });
 }
 // The agent view lives in the session's own tab, so the pick waits until that tab is on screen.
 function goAgent(sessionId: string, id: string) {
@@ -43,7 +44,7 @@ type AgentBrief = CmdrAgents['agents'][number];
 const isLive = (a: AgentBrief) => a.state === 'running' || a.state === 'waiting';
 function AgentButton({ a, session, onGo }: { a: AgentBrief; session: Named; onGo?: () => void }) {
   return (
-    <button type="button" className="cmd-ag" data-state={a.state} title={`Open ${a.name} in ${session.name}`} onClick={() => { onGo?.(); goAgent(session.sessionId, a.id); }}>
+    <button type="button" className="cmd-ag" data-state={a.state} title={tr('Open {name} in {session}', { name: a.name, session: session.name })} onClick={() => { onGo?.(); goAgent(session.sessionId, a.id); }}>
       <i aria-hidden="true"></i>
       <span className="cmd-ag-nm" dir="auto">{a.name}</span>
       <small>{a.state}</small>
@@ -51,7 +52,7 @@ function AgentButton({ a, session, onGo }: { a: AgentBrief; session: Named; onGo
   );
 }
 function SessionLink({ r }: { r: Named }) {
-  return <button type="button" className="cmd-sn" title={`Go to ${r.name}`} onClick={() => goSession(r)}><b dir="auto">{r.name}</b></button>;
+  return <button type="button" className="cmd-sn" title={tr('Go to {name}', { name: r.name })} onClick={() => goSession(r)}><b dir="auto">{r.name}</b></button>;
 }
 
 // Another session's card in the commander's or its main's conversation: a strip naming that session, then the card, which answers there.
@@ -59,8 +60,8 @@ export function RelayedCard({ id, from, gone, children }: { id: string; from: Re
   return (
     <div className="cmd-relay" data-id={id}>
       <div className="cmd-relay-h">
-        <button type="button" title={`Go to ${from.name} · ${from.cwd}`} onClick={() => goSession(from)}><b dir="auto">{from.name}</b> · {baseName(from.cwd)}</button>
-        {gone && <span>No longer waiting</span>}
+        <button type="button" title={tr('Go to {name} · {path}', { name: from.name, path: from.cwd })} onClick={() => goSession(from)}><b dir="auto">{from.name}</b> · {baseName(from.cwd)}</button>
+        {gone && <span>{tr("No longer waiting")}</span>}
       </div>
       <Source.Provider value={from.sessionId}><div className="cmd-relay-b" inert={gone}>{children}</div></Source.Provider>
     </div>
@@ -79,34 +80,34 @@ const ListRow = memo(function ListRow({ r, agents, wait, onGo }: { r: SessionSum
   const bad = !need && (r.failed || r.interrupted);
   const tone = need ? 'needs' : bad ? undefined : r.state === 'done' ? 'done' : undefined;
   const doing = !need && r.state === 'working';
-  const line = need ? (wait ?? 'Waiting for you') : r.interrupted ? 'Interrupted by a server restart' : r.failed ? 'Its last turn failed'
-    : doing ? r.activity || 'Thinking' : (r.lastReply ?? '').replace(/\s+/g, ' ').trim();
+  const line = need ? (wait ?? tr('Waiting for you')) : r.interrupted ? tr('Interrupted by a server restart') : r.failed ? tr('Its last turn failed')
+    : doing ? r.activity || tr('Thinking') : (r.lastReply ?? '').replace(/\s+/g, ' ').trim();
   const live = agents?.live ?? 0;
   return (
     <>
       <div className="dp-row cmd-row" data-tone={tone}>
-        <button type="button" className="dp-main" title={`Go to ${r.name}`} onClick={() => { onGo(); openSession(r.id); }}>
+        <button type="button" className="dp-main" title={tr('Go to {name}', { name: r.name })} onClick={() => { onGo(); openSession(r.id); }}>
           <SessionTile id={r.id} state={r.state} needsYou={r.needsYou} background={r.background} />
           <span className="dp-l1">
             <span className="dp-nm" dir="auto">{r.name}</span>
             <ProviderTag p={r.provider} />
-            <span className={`dp-st${tone ? ` ${tone}` : ''}${bad ? ' cmd-bad' : ''}`}>{r.interrupted && !need ? 'interrupted' : bad ? 'failed' : subLabel(r)}</span>
+            <span className={`dp-st${tone ? ` ${tone}` : ''}${bad ? ' cmd-bad' : ''}`}>{r.interrupted && !need ? tr('interrupted') : bad ? tr('failed##session') : tr(subLabel(r))}</span>
           </span>
           {line && <span className={`dp-l3${doing ? ' doing' : ''}`} dir="auto" title={line}>{line}</span>}
         </button>
         {agents && (
           <button
             type="button" className="cmd-xp" aria-expanded={open} onClick={() => setOpen(!open)}
-            aria-label={`${open ? 'Hide' : 'Show'} the subagents of ${r.name}`} title={open ? 'Hide subagents' : 'Show subagents'}
+            aria-label={tr(open ? 'Hide the subagents of {name}' : 'Show the subagents of {name}', { name: r.name })} title={tr(open ? 'Hide subagents' : 'Show subagents')}
           >
-            {live ? `${live} running` : `${agents.agents.length + agents.more} agents`}<Chev />
+            {live ? tr('{n} running', { n: live }) : tr('{n} agents', { n: agents.agents.length + agents.more })}<Chev />
           </button>
         )}
       </div>
       {open && agents && (
-        <div className="cmd-ags" role="group" aria-label={`Subagents of ${r.name}`}>
+        <div className="cmd-ags" role="group" aria-label={tr('Subagents of {name}', { name: r.name })}>
           {agents.agents.map((a) => <AgentButton key={a.id} a={a} session={{ sessionId: r.id, name: r.name }} onGo={onGo} />)}
-          {agents.more > 0 && <span className="cmd-ag-more">{agents.more} more in its agents panel</span>}
+          {agents.more > 0 && <span className="cmd-ag-more">{tr('{n} more in its agents panel', { n: agents.more })}</span>}
         </div>
       )}
     </>
@@ -148,7 +149,7 @@ function SessionList({ tabs, onGo }: { tabs: SessionSummary[]; onGo: () => void 
   }, [tabs]);
   const row = (r: SessionSummary) => <ListRow key={r.id} r={r} agents={agents.get(r.id)} wait={waits.get(r.id)} onGo={onGo} />;
   return (
-    <div className="cmd-list" id="cmd-list" role="group" aria-label="Sessions">
+    <div className="cmd-list" id="cmd-list" role="group" aria-label={tr("Sessions")}>
       {blocks.length ? blocks.map((b) => (
         <div key={b.cwd} className="dp-folder">
           <div className="cmd-fh" title={b.cwd}>
@@ -160,12 +161,12 @@ function SessionList({ tabs, onGo }: { tabs: SessionSummary[]; onGo: () => void 
             {b.entries.map((e) => (
               <Fragment key={e.row.id}>
                 {row(e.row)}
-                {e.kids.length > 0 && <div className="dp-tree" role="group" aria-label={`Sub-sessions of ${e.row.name}`}>{e.kids.map(row)}</div>}
+                {e.kids.length > 0 && <div className="dp-tree" role="group" aria-label={tr('Sub-sessions of {name}', { name: e.row.name })}>{e.kids.map(row)}</div>}
               </Fragment>
             ))}
           </div>
         </div>
-      )) : <p className="cmd-empty">No other session is open.</p>}
+      )) : <p className="cmd-empty">{tr("No other session is open.")}</p>}
     </div>
   );
 }
@@ -183,12 +184,12 @@ function AutoSwitch() {
   const shown = want ?? on;
   const flip = () => {
     if (send({ type: 'commander-auto', on: !shown })) setWant(!shown);
-    else useStore.setState({ notice: 'Not connected', noticeInfo: false });
+    else useStore.setState({ notice: tr('Not connected'), noticeInfo: false });
   };
   return (
-    <label className="sk-sw cmd-auto" title="The commander answers permission asks from other sessions for you. Asks the app's checker cannot clear wait for you. Turns off when the app restarts.">
-      <button type="button" role="switch" className="set-sw" aria-checked={shown} aria-label="Auto-approve" onClick={flip}><i /></button>
-      <span className="cmd-w">Auto-approve</span>
+    <label className="sk-sw cmd-auto" title={tr("The commander answers permission asks from other sessions for you. Asks the app's checker cannot clear wait for you. Turns off when the app restarts.")}>
+      <button type="button" role="switch" className="set-sw" aria-checked={shown} aria-label={tr("Auto-approve")} onClick={flip}><i /></button>
+      <span className="cmd-w">{tr("Auto-approve")}</span>
     </label>
   );
 }
@@ -241,11 +242,11 @@ export default function CommanderBar() {
     <div className="cmd-bar" ref={ref}>
       <button
         type="button" className="cmd-counts" aria-expanded={open} aria-controls="cmd-list"
-        aria-label={`${tabs.length} other sessions: ${counts.map(([k, word]) => `${n[k]} ${word}`).join(', ')}`} title={open ? 'Hide the session list' : 'Show every session'}
+        aria-label={tr('{n} other sessions: {status}', { n: tabs.length, status: counts.map(([k, word]) => `${n[k]} ${tr(word)}`).join(', ') })} title={tr(open ? 'Hide the session list' : 'Show every session')}
         onClick={() => setOpen(!open)}
       >
         {counts.map(([k, word, hint]) => (
-          <span key={k} className="cmd-c" data-k={k} data-zero={n[k] ? undefined : ''} title={`${n[k]} ${word} · ${hint}`}><i aria-hidden="true"></i>{n[k]}<span className="cmd-w">{word}</span></span>
+          <span key={k} className="cmd-c" data-k={k} data-zero={n[k] ? undefined : ''} title={`${n[k]} ${tr(word)} · ${tr(hint)}`}><i aria-hidden="true"></i>{n[k]}<span className="cmd-w">{tr(word)}</span></span>
         ))}
         <Chev />
       </button>
@@ -254,7 +255,7 @@ export default function CommanderBar() {
       <span className="cmd-slot" ref={watchSlot} aria-hidden="true"></span>
       <div className="cmd-end">
         <AutoSwitch />
-        <button type="button" className="cmd-off" title="Turn off the Commander" onClick={turnOffCommander}><PowerIcon /><span className="cmd-w">Turn off</span></button>
+        <button type="button" className="cmd-off" title={tr("Turn off the Commander")} onClick={turnOffCommander}><PowerIcon /><span className="cmd-w">{tr("Turn off")}</span></button>
       </div>
     </div>
   );
@@ -272,8 +273,8 @@ export function CommanderWork({ tab, rows }: { tab: 'tasks' | 'agents'; rows: Wo
   const done = shown.reduce((n, x) => n + (x.w.tasks?.done ?? 0), 0);
   const total = shown.reduce((n, x) => n + (x.w.tasks?.total ?? 0), 0);
   return (
-    <div className="cmd-others" role="group" aria-label="Other sessions">
-      <div className="pr-h"><span>Other sessions</span>{shown.length > 0 && <span>{byAgents ? <Flap text={`${live} active`} /> : `${done} of ${total}`}</span>}</div>
+    <div className="cmd-others" role="group" aria-label={tr("Other sessions")}>
+      <div className="pr-h"><span>{tr("Other sessions")}</span>{shown.length > 0 && <span>{byAgents ? <Flap text={tr('{n} active', { n: live })} /> : tr('{at} of {total}', { at: done, total })}</span>}</div>
       <div className="cmd-ol">
         {shown.length ? shown.map(({ r, w }) => {
           const t = byAgents ? undefined : w.tasks;
@@ -282,31 +283,31 @@ export function CommanderWork({ tab, rows }: { tab: 'tasks' | 'agents'; rows: Wo
           const more = t ? t.total - t.steps.length : 0;
           return (
             <div key={r.id} className={`wk-g cmd-wg${running ? ' live' : ''}`}>
-              <button type="button" className="wk-gh" title={`Go to ${r.name} · ${r.cwd}`} onClick={() => openSession(r.id)}>
+              <button type="button" className="wk-gh" title={tr('Go to {name} · {path}', { name: r.name, path: r.cwd })} onClick={() => openSession(r.id)}>
                 <SessionTile id={r.id} state={r.state} needsYou={r.needsYou} background={r.background} />
                 <b dir="auto">{r.name}</b>
                 <ProviderTag p={r.provider} />
-                <span className="wk-gc">{t ? `${t.done} of ${t.total}` : subLabel(r)}</span>
+                <span className="wk-gc">{t ? tr('{at} of {total}', { at: t.done, total: t.total }) : tr(subLabel(r))}</span>
               </button>
               {t && (
                 <ol className="wk-steps">
                   {t.steps.length ? t.steps.map((st, i) => (
                     <li key={i} className={st.status}><i><Check /></i><span dir="auto">{st.text}</span></li>
-                  )) : <li className="done"><i><Check /></i><span>All tasks done</span></li>}
+                  )) : <li className="done"><i><Check /></i><span>{tr("All tasks done")}</span></li>}
                 </ol>
               )}
-              {t && t.steps.length > 0 && more > 0 && <p className="wk-more">+{more} more</p>}
+              {t && t.steps.length > 0 && more > 0 && <p className="wk-more">{tr('+{n} more', { n: more })}</p>}
               {byAgents && (
-                <div className="cmd-ags" role="group" aria-label={`Running subagents of ${r.name}`}>
+                <div className="cmd-ags" role="group" aria-label={tr('Running subagents of {name}', { name: r.name })}>
                   {agents.map((a) => <AgentButton key={a.id} a={a} session={{ sessionId: r.id, name: r.name }} />)}
                   {w.live > agents.length && (
-                    <button type="button" className="cmd-ag cmd-ag-more" title={`Go to ${r.name}`} onClick={() => openSession(r.id)}>+{w.live - agents.length} more</button>
+                    <button type="button" className="cmd-ag cmd-ag-more" title={tr('Go to {name}', { name: r.name })} onClick={() => openSession(r.id)}>{tr('+{n} more', { n: w.live - agents.length })}</button>
                   )}
                 </div>
               )}
             </div>
           );
-        }) : byAgents ? <div className="empty">No agent is running in another session.</div> : <p className="wk-empty">No other session has a task list.</p>}
+        }) : byAgents ? <div className="empty">{tr("No agent is running in another session.")}</div> : <p className="wk-empty">{tr("No other session has a task list.")}</p>}
       </div>
     </div>
   );
@@ -314,8 +315,8 @@ export function CommanderWork({ tab, rows }: { tab: 'tasks' | 'agents'; rows: Wo
 
 // Under auto-approve, the pin's state line; the user's Allow and Deny keep working in every state.
 const autoLine = (p: PinnedAsk) =>
-  p.auto === 'reviewing' ? 'Commander is reviewing' : p.auto === 'queued' ? 'Waiting for the commander' : p.auto === 'held' ? p.why
-    : p.auto === 'left' ? `Commander left this to you: ${p.why}` : null;
+  p.auto === 'reviewing' ? tr('Commander is reviewing') : p.auto === 'queued' ? tr('Waiting for the commander') : p.auto === 'held' ? p.why
+    : p.auto === 'left' ? tr('Commander left this to you: {reason}', { reason: p.why ?? '' }) : null;
 
 // One plain permission waiting in another session; Allow and Deny answer it there, Ask commander asks for a recommendation.
 // group: the pin sits in a main session's tab, which has no commander to ask and no auto-approve.
@@ -330,7 +331,7 @@ const Pin = memo(function Pin({ p, group }: { p: PinnedAsk; group?: boolean }) {
   const line = group ? null : autoLine(p);
   const consult = () => {
     if (send({ type: 'commander-consult', sessionId: ask.sessionId, id: ask.id })) setAsked(true);
-    else useStore.setState({ notice: 'Not connected', noticeInfo: false });
+    else useStore.setState({ notice: tr('Not connected'), noticeInfo: false });
   };
   return (
     <div className={`hub tq cmd-pin${busy ? '' : ' need'}`} data-auto={p.auto}>
@@ -339,10 +340,10 @@ const Pin = memo(function Pin({ p, group }: { p: PinnedAsk; group?: boolean }) {
         <span className="tq-w"><SessionLink r={{ sessionId: ask.sessionId, name: p.name }} /> · {baseName(p.cwd)}{ask.title ? ` · ${ask.title}` : ''}</span>
         <b>{ask.tool}</b> <span className="mono">{what}</span>
       </span>
-      {ask.detail && <button className="hu-act" aria-expanded={diff} onClick={() => setDiff(!diff)}>{diff ? 'Hide' : 'Diff'}</button>}
-      {!busy && !group && <button className="hu-act" disabled={asked} title="Ask the commander for a recommendation; you still decide" onClick={consult}>{asked ? 'Asked' : 'Ask commander'}</button>}
-      <button className="hu-act" disabled={sent} data-robot-react="tense" onClick={() => answerAsk(ask.sessionId, ask.id, false)}>Deny</button>
-      <button className="hu-act allow" disabled={sent} data-robot-react="happy" onClick={() => answerAsk(ask.sessionId, ask.id, true)}>Allow</button>
+      {ask.detail && <button className="hu-act" aria-expanded={diff} onClick={() => setDiff(!diff)}>{tr(diff ? 'Hide' : 'Diff')}</button>}
+      {!busy && !group && <button className="hu-act" disabled={asked} title={tr("Ask the commander for a recommendation; you still decide")} onClick={consult}>{tr(asked ? 'Asked' : 'Ask commander')}</button>}
+      <button className="hu-act" disabled={sent} data-robot-react="tense" onClick={() => answerAsk(ask.sessionId, ask.id, false)}>{tr("Deny")}</button>
+      <button className="hu-act allow" disabled={sent} data-robot-react="happy" onClick={() => answerAsk(ask.sessionId, ask.id, true)}>{tr("Allow")}</button>
       {line && <span className="cmd-why" title={line}>{line}</span>}
       {diff && ask.detail && <div className="tq-d"><DiffFrame d={ask.detail} state={null} /></div>}
     </div>
@@ -352,8 +353,8 @@ const Pin = memo(function Pin({ p, group }: { p: PinnedAsk; group?: boolean }) {
 // Above the message box until answered; a long stack scrolls inside its own capped height.
 function Pins({ asks, where, group }: { asks: PinnedAsk[]; where: string; group?: boolean }) {
   return (
-    <div className="cmd-pins" role="region" aria-label={`Asks waiting in ${where}`}>
-      {asks.length > 1 && <div className="cmd-pins-h">{asks.length} asks waiting in {where}</div>}
+    <div className="cmd-pins" role="region" aria-label={tr('Asks waiting in {where}', { where: tr(where) })}>
+      {asks.length > 1 && <div className="cmd-pins-h">{tr('{n} asks waiting in {where}', { n: asks.length, where: tr(where) })}</div>}
       {asks.map((p) => <Pin key={p.id} p={p} group={group} />)}
     </div>
   );
@@ -373,14 +374,14 @@ export function GroupPins() {
 const WROTE = { commander: 'Commander', app: 'App' } as const;
 // Newest first; each entry is one line saying when, whether it is still open, who wrote it and about which session, then its text.
 const logText = (entries: CommanderLogEntry[]) => entries.toReversed().map((e) => {
-  const day = new Date(e.at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-  return `**${day} ${clock(e.at)}**${e.open ? ' · Open' : ''} · ${WROTE[e.by]}${e.sessionName ? ` · ${e.sessionName}` : ''}  \n${e.text}`;
+  const day = new Date(e.at).toLocaleDateString(locale, { month: 'short', day: 'numeric', year: 'numeric' });
+  return `**${day} ${clock(e.at)}**${e.open ? ' · ' + tr('Open##log') : ''} · ${tr(WROTE[e.by])}${e.sessionName ? ` · ${e.sessionName}` : ''}  \n${e.text}`;
 }).join('\n\n');
 
 // The title menu's request opens the reader when the answer lands, growing out of the menu's button.
 let logFrom: Element | null = null;
 export function readCommanderLog(from: Element) {
-  if (!send({ type: 'commander-log-read' })) return void useStore.setState({ notice: 'Not connected', noticeInfo: false });
+  if (!send({ type: 'commander-log-read' })) return void useStore.setState({ notice: tr('Not connected'), noticeInfo: false });
   logFrom = from;
 }
 useStore.subscribe((s, prev) => {
@@ -389,7 +390,7 @@ useStore.subscribe((s, prev) => {
   const from = logFrom;
   logFrom = null;
   useStore.setState({ commanderLog: null });
-  openText({ paste: logText(got) || 'Nothing has been recorded yet.', md: true, label: 'Commander log' }, from);
+  openText({ paste: logText(got) || tr('Nothing has been recorded yet.'), md: true, label: tr('Commander log') }, from);
 });
 
 // A done group with a "turn ended" row: work may remain in those sessions, so it is not titled finished.
@@ -400,7 +401,7 @@ const answerText = (by: CmdrAnswerBy, allow: boolean | null) =>
   by === 'cancelled' ? 'No longer waiting:' : by === 'commander' ? (allow ? 'Commander allowed' : 'Commander denied') : allow === null ? 'Answered on your phone:' : by === 'phone' ? (allow ? 'Allowed on your phone:' : 'Denied on your phone:') : allow ? 'You allowed' : 'You denied';
 
 // Claude models show their menu name; a Codex one shows its id, since its catalog may not be loaded.
-const sideName = (s: CmdrSide) => `${PROVIDER_LABEL[s.provider]} ${M.find(([id]) => id === s.model)?.[1] ?? s.model}`;
+const sideName = (s: CmdrSide) => `${tr(PROVIDER_LABEL[s.provider])} ${M.find(([id]) => id === s.model)?.[1] ?? s.model}`;
 
 // A note the app drew about other sessions; a run of one kind shows as one line that opens into the list.
 // card: the row sits in the Activity card, which leads with the time.
@@ -414,7 +415,7 @@ export function CmdrNoteRow({ item, card }: { item: Extract<Item, { kind: 'cmdr'
         {card && time}
         <span className="upd-dot" aria-hidden="true"></span>
         <span className="upd-t">
-          {answerText(n.by, n.allow)} {n.tool} in <SessionLink r={n.ref} /> · <span className="mono" title={n.command}>{n.command}</span>{n.reason && <> — {n.reason}</>}
+          {trx('{answer} {tool} in {session} · {command}', { answer: tr(answerText(n.by, n.allow)), tool: n.tool, session: <SessionLink r={n.ref} />, command: <span className="mono" title={n.command}>{n.command}</span> })}{n.reason && <> — {n.reason}</>}
         </span>
         {!card && time}
       </div>
@@ -422,8 +423,8 @@ export function CmdrNoteRow({ item, card }: { item: Extract<Item, { kind: 'cmdr'
   }
   if (n.kind === 'handoff') {
     return (
-      <div className="cmd-handoff" data-id={item.id} role="separator" aria-label={`Context handoff from ${sideName(n.from)} to ${sideName(n.to)}`}>
-        <span>Context handoff · <b>{sideName(n.from)}</b> → <b>{sideName(n.to)}</b></span>
+      <div className="cmd-handoff" data-id={item.id} role="separator" aria-label={tr('Context handoff from {from} to {to}', { from: sideName(n.from), to: sideName(n.to) })}>
+        <span>{tr('Context handoff')} · <b>{sideName(n.from)}</b> → <b>{sideName(n.to)}</b></span>
         {time}
       </div>
     );
@@ -441,7 +442,7 @@ export function CmdrNoteRow({ item, card }: { item: Extract<Item, { kind: 'cmdr'
       <div className="upd cmd-note" data-id={item.id} data-k={n.kind}>
         {card && time}
         <span className="upd-dot" aria-hidden="true"></span>
-        <span className="upd-t"><SessionLink r={rows[0].r} /> {rows[0].r.text}{times(rows[0].n)}</span>
+        <span className="upd-t"><SessionLink r={rows[0].r} /> {tr(rows[0].r.text)}{times(rows[0].n)}</span>
         {!card && time}
       </div>
     );
@@ -451,13 +452,13 @@ export function CmdrNoteRow({ item, card }: { item: Extract<Item, { kind: 'cmdr'
       {card && time}
       <button type="button" className="cmd-gh" aria-expanded={open} onClick={() => setOpen(!open)}>
         <span className="upd-dot" aria-hidden="true"></span>
-        <span className="upd-t">{new Set(rows.map((x) => x.r.sessionId)).size} {n.kind === 'done' && rows.some((x) => x.r.text !== 'finished') ? ENDED : GROUP[n.kind]}</span>
+        <span className="upd-t">{new Set(rows.map((x) => x.r.sessionId)).size} {tr(n.kind === 'done' && rows.some((x) => x.r.text !== 'finished') ? ENDED : GROUP[n.kind])}</span>
         <Chev />
       </button>
       {!card && time}
       {open && (
         <ul className="cmd-refs">
-          {rows.map((x, i) => <li key={i}><SessionLink r={x.r} /> {x.r.text}{times(x.n)}</li>)}
+          {rows.map((x, i) => <li key={i}><SessionLink r={x.r} /> {tr(x.r.text)}{times(x.n)}</li>)}
         </ul>
       )}
     </div>
@@ -510,27 +511,27 @@ export function CommanderActivity() {
   useEscape(!docked && sheet, close);
   return (
     <>
-      <aside ref={cardEl} className={`acard${min ? ' tucked' : ''}`} aria-label="Activity in other sessions" inert={min}>
+      <aside ref={cardEl} className={`acard${min ? ' tucked' : ''}`} aria-label={tr("Activity in other sessions")} inert={min}>
         <div className="sc-head ac-head">
-          <b>Activity</b>
-          <button className="min sc-fold" aria-label="Minimize the activity panel" title="Minimize" onClick={close}>
+          <b>{tr("Activity")}</b>
+          <button className="min sc-fold" aria-label={tr("Minimize the activity panel")} title={tr("Minimize")} onClick={close}>
             <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" /></svg>
           </button>
         </div>
         <div className="wk-body">
           <div className="wk-scroll wk-tasks ac-list">
-            {rows.length ? rows.map((id) => <ActivityRow key={id} id={id} />) : <p className="wk-empty">Nothing has happened in other sessions yet.</p>}
+            {rows.length ? rows.map((id) => <ActivityRow key={id} id={id} />) : <p className="wk-empty">{tr("Nothing has happened in other sessions yet.")}</p>}
           </div>
         </div>
       </aside>
       <div className={`scrim ac-scrim${!docked && sheet ? ' on' : ''}`} aria-hidden="true" onClick={close} />
       <button
         ref={miniRef} type="button" className={`ac-mini${min ? ' on' : ''}`} inert={!min}
-        aria-label={fresh ? `Open the activity panel, ${fresh} new` : 'Open the activity panel'} title="Activity in other sessions" onClick={open}
+        aria-label={fresh ? tr('Open the activity panel, {n} new', { n: fresh }) : tr('Open the activity panel')} title={tr("Activity in other sessions")} onClick={open}
       >
         <ActivityIcon />
-        <b>Activity</b>
-        {fresh > 0 && <em>{fresh} new</em>}
+        <b>{tr("Activity")}</b>
+        {fresh > 0 && <em>{tr('{n} new', { n: fresh })}</em>}
       </button>
     </>
   );

@@ -1,5 +1,6 @@
 //! Draw on a composer image (pencil, arrow, rectangle, text); Save replaces the attachment in place.
 use super::{File, Source, decode_base64};
+use crate::i18n::{tr, trf};
 use crate::shell::Desktop;
 use gpui::{
     App, AppContext as _, Bounds, Context, DevicePixels, DispatchPhase, Entity, FocusHandle,
@@ -823,8 +824,8 @@ impl Render for Annotator {
                 .size(px(30.))
                 .icon(line_icon(icon))
                 .selected(self.tool == tool)
-                .accessibility_label(label)
-                .tooltip(format!("{label} · {} or {}", i + 1, letter.to_uppercase()))
+                .accessibility_label(tr(label))
+                .tooltip(trf("{label} · {number} or {letter}", &[("label", &tr(label)), ("number", &(i + 1)), ("letter", &letter.to_uppercase())]))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.tool = tool;
                     view.focus.focus(window, cx);
@@ -837,8 +838,8 @@ impl Render for Annotator {
                 .ghost()
                 .size(px(30.))
                 .selected(self.color == color)
-                .accessibility_label(name)
-                .tooltip(name)
+                .accessibility_label(tr(name))
+                .tooltip(tr(name))
                 .child(div().size(px(14.)).rounded_full().bg(rgb(color)))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.color = color;
@@ -851,8 +852,8 @@ impl Render for Annotator {
                 .ghost()
                 .size(px(30.))
                 .selected(on_screen == screen)
-                .accessibility_label(label)
-                .tooltip(format!("{label} · {screen} px · [ or ]"))
+                .accessibility_label(tr(label))
+                .tooltip(trf("{label} · {screen} px · [ or ]", &[("label", &tr(label)), ("screen", &screen)]))
                 .child(div().w(px(14.)).h(px(stroke)).rounded_full().bg(ink))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.size = Some(screen / view.scale);
@@ -865,15 +866,15 @@ impl Render for Annotator {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(div().text_color(ink).child("Discard changes?"))
-                .child(Button::new("annotate-keep").cursor_pointer().small().ghost().label("Keep editing").on_click(cx.listener(
+                .child(div().text_color(ink).child(tr("Discard changes?")))
+                .child(Button::new("annotate-keep").cursor_pointer().small().ghost().label(tr("Keep editing")).on_click(cx.listener(
                     |view, _, window, cx| {
                         view.confirm = false;
                         view.focus.focus(window, cx);
                         cx.notify();
                     },
                 )))
-                .child(Button::new("annotate-discard").cursor_pointer().small().danger().label("Discard").on_click(cx.listener(
+                .child(Button::new("annotate-discard").cursor_pointer().small().danger().label(tr("Discard")).on_click(cx.listener(
                     |view, _, window, cx| view.close(window, cx),
                 )))
         } else {
@@ -886,8 +887,8 @@ impl Render for Annotator {
                     Button::new("annotate-cancel").cursor_pointer()
                         .small()
                         .ghost()
-                        .label("Cancel")
-                        .tooltip("Cancel (Esc)")
+                        .label(tr("Cancel"))
+                        .tooltip(tr("Cancel (Esc)"))
                         .disabled(busy)
                         .on_click(cx.listener(|view, _, window, cx| view.ask_close(window, cx))),
                 )
@@ -895,13 +896,13 @@ impl Render for Annotator {
                     Button::new("annotate-save").cursor_pointer()
                         .small()
                         .primary()
-                        .label(if busy { "Saving…" } else { "Save" })
+                        .label(if busy { tr("Saving…") } else { tr("Save") })
                         .tooltip(if self.marks.is_empty() {
-                            "Draw something to save"
+                            tr("Draw something to save")
                         } else if matches!(self.target, AnnotationTarget::Board { .. }) {
-                            "Attach the drawing"
+                            tr("Attach the drawing")
                         } else {
-                            "Replace the attachment with this drawing"
+                            tr("Replace the attachment with this drawing")
                         })
                         .disabled(busy || self.marks.is_empty() && self.draft.is_none())
                         .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
@@ -916,7 +917,7 @@ impl Render for Annotator {
                 div()
                     .id("annotate-tools")
                     .role(gpui::Role::Toolbar)
-                    .aria_label("Drawing tools")
+                    .aria_label(tr("Drawing tools"))
                     .flex()
                     .items_center()
                     .gap(px(2.))
@@ -936,8 +937,8 @@ impl Render for Annotator {
                             .ghost()
                             .size(px(30.))
                             .icon(line_icon("M5.5 3.5 2.5 6.5l3 3M2.5 6.5h7a4 4 0 0 1 0 8H7"))
-                            .accessibility_label("Undo")
-                            .tooltip("Undo (Ctrl+Z)")
+                            .accessibility_label(tr("Undo"))
+                            .tooltip(tr("Undo (Ctrl+Z)"))
                             .disabled(self.past.is_empty() || busy)
                             .on_click(cx.listener(|view, _, _, cx| view.undo(cx))),
                     )
@@ -947,8 +948,8 @@ impl Render for Annotator {
                             .ghost()
                             .size(px(30.))
                             .icon(line_icon("M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.7 8.3c0 .4.4.7.8.7h5c.4 0 .8-.3.8-.7l.7-8.3"))
-                            .accessibility_label("Clear drawing")
-                            .tooltip("Clear drawing (Undo brings it back)")
+                            .accessibility_label(tr("Clear drawing"))
+                            .tooltip(tr("Clear drawing (Undo brings it back)"))
                             .disabled(self.marks.is_empty() || busy)
                             .on_click(cx.listener(|view, _, _, cx| view.clear(cx))),
                     ),
@@ -993,7 +994,7 @@ impl Render for Annotator {
                 .child(
                     Input::new(input)
                         .appearance(false)
-                        .aria_label("Text")
+                        .aria_label(tr("Text"))
                         .text_size(px(fs))
                         .font_family(TEXT_FONT)
                         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1009,7 +1010,7 @@ impl Render for Annotator {
             .h(px(frame.1))
             .cursor(if self.tool == Tool::Text { gpui::CursorStyle::IBeam } else { gpui::CursorStyle::Crosshair })
             .role(gpui::Role::Image)
-            .aria_label("Drawing area")
+            .aria_label(tr("Drawing area"))
             .child(img(self.image.clone()).absolute().inset_0().size_full())
             .children(layer.map(|layer| img(layer).absolute().inset_0().size_full()))
             .child(painter)
@@ -1028,7 +1029,7 @@ impl Render for Annotator {
         div()
             .id("annotator")
             .role(gpui::Role::Dialog)
-            .aria_label(format!("Draw on {}", self.name))
+            .aria_label(trf("Draw on {name}", &[("name", &self.name)]))
             .track_focus(&self.focus)
             .key_context("Annotator")
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { locale, tr } from '../i18n.ts';
 import { tilde } from '../bits.tsx';
 import type { ChangeCard } from '../../../server/protocol.ts';
 import { FileIcon, openFile } from '../FileTree.tsx';
@@ -10,10 +11,10 @@ import { schema, statusOf, type Data, type Status } from './files.schema.ts';
 import { fade, rise, type Stage } from './motion.ts';
 
 export const STATUS: Record<Status, { letter: string; label: string }> = {
-  added: { letter: 'A', label: 'Added' },
-  modified: { letter: 'M', label: 'Modified' },
-  deleted: { letter: 'D', label: 'Deleted' },
-  renamed: { letter: 'R', label: 'Renamed' },
+  added: { letter: 'A', label: tr('Added') },
+  modified: { letter: 'M', label: tr('Modified') },
+  deleted: { letter: 'D', label: tr('Deleted') },
+  renamed: { letter: 'R', label: tr('Renamed') },
 };
 
 export function StatusMark({ s }: { s: Status }) {
@@ -65,15 +66,15 @@ function Files({ b }: { b: Data }) {
   const add = rows.reduce((a, f) => a + (f.add ?? 0), 0);
   const del = rows.reduce((a, f) => a + (f.del ?? 0), 0);
   const shown = (p: string) => (cwd && p.startsWith(`${cwd}/`) ? p.slice(cwd.length + 1) : tilde(p, home));
-  const label = `${rows.length} ${rows.length === 1 ? 'file' : 'files'}`;
+  const label = tr(rows.length === 1 ? '{n} file' : '{n} files', { n: rows.length });
   return (
     <Card
       title={b.title} label={label} stage={enter} className="ub-fl"
       head={(add > 0 || del > 0) ? (
-        <span className="ub-fl-sum" aria-label={`${add} lines added, ${del} removed`}>
+        <span className="ub-fl-sum" aria-label={tr('{add} lines added, {del} removed', { add, del })}>
           {b.title && <span className="ub-fl-n">{label}</span>}
-          {add > 0 && <span className="add">+{add.toLocaleString('en-US')}</span>}
-          {del > 0 && <span className="del">−{del.toLocaleString('en-US')}</span>}
+          {add > 0 && <span className="add">+{add.toLocaleString(locale)}</span>}
+          {del > 0 && <span className="del">−{del.toLocaleString(locale)}</span>}
         </span>
       ) : undefined}
     >
@@ -99,7 +100,7 @@ function Files({ b }: { b: Data }) {
                 </span>
               )}
               {f.st && <StatusMark s={f.st} />}
-              {miss === i ? <span className="ub-fl-note miss" role="status">Not in this session's folder</span> : f.note && <span className="ub-fl-note">{f.note}</span>}
+              {miss === i ? <span className="ub-fl-note miss" role="status">{tr("Not in this session's folder")}</span> : f.note && <span className="ub-fl-note">{f.note}</span>}
             </>
           );
           return (
@@ -108,7 +109,7 @@ function Files({ b }: { b: Data }) {
                 <div className={`ub-fl-b ${f.st}`}>{body}</div>
               ) : (
                 <button
-                  type="button" className={`ub-fl-b${f.st ? ` ${f.st}` : ''}`} title={`Open ${p}${f.line ? `:${f.line}` : ''}`}
+                  type="button" className={`ub-fl-b${f.st ? ` ${f.st}` : ''}`} title={tr('Open {path}', { path: p + (f.line ? `:${f.line}` : '') })}
                   onClick={(e) => {
                     // A changed file opens its diff, like the diff cards; anything else opens the file.
                     const c = f.st && cardFor(f.path);
@@ -130,4 +131,4 @@ function Files({ b }: { b: Data }) {
   );
 }
 
-export const files = defineUi({ schema, Component: Files, label: 'Listing files…' });
+export const files = defineUi({ schema, Component: Files, label: tr('Listing files…') });

@@ -1,3 +1,4 @@
+import { locale } from '../i18n.ts';
 import { useCallback, useLayoutEffect, useRef } from 'react';
 import { isLite, reduceMotion } from '../perf.ts';
 import { watchNear } from '../near.ts';
@@ -35,19 +36,25 @@ export const draw = (els: Els, t?: Timing, frames = DRAW) => (skipMain ? [] : ea
 // Count-up: a keyframe-less animation supplies eased progress, a per-frame writer turns it into text.
 const writers = new WeakMap<Animation, () => void>();
 const NUM = /^(\D*?)([-+−]?)(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?(\D*)$/;
-export function counter(s: string): ((p: number) => string) | null {
-  const m = NUM.exec(s.trim());
+const PT_NUM = /^(\D*?)([-+−]?)(\d{1,3}(?:\.\d{3})+|\d+)(,\d+)?(\D*)$/;
+export function counter(s: string, formatted = false): ((p: number) => string) | null {
+  const portuguese = formatted && locale === 'pt-BR';
+  const group = portuguese ? '.' : ',';
+  const decimal = portuguese ? ',' : '.';
+  const m = (portuguese ? PT_NUM : NUM).exec(s.trim());
   if (!m) return null;
   const [, pre, sign, int, dec = '', suf] = m;
-  const grouped = int.includes(',');
-  const n = Number(int.replace(/,/g, '') + dec);
+  const grouped = int.includes(group);
+  const n = Number(int.replaceAll(group, '') + dec.replace(decimal, '.'));
   // Zero has nothing to count; a bare year counting up from 0 reads as noise.
   if (!n || (!pre && !suf && !dec && !grouped && /^(19|20)\d\d$/.test(int))) return null;
   const places = Math.max(0, dec.length - 1);
   return (p) => {
     const v = (n * p).toFixed(places);
     const [i, f] = v.split('.');
-    return `${pre}${sign}${grouped ? Number(i).toLocaleString('en-US') : i}${f ? `.${f}` : ''}${suf}`;
+    const digits = grouped ? Number(i).toLocaleString(locale) : i;
+    const whole = grouped && !formatted && locale === 'pt-BR' ? digits.replaceAll('.', ',') : digits;
+    return `${pre}${sign}${whole}${f ? decimal + f : ''}${suf}`;
   };
 }
 export function count(els: Els, t?: Timing) {
@@ -56,7 +63,7 @@ export function count(els: Els, t?: Timing) {
   Array.from(els as ArrayLike<Element>).forEach((el, i) => {
     const node = el.firstChild;
     const final = node?.nodeValue ?? '';
-    const f = counter(final);
+    const f = counter(final, el.hasAttribute('data-formatted'));
     if (!node || !f) return;
     const [a] = each([el], [], { duration: 720, ...t, delay: typeof t?.delay === 'function' ? t.delay(el, i) : (t?.delay ?? 0) + i * (t?.stagger ?? 0) });
     writers.set(a, () => {

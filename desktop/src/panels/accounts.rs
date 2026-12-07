@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::{
     protocol::{ClientMessage, CodexLoginFlow, CodexLoginStateState, LoginStateState},
     shell::Desktop,
@@ -19,6 +20,11 @@ use super::settings::{
 };
 
 impl Desktop {
+    pub(crate) fn show_account_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panel_ui.settings_pane.set(super::settings::Pane::Account);
+        self.open_settings(window, cx);
+    }
+
     pub(crate) fn render_connect_gate(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let claude = self.panel_ui.connect.as_ref()?;
         let codex = self.panel_ui.codex.as_ref()?;
@@ -36,7 +42,7 @@ impl Desktop {
                     .font_weight(gpui::FontWeight::SEMIBOLD).child(title))
                 .child(div().flex().flex_col().rounded(px(13.)).p(px(4.)).bg(p.surface).border_1().border_color(p.line)
                     .child(self.connect_step(1, cli, installed, if installed {
-                        div().text_size(px(13.)).text_color(p.muted).child("Installed").into_any_element()
+                        div().text_size(px(13.)).text_color(p.muted).child(tr("Installed")).into_any_element()
                     } else {
                         div().flex().items_center().gap(px(8.)).pl(px(11.)).pr(px(4.)).py(px(4.))
                             .mt(px(4.)).rounded(px(8.)).bg(p.soft)
@@ -44,14 +50,14 @@ impl Desktop {
                                 .min_w_0().flex_1().whitespace_nowrap().overflow_x_scroll()
                                 .text_size(px(14.)).font_family(CODE_FONT).child(command))
                             .child(Button::new((ElementId::from("copy-command"), gpui::SharedString::from(title))).cursor_pointer().ghost().small()
-                                .icon(gpui_kit_assets::IconName::Copy).tooltip("Copy command").accessibility_label("Copy command")
+                                .icon(gpui_kit_assets::IconName::Copy).tooltip(tr("Copy command")).accessibility_label(tr("Copy command"))
                                 .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(command.to_owned()))))
                             .into_any_element()
                     }))
-                    .child(div().border_t_1().border_color(p.soft).child(self.connect_step(2, "Sign in", false,
+                    .child(div().border_t_1().border_color(p.soft).child(self.connect_step(2, tr("Sign in"), false,
                         if installed {
                             Button::new((ElementId::from("provider-sign-in"), gpui::SharedString::from(title))).cursor_pointer().small().primary()
-                                .label("Sign in").disabled(!connected)
+                                .label(tr("Sign in")).disabled(!connected)
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     if app.store.connected() {
                                         app.request(sign_in.clone());
@@ -61,32 +67,32 @@ impl Desktop {
                                 }))
                                 .into_any_element()
                         } else {
-                            div().text_size(px(13.)).text_color(p.muted).child("Not signed in").into_any_element()
+                            div().text_size(px(13.)).text_color(p.muted).child(tr("Not signed in")).into_any_element()
                         },
                     ))))
         };
         let error = claude.error.as_ref().or(codex.error.as_ref());
-        Some(div().id("connect-account").role(Role::Group).aria_label("Connect an account")
+        Some(div().id("connect-account").role(Role::Group).aria_label(tr("Connect an account"))
             .absolute().inset_0().occlude().overflow_y_scroll().bg(p.bg)
             .flex().flex_col().items_center().px(px(16.)).py(px(32.))
             .child(div().w_full().max_w(px(520.)).flex_none().my_auto().flex().flex_col().gap(px(20.))
                 .child(div().id("connect-account-title").role(Role::Heading)
-                    .text_size(px(22.)).line_height(px(29.)).font_weight(gpui::FontWeight::SEMIBOLD).child("Connect an account"))
-                .child(provider("Claude", "Install the claude CLI", claude.cli.is_some(),
+                    .text_size(px(22.)).line_height(px(29.)).font_weight(gpui::FontWeight::SEMIBOLD).child(tr("Connect an account")))
+                .child(provider("Claude", tr("Install the claude CLI"), claude.cli.is_some(),
                     "curl -fsSL https://claude.ai/install.sh | bash", ClientMessage::LoginStart))
-                .child(provider("Codex", "Install the codex CLI", codex.installed,
+                .child(provider("Codex", tr("Install the codex CLI"), codex.installed,
                     "npm install -g @openai/codex", ClientMessage::CodexLoginStart { flow: CodexLoginFlow::Browser }))
                 .child(div().flex().flex_wrap().items_center().gap(px(12.))
                     .child(Button::new("check-accounts").cursor_pointer().small().outline().h(px(30.))
                         .loading(checking).disabled(checking || !connected)
-                        .label(if checking { "Checking…" } else { "Check again" })
+                        .label(if checking { tr("Checking…") } else { tr("Check again") })
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.panel_ui.checking_claude = app.request(ClientMessage::ConnectCheck);
                             app.panel_ui.checking_codex = app.request(ClientMessage::CodexCheck);
                             cx.notify();
                         })))
                     .children(error.map(|error| div().id("check-accounts-result").role(Role::Status)
-                        .text_size(px(13.)).text_color(p.red).child(format!("Couldn't check: {error}"))))))
+                        .text_size(px(13.)).text_color(p.red).child(trf("Couldn't check: {error}", &[("error", error)]))))))
             .into_any_element())
     }
 
@@ -134,9 +140,9 @@ impl SettingsDialog {
             ),
             Some(_) => account_status(
                 app,
-                "Not signed in",
+                tr("Not signed in"),
                 account_action(
-                    "Check again",
+                    tr("Check again"),
                     ClientMessage::ConnectCheck,
                     desktop.clone(),
                     enabled,
@@ -155,7 +161,7 @@ impl SettingsDialog {
                     claude_login.is_some_and(|state| state.state == LoginStateState::Verifying);
                 let code = self.login_code.clone();
                 let invalid = claude_login.is_some_and(|login| login.error.is_some());
-                let code_label = "Claude sign-in code";
+                let code_label = tr("Claude sign-in code");
                 let input = if verifying {
                     // The kit field has no disabled option.
                     div()
@@ -196,7 +202,7 @@ impl SettingsDialog {
                                 Button::new("submit-claude-code").cursor_pointer()
                                     .small()
                                     .primary()
-                                    .label(if verifying { "Checking…" } else { "Continue" })
+                                    .label(if verifying { tr("Checking…") } else { tr("Continue") })
                                     .disabled(!enabled || verifying)
                                     .on_click(move |_, window, cx| {
                                         let value = code.read(cx).value().trim().to_owned();
@@ -222,7 +228,7 @@ impl SettingsDialog {
                             ),
                     )
                     .child(account_action(
-                        "Cancel Claude sign-in",
+                        tr("Cancel Claude sign-in"),
                         ClientMessage::LoginCancel,
                         desktop.clone(),
                         enabled,
@@ -233,9 +239,9 @@ impl SettingsDialog {
                 claude_card = claude_card
                     .child(account_action(
                         if starting {
-                            "Opening sign-in…"
+                            tr("Opening sign-in…")
                         } else {
-                            "Sign in with Claude"
+                            tr("Sign in with Claude")
                         },
                         ClientMessage::LoginStart,
                         desktop.clone(),
@@ -243,7 +249,7 @@ impl SettingsDialog {
                     ))
                     .when(starting, |card| {
                         card.child(account_action(
-                            "Cancel Claude sign-in",
+                            tr("Cancel Claude sign-in"),
                             ClientMessage::LoginCancel,
                             desktop.clone(),
                             enabled,
@@ -276,12 +282,12 @@ impl SettingsDialog {
             Some(status) => account_status(
                 app,
                 if status.installed {
-                    "Not signed in"
+                    tr("Not signed in")
                 } else {
-                    "Not installed"
+                    tr("Not installed")
                 },
                 account_action(
-                    "Check again",
+                    tr("Check again"),
                     ClientMessage::CodexCheck,
                     desktop.clone(),
                     enabled,
@@ -309,7 +315,7 @@ impl SettingsDialog {
                 })
                 .when(starting || waiting, |card| {
                     card.child(account_action(
-                        "Cancel Codex sign-in",
+                        tr("Cancel Codex sign-in"),
                         ClientMessage::CodexLoginCancel,
                         desktop.clone(),
                         enabled,
@@ -321,7 +327,7 @@ impl SettingsDialog {
                             .flex()
                             .gap(px(6.))
                             .child(account_action(
-                                "Sign in with ChatGPT",
+                                tr("Sign in with ChatGPT"),
                                 ClientMessage::CodexLoginStart {
                                     flow: CodexLoginFlow::Browser,
                                 },
@@ -329,7 +335,7 @@ impl SettingsDialog {
                                 enabled,
                             ))
                             .child(account_action(
-                                "Use a code instead",
+                                tr("Use a code instead"),
                                 ClientMessage::CodexLoginStart {
                                     flow: CodexLoginFlow::Device,
                                 },
@@ -351,7 +357,7 @@ impl SettingsDialog {
                 codex_card = codex_card
                     .child(hint(
                         app,
-                        "Install the codex CLI in a terminal, then check again.",
+                        tr("Install the codex CLI in a terminal, then check again."),
                     ))
                     .child(copy_command(app, "npm install -g @openai/codex"));
             } else {
@@ -359,17 +365,19 @@ impl SettingsDialog {
                     [&limit.primary, &limit.secondary].into_iter().flatten()
                 }).map(|limit| {
                     let name = match limit.window_mins {
-                        None => "Usage".to_owned(),
-                        Some(minutes) if minutes >= 10_080. => "Weekly".to_owned(),
-                        Some(minutes) if minutes >= 1440. => format!("{:.0}-day", minutes / 1440.),
-                        Some(minutes) => format!("{:.0}-hour", minutes / 60.),
+                        None => tr("Usage").to_owned(),
+                        Some(minutes) if minutes >= 10_080. => tr("Weekly").to_owned(),
+                        Some(minutes) if minutes >= 1440. => trf("{n}-day", &[("n", &format!("{:.0}", minutes / 1440.))]),
+                        Some(minutes) => trf("{n}-hour", &[("n", &format!("{:.0}", minutes / 60.))]),
                     };
                     let reset = limit.resets_at.and_then(reset_date)
-                        .map_or_else(String::new, |date| format!(", resets {date}"));
-                    hint(app, format!("{name} limit: {:.0}% used{reset}", limit.used_percent))
-                })).when(!status.version_ok, |card| card.child(hint(app, format!(
-                    "codex-cli {} is untested here. tarcsweb is built for {}.x, so some features may not work.",
-                    status.version.as_deref().unwrap_or("(unknown version)"), status.tested_version))));
+                        .map_or_else(String::new, |date| trf(", resets {time}", &[("time", &date)]));
+                    let used = format!("{:.0}", limit.used_percent);
+                    let summary = trf("{window} limit: {used}% used", &[("window", &name), ("used", &used)]);
+                    hint(app, format!("{summary}{reset}"))
+                })).when(!status.version_ok, |card| card.child(hint(app, trf(
+                    "codex-cli {version} is untested here. tarcsweb is built for {tested}.x, so some features may not work.",
+                    &[("version", &status.version.as_deref().unwrap_or(tr("(unknown version)"))), ("tested", &status.tested_version)]))));
             }
         }
 
@@ -388,17 +396,17 @@ impl SettingsDialog {
                 .map(|i| i.name.as_str())
                 .collect::<Vec<_>>();
             let label = if !status.installed {
-                "Not installed".to_owned()
+                tr("Not installed").to_owned()
             } else if connected.is_empty() {
-                "No provider connected".to_owned()
+                tr("No provider connected").to_owned()
             } else {
-                format!("Connected to {}", connected.join(", "))
+                trf("Connected to {providers}", &[("providers", &connected.join(", "))])
             };
             opencode_card = opencode_card.child(account_status(
                 app,
                 label,
                 account_action(
-                    "Check again",
+                    tr("Check again"),
                     ClientMessage::OpencodeCheck,
                     desktop,
                     enabled,
@@ -409,39 +417,37 @@ impl SettingsDialog {
                 opencode_card = opencode_card
                     .child(hint(
                         app,
-                        format!(
-                            "opencode {} · {} model{} available",
-                            status.version.as_deref().unwrap_or("(unknown version)"),
-                            status.models,
-                            if status.models == 1. { "" } else { "s" }
+                        trf(
+                            if status.models == 1. { "opencode {version} · {n} model available" } else { "opencode {version} · {n} models available" },
+                            &[("version", &status.version.as_deref().unwrap_or(tr("(unknown version)"))), ("n", &status.models)],
                         ),
                     ))
                     .when(!status.version_ok, |card| {
                         card.child(hint(
                             app,
-                            "tarcsweb needs OpenCode 2.x. Update opencode, then check again.",
+                            tr("tarcsweb needs OpenCode 2.x. Update opencode, then check again."),
                         ))
                     })
                     .when(!needs_auth.is_empty(), |card| {
                         card.child(hint(
                             app,
-                            format!("Needs sign-in again: {}", needs_auth.join(", ")),
+                            trf("Needs sign-in again: {providers}", &[("providers", &needs_auth.join(", "))]),
                         ))
                     })
                     .when(connected.is_empty() || !needs_auth.is_empty(), |card| {
                         card.child(hint(
                             app,
-                            "Run this in a terminal to connect a provider, then check again.",
+                            tr("Run this in a terminal to connect a provider, then check again."),
                         ))
                         .child(copy_command(app, "opencode auth login"))
                     })
                     .children(status.error.clone().map(|error| {
-                        hint(app, format!("Couldn't check: {error}")).text_color(p.red)
+                        hint(app, trf("Couldn't check: {error}", &[("error", &error)])).text_color(p.red)
                     }));
             } else {
                 opencode_card = opencode_card.child(hint(
                     app,
-                    "Install the opencode CLI, version 2 or later, then check again.",
+                    tr("Install the opencode CLI, version 2 or later, then check again."),
                 ));
             }
         } else {
@@ -467,6 +473,9 @@ impl SettingsDialog {
                 ));
             }
             _ => {}
+        }
+        if let Some(accounts) = app.panel_ui.accounts.as_ref() {
+            claude_card = self.claude_accounts(app, accounts, window, cx);
         }
         div().flex().flex_col().gap(px(18.)).children(
             [
@@ -505,8 +514,8 @@ impl SettingsDialog {
                 .ghost()
                 .small()
                 .text_color(self.desktop.read(cx).palette.muted)
-                .child(div().text_size(px(13.)).child("Sign out"))
-                .accessibility_label(format!("Sign out of {provider}"))
+                .child(div().text_size(px(13.)).child(tr("Sign out")))
+                .accessibility_label(trf("Sign out of {provider}", &[("provider", &provider)]))
                 .disabled(!enabled)
                 .on_click(move |_, window, cx| {
                     let _ = view.update(cx, |view, cx| {
@@ -546,14 +555,14 @@ impl SettingsDialog {
                     .flex_col()
                     .gap(px(2.))
                     .text_size(px(14.))
-                    .child(format!("Sign out of {provider} on this computer?"))
-                    .child(hint(app, format!("This also signs out the {cli} CLI."))),
+                    .child(trf("Sign out of {product} on this computer?", &[("product", &provider)]))
+                    .child(hint(app, trf("This also signs out the {cli} CLI.", &[("cli", &cli)]))),
             )
             .child(
                 Button::new("confirm-sign-out").cursor_pointer()
                     .danger()
                     .h(px(30.))
-                    .label("Sign out")
+                    .label(tr("Sign out"))
                     .on_click(move |_, _, cx| {
                         let _ = view.update(cx, |view, cx| {
                             view.desktop.update(cx, |app, _| {
@@ -574,7 +583,7 @@ impl SettingsDialog {
                         Button::new("cancel-sign-out").cursor_pointer()
                             .ghost()
                             .h(px(30.))
-                            .label("Cancel")
+                            .label(tr("Cancel"))
                             .on_click(move |_, _, cx| {
                                 let _ = cancel.update(cx, |view, cx| {
                                     view.sign_out_account = None;
@@ -634,7 +643,7 @@ fn signed_in(
                     div()
                         .truncate()
                         .text_size(px(15.))
-                        .child(email.unwrap_or("Signed in").to_owned()),
+                        .child(email.unwrap_or(tr("Signed in")).to_owned()),
                 )
                 .children(plan.map(|plan| {
                     div()
@@ -674,8 +683,8 @@ fn copy_command(app: &Desktop, command: &'static str) -> gpui::Div {
                     .ghost()
                     .text_color(app.palette.muted)
                     .icon(crate::dock::chrome_icon(gpui_kit_assets::IconName::Copy))
-                    .child(div().text_size(px(13.)).child("Copy"))
-                    .accessibility_label("Copy command")
+                    .child(div().text_size(px(13.)).child(tr("Copy")))
+                    .accessibility_label(tr("Copy command"))
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.to_owned()))
                     }),
@@ -685,6 +694,11 @@ fn copy_command(app: &Desktop, command: &'static str) -> gpui::Div {
 
 #[cfg(unix)]
 fn reset_date(timestamp: f64) -> Option<String> {
+    if crate::i18n::pt_br() {
+        let time = crate::conversation::local_time::clock(timestamp)?;
+        let date = crate::conversation::local_time::month_day(timestamp)?;
+        return Some(format!("{date}, {time}"));
+    }
     let time = (timestamp / 1000.) as libc::time_t;
     let mut calendar = std::mem::MaybeUninit::uninit();
     let mut buffer = [0; 64];
@@ -743,11 +757,11 @@ fn sign_in_link(id: &'static str, url: &str) -> Option<Button> {
         Button::new(id).cursor_pointer()
             .small()
             .link()
-            .label("Open sign-in page")
+            .label(tr("Open sign-in page"))
             .on_click(move |_, _, cx| cx.open_url(&url)),
     )
 }
 
 pub(super) fn login_code(window: &mut Window, cx: &mut Context<Desktop>) -> Entity<InputState> {
-    cx.new(|cx| InputState::new(window, cx).placeholder("Paste the sign-in code"))
+    cx.new(|cx| InputState::new(window, cx).placeholder(tr("Paste the sign-in code")))
 }

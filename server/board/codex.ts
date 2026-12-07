@@ -1,4 +1,5 @@
 import { deleteThread, startThread, type CodexPolicy, type CodexThread } from '../codex/threads.ts';
+import { tr } from '../i18n.ts';
 import type { ThreadTokenUsage, Turn, UserInput } from '../codex/types.ts';
 import { BOARD_DEFAULT, FAST_TIER } from './api.ts';
 import { BOARD_CWD, boardCodex, boardModels, boardSignedIn } from './codexServer.ts';
@@ -28,7 +29,7 @@ async function pick(input: JobInput) {
   const models = await boardModels().catch(() => []);
   const id = input.model || BOARD_CODEX.model, want = input.effort || BOARD_CODEX.effort;
   const m = models.find((x) => x.id === id) ?? models.find((x) => x.id === BOARD_CODEX.model) ?? models.find((x) => x.isDefault) ?? models[0];
-  if (!m) throw new Error('Could not load the Codex model list; try again');
+  if (!m) throw new Error(tr('Could not load the Codex model list; try again'));
   const tier = input.fast && m.tiers.includes(FAST_TIER) ? FAST_TIER : '';
   return { model: m.id, effort: m.efforts.includes(want) ? want : m.defaultEffort, tier };
 }
@@ -83,7 +84,7 @@ function runTurn(thread: CodexThread, input: JobInput, emit: (p: Progress) => vo
         end();
         const out = final || text;
         if (e.turn.status === 'completed' && out.trim()) done(out);
-        else fail(new Error(`Codex gave no answer${e.turn.status !== 'completed' ? ` (turn ${e.turn.status})` : ''}${error || e.turn.error ? `: ${error ?? e.turn.error?.message}` : ''}`));
+        else fail(new Error(tr('Codex gave no answer{status}{detail}', { status: e.turn.status !== 'completed' ? tr(' (turn {status})', { status: e.turn.status }) : '', detail: error || e.turn.error ? `: ${error ?? e.turn.error?.message}` : '' })));
       } else if (e.type === 'closed') stop(new Error(e.reason));
     });
     function end() {
@@ -136,8 +137,8 @@ export const codexAdapter: BoardAdapter = {
     const mark = (k: string) => void (marks[k] ??= Date.now() - t0);
     const usage: { last: ThreadTokenUsage | null } = { last: null };
     emit({ step: 1, of: STEPS, text: 'Starting Codex' });
-    if (!(await boardCodex.checkBinary()).path) throw new Error('The codex CLI is not installed on this machine');
-    if (!(await boardSignedIn())) throw new Error('Codex is not signed in; sign in from Settings > Account');
+    if (!(await boardCodex.checkBinary()).path) throw new Error(tr('The codex CLI is not installed on this machine'));
+    if (!(await boardSignedIn())) throw new Error(tr('Codex is not signed in; sign in from Settings > Account'));
     const { model, effort, tier } = await pick(input);
     if (signal.aborted) throw cancelled();
     const thread = await startThread({

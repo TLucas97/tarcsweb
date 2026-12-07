@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::{
     protocol::{
         ClaimCheckStatus, ClaimVerdictVerdict, ClientMessage, HeadsUp, HeadsUpActionKind, Provider,
@@ -372,7 +373,7 @@ impl RenderOnce for NoticeStack {
         let close = state.clone();
         let escape = state.clone();
         let outside_panel_bounds = panel_bounds.clone();
-        let count_label = |count: usize| format!("{count} {}", if count == 1 { "notice" } else { "notices" });
+        let count_label = |count: usize| trf(if count == 1 { "{n} notice" } else { "{n} notices" }, &[("n", &count)]);
         let label = count_label(count.max(1));
         let readout = if let Some((previous, started)) = count_change {
             window.request_animation_frame();
@@ -387,15 +388,15 @@ impl RenderOnce for NoticeStack {
         } else {
             div().child(label.clone())
         };
-        let toggle = super::action("toggle-notices", "Show notices")
+        let toggle = super::action("toggle-notices", tr("Show notices"))
             .relative()
             .left(chip_offset)
             .accessibility_label(format!(
                 "{} {label}: {}",
-                if open { "Hide" } else { "Show" },
+                tr(if open { "Hide" } else { "Show" }),
                 self.summary
             ))
-            .tooltip(if open { "Hide notices" } else { "Show notices" })
+            .tooltip(if open { tr("Hide notices") } else { tr("Show notices") })
             .toggled(open)
             .justify_start()
             .h(px(30.))
@@ -563,7 +564,7 @@ impl Desktop {
         let tagged = summary
             .split_once('·')
             .filter(|(tag, _)| tag.trim().chars().count() <= 24);
-        let (title, details) = tagged.map_or(("Heads up", summary), |(tag, body)| {
+        let (title, details) = tagged.map_or((tr("Heads up"), summary), |(tag, body)| {
             (tag.trim(), body.trim())
         });
         let label = if open || details.is_empty() {
@@ -571,7 +572,7 @@ impl Desktop {
         } else {
             format!("{title} · {details}")
         };
-        let toggle_name = format!("{} {}", if open { "Hide" } else { "Open" }, label);
+        let toggle_name = format!("{} {}", tr(if open { "Hide" } else { "Open" }), label);
         let session = session.clone();
         let attach_session = session.clone();
         let attaching = self.plugin_attachment.is_some();
@@ -580,7 +581,7 @@ impl Desktop {
         let detail_room = (self.heads_up_room(window) - px(48.)).max(px(0.));
         let attach = self.plugin_notice_button(
             "attach-plugin-notice",
-            if attaching { "Attaching…" } else { "Attach to chat" },
+            if attaching { tr("Attaching…") } else { tr("Attach to chat") },
             false,
             false,
             cx,
@@ -650,7 +651,7 @@ impl Desktop {
                             div().id("plugin-notice-disclosure").aria_expanded(open).child(
                                 self.heads_up_button(
                                     "plugin-notice-toggle",
-                                    if open { "Hide" } else { "Open" },
+                                    tr(if open { "Hide" } else { "Open" }),
                                     false,
                                     cx,
                                 )
@@ -762,7 +763,7 @@ impl Desktop {
 
     fn attach_plugin_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_write() || self.store.current.is_none() {
-            self.store.notice = Some("No composer open".into());
+            self.store.notice = Some(tr("No composer open").into());
         } else if !text.is_empty() {
             self.attach_text(text, window, cx);
         }
@@ -819,12 +820,12 @@ impl Desktop {
         }
         if let Some(action) = notice.action.clone() {
             let label = match action.kind {
-                HeadsUpActionKind::Review => "Review",
-                HeadsUpActionKind::Switch => "Switch",
-                HeadsUpActionKind::ForceStop => "Force stop",
-                HeadsUpActionKind::Agent => "Open agents",
-                HeadsUpActionKind::Link => "Open",
-                HeadsUpActionKind::LinkCopy => "Copy",
+                HeadsUpActionKind::Review => tr("Review"),
+                HeadsUpActionKind::Switch => tr("Switch"),
+                HeadsUpActionKind::ForceStop => tr("Force stop"),
+                HeadsUpActionKind::Agent => tr("Open agents"),
+                HeadsUpActionKind::Link => tr("Open"),
+                HeadsUpActionKind::LinkCopy => tr("Copy"),
                 _ => return controls,
             };
             let session = session.to_owned();
@@ -845,7 +846,7 @@ impl Desktop {
                     match action.kind {
                         HeadsUpActionKind::Review => {
                             if !app.jump_to_conversation_item(&action.target, window, cx) {
-                                app.store.notice = Some("The message could not be opened.".into());
+                                app.store.notice = Some(tr("The message could not be opened.").into());
                             }
                         }
                         HeadsUpActionKind::Switch => {
@@ -860,14 +861,9 @@ impl Desktop {
                             app.panel = crate::panels::PanelId::Agents;
                         }
                         HeadsUpActionKind::Link => app.show_link_popover(window, cx),
-                        // The card names the secret only; the value comes from the link state this client holds.
+                        // Older servers' per-secret card; the value comes from link-reveal.
                         HeadsUpActionKind::LinkCopy => {
-                            if let Some(item) = app.current_link_secret(&session, &action.target) {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(item.text.clone()));
-                                app.store.notice = Some("Copied".into());
-                            } else {
-                                app.store.notice = Some("Secret expired".into());
-                            }
+                            app.reveal_link_secret(&session, &action.target, crate::dock::LinkReveal::Notice, cx)
                         }
                         _ => {}
                     }
@@ -904,9 +900,9 @@ impl Desktop {
                             let label = if verdict.verdict
                                 == crate::protocol::ClaimClosingVerdictVerdict::Resolved
                             {
-                                "Resolved"
+                                tr("Resolved")
                             } else {
-                                "Still open"
+                                tr("Still open")
                             };
                             format!("{}: {label}. {}", checker_label(&check.agent), verdict.note)
                         })
@@ -956,12 +952,12 @@ impl Desktop {
                                 .cloned()
                                 .map(|why| div().child(why)),
                         )
-                        .children(disagree.then(|| div().child("Checkers disagree")))
+                        .children(disagree.then(|| div().child(tr("Checkers disagree"))))
                         .children(verdicts.into_iter().map(|(agent, verdict)| {
                             div().child(format!(
                                 "{}: {}. {}",
                                 checker_label(agent),
-                                verdict_label(&verdict.verdict),
+                                tr(verdict_label(&verdict.verdict)),
                                 verdict.note
                             ))
                         })),
@@ -992,11 +988,11 @@ impl Desktop {
                 .iter()
                 .any(|check| check.status == ClaimCheckStatus::Running);
             let button = if running {
-                "Checking…"
+                tr("Checking…")
             } else if checks.is_empty() {
-                "Confirm"
+                tr("Confirm")
             } else {
-                "Check again"
+                tr("Check again")
             };
             let picked = DISABLED_CHECKERS.with_borrow(|off| {
                 agents
@@ -1056,7 +1052,7 @@ impl Desktop {
                 .children(agents.into_iter().map(|agent| {
                     let label = checker_label(&agent);
                     let selected = picked.contains(&agent);
-                    super::action(gpui::SharedString::from(agent.clone()), "Claims checker")
+                    super::action(gpui::SharedString::from(agent.clone()), tr("Claims checker"))
                         .label(label)
                         .toggled(selected)
                         .disabled(running)
@@ -1090,7 +1086,7 @@ impl Desktop {
                 );
                 super::action("send-corrections", "Send to Claude")
                     .primary()
-                    .label("Send to Claude")
+                    .label(tr("Send to Claude"))
                     .on_click(move |_, window, cx| {
                         let _ = desktop.update(cx, |app, cx| {
                             if !app.can_write() || !app.is_selected(&session)
@@ -1132,9 +1128,9 @@ impl Desktop {
         }
         body = body.children(checks.iter().filter_map(|check| {
             let error = check.error.as_ref()?;
-            Some(div().child(format!(
-                "{} could not check: {error}",
-                checker_label(&check.agent)
+            Some(div().child(trf(
+                "{checker} could not check: {error}",
+                &[("checker", &checker_label(&check.agent)), ("error", error)],
             )))
         }));
         body.into_any_element()
@@ -1234,7 +1230,7 @@ fn plugin_learn_more<'a>(
         }
         return label
             .to_lowercase()
-            .contains("learn more")
+            .contains(tr("learn more"))
             .then(|| (element, path.clone()));
     }
     for (index, child) in element.children.iter().flatten().enumerate() {

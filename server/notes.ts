@@ -1,6 +1,7 @@
 import { ask, type Asking } from './titles.ts';
 import { proseWords } from './voice.ts';
 import { t } from './config.ts';
+import { say } from './modelText.ts';
 import { oneLine } from './text.ts';
 import { CLAIMS_MODEL, type Provider } from './protocol.ts';
 import { tuning } from './profile.ts';
@@ -40,11 +41,10 @@ Exemplo do que NÃO fazer:
 
 Exemplo do que fazer:
 "O aviso que some sozinho aparece em três situações: quando eu anoto uma decisão sua, quando o contexto compacta, e quando o push pro celular falha. Já o resumo e a tradução de erro não usam aviso, porque ficam fixos na tela até você fechar."`;
-const TLDR = t({ en: TLDR_EN, 'pt-BR': TLDR_PT });
 const TLDR_MIN_WORDS = 300;
 
 // pt-BR is verbatim from the error-translator mod; en is a faithful translation.
-const ERROR = t({
+const ERROR = () => t({
   en: `You explain terminal errors to a developer who prefers short sentences.
 Answer in English, at most 2 sentences, one idea per sentence, no unexplained jargon.
 Sentence 1: what broke. Sentence 2: the most likely cause or what to check.
@@ -54,12 +54,11 @@ Responda em pt-BR, no máximo 2 frases, uma ideia por frase, sem jargão não ex
 Frase 1: o que quebrou. Frase 2: a causa mais provável ou o que checar.
 Sem introdução, sem markdown, sem repetir o comando.`,
 });
-const ERROR_INPUT = t({ en: { command: 'Command', output: 'Output' }, 'pt-BR': { command: 'Comando', output: 'Saída' } });
 const MAX_OUTPUT_CHARS = 3000;
 // Exit 1 from these means "no match", not a failure worth explaining.
 const QUIET_ON_EXIT_1 = /^\s*(grep|rg|egrep|fgrep|test|\[|diff|cmp|which|pgrep)\b/;
 
-const CLAIMS = `You compare what a coding assistant says in its final reply with what its tool calls actually did, and point at claims that look weak. You never judge whether a claim is true: the user may ask read-only checkers to settle the ones you point at.
+const CLAIMS_EN = `You compare what a coding assistant says in its final reply with what its tool calls actually did, and point at claims that look weak. You never judge whether a claim is true: the user may ask read-only checkers to settle the ones you point at.
 
 You get, in order: the latest messages (context only), reports from helper agents that finished recently, the tool calls of the last few turns with an excerpt of each result, and then the final reply. A claim that the assistant read, ran or saw something is weak when no tool call shows it doing that.
 
@@ -78,12 +77,34 @@ Do not flag:
 Check every factual sentence of the reply against the evidence; an assistant that sounds sure is not evidence. If you cannot find support, flag it.
 
 Answer with a JSON array of at most 4 objects and nothing else: no prose, no code fence. Put the claims that drive a decision first. Each object has two strings: "claim" quotes or closely paraphrases the assistant's statement, and "why" says plainly why it lacks evidence. Use at most 25 words per object. Answer [] only when every claim has support.`;
+const CLAIMS_PT = `Você compara o que um assistente de código diz na resposta final com o que as chamadas de ferramenta dele realmente fizeram, e aponta afirmações que parecem fracas. Você nunca julga se uma afirmação é verdadeira: o usuário pode pedir a verificadores somente leitura que resolvam as que você apontar.
+
+Você recebe, nesta ordem: as últimas mensagens (só contexto), relatórios de agentes auxiliares que terminaram há pouco, as chamadas de ferramenta dos últimos turnos com um trecho de cada resultado e, por fim, a resposta final. Uma afirmação de que o assistente leu, rodou ou viu algo é fraca quando nenhuma chamada de ferramenta o mostra fazendo isso.
+
+Aponte uma afirmação quando ela for uma destas e nada nos relatórios ou nas chamadas de ferramenta a sustentar:
+- Uma afirmação quantitativa ou comparativa: "pequeno", "a maioria", "raramente", "mais rápido", "mais barato", "o ganho é", um número ou uma porcentagem.
+- Uma afirmação sobre como um código, uma ferramenta ou um sistema se comporta quando esse código não foi lido nem rodado.
+- Um fato externo (documentação, uma API, uma biblioteca, uma versão, um preço, uma pesquisa) sem nenhuma fonte consultada.
+- Uma causa ou explicação ("isso acontece porque…", "vem de…") que nenhuma evidência mostra.
+- Uma conclusão ou recomendação que se apoia em algo que a própria resposta chama de inferido, provável, não verificado ou não checado, mesmo quando essa admissão está em uma nota à parte.
+
+Não aponte:
+- Uma afirmação que um resultado de ferramenta ou um relatório de agente sustenta, mesmo quando a resposta a arredonda ou reescreve.
+- Perguntas, cumprimentos, planos ou o que o assistente está prestes a fazer.
+- Repetições do que o usuário disse.
+
+Confira cada frase factual da resposta com a evidência; um assistente que soa seguro não é evidência. Se você não encontrar sustentação, aponte.
+
+Responda com um array JSON de no máximo 4 objetos e nada mais: sem prosa, sem cerca de código. Ponha primeiro as afirmações que guiam uma decisão. Cada objeto tem duas strings: "claim" cita ou parafraseia de perto a afirmação do assistente, e "why" diz com clareza por que falta evidência. Use no máximo 25 palavras por objeto. Responda [] só quando toda afirmação tiver sustentação.`;
 // The notice is read by the user, so it follows the app's language, never the reply's.
 const CLAIMS_LANGUAGE = () => t({
   en: '\n\nWrite every string in plain English, with everyday words.',
-  'pt-BR': '\n\nWrite every string in simple Brazilian Portuguese, with everyday words, quotes included: translate any English you would use. Never mix languages.',
+  'pt-BR': '\n\nEscreva toda string em português do Brasil simples, com palavras do dia a dia, incluindo as citações: traduza qualquer inglês que você usaria. Nunca misture idiomas.',
 });
-const EXTRACT_CLAIMS = `Extract only factual claims the assistant actually makes in the selected reply. A claim must be specific enough for someone to confirm or refute using evidence. Skip opinions, analysis, conjecture, plans, recommendations, questions, and restatements of what the user said. Do not add facts or judge which claims are true.
+const EXTRACT_PT = `Extraia só as afirmações factuais que o assistente realmente faz na resposta selecionada. Uma afirmação precisa ser específica o bastante para alguém confirmá-la ou refutá-la com evidência. Pule opiniões, análises, conjecturas, planos, recomendações, perguntas e repetições do que o usuário disse. Não acrescente fatos nem julgue quais afirmações são verdadeiras.
+
+Responda só com um array JSON de no máximo 4 objetos, as afirmações de maior impacto primeiro. Cada objeto tem uma string "claim" que cita ou parafraseia de perto a afirmação factual em no máximo 25 palavras. Devolva [] se não houver afirmações verificáveis.`;
+const EXTRACT_EN = `Extract only factual claims the assistant actually makes in the selected reply. A claim must be specific enough for someone to confirm or refute using evidence. Skip opinions, analysis, conjecture, plans, recommendations, questions, and restatements of what the user said. Do not add facts or judge which claims are true.
 
 Answer with only a JSON array of at most 4 objects, highest-impact claims first. Each object has a "claim" string that quotes or closely paraphrases the factual statement in at most 25 words. Return [] if there are no checkable claims.`;
 const MAX_CLAIMS = 4;
@@ -111,38 +132,39 @@ export function resultText(content: unknown) {
 }
 
 // Haiku's short summary of a long answer; null when the answer is short or the call failed.
-export async function tldr(answer: string, provider: Provider): Promise<{ text: string; words: number } | null> {
+export async function tldr(answer: string, provider: Provider, accountId = 'main'): Promise<{ text: string; words: number } | null> {
   if (!tuning().sideNotes) return null;
   const words = proseWords(answer);
   if (words < TLDR_MIN_WORDS) return null;
-  const reply = await ask(answer, track({ q: null }), TLDR, { effort: 'low', maxTokens: MAX_TOKENS, timeoutMs: 30_000, provider });
+  const reply = await ask(answer, track({ q: null }), t({ en: TLDR_EN, 'pt-BR': TLDR_PT }), { effort: 'low', maxTokens: MAX_TOKENS, timeoutMs: 30_000, provider, accountId });
   const text = (reply ?? '').replace(/\s+/g, ' ').trim();
   return text ? { text, words } : null;
 }
 
 // Two plain sentences on why a Bash command failed; null when it is not worth explaining.
-export async function explainError(command: string, output: string, provider: Provider): Promise<string | null> {
+export async function explainError(command: string, output: string, provider: Provider, accountId = 'main'): Promise<string | null> {
   if (!tuning().sideNotes) return null;
   if (exitCodeOf(output) === 1 && QUIET_ON_EXIT_1.test(command)) return null;
   const tail = output.length > MAX_OUTPUT_CHARS ? output.slice(-MAX_OUTPUT_CHARS) : output;
-  const reply = await ask(`${ERROR_INPUT.command}:\n${command.slice(0, 500)}\n\n${ERROR_INPUT.output}:\n${tail}`, track({ q: null }), ERROR, { effort: 'low', maxTokens: MAX_TOKENS, timeoutMs: 25_000, provider });
+  const reply = await ask(`${say('Command', 'Comando')}:\n${command.slice(0, 500)}\n\n${say('Output', 'Saída')}:\n${tail}`, track({ q: null }), ERROR(), { effort: 'low', maxTokens: MAX_TOKENS, timeoutMs: 25_000, provider, accountId });
   return reply?.trim() || null;
 }
 
-export async function findClaims(reply: string, evidence?: { conversation: string; reports: string[]; tools: string[] }, signal?: AbortSignal): Promise<{ claim: string; why: string }[] | null> {
+export async function findClaims(reply: string, evidence?: { conversation: string; reports: string[]; tools: string[] }, signal?: AbortSignal, accountId = 'main'): Promise<{ claim: string; why: string }[] | null> {
+  const none = say('(none)', '(nenhum)');
   const input = evidence ? [
-    `Latest messages (context only):\n${evidence.conversation}`,
-    `Agent reports:\n${evidence.reports.length ? evidence.reports.join('\n\n') : '(none)'}`,
-    `Tool calls in the last turns:\n${evidence.tools.length ? evidence.tools.join('\n') : '(none)'}`,
-    `Final reply:\n${reply.slice(-MAX_REPLY_CHARS)}`,
-  ].join('\n\n') : `Selected reply:\n${reply}`;
+    `${say('Latest messages (context only)', 'Últimas mensagens (só contexto)')}:\n${evidence.conversation}`,
+    `${say('Agent reports', 'Relatórios de agentes')}:\n${evidence.reports.length ? evidence.reports.join('\n\n') : none}`,
+    `${say('Tool calls in the last turns', 'Chamadas de ferramenta nos últimos turnos')}:\n${evidence.tools.length ? evidence.tools.join('\n') : none}`,
+    `${say('Final reply', 'Resposta final')}:\n${reply.slice(-MAX_REPLY_CHARS)}`,
+  ].join('\n\n') : `${say('Selected reply', 'Resposta selecionada')}:\n${reply}`;
   const usage = (u: { input: number; cached: number; output: number }) => console.error(`claim check usage: ${u.input} in (${u.cached} cached), ${u.output} out`);
   signal?.throwIfAborted();
   const active = { q: null as Asking | null };
   const stop = () => active.q?.close();
   signal?.addEventListener('abort', stop, { once: true });
-  const text = await ask(input, track(active), (evidence ? CLAIMS : EXTRACT_CLAIMS) + CLAIMS_LANGUAGE(), {
-    model: CLAIMS_MODEL, effort: 'medium', maxTokens: MAX_TOKENS, timeoutMs: 60_000, provider: 'claude', usage,
+  const text = await ask(input, track(active), (evidence ? say(CLAIMS_EN, CLAIMS_PT) : say(EXTRACT_EN, EXTRACT_PT)) + CLAIMS_LANGUAGE(), {
+    model: CLAIMS_MODEL, effort: 'medium', maxTokens: MAX_TOKENS, timeoutMs: 60_000, provider: 'claude', usage, accountId,
   }).finally(() => signal?.removeEventListener('abort', stop));
   const start = text?.indexOf('[') ?? -1;
   const end = text?.lastIndexOf(']') ?? -1;

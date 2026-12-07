@@ -1,4 +1,5 @@
 import { realpath } from 'node:fs/promises';
+import { tr } from '../i18n.ts';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { diffHunks } from '../changes.ts';
 import { repoRoot } from '../changes/git.ts';
@@ -72,14 +73,14 @@ function ownSections(out: string, names: string[]) {
 
 export async function repoDiff(cwd: string, spec: GhDiffSpec): Promise<Answer> {
   const root = await repoRoot(cwd);
-  if (!root) return { diff: null, error: 'This folder is not a git repository.' };
+  if (!root) return { diff: null, error: tr('This folder is not a git repository.') };
   if (!safePath(root, spec.path) || !safePath(root, spec.oldPath)) return { diff: null, error: OUTSIDE };
   let commit = '';
   if (spec.side === 'commit') {
     // ^{commit} refuses a tree, blob or tag that does not point at a commit.
     const r = /^[0-9a-f]{7,64}$/.test(spec.sha) ? await git(root, ['rev-parse', '--verify', '-q', `${spec.sha}^{commit}`]) : null;
     commit = r?.ok ? r.out.trim() : '';
-    if (!commit) return { diff: null, error: 'That is not a commit.' };
+    if (!commit) return { diff: null, error: tr('That is not a commit.') };
   } else if (!(await staysInside(root, [spec.path, spec.oldPath]))) return { diff: null, error: OUTSIDE };
   const base = { path: spec.path, created: spec.side === 'untracked', hunks: [], truncated: false, add: 0, rm: 0 };
   if (spec.path.endsWith('/')) return { diff: { ...base, note: 'A new folder git does not track yet. Its files are not listed one by one.' } };
@@ -87,7 +88,7 @@ export async function repoDiff(cwd: string, spec: GhDiffSpec): Promise<Answer> {
   // --no-index exits 1 when the files differ; an output cut at the buffer cap or the time limit still has whole hunks first.
   const cut = r.overflow || (r.timedOut && !!r.out);
   const finished = r.ok || (spec.side === 'untracked' && r.exit === 1);
-  if (!finished && !cut) return { diff: null, error: r.timedOut ? 'The diff took too long and was stopped.' : 'Could not read this diff.' };
+  if (!finished && !cut) return { diff: null, error: r.timedOut ? tr('The diff took too long and was stopped.') : tr('Could not read this diff.') };
   const out = spec.side === 'staged' || spec.side === 'commit' ? ownSections(r.out, spec.oldPath ? [spec.path, spec.oldPath] : [spec.path]) : r.out;
   const hunks = diffHunks(out);
   if (!hunks.length) {

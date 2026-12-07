@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::{
     protocol::{
         ChangeFile, ClientMessage, DiffDetail, DiffLine, DiffLineValueField1 as Kind, FileDiff,
@@ -39,6 +40,17 @@ pub(super) struct DiffBrowse {
     revealed_context: Option<usize>,
     context_error: bool,
     revert: Option<Revert>,
+    // False while the shown diff came from the cache; actions wait for the fresh reply.
+    confirmed: bool,
+    // Set when only disagreeing replies came back; the next frame sends one clean load.
+    pub(super) reload: bool,
+}
+
+#[derive(Default)]
+pub(super) struct DiffAsk {
+    pub(super) revision: i64,
+    pub(super) out: u32,
+    pub(super) mixed: bool,
 }
 
 struct Revert {
@@ -59,23 +71,39 @@ impl DiffBrowse {
             revealed_context: None,
             context_error: false,
             revert: None,
+            confirmed: true,
+            reload: false,
+        }
+    }
+
+    fn shows(&self, (session, card, path): &(String, String, String)) -> bool {
+        &self.session == session
+            && self.card.as_ref() == Some(card)
+            && self.files.get(self.selected).is_some_and(|file| &file.path == path)
+    }
+
+    // A changes-detail reply for this view's file; `ask` is its in-flight record, if the load was tracked.
+    pub(super) fn answer(&mut self, key: &(String, String, String), diff: &Option<FileDiff>, ask: Option<&DiffAsk>) {
+        if !self.shows(key) {
+            return;
+        }
+        match ask {
+            // Loads that disagreed cannot be told apart, so none is shown; one clean load follows.
+            Some(ask) if ask.mixed => self.reload |= ask.out == 0,
+            _ => {
+                // An unchanged refresh keeps the shown Arc, so the view does not rebuild or reset its hunk.
+                let same = matches!((&self.detail, diff), (Some(Some(old)), Some(new)) if same_diff(old, new));
+                if !same {
+                    self.detail = Some(diff.clone().map(Arc::new));
+                }
+                self.confirmed |= ask.is_none_or(|ask| ask.out == 0);
+            }
         }
     }
 
     pub(super) fn observe(&mut self, message: &ServerMessage) {
         let current = self.files.get(self.selected).map(|file| file.path.as_str());
         match message {
-            ServerMessage::ChangesDetail {
-                session_id,
-                id,
-                path,
-                diff,
-            } if session_id == &self.session
-                && self.card.as_ref() == Some(id)
-                && current == Some(path) =>
-            {
-                self.detail = Some(diff.clone().map(Arc::new));
-            }
             ServerMessage::ChangesContextLines {
                 session_id,
                 id,
@@ -194,7 +222,7 @@ impl Desktop {
         DiffBrowse::new(
             session,
             None,
-            "Changes".to_owned(),
+            tr("Changes").to_owned(),
             vec![file],
             0.,
             0,
@@ -274,7 +302,7 @@ impl Desktop {
         }
         self.panel_ui.work_files_dirty = false;
         self.panel_ui.work_files_session.clone_from(&self.store.current);
-        let mut files: Vec<_> = self.changed_files().into_iter().collect();
+        let mut files: Vec<_> = self.changed_files().iter().map(|(path, file)| (path.clone(), file.clone())).collect();
         if let Some((_, path)) = self.panel_ui.work_file_pick.as_ref().filter(|(session, path)| {
             self.is_selected(session) && files.iter().any(|(candidate, _)| candidate == path)
         }) {
@@ -415,19 +443,86 @@ impl Desktop {
         let Some(view) = self.diff_browse(embedded) else {
             return;
         };
-        if let (Some(id), Some(file)) = (&view.card, view.files.get(view.selected)) {
-            let message = ClientMessage::ChangesLoad {
-                session_id: view.session.clone(),
-                id: id.clone(),
-                path: file.path.clone(),
-            };
-            if !self.request(message)
-                && let Some(view) = self.diff_slot(embedded)
-            {
+        let (Some(id), Some(file)) = (view.card.clone(), view.files.get(view.selected)) else {
+            return;
+        };
+        let session = view.session.clone();
+        let path = file.path.clone();
+        let neighbours: Vec<String> = [view.selected.checked_sub(1), view.selected.checked_add(1)]
+            .into_iter()
+            .flatten()
+            .filter_map(|index| view.files.get(index).map(|file| file.path.clone()))
+            .collect();
+        let revision = self.diff_revision(&session, &id);
+        let key = (session.clone(), id.clone(), path.clone());
+        // A diff seen before for this card revision shows at once; the load below still refreshes it.
+        let cached = revision
+            .filter(|_| self.diff_browse(embedded).is_some_and(|view| view.detail.is_none()))
+            .and_then(|revision| self.panel_ui.diff_cache.get(&(session.clone(), id.clone(), path.clone(), revision)).cloned());
+        let message = ClientMessage::ChangesLoad { session_id: session.clone(), id: id.clone(), path: path.clone() };
+        if !self.request(message) {
+            if let Some(view) = self.diff_slot(embedded) {
                 view.detail = Some(None);
+            }
+            return;
+        }
+        let Some(revision) = revision else {
+            if let Some(view) = self.diff_slot(embedded) {
+                view.confirmed = true;
+            }
+            return;
+        };
+        let ask = self.panel_ui.diff_asked.entry(key).or_insert(DiffAsk { revision, out: 0, mixed: false });
+        ask.mixed |= ask.out > 0 || ask.revision != revision;
+        ask.out += 1;
+        let mixed = ask.mixed;
+        if let Some(view) = self.diff_slot(embedded) {
+            view.confirmed = cached.is_none();
+            if let Some(cached) = cached.filter(|_| !mixed) {
+                view.detail = Some(Some(cached));
+            }
+        }
+        // The files before and after load in the background, so stepping to them needs no round trip.
+        for path in neighbours {
+            let asked = (session.clone(), id.clone(), path.clone());
+            if self.panel_ui.diff_asked.len() >= 64
+                || self.panel_ui.diff_cache.contains(&(session.clone(), id.clone(), path.clone(), revision))
+                || self.panel_ui.diff_asked.contains_key(&asked)
+            {
+                continue;
+            }
+            if self.request(ClientMessage::ChangesLoad { session_id: session.clone(), id: id.clone(), path }) {
+                self.panel_ui.diff_asked.insert(asked, DiffAsk { revision, out: 1, mixed: false });
             }
         }
     }
+
+    pub(super) fn reload_diffs(&mut self) {
+        for embedded in [false, true] {
+            if self.diff_slot(embedded).as_mut().is_some_and(|view| std::mem::take(&mut view.reload)) {
+                self.request_diff(embedded);
+            }
+        }
+    }
+
+    // The seq of the card's newest event, which changes whenever its saved diff can. Shell cards read live
+    // git, so they are never cached.
+    fn diff_revision(&self, session: &str, card: &str) -> Option<i64> {
+        if !self.is_selected(session) {
+            return None;
+        }
+        let mut events = self.panel_ui.events.borrow_mut();
+        events.refresh(&self.store);
+        let event = events.changes.get(card)?;
+        let shell = matches!(&event.body, ServerEvent::Changes { kind: Some(crate::protocol::ServerEventChangesKind::Shell), .. });
+        (!shell).then_some(event.seq)
+    }
+}
+
+pub(super) type DiffKey = (String, String, String, i64);
+
+fn same_diff(old: &FileDiff, new: &FileDiff) -> bool {
+    serde_json::to_value(old).ok().is_some_and(|old| serde_json::to_value(new).ok() == Some(old))
 }
 
 pub(super) struct DiffView {
@@ -710,30 +805,30 @@ impl DiffView {
             .bg(p.soft)
             .text_size(px(13.))
             .text_color(p.muted)
-            .accessibility_label(format!("Show {count} unchanged lines"))
+            .accessibility_label(trf("Show {count} unchanged lines", &[("count", &count)]))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .w_full()
-                    .child(format!(
-                        "⋯ {} unchanged line{}",
-                        gap.count,
-                        if gap.count == 1 { "" } else { "s" }
+                    .child(trf(
+                        if gap.count == 1 { "⋯ {n} unchanged line" } else { "⋯ {n} unchanged lines" },
+                        &[("n", &gap.count)],
                     ))
                     .when(enabled, |row| {
                         row.child(div().text_color(p.accent_text).child(if count < gap.count {
-                            format!("Show {count}")
+                            trf("Show {n}", &[("n", &count)])
                         } else {
-                            "Show".to_owned()
+                            tr("Show").to_owned()
                         }))
                     }),
             )
             .disabled(!enabled)
             .on_click(move |_, _, cx| {
                 let _ = desktop.update(cx, |app, cx| {
-                    let Some(view) = app.diff_slot(embedded) else {
+                    // Gap offsets come from the shown patch, so a cached one waits for its refresh.
+                    let Some(view) = app.diff_slot(embedded).as_mut().filter(|view| view.confirmed) else {
                         return;
                     };
                     let (Some(id), Some(file)) = (view.card.clone(), view.files.get(view.selected))
@@ -773,16 +868,20 @@ impl DiffView {
     ) {
         let Some(desktop) = self.desktop.upgrade() else { return };
         let app = desktop.read(cx);
-        let Some(file) = app.diff_browse(self.embedded).and_then(|view| view.files.get(view.selected)) else {
+        // Hunk indexes resolve against the server's current patch, so a cached diff waits for its refresh.
+        let Some(file) = app.diff_browse(self.embedded)
+            .filter(|view| view.confirmed)
+            .and_then(|view| view.files.get(view.selected))
+        else {
             return;
         };
         let title = hunk.map_or_else(
-            || format!("Revert {}?", file.path),
-            |index| format!("Revert change {} in {}?", index + 1, file.path),
+            || trf("Revert {path}?", &[("path", &file.path)]),
+            |index| trf("Revert change {index} in {path}?", &[("index", &(index + 1)), ("path", &file.path)]),
         );
         let palette = app.palette;
         let view = cx.weak_entity();
-        kit::confirm(window, cx, palette, title, None, "Revert", false, move |_, cx| {
+        kit::confirm(window, cx, palette, title, None, tr("Revert"), false, move |_, cx| {
             let _ = view.update(cx, |view, cx| view.revert(hunk, false, cx));
         });
     }
@@ -824,7 +923,7 @@ impl DiffView {
                 (
                     hunk.map_or_else(
                         || file.path.clone(),
-                        |hunk| format!("change {} in {}", hunk + 1, file.path),
+                        |hunk| trf("change {n} in {path}", &[("n", &(hunk + 1)), ("path", &file.path)]),
                     ),
                     ClientMessage::ChangesRevert {
                         session_id: view.session.clone(),
@@ -847,7 +946,7 @@ impl DiffView {
                     .as_mut()
                     .and_then(|view| view.revert.as_mut())
             {
-                revert.result = Some(Err("Not connected to the server".to_owned()));
+                revert.result = Some(Err(tr("Not connected to the server").to_owned()));
             }
             cx.notify();
         });
@@ -978,7 +1077,7 @@ impl Render for DiffView {
         let sidebar = || div()
             .id("diff-files")
             .role(Role::Region)
-            .aria_label("Changed files")
+            .aria_label(tr("Changed files"))
             .flex()
             .flex_col()
             .w(sidebar_width)
@@ -1044,7 +1143,7 @@ impl Render for DiffView {
                     div()
                         .p(px(8.))
                         .text_color(p.muted)
-                        .child(format!("{} more files not tracked", view.more)),
+                        .child(trf("{n} more files not tracked", &[("n", &view.more)])),
                 )
             });
         let mut body = div().flex().flex_col().min_w_0().min_h_0().flex_1();
@@ -1100,7 +1199,7 @@ impl Render for DiffView {
                             .ghost()
                             .small()
                             .icon(IconName::Copy)
-                            .tooltip("Copy path")
+                            .tooltip(tr("Copy path"))
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
                             }),
@@ -1112,7 +1211,7 @@ impl Render for DiffView {
                                 .rounded_full()
                                 .bg(p.appearance.color("--greenT").unwrap_or(p.soft))
                                 .text_color(p.appearance.color("--green").unwrap_or(p.muted))
-                                .child("new"),
+                                .child(tr("new")),
                         )
                     })
                     .when(is_shell, |row| {
@@ -1122,7 +1221,7 @@ impl Render for DiffView {
                                 .rounded_full()
                                 .bg(p.soft)
                                 .text_color(p.muted)
-                                .child("no file tool"),
+                                .child(tr("no file tool")),
                         )
                     })
                     .child(counts(p, file.add, file.rm, false).flex_wrap().flex_shrink(1.).min_w(px(36.)))
@@ -1133,13 +1232,13 @@ impl Render for DiffView {
                                 .small()
                                 .text_color(p.muted)
                                 .icon(IconName::ChevronUp)
-                                .tooltip("Previous change (p)")
-                                .accessibility_label("Previous change")
+                                .tooltip(tr("Previous change (p)"))
+                                .accessibility_label(tr("Previous change"))
                                 .disabled(hunk_index == 0)
                                 .on_click(cx.listener(|view, _, _, cx| view.jump(-1, cx))),
                         )
                         .child({
-                            let position = format!("Change {} / {hunk_count}", hunk_index + 1);
+                            let position = trf("Change {current} / {total}", &[("current", &(hunk_index + 1)), ("total", &hunk_count)]);
                             div()
                                 .id("diff-hunk-position")
                                 .role(Role::Status)
@@ -1152,8 +1251,8 @@ impl Render for DiffView {
                                 .small()
                                 .text_color(p.muted)
                                 .icon(IconName::ChevronDown)
-                                .tooltip("Next change (n)")
-                                .accessibility_label("Next change")
+                                .tooltip(tr("Next change (n)"))
+                                .accessibility_label(tr("Next change"))
                                 .disabled(hunk_index + 1 == hunk_count)
                                 .on_click(cx.listener(|view, _, _, cx| view.jump(1, cx))),
                         )
@@ -1167,11 +1266,11 @@ impl Render for DiffView {
                                         .outline()
                                         .small()
                                         .text_color(p.muted)
-                                        .label("Revert change")
+                                        .label(tr("Revert change"))
                                         .tooltip(if can_revert {
-                                            "Put this change back as it was"
+                                            tr("Put this change back as it was")
                                         } else {
-                                            "Wait for the turn to end"
+                                            tr("Wait for the turn to end")
                                         })
                                         .disabled(!can_revert)
                                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -1184,11 +1283,11 @@ impl Render for DiffView {
                                     .outline()
                                     .small()
                                     .text_color(p.muted)
-                                    .label("Revert file")
+                                    .label(tr("Revert file"))
                                     .tooltip(if can_revert {
-                                        "Put this file back as it was before these edits"
+                                        tr("Put this file back as it was before these edits")
                                     } else {
-                                        "Wait for the turn to end"
+                                        tr("Wait for the turn to end")
                                     })
                                     .disabled(!can_revert)
                                     .on_click(
@@ -1203,7 +1302,7 @@ impl Render for DiffView {
                                 .outline()
                                 .small()
                                 .text_color(p.muted)
-                                .label("Open file")
+                                .label(tr("Open file"))
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     let _ = view.desktop.update(cx, |app, cx| {
                                         if view.embedded {
@@ -1216,16 +1315,16 @@ impl Render for DiffView {
                         )
                     })
                     .child(div().flex().p(px(2.)).rounded(px(8.)).bg(p.soft).children(
-                        [(true, "Split"), (false, "Unified")].map(|(mode, label)| {
+                        [(true, tr("Split")), (false, tr("Unified"))].map(|(mode, label)| {
                             Button::new(label).cursor_pointer()
                                 .ghost()
                                 .small()
                                 .label(label)
                                 .text_color(if mode == split { p.ink } else { p.muted })
                                 .tooltip(if mode {
-                                    "Old and new side by side"
+                                    tr("Old and new side by side")
                                 } else {
-                                    "One column, removed lines above added ones"
+                                    tr("One column, removed lines above added ones")
                                 })
                                 .when(mode == split, |button| {
                                     button.bg(p.surface).border_1().border_color(p.line)
@@ -1247,7 +1346,7 @@ impl Render for DiffView {
                                 .small()
                                 .text_color(p.muted)
                                 .icon(IconName::ChevronUp)
-                                .tooltip("Previous file (↑)")
+                                .tooltip(tr("Previous file (↑)"))
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.choose((active_index + file_count - 1) % file_count, cx)
                                 })),
@@ -1259,7 +1358,7 @@ impl Render for DiffView {
                                 .small()
                                 .text_color(p.muted)
                                 .icon(IconName::ChevronDown)
-                                .tooltip("Next file (↓)")
+                                .tooltip(tr("Next file (↓)"))
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.choose((active_index + 1) % file_count, cx)
                                 })),
@@ -1268,12 +1367,12 @@ impl Render for DiffView {
             );
             if let Some(revert) = &view.revert {
                 let text = match &revert.result {
-                    None if revert.undoing => "Undoing the revert…".to_owned(),
-                    None => "Reverting…".to_owned(),
+                    None if revert.undoing => tr("Undoing the revert…").to_owned(),
+                    None => tr("Reverting…").to_owned(),
                     Some(Ok(_)) if revert.undoing => {
-                        format!("Revert undone: {} is back", revert.label)
+                        trf("Revert undone: {label} is back", &[("label", &revert.label)])
                     }
-                    Some(Ok(_)) => format!("Reverted {}", revert.label),
+                    Some(Ok(_)) => trf("Reverted {label}", &[("label", &revert.label)]),
                     Some(Err(error)) => error.clone(),
                 };
                 body = body.child(
@@ -1290,7 +1389,7 @@ impl Render for DiffView {
                                 Button::new("diff-undo").cursor_pointer()
                                     .ghost()
                                     .small()
-                                    .label("Undo revert")
+                                    .label(tr("Undo revert"))
                                     .disabled(!can_revert)
                                     .on_click(
                                         cx.listener(|view, _, _, cx| view.revert(None, true, cx)),
@@ -1303,7 +1402,7 @@ impl Render for DiffView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::Close)
-                                    .tooltip("Dismiss")
+                                    .tooltip(tr("Dismiss"))
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         let _ = view.desktop.update(cx, |app, cx| {
                                             if let Some(diff) = app.diff_slot(view.embedded) {
@@ -1317,12 +1416,12 @@ impl Render for DiffView {
                 );
             }
             let note = match &view.detail {
-                None => Some("Loading…"),
-                Some(None) => Some("This diff is no longer available"),
+                None => Some(tr("Loading…")),
+                Some(None) => Some(tr("This diff is no longer available")),
                 Some(Some(diff)) => diff
                     .note
                     .as_deref()
-                    .or((diff.hunks.is_empty()).then_some("No line changes")),
+                    .or((diff.hunks.is_empty()).then_some(tr("No line changes"))),
             };
             if dim_previous {
                 let motion = !app.lite_mode() && !cx.reduce_motion() && window.is_visible();
@@ -1331,13 +1430,13 @@ impl Render for DiffView {
                     window.request_animation_frame();
                 }
                 body = body.child(div().id("diff-pending-previous").role(Role::Status)
-                    .aria_label("Loading diff").flex_1().min_h_0()
+                    .aria_label(tr("Loading diff")).flex_1().min_h_0()
                     .opacity(1. - 0.55 * crate::dock::css_ease(progress))
                     .child(Diff::new(&self.state).size_full().header_visible(false).soft_wrap(true)
                         .change_background(false).syntax_highlight(self.syntax)));
             } else if waiting {
                 let mut loading = div().id("diff-loading").role(Role::Status)
-                    .aria_label("Loading diff").flex_1().min_h_0().overflow_hidden();
+                    .aria_label(tr("Loading diff")).flex_1().min_h_0().overflow_hidden();
                 if elapsed >= delay {
                     if embedded {
                         let line = app.text_scale.size(crate::theme::TypeRole::Meta);
@@ -1455,7 +1554,7 @@ impl Render for DiffView {
                             div()
                                 .p(px(8.))
                                 .text_color(p.muted)
-                                .child("The rest of this diff is too long to show"),
+                                .child(tr("The rest of this diff is too long to show")),
                         )
                     })
                     .when(view.context_error, |body| {
@@ -1463,12 +1562,12 @@ impl Render for DiffView {
                             div()
                                 .p(px(8.))
                                 .text_color(p.red)
-                                .child("These lines are no longer available"),
+                                .child(tr("These lines are no longer available")),
                         )
                     });
             }
         } else {
-            body = body.child(empty(p, "No changed files"));
+            body = body.child(empty(p, tr("No changed files")));
         }
         root.text_size(px(13.))
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
@@ -1494,9 +1593,9 @@ impl Render for DiffView {
                     .items_center()
                     .gap(px(10.))
                     .px(px(6.))
-                    .child(div().text_color(p.muted).child(format!(
-                        "{file_count} file{}",
-                        if file_count == 1 { "" } else { "s" }
+                    .child(div().text_color(p.muted).child(trf(
+                        if file_count == 1 { "{n} file" } else { "{n} files" },
+                        &[("n", &file_count)],
                     )))
                     .child(counts(p, add, rm, false)),
             ))
@@ -1522,9 +1621,9 @@ impl Render for DiffView {
                     .text_size(px(12.))
                     .text_color(p.muted)
                     .children(["↑", "↓"].map(|key| diff_keycap(key, p)))
-                    .child("switch files ·")
+                    .child(tr("switch files ·"))
                     .children(["p", "n"].map(|key| diff_keycap(key, p)))
-                    .child("previous or next change"),
+                    .child(tr("previous or next change")),
             ))
     }
 }

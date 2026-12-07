@@ -1,3 +1,4 @@
+import { locale } from '../i18n.ts';
 // Number and text helpers shared by inline ui components.
 
 const fix = (v: number) => Number(v.toPrecision(12));
@@ -12,10 +13,10 @@ export function short(v: number) {
 }
 
 // Labels next to marks: grouped, at most 2 decimals, compact from a million.
-export const plain = (v: number) => (Math.abs(v) >= 1e6 ? short(v) : v.toLocaleString('en-US', { maximumFractionDigits: 2 }));
+export const plain = (v: number) => (Math.abs(v) >= 1e6 ? short(v) : v.toLocaleString(locale, { maximumFractionDigits: 2 }));
 
 // Tooltips show the value as written by the model.
-export const exact = (v: number) => v.toLocaleString('en-US', { maximumFractionDigits: 6 });
+export const exact = (v: number) => v.toLocaleString(locale, { maximumFractionDigits: 6 });
 
 const MONEY = /^(?:[$€£¥₹]|R\$)$/;
 

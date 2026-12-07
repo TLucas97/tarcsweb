@@ -30,7 +30,7 @@ A web UI for Claude Code and Codex, built on the TypeScript Agent SDK and Codex'
 - Edit source with the Edit/Write tools only, never sed, heredocs or scripts. The UI shows changes as diff cards built from those tools.
 - Do not write tests unless asked.
 - Comments: 1-2 lines, only the why.
-- Code, identifiers, comments and UI copy are in English.
+- Code, identifiers and comments are in English. UI copy is written in English through `tr()` and gets its pt-BR text in `server/locales/` in the same change (rules in `server/locales/README.md`). Skills stay in English.
 - Do not commit unless asked. Commits are GPG-signed and carry no AI attribution.
 - Verify with `npx tsc --noEmit -p tsconfig.json` from the repo root. Run `npx vite build` after touching `highlight.worker.ts` or the build config.
 - UI is mouse-first: every flow must work by clicking; keyboard shortcuts are extras.

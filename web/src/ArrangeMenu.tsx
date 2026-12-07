@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { useEffect, useRef, type KeyboardEvent } from 'react';
 import { moveSession, sessionOrder, useStore } from './store.ts';
 import { openSession } from './socket.ts';
@@ -77,10 +78,10 @@ export function ArrangeMenu() {
   return (
     <>
       <button
-        type="button" className="dp-ib" ref={btnRef} popoverTarget="arrangePop" aria-haspopup="dialog" aria-label="Arrange sessions" title="Arrange sessions"
+        type="button" className="dp-ib" ref={btnRef} popoverTarget="arrangePop" aria-haspopup="dialog" aria-label={tr("Arrange sessions")} title={tr("Arrange sessions")}
       ><ArrangeIcon /></button>
-      <div className="pop mpop ctx ar-pop" id="arrangePop" popover="auto" ref={popRef} role="dialog" aria-label="Arrange sessions" onKeyDown={onKeyDown}>
-        <div className="pg"><span>Session order</span></div>
+      <div className="pop mpop ctx ar-pop" id="arrangePop" popover="auto" ref={popRef} role="dialog" aria-label={tr("Arrange sessions")} onKeyDown={onKeyDown}>
+        <div className="pg"><span>{tr("Session order")}</span></div>
         <div className="ar-list" ref={listRef}>
           {order.map((id, i) => {
             const r = byId.get(id)!;
@@ -88,7 +89,7 @@ export function ArrangeMenu() {
             return (
               <button
                 key={id} type="button" className="ar-row" data-id={id} data-pin={pin ? '' : undefined} aria-current={id === current || undefined}
-                title={pin ? `${r.name} · Pinned, stays on top` : r.name} onClick={() => pick(id)}
+                title={pin ? tr('{name} · Pinned, stays on top', { name: r.name }) : r.name} onClick={() => pick(id)}
               >
                 <span className="ar-n">{i < 9 ? i + 1 : ''}</span>
                 <SessionTile id={id} state={r.state} needsYou={r.needsYou} background={r.background} />
@@ -98,9 +99,9 @@ export function ArrangeMenu() {
               </button>
             );
           })}
-          {!order.length && <p className="dp-empty">No open sessions.</p>}
+          {!order.length && <p className="dp-empty">{tr("No open sessions.")}</p>}
         </div>
-        <p className="ar-foot">{mod}+1–9 switches to that session</p>
+        <p className="ar-foot">{tr('{key}+1–9 switches to that session', { key: mod })}</p>
       </div>
     </>
   );

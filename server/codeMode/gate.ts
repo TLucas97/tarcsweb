@@ -2,8 +2,10 @@ import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { say } from '../modelText.ts';
 import { readOnlyPaths } from './readOnly.ts';
 import { inside, object, settingsFor } from './settingsFiles.ts';
+import { accountEnv } from '../claudeAccounts.ts';
 import type { Hook, HookEvent, Rule, Settings } from './settingsFiles.ts';
 import { approveRead, failure, findRg, normalize, readTarget, resolveToolPath, runProcess, SHELL } from './tools.ts';
 import type { Decision, GateContext, InnerCall, ToolOutput } from './types.ts';
@@ -23,9 +25,12 @@ type HookResult = {
   withhold?: boolean;
 };
 
-const CANCELLED = 'Tool call interrupted.';
+const cancelled = () => say('Tool call interrupted.', 'Chamada de ferramenta interrompida.');
 // One fixed line, so a program's many rewritten commands add a single note.
-const REWRITE_NOTE = 'A PreToolUse hook replaced some $ commands before they ran (see the rows the user sees), so their output may not be in the plain command\'s format. When exact output matters, use read(), grep() or glob(), or check the output before parsing it.';
+const rewriteNote = () => say('A PreToolUse hook replaced some $ commands before they ran (see the rows the user sees), so their output may not be in the plain command\'s format. When exact output matters, use read(), grep() or glob(), or check the output before parsing it.',
+  'Um hook PreToolUse trocou alguns comandos $ antes de rodarem (veja as linhas que o usuário vê), então a saída deles pode não estar no formato do comando puro. Quando a saída exata importar, use read(), grep() ou glob(), ou confira a saída antes de interpretá-la.');
+const offTip = () => say('Turn Code Mode off or use the normal tool.', 'Desligue o Code Mode ou use a ferramenta normal.');
+const badJson = () => say('The hook returned invalid JSON.', 'O hook devolveu um JSON inválido.');
 const escapeRegex = (text: string) => text.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
 
 function wildcard(pattern: string, value: string) {
@@ -633,7 +638,7 @@ async function runHooks(event: HookEvent, call: InnerCall, ctx: GateContext, set
       if (hit !== 'yes' && !(hit === 'no' && /^Bash\(/.test(condition) && facts.shell?.complex)) {
         const kind = typeof config.type === 'string' ? config.type : 'unknown';
         results.push({ decision: 'deny', withhold: event === 'PostToolUse',
-          reason: 'Code Mode cannot evaluate a matching ' + kind + ' ' + event + ' hook. Turn Code Mode off or use the normal tool.' });
+          reason: say('Code Mode cannot evaluate a matching ' + kind + ' ' + event + ' hook. ', 'O Code Mode não consegue avaliar um hook ' + event + ' (' + kind + ') que se aplica. ') + offTip() });
         continue;
       }
     }
@@ -644,7 +649,7 @@ async function runHooks(event: HookEvent, call: InnerCall, ctx: GateContext, set
         config.asyncRewake === true || (hook.pluginRoot && JSON.stringify(config).includes('$' + '{user_config.'))) {
       const kind = typeof config.type === 'string' ? config.type : 'unknown';
       results.push({ decision: 'deny', withhold: event === 'PostToolUse',
-        reason: 'Code Mode cannot run a matching ' + kind + ' ' + event + ' hook. Turn Code Mode off or use the normal tool.' });
+        reason: say('Code Mode cannot run a matching ' + kind + ' ' + event + ' hook. ', 'O Code Mode não consegue rodar um hook ' + event + ' (' + kind + ') que se aplica. ') + offTip() });
       continue;
     }
     const key = JSON.stringify([source, hook.pluginRoot, config.command, args, config.shell, config.async]);
@@ -660,7 +665,7 @@ async function runHooks(event: HookEvent, call: InnerCall, ctx: GateContext, set
     ...(out ? { tool_response: out.data } : {}),
   }) + '\n';
   const finished = await Promise.all([...jobs.values()].map(async ({ hook, command, args }): Promise<HookResult> => {
-    const env = { ...process.env, CLAUDE_PROJECT_DIR: ctx.cwd, CLAUDE_PLUGIN_ROOT: hook.pluginRoot };
+    const env = { ...accountEnv(ctx.accountId ?? 'main'), CLAUDE_PROJECT_DIR: ctx.cwd, CLAUDE_PLUGIN_ROOT: hook.pluginRoot };
     const substitute = (text: string) => text.replace(/\$\{(CLAUDE_PROJECT_DIR|CLAUDE_PLUGIN_ROOT)\}/g,
       (placeholder, name: 'CLAUDE_PROJECT_DIR' | 'CLAUDE_PLUGIN_ROOT') => env[name] ?? placeholder);
     const timeout = typeof hook.config.timeout === 'number' && hook.config.timeout > 0
@@ -685,21 +690,21 @@ async function runHooks(event: HookEvent, call: InnerCall, ctx: GateContext, set
           (event === 'PreToolUse' && abnormal && hook.config.onFailure !== 'continue')) return { decision: 'deny', reason };
       return {};
     };
-    if (event === 'PostToolUse' && result.truncated) return failed('The hook output exceeded the size limit.', true);
+    if (event === 'PostToolUse' && result.truncated) return failed(say('The hook output exceeded the size limit.', 'A saída do hook passou do limite de tamanho.'), true);
     if (result.exitCode === 2 && event !== 'PermissionRequest') {
-      return { decision: 'deny', reason: result.stderr.trim() || 'A hook blocked the call.' };
+      return { decision: 'deny', reason: result.stderr.trim() || say('A hook blocked the call.', 'Um hook bloqueou a chamada.') };
     }
     const abnormal = Boolean(result.error || result.timedOut || result.signaled ||
       result.interrupted || result.exitCode === 126 || result.exitCode === 127 || result.exitCode > 128);
     if (abnormal || (result.exitCode !== 0 && result.exitCode !== 2 && hook.config.onFailure === 'block')) {
-      return failed(result.timedOut ? 'The hook did not finish.' : 'The hook failed (exit ' + result.exitCode + ').', abnormal);
+      return failed(result.timedOut ? say('The hook did not finish.', 'O hook não terminou.') : say('The hook failed (exit ' + result.exitCode + ').', 'O hook falhou (saída ' + result.exitCode + ').'), abnormal);
     }
     const stdout = result.stdout.trim();
     const looksLikePostJson = event === 'PostToolUse' && result.exitCode === 0 &&
       (stdout.startsWith('{') || stdout.startsWith('['));
     if (!looksLikePostJson && (!stdout.startsWith('{') || !stdout.endsWith('}'))) {
       return result.exitCode === 0 || (event === 'PermissionRequest' && result.exitCode === 2)
-        ? {} : failed('The hook exited with code ' + result.exitCode + '.', false);
+        ? {} : failed(say('The hook exited with code ' + result.exitCode + '.', 'O hook saiu com o código ' + result.exitCode + '.'), false);
     }
     let json: Record<string, unknown> | undefined;
     try {
@@ -707,19 +712,19 @@ async function runHooks(event: HookEvent, call: InnerCall, ctx: GateContext, set
       if (looksLikePostJson && Array.isArray(parsed)) return {};
       json = object(parsed);
     } catch {
-      return failed('The hook returned invalid JSON.', result.exitCode === 0);
+      return failed(badJson(),result.exitCode === 0);
     }
-    if (!json) return failed('The hook returned invalid JSON.', result.exitCode === 0);
+    if (!json) return failed(badJson(),result.exitCode === 0);
     const output = object(json.hookSpecificOutput);
     if (json.hookSpecificOutput !== undefined && output?.hookEventName !== event) {
-      return failed('The hook returned an unexpected event name.', result.exitCode === 0);
+      return failed(say('The hook returned an unexpected event name.', 'O hook devolveu um nome de evento inesperado.'),result.exitCode === 0);
     }
     const permission = event === 'PermissionRequest' ? object(output?.decision) : undefined;
     const decision = json.continue === false || json.decision === 'block' ? 'deny'
       : event === 'PermissionRequest' ? permission?.behavior
       : output?.permissionDecision ?? (json.decision === 'approve' ? 'allow' : undefined);
     if (decision !== undefined && !['allow', 'deny', 'ask', 'defer'].includes(String(decision))) {
-      return failed('The hook returned an invalid permission decision.', result.exitCode === 0);
+      return failed(say('The hook returned an invalid permission decision.', 'O hook devolveu uma decisão de permissão inválida.'),result.exitCode === 0);
     }
     const reason = json.continue === false ? json.stopReason : permission?.message ?? output?.permissionDecisionReason ?? json.reason;
     const context = output?.additionalContext ?? json.additionalContext;
@@ -780,18 +785,19 @@ async function readOnlyBash(call: InnerCall, facts: Facts, cwd: string, settings
 async function evaluate(call: InnerCall, ctx: GateContext, settings: Settings, approved?: 'user' | 'hook'): Promise<Decision> {
   const context: string[] = [];
   const deny = (message: string): Decision => ({ allow: false, message, context });
-  if (ctx.signal.aborted) return deny(CANCELLED);
+  if (ctx.signal.aborted) return deny(cancelled());
   if (call.tool === 'Bash' && settings.sandbox) {
-    return deny('Code Mode cannot run Bash inside the Claude Code sandbox; use Bash with run_in_background or turn Code Mode off.');
+    return deny(say('Code Mode cannot run Bash inside the Claude Code sandbox; use Bash with run_in_background or turn Code Mode off.',
+      'O Code Mode não consegue rodar Bash dentro do sandbox do Claude Code; use Bash com run_in_background ou desligue o Code Mode.'));
   }
   const initial = call;
   const hooks = await runHooks('PreToolUse', call, ctx, settings);
   for (const hook of hooks) {
     if (hook.decision !== 'defer' && hook.context) context.push(hook.context);
   }
-  if (ctx.signal.aborted) return deny(CANCELLED);
+  if (ctx.signal.aborted) return deny(cancelled());
   const blocked = hooks.find((hook) => hook.decision === 'deny');
-  if (blocked) return deny(blocked.reason || 'A PreToolUse hook blocked the call.');
+  if (blocked) return deny(blocked.reason || say('A PreToolUse hook blocked the call.', 'Um hook PreToolUse bloqueou a chamada.'));
   const deferred = hooks.find((hook) => hook.decision === 'defer');
   const asked = hooks.find((hook) => hook.decision === 'ask');
   const allowed = hooks.find((hook) => hook.decision === 'allow');
@@ -803,7 +809,7 @@ async function evaluate(call: InnerCall, ctx: GateContext, settings: Settings, a
   if (preferred) call = normalize({ ...call, input: preferred }, ctx.cwd);
   else call = rewrites.at(-1) ?? call;
   const conflict = rewrites.some((rewrite) => !isDeepStrictEqual(rewrite.input, call.input));
-  if (call.tool === 'Bash' && call.input.command !== initial.input.command) context.push(REWRITE_NOTE);
+  if (call.tool === 'Bash' && call.input.command !== initial.input.command) context.push(rewriteNote());
   const read = call.tool === 'Read' && typeof call.input.file_path === 'string' && call.input.file_path
     ? await readTarget(call.input.file_path) : null;
   const facts = await factsFor(call, ctx.cwd, settings);
@@ -827,32 +833,35 @@ async function evaluate(call: InnerCall, ctx: GateContext, settings: Settings, a
         return !denied.match && !denied.unknown;
       },
       // Skipped files would otherwise read as "no matches".
-      searchNote: () => unknown && `Some files were skipped because Code Mode could not evaluate the deny rule ${unknown}.`,
+      searchNote: () => unknown && say(`Some files were skipped because Code Mode could not evaluate the deny rule ${unknown}.`, `Alguns arquivos foram pulados porque o Code Mode não conseguiu avaliar a regra deny ${unknown}.`),
     }) };
   };
   const denied = await rulesFor(settings, 'deny', call, facts, ctx.cwd);
   if (denied.match) {
     const search = call.tool === 'Bash' && /^(?:Read|Edit)\(/.test(denied.match.text.trim()) &&
       facts.bashPaths.some((target) => target.directory && !target.listing);
-    return deny('Denied by rule ' + denied.match.text + '.' +
-      (search ? ' This folder holds files that rule protects and a shell search would read them; grep() and glob() skip those files.' : ''));
+    return deny(say('Denied by rule ', 'Negado pela regra ') + denied.match.text + '.' +
+      (search ? say(' This folder holds files that rule protects and a shell search would read them; grep() and glob() skip those files.',
+        ' Esta pasta tem arquivos que essa regra protege, e uma busca pelo shell os leria; grep() e glob() pulam esses arquivos.') : ''));
   }
   // A Bash rule can only be dodged by a hidden command; a file rule by a path the parser cannot see.
   const unsure = (rules: Rule[]) => Boolean(facts.shell && rules.some(({ text }) =>
     /^Bash\(/.test(text.trim()) ? facts.shell!.complex : /^(?:Read|Edit)\(/.test(text.trim()) && facts.uncertainBashPaths));
   if (unsure(settings.rules.deny)) {
-    return deny('Code Mode could not rule out a deny rule for this shell command: a variable, $(…), loop or mid-chain cd hides which files it touches.' +
-      ' Write the paths out, or use read(), grep() or glob().');
+    return deny(say('Code Mode could not rule out a deny rule for this shell command: a variable, $(…), loop or mid-chain cd hides which files it touches.' +
+      ' Write the paths out, or use read(), grep() or glob().',
+    'O Code Mode não conseguiu descartar uma regra deny para este comando de shell: uma variável, $(…), um laço ou um cd no meio da cadeia esconde quais arquivos ele toca.' +
+      ' Escreva os caminhos por extenso, ou use read(), grep() ou glob().'));
   }
   const inScope = await permittedPath(settings, facts.target);
-  if (call.tool !== 'Bash' && settings.blockOutside && !inScope) return deny('Reads outside the working directories are blocked.');
+  if (call.tool !== 'Bash' && settings.blockOutside && !inScope) return deny(say('Reads outside the working directories are blocked.', 'Leituras fora das pastas de trabalho estão bloqueadas.'));
   const toAsk = await rulesFor(settings, 'ask', call, facts, ctx.cwd);
   const remove = facts.shell?.commands.some((command) =>
     shellVariants(command, 'deny').some((variant) => /^(?:\S*\/)?rm(?:dir)?(?:\s|$)/.test(variant)));
   const criticalRemoval = remove && facts.shell?.commands.some((command) =>
     /(?:^|\s)["']?(?:\/(?:\s|["']|$)|\/(?:home|etc|usr|bin|boot|lib|lib64|sbin|var|dev|proc|sys|root|opt|run|mnt|media|tmp)\/?(?:["']|\s|$)|~\/?(?:["']|\s|$)|\$(?:HOME|\{HOME\})(?:["']|\s|$))/.test(command));
   if (criticalRemoval && (ctx.mode === 'auto' || ctx.mode === 'plan')) {
-    return deny('Code Mode blocked a potentially critical path removal.');
+    return deny(say('Code Mode blocked a potentially critical path removal.', 'O Code Mode bloqueou a remoção de um caminho possivelmente crítico.'));
   }
   const bashOutside = Boolean(facts.shell && settings.blockOutside &&
     (facts.shell.complex || facts.uncertainBashPaths || !(await Promise.all(
@@ -862,42 +871,42 @@ async function evaluate(call: InnerCall, ctx: GateContext, settings: Settings, a
   const unknownRule = denied.unknown ?? toAsk.unknown;
   const planBash = call.tool === 'Bash' && ctx.mode === 'plan';
   const restrictions = [
-    toAsk.match ? 'Approval required by rule ' + toAsk.match.text + '.' : undefined,
-    unknownRule ? 'Code Mode cannot evaluate rule ' + unknownRule.text + '.' : undefined,
-    deferred ? deferred.reason || 'A hook deferred the call, which Code Mode cannot resume.' : undefined,
-    asked ? asked.reason || 'A PreToolUse hook requested approval.' : undefined,
-    conflict ? 'PreToolUse hooks returned different inputs.' : undefined,
+    toAsk.match ? say('Approval required by rule ', 'Aprovação exigida pela regra ') + toAsk.match.text + '.' : undefined,
+    unknownRule ? say('Code Mode cannot evaluate rule ', 'O Code Mode não consegue avaliar a regra ') + unknownRule.text + '.' : undefined,
+    deferred ? deferred.reason || say('A hook deferred the call, which Code Mode cannot resume.', 'Um hook adiou a chamada, e o Code Mode não consegue retomá-la.') : undefined,
+    asked ? asked.reason || say('A PreToolUse hook requested approval.', 'Um hook PreToolUse pediu aprovação.') : undefined,
+    conflict ? say('PreToolUse hooks returned different inputs.', 'Os hooks PreToolUse devolveram entradas diferentes.') : undefined,
     ...settings.gaps,
-    facts.target?.unresolved ? 'Code Mode could not verify the file path.' : undefined,
+    facts.target?.unresolved ? say('Code Mode could not verify the file path.', 'O Code Mode não conseguiu verificar o caminho do arquivo.') : undefined,
     // In bypass an unparsed command only matters when an ask rule could match it (deny rules were handled above).
     // An ask rule's command name that appears nowhere in the text cannot be the hidden part.
     (facts.shell?.complex || facts.uncertainBashPaths) && (!bypass || unsure(settings.rules.ask.filter(({ text }) => {
       const name = /^Bash\(\s*([^\s*:)]+)/.exec(text.trim())?.[1];
       return !name || (call.input.command as string).includes(name);
     })))
-      ? 'Code Mode could not fully analyze the shell command.' : undefined,
-    bashOutside ? 'Code Mode could not verify that Bash reads stay inside the working directories.' : undefined,
+      ? say('Code Mode could not fully analyze the shell command.', 'O Code Mode não conseguiu analisar por completo o comando de shell.') : undefined,
+    bashOutside ? say('Code Mode could not verify that Bash reads stay inside the working directories.', 'O Code Mode não conseguiu verificar se as leituras do Bash ficam dentro das pastas de trabalho.') : undefined,
     // Bypass runs removals like the CLI does; only critical paths still ask there.
-    remove && (!bypass || criticalRemoval) ? 'Code Mode requires approval for shell removals.' : undefined,
+    remove && (!bypass || criticalRemoval) ? say('Code Mode requires approval for shell removals.', 'O Code Mode exige aprovação para remoções pelo shell.') : undefined,
   ].filter(Boolean);
-  const reason = [...restrictions, ...(planBash ? ['Bash requires approval in plan mode.'] : [])].join(' ');
+  const reason = [...restrictions, ...(planBash ? [say('Bash requires approval in plan mode.', 'Bash exige aprovação no modo plan.')] : [])].join(' ');
   const modeAllows = bypass || (call.tool !== 'Bash' && inScope);
   const allowRule = !reason && !modeAllows && !allowed ? (await rulesFor(settings, 'allow', call, facts, ctx.cwd)).match : undefined;
   const readOnly = !restrictions.length && !approved && !modeAllows && !allowRule && (!allowed || planBash) &&
     call.tool === 'Bash' && ctx.mode !== 'bypassPermissions' && await readOnlyBash(call, facts, ctx.cwd, settings);
-  if (ctx.signal.aborted) return deny(CANCELLED);
+  if (ctx.signal.aborted) return deny(cancelled());
   if (approved && !isDeepStrictEqual(call.input, initial.input)) {
-    return deny('A hook changed the approved edit. Submit the updated call for approval.');
+    return deny(say('A hook changed the approved edit. Submit the updated call for approval.', 'Um hook mudou a edição aprovada. Envie a chamada atualizada para aprovação.'));
   }
   if (readOnly || approved === 'user' || (approved === 'hook' && !reason) ||
       (!reason && (modeAllows || allowed || allowRule))) return allow();
-  if (settings.denyInsteadOfPrompting) return deny(reason || 'This call requires approval and permission prompts are disabled.');
+  if (settings.denyInsteadOfPrompting) return deny(reason || say('This call requires approval and permission prompts are disabled.', 'Esta chamada exige aprovação, e os pedidos de permissão estão desativados.'));
   if (!approved) {
     const responses = await runHooks('PermissionRequest', call, ctx, settings);
-    if (ctx.signal.aborted) return deny(CANCELLED);
+    if (ctx.signal.aborted) return deny(cancelled());
     for (const hook of responses) if (hook.context) context.push(hook.context);
     const refusal = responses.find((hook) => hook.decision === 'deny');
-    if (refusal) return deny(refusal.reason || 'A PermissionRequest hook denied the call.');
+    if (refusal) return deny(refusal.reason || say('A PermissionRequest hook denied the call.', 'Um hook PermissionRequest negou a chamada.'));
     const approvals = responses.filter((hook) => hook.decision === 'allow');
     if (approvals.length) {
       const edits = approvals.map((hook) => {
@@ -906,7 +915,7 @@ async function evaluate(call: InnerCall, ctx: GateContext, settings: Settings, a
       });
       if (edits.every((edit) => isDeepStrictEqual(edit.input, edits[0].input))) {
         if (isDeepStrictEqual(call.input, edits[0].input)) return allow();
-        if (call.tool === 'Bash' && edits[0].input.command !== call.input.command) context.push(REWRITE_NOTE);
+        if (call.tool === 'Bash' && edits[0].input.command !== call.input.command) context.push(rewriteNote());
         const result = await evaluate(edits[0], ctx, settings, 'hook');
         return { ...result, context: [...context, ...result.context] };
       }
@@ -921,15 +930,15 @@ async function evaluate(call: InnerCall, ctx: GateContext, settings: Settings, a
 }
 
 async function askUntilAbort(ctx: GateContext, call: InnerCall, reason: string | null) {
-  const interrupted = { allow: false, message: CANCELLED } as const;
+  const interrupted = { allow: false, message: cancelled() } as const;
   if (ctx.signal.aborted) return interrupted;
   let abort: () => void = () => {};
-  const cancelled = new Promise<typeof interrupted>((resolve) => {
+  const stopped = new Promise<typeof interrupted>((resolve) => {
     abort = () => resolve(interrupted);
     ctx.signal.addEventListener('abort', abort, { once: true });
   });
   try {
-    const answer = await Promise.race([ctx.ask(call, reason), cancelled]);
+    const answer = await Promise.race([ctx.ask(call, reason), stopped]);
     return ctx.signal.aborted ? interrupted : answer;
   } finally {
     ctx.signal.removeEventListener('abort', abort);
@@ -937,34 +946,34 @@ async function askUntilAbort(ctx: GateContext, call: InnerCall, reason: string |
 }
 
 // A foreground command Code Mode lets through as plain Bash: read-only and clear of every file rule.
-export async function plainReadOnly(command: string, cwd: string): Promise<boolean> {
-  const settings = await settingsFor(cwd);
+export async function plainReadOnly(command: string, cwd: string, accountId = 'main'): Promise<boolean> {
+  const settings = await settingsFor(cwd, accountId);
   const call = normalize({ id: 'bash', tool: 'Bash', input: { command } }, cwd);
   return readOnlyBash(call, await factsFor(call, cwd, settings), cwd, settings);
 }
 
 export async function before(call: InnerCall, ctx: GateContext): Promise<Decision> {
-  if (ctx.signal.aborted) return { allow: false, message: CANCELLED, context: [] };
+  if (ctx.signal.aborted) return { allow: false, message: cancelled(), context: [] };
   ctx = { ...ctx };
-  const settings = await settingsFor(ctx.cwd);
+  const settings = await settingsFor(ctx.cwd, ctx.accountId);
   return evaluate(normalize(call, ctx.cwd), ctx, settings);
 }
 
 export async function after(call: InnerCall, input: Record<string, unknown>, out: ToolOutput, ctx: GateContext): Promise<{ context: string[] }> {
   const context: string[] = [];
   const withhold = () => {
-    const message = 'A PostToolUse hook replaced this output with a format Code Mode cannot return.';
+    const message = say('A PostToolUse hook replaced this output with a format Code Mode cannot return.', 'Um hook PostToolUse trocou esta saída por um formato que o Code Mode não consegue devolver.');
     Object.assign(out, failure(call.tool, message));
     context.push(message);
   };
   if (ctx.signal.aborted || out.isError) return { context };
   try {
     ctx = { ...ctx };
-    const settings = await settingsFor(ctx.cwd);
+    const settings = await settingsFor(ctx.cwd, ctx.accountId);
     const hooks = await runHooks('PostToolUse', normalize({ ...call, input }, ctx.cwd), ctx, settings, out);
     for (const hook of hooks) {
       if (hook.context) context.push(hook.context);
-      if (hook.decision === 'deny' || hook.decision === 'ask') context.push(hook.reason || 'A PostToolUse hook reported a problem.');
+      if (hook.decision === 'deny' || hook.decision === 'ask') context.push(hook.reason || say('A PostToolUse hook reported a problem.', 'Um hook PostToolUse relatou um problema.'));
     }
     const replacements = hooks.flatMap((hook) => hook.replacement ? [hook.replacement] : []);
     if (hooks.some((hook) => hook.withhold)) withhold();

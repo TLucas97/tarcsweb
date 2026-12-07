@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import type { TableSpec } from '../../server/protocol.ts';
 import { InlineText } from './InlineText.tsx';
 import { Pending } from './bits.tsx';
@@ -46,15 +47,15 @@ export function TableFrame({ t, id }: { t: TableSpec; id?: string }) {
     return cells.length > 0 && cells.every((c) => NUM.test(c.trim()));
   });
   const cls = (i: number) => (t.align[i] === 'right' || (!t.align[i] && numeric[i]) ? 'num' : t.align[i] === 'center' ? 'mid' : undefined);
-  const send = t.columns.length > 0 && <SendTextBtn text={() => tableText(t)} what="the table" />;
+  const send = t.columns.length > 0 && <SendTextBtn text={() => tableText(t)} what={tr('the table')} />;
   return (
     <div className="frame" data-id={id}>
       {t.title || t.note ? (
-        <div className="fh"><span className="n">{t.title}</span>{t.note && <span className="end"><InlineText>{t.note}</InlineText></span>}{send}<FxBtn label={t.title || 'Table'} /></div>
+        <div className="fh"><span className="n">{t.title}</span>{t.note && <span className="end"><InlineText>{t.note}</InlineText></span>}{send}<FxBtn label={t.title || tr('Table')} /></div>
       ) : (
-        <div className="ub-acts">{send}<FxBtn label="Table" /></div>
+        <div className="ub-acts">{send}<FxBtn label={tr('Table')} /></div>
       )}
-      {!t.columns.length && <div className="vmsg"><Pending text="Building the table…" /></div>}
+      {!t.columns.length && <div className="vmsg"><Pending text={tr('Building the table…')} /></div>}
       <div className="tscroll">
         <table className="tbl">
           <thead><tr>{t.columns.map((c, i) => <th key={i} className={cls(i)}>{c}</th>)}</tr></thead>

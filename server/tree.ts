@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { tr } from './i18n.ts';
 import { open, readdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
@@ -210,13 +211,13 @@ async function within(cwd: string, rel: string) {
 
 const why = (err: unknown) => {
   const code = (err as NodeJS.ErrnoException).code;
-  return code === 'ENOENT' ? 'No longer exists' : code === 'EACCES' ? 'No permission to read it' : code === 'ENOTDIR' ? 'Not a folder' : 'Could not read it';
+  return code === 'ENOENT' ? tr('No longer exists') : code === 'EACCES' ? tr('No permission to read it') : code === 'ENOTDIR' ? tr('Not a folder') : tr('Could not read it');
 };
 
 export async function listTree(cwd: string, rel: string): Promise<{ entries: TreeEntry[]; more: number } | { error: string }> {
   try {
     const location = await within(cwd, rel);
-    if (!location) return { error: 'Outside the session folder' };
+    if (!location) return { error: tr('Outside the session folder') };
     const { root, target: dir } = location;
     // A slow first git listing never holds the folder back; its rows just come undimmed.
     const late = new Promise<null>((ok) => setTimeout(ok, IGNORED_WAIT_MS, null));
@@ -242,10 +243,10 @@ export async function readTree(cwd: string, rel: string): Promise<TreeFile> {
   const fail = (error: string): TreeFile => ({ text: null, size: 0, binary: false, tooLarge: false, error });
   try {
     const location = await within(cwd, rel);
-    if (!location) return fail('Outside the session folder');
+    if (!location) return fail(tr('Outside the session folder'));
     const { target: path } = location;
     const st = await stat(path);
-    if (!st.isFile()) return fail('Not a file');
+    if (!st.isFile()) return fail(tr('Not a file'));
     const fh = await open(path, 'r');
     try {
       const head = Buffer.alloc(Math.min(SNIFF, st.size));

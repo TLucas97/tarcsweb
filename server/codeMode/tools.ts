@@ -3,9 +3,11 @@ import { constants, existsSync } from 'node:fs';
 import { access, glob, lstat, open, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path';
+import { say } from '../modelText.ts';
 import type { InnerCall, SearchPathFilter, ToolOutput } from './types.ts';
 
 const OUTPUT_CAP = 30_000;
+const interruptedText = () => say('Tool call interrupted.', 'Chamada de ferramenta interrompida.');
 
 // The shell for $: the user's bash or zsh, else bash, like the CLI's Bash tool. On Windows it is Git Bash, found the
 // CLI's way; never bash.exe on PATH (that can be WSL's, which sees other paths). SHELL there is a POSIX path spawn cannot run.
@@ -133,7 +135,7 @@ class Capture {
     let tailSize = this.cap - this.head.length;
     let marker = '';
     for (;;) {
-      marker = '\n[… ' + (this.size - this.head.length - tailSize) + ' chars cut …]\n';
+      marker = '\n[… ' + (this.size - this.head.length - tailSize) + say(' chars cut …]\n', ' caracteres cortados …]\n');
       const next = Math.max(0, this.cap - this.head.length - marker.length);
       if (next === tailSize) break;
       tailSize = next;
@@ -272,8 +274,8 @@ export function failure(tool: InnerCall['tool'], message: string): ToolOutput {
 }
 
 async function readText(path: string, target: ReadTarget | null, offset: number, limit: number, signal: AbortSignal): Promise<ToolOutput> {
-  const changed = 'The file changed after approval. Request a new Read.';
-  if (!target) return failure('Read', 'Expected an approved regular text file.');
+  const changed = say('The file changed after approval. Request a new Read.', 'O arquivo mudou depois da aprovação. Peça um novo Read.');
+  if (!target) return failure('Read', say('Expected an approved regular text file.', 'Era esperado um arquivo de texto comum e aprovado.'));
   const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const info = await handle.stat({ bigint: true });
@@ -291,7 +293,7 @@ async function readText(path: string, target: ReadTarget | null, offset: number,
       size += bytesRead;
     } while (size < buffer.length);
     if (buffer.subarray(0, Math.min(size, 8192)).includes(0)) {
-      return failure('Read', 'Binary files are unsupported here. Use the regular Read tool instead.');
+      return failure('Read', say('Binary files are unsupported here. Use the regular Read tool instead.', 'Arquivos binários não são aceitos aqui. Use a ferramenta Read normal.'));
     }
     const text = buffer.toString('utf8', 0, size);
     const lines = text ? text.split(/\r?\n/) : [];
@@ -315,9 +317,9 @@ async function readText(path: string, target: ReadTarget | null, offset: number,
 
 async function globFiles(pattern: string, path: string, cwd: string, signal: AbortSignal, pathAllowed?: SearchPathFilter): Promise<ToolOutput> {
   if (isAbsolute(pattern) || pattern.startsWith('!') || pattern.split('/').includes('..')) {
-    return failure('Glob', 'Use a relative glob pattern within path.');
+    return failure('Glob', say('Use a relative glob pattern within path.', 'Use um padrão glob relativo, dentro de path.'));
   }
-  if (!(await stat(path)).isDirectory()) return failure('Glob', 'Expected a directory for path.');
+  if (!(await stat(path)).isDirectory()) return failure('Glob', say('Expected a directory for path.', 'path precisa ser uma pasta.'));
   const executable = await findRg();
   const recent: { path: string; mtime: number }[] = [];
   const pending: string[] = [];
@@ -356,9 +358,9 @@ async function globFiles(pattern: string, path: string, cwd: string, signal: Abo
         }
       },
     });
-    if (result.interrupted) return failure('Glob', 'Glob interrupted.');
+    if (result.interrupted) return failure('Glob', say('Glob interrupted.', 'Glob interrompido.'));
     if (result.exitCode !== 0 && result.exitCode !== 1) {
-      return failure('Glob', (!pathAllowed && (result.error || result.stderr.trim())) || 'Glob failed.');
+      return failure('Glob', (!pathAllowed && (result.error || result.stderr.trim())) || say('Glob failed.', 'Glob falhou.'));
     }
   } else {
     for await (const file of glob(pattern.includes('/') ? pattern : '**/' + pattern, { cwd: path })) {
@@ -378,9 +380,9 @@ type RgRecord =
   | { type: 'summary' };
 
 async function grepFiles(input: Record<string, unknown>, cwd: string, signal: AbortSignal, pathAllowed?: SearchPathFilter): Promise<ToolOutput> {
-  if (typeof input.pattern !== 'string') return failure('Grep', 'A grep pattern is required.');
+  if (typeof input.pattern !== 'string') return failure('Grep', say('A grep pattern is required.', 'Falta o padrão do grep.'));
   const executable = await findRg();
-  if (!executable) return failure('Grep', 'ripgrep is unavailable. Use $`grep …` instead.');
+  if (!executable) return failure('Grep', say('ripgrep is unavailable. Use $`grep …` instead.', 'O ripgrep não está disponível. Use $`grep …`.'));
   const path = (input.path as string | undefined) || cwd;
   const mode = input.output_mode ?? 'files_with_matches';
   const args = ['--no-config', '--no-follow', '--no-require-git', '--color', 'never'];
@@ -451,9 +453,9 @@ async function grepFiles(input: Record<string, unknown>, cwd: string, signal: Ab
       }
     }),
   });
-  if (result.interrupted) return failure('Grep', 'Grep interrupted.');
+  if (result.interrupted) return failure('Grep', say('Grep interrupted.', 'Grep interrompido.'));
   if (result.exitCode !== 0 && result.exitCode !== 1) {
-    return failure('Grep', (!pathAllowed && (result.error || result.stderr.trim())) || 'Grep failed.');
+    return failure('Grep', (!pathAllowed && (result.error || result.stderr.trim())) || say('Grep failed.', 'Grep falhou.'));
   }
   let output = pathAllowed ? filtered.result() : result.stdout;
   let truncated = pathAllowed ? filtered.size > filtered.cap : result.truncated;
@@ -468,21 +470,21 @@ async function grepFiles(input: Record<string, unknown>, cwd: string, signal: Ab
   return { isError: false, data: { output, truncated } };
 }
 
-export async function execute(call: InnerCall, cwd: string, signal: AbortSignal, pathAllowed?: SearchPathFilter): Promise<ToolOutput> {
+export async function execute(call: InnerCall, cwd: string, signal: AbortSignal, pathAllowed?: SearchPathFilter, env?: NodeJS.ProcessEnv): Promise<ToolOutput> {
   const { input, tool } = normalize(call, cwd);
   try {
-    if (signal.aborted && tool !== 'Bash') return failure(tool, 'Tool call interrupted.');
+    if (signal.aborted && tool !== 'Bash') return failure(tool, interruptedText());
     if ((tool === 'Glob' || tool === 'Grep') && typeof input.path === 'string' && input.path &&
         relative(input.path, await realpath(input.path)) !== '') {
-      return failure(tool, 'Search paths cannot follow symbolic links.');
+      return failure(tool, say('Search paths cannot follow symbolic links.', 'Caminhos de busca não podem seguir links simbólicos.'));
     }
     switch (tool) {
       case 'Bash': {
-        if (typeof input.command !== 'string' || !input.command.trim()) return failure(tool, 'A Bash command is required.');
+        if (typeof input.command !== 'string' || !input.command.trim()) return failure(tool, say('A Bash command is required.', 'Falta o comando Bash.'));
         const timeout = (input.timeout as number | undefined) ?? 120_000;
-        if (!SHELL) return failure(tool, 'No POSIX shell found. Install Git for Windows, or set CLAUDE_CODE_GIT_BASH_PATH to its bash.exe.');
-        const result = await runProcess(SHELL, ['-c', input.command], { cwd, signal, timeout });
-        const message = result.error ?? (result.timedOut ? 'Command timed out.' : result.interrupted ? 'Command interrupted.' : '');
+        if (!SHELL) return failure(tool, say('No POSIX shell found. Install Git for Windows, or set CLAUDE_CODE_GIT_BASH_PATH to its bash.exe.', 'Nenhum shell POSIX encontrado. Instale o Git for Windows ou defina CLAUDE_CODE_GIT_BASH_PATH com o bash.exe dele.'));
+        const result = await runProcess(SHELL, ['-c', input.command], { cwd, signal, timeout, env });
+        const message = result.error ?? (result.timedOut ? say('Command timed out.', 'O comando passou do tempo.') : result.interrupted ? say('Command interrupted.', 'Comando interrompido.') : '');
         return {
           isError: result.exitCode !== 0 || result.interrupted,
           data: {
@@ -492,18 +494,18 @@ export async function execute(call: InnerCall, cwd: string, signal: AbortSignal,
         };
       }
       case 'Read': {
-        if (typeof input.file_path !== 'string' || !input.file_path) return failure(tool, 'A file path is required.');
+        if (typeof input.file_path !== 'string' || !input.file_path) return failure(tool, say('A file path is required.', 'Falta o caminho do arquivo.'));
         const target = approvedReads.has(input) ? approvedReads.get(input)! : await readTarget(input.file_path);
         return await readText(input.file_path, target, (input.offset as number | undefined) ?? 1, (input.limit as number | undefined) ?? 2000, signal);
       }
       case 'Glob':
-        if (typeof input.pattern !== 'string' || !input.pattern) return failure(tool, 'A glob pattern is required.');
+        if (typeof input.pattern !== 'string' || !input.pattern) return failure(tool, say('A glob pattern is required.', 'Falta o padrão do glob.'));
         return await globFiles(input.pattern, (input.path as string | undefined) || cwd, cwd, signal, pathAllowed);
       case 'Grep':
         return await grepFiles(input, cwd, signal, pathAllowed);
     }
   } catch (cause) {
-    return failure(tool, signal.aborted ? 'Tool call interrupted.' : String(cause instanceof Error ? cause.message : cause));
+    return failure(tool, signal.aborted ? interruptedText() : String(cause instanceof Error ? cause.message : cause));
   }
 }
 

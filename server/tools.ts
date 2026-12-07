@@ -3,10 +3,13 @@ import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type {
-  Align, AskedFile, ChartSpec, ChartType, ChecklistAnswer, ChecklistSpec, ChoiceSpec, DiffDetail, DiffLine, PlanSpec, ProtoAnswer, ProtoComment, RichDetail, RoundKind, RoundPick, RoundSpec, ServerEvent, StepStatus, TableSpec,
+  Align, AskedFile, ChartSpec, ChartType, ChecklistAnswer, ChecklistSpec, ChoiceSpec, DiffDetail, DiffLine, PlanSpec, PracticeClosing, PracticeMark, ProtoAnswer, ProtoComment, RichDetail, RoundKind, RoundPick, RoundSpec,
+  ServerEvent, StepStatus, TableSpec,
 } from './protocol.ts';
 import { CHECKLIST_MAX, PROTO_VARIANTS_MAX } from './protocol.ts';
 import { displayPath, failBrief, oneLine } from './text.ts';
+import { tr } from './i18n.ts';
+import { say } from './modelText.ts';
 import { imageUrl, localImageUrl, localUrl, localUrls } from './files.ts';
 
 export const PROGRESS_TOOL = 'mcp__agents-panel__progress';
@@ -38,13 +41,18 @@ export const BROWSER_CHOICE = 'mcp__app__browser_choice';
 export const VISUAL_MODE = 'mcp__app__visual_mode';
 // Code Mode's program runner; its inner calls draw their own rows.
 export const CODE_TOOL = 'mcp__app__code';
+// Practice mode (session/practice.ts). open and offer draw rows; item, wait and close never do, since item's input holds the key.
+export const PRACTICE_TOOLS = {
+  offer: 'mcp__app__practice_offer', open: 'mcp__app__practice_open', item: 'mcp__app__practice_item', wait: 'mcp__app__practice_wait',
+  close: 'mcp__app__practice_close', profile: 'mcp__app__learning_profile',
+} as const;
 // browser_record's line the conversation reads back: "Saved video: <path> (1280x860, 12.4 s)".
 export const VIDEO_SAVED = /^Saved video: (\/.+?) \((\d+)x(\d+), ([\d.]+) s\)$/m;
 // The app server's Claude subagent tools, offered on Codex tabs only.
 export const CLAUDE_TOOLS = { agent: 'mcp__app__claude_agent', message: 'mcp__app__claude_message', stop: 'mcp__app__claude_stop' } as const;
 export const OPENCODE_TOOLS = { agent: 'mcp__app__opencode_agent', message: 'mcp__app__opencode_message', stop: 'mcp__app__opencode_stop' } as const;
 // show_url opens the Browser panel and draws nothing, so it stays a plain row.
-const RICH = new Set<string>([VISUAL_TOOL, REPLAY_TOOL, CODEX_TOOLS.image, LEGACY_CHOICE, ...Object.values(APP_TOOLS).filter((n) => n !== APP_TOOLS.url)]);
+const RICH = new Set<string>([VISUAL_TOOL, REPLAY_TOOL, CODEX_TOOLS.image, LEGACY_CHOICE, PRACTICE_TOOLS.offer, PRACTICE_TOOLS.open, ...Object.values(APP_TOOLS).filter((n) => n !== APP_TOOLS.url)]);
 // generate_image's result lines the card reads back: "Generated 2 images in 41s." and "Saved: <path> (1254x1254)".
 const IMAGE_TOOK = /^Generated \d+ images? in (\d+)s\./m;
 const IMAGE_SAVED = /^Saved: (\/.+?)(?: \((\d+)x(\d+)\))?$/gm;
@@ -110,17 +118,19 @@ export const acceptOf = (v: unknown) =>
 
 // What ask_upload returns to the model, one line per saved file; the card reads it back with FILE_SAVED.
 export const uploadText = (files: AskedFile[]) =>
-  [`The user sent ${files.length} file${files.length > 1 ? 's' : ''}, saved at:`, ...files.map((f, i) => `File ${i + 1}: ${f.path} (${oneLine(f.name, 200)}, ${f.bytes} bytes)`)].join('\n');
+  [say(`The user sent ${files.length} file${files.length > 1 ? 's' : ''}, saved at:`, files.length > 1 ? `O usuário enviou ${files.length} arquivos, salvos em:` : 'O usuário enviou 1 arquivo, salvo em:'), ...files.map((f, i) => `File ${i + 1}: ${f.path} (${oneLine(f.name, 200)}, ${f.bytes} bytes)`)].join('\n');
 
 // Questions without kind (older calls and transcripts) are choice questions.
 const ROUND_KINDS: RoundKind[] = ['choice', 'text', 'number', 'path'];
 export const roundKindOf = (k: unknown): RoundKind => (ROUND_KINDS.includes(k as RoundKind) ? (k as RoundKind) : 'choice');
 
 type RoundInput = { questions: { title: string; options: { label: string }[]; kind?: string }[] };
-const UNANSWERED = 'unanswered — ask again in a later turn if it still matters';
+const unanswered = () => say('unanswered — ask again in a later turn if it still matters', 'sem resposta — pergunte de novo em um turno futuro se ainda importar');
 // Only a free message came back: the model used to answer it in thinking and reopen the same card.
-const ROUND_TALK = 'No question was answered: the user wrote a message instead. Treat it as a chat message: answer it in prose and end your turn. Do not call ask_round or ask_predict again in this turn.';
-const ROUND_LINE = /^Q(\d+) .*?: (?:option (\d+) ".*?"(?: — note: (.*))?|own words: (.*)|value: (.*)|unanswered — .*)$/;
+const roundTalk = () => say('No question was answered: the user wrote a message instead. Treat it as a chat message: answer it in prose and end your turn. Do not call ask_round or ask_predict again in this turn.',
+  'Nenhuma pergunta foi respondida: o usuário escreveu uma mensagem. Trate-a como uma mensagem de chat: responda em prosa e termine o turno. Não chame ask_round nem ask_predict de novo neste turno.');
+// Saved answers are in the language of their time, so both are read back.
+const ROUND_LINE = /^Q(\d+) .*?: (?:(?:option|opção) (\d+) ".*?"(?: — (?:note|nota): (.*))?|(?:own words|com as próprias palavras): (.*)|(?:value|valor): (.*)|(?:unanswered|sem resposta) — .*)$/;
 const flat = (s: string) => s.replace(/\s+/g, ' ').trim();
 
 // What ask_round returns to the model, one line per question; roundPicks reads it back for the card.
@@ -130,21 +140,26 @@ export function roundText(input: RoundInput, picks: RoundPick[], extra = '') {
     const p = picks[i];
     const note = flat(p?.note ?? '');
     const head = `Q${i + 1} ${flat(q.title)}: `;
-    if (roundKindOf(q.kind) !== 'choice' && note) return `${head}value: ${note}`;
-    if (p && p.option !== null) return `${head}option ${p.option + 1} "${flat(q.options[p.option]?.label ?? '')}"${note ? ` — note: ${note}` : ''}`;
-    if (note) return `${head}own words: ${note}`;
+    if (roundKindOf(q.kind) !== 'choice' && note) return `${head}${say('value', 'valor')}: ${note}`;
+    if (p && p.option !== null) return `${head}${say('option', 'opção')} ${p.option + 1} "${flat(q.options[p.option]?.label ?? '')}"${note ? ` — ${say('note', 'nota')}: ${note}` : ''}`;
+    if (note) return `${head}${say('own words', 'com as próprias palavras')}: ${note}`;
     skipped++;
-    return head + UNANSWERED;
+    return head + unanswered();
   });
-  const also = flat(extra) ? [`${ROUND_EXTRA_HEAD}${flat(extra)}`] : [];
+  const also = flat(extra) ? [`${say(EXTRA_HEAD_EN, EXTRA_HEAD_PT)}${flat(extra)}`] : [];
   const tail = also.length && skipped === lines.length
-    ? [ROUND_TALK]
-    : [...(skipped ? ['Do not decide the unanswered ones for the user.'] : []), ...(also.length ? ['Reply to their message in prose, not inside a new card.'] : [])];
-  return ['The user submitted the round:', ...lines, ...also, ...tail].join('\n');
+    ? [roundTalk()]
+    : [...(skipped ? [say('Do not decide the unanswered ones for the user.', 'Não decida pelo usuário as que ficaram sem resposta.')] : []),
+      ...(also.length ? [say('Reply to their message in prose, not inside a new card.', 'Responda à mensagem dele em prosa, não dentro de um card novo.')] : [])];
+  return [say('The user submitted the round:', 'O usuário enviou a rodada:'), ...lines, ...also, ...tail].join('\n');
 }
 
-const ROUND_EXTRA_HEAD = 'Also from the user: ';
-const roundExtra = (text: string) => text.split('\n').find((l) => l.startsWith(ROUND_EXTRA_HEAD))?.slice(ROUND_EXTRA_HEAD.length) ?? '';
+const EXTRA_HEAD_EN = 'Also from the user: ';
+const EXTRA_HEAD_PT = 'O usuário também escreveu: ';
+function roundExtra(text: string) {
+  for (const l of text.split('\n')) for (const head of [EXTRA_HEAD_EN, EXTRA_HEAD_PT]) if (l.startsWith(head)) return l.slice(head.length);
+  return '';
+}
 
 function roundPicks(text: string): RoundPick[] {
   const out: RoundPick[] = [];
@@ -163,9 +178,10 @@ const PROTO_NOTE = /^note: (.*)$/m;
 const PROTO_PICKED = /^picked variant: (".*")$/m;
 const PROTO_COMMENTS = /^comments: (\[.*\])$/m;
 // Builds kept copying a prototype's raw controls into apps that have their own; this travels with every answer.
-const PROTO_SCOPE = 'This settles the structure, the copy and the values above, not the finish. When you build it into a project, take each control, motion and finish from the project\'s own components; the prototype\'s raw controls are placeholders.';
+const protoScope = () => say('This settles the structure, the copy and the values above, not the finish. When you build it into a project, take each control, motion and finish from the project\'s own components; the prototype\'s raw controls are placeholders.',
+  'Isto define a estrutura, o texto e os valores acima, não o acabamento. Quando for construir em um projeto, tire cada controle, movimento e acabamento dos componentes do próprio projeto; os controles crus do protótipo só guardam o lugar.');
 
-// What ask_prototype returns to the model; protoAnswer reads it back for the card.
+// What ask_prototype returns to the model; protoAnswer reads the "key: JSON" lines back for the card, so those stay English.
 export function protoText({ values, note, variant, comments }: { values: Record<string, unknown>; note: string; variant?: string | null; comments?: ProtoComment[] }) {
   const kept: Record<string, unknown> = {};
   const dropped: string[] = [];
@@ -179,13 +195,13 @@ export function protoText({ values, note, variant, comments }: { values: Record<
     }
   }
   return [
-    'The user sent the prototype:',
+    say('The user sent the prototype:', 'O usuário enviou o protótipo:'),
     ...(variant ? [`picked variant: ${JSON.stringify(variant)}`] : []),
     ...(Object.keys(kept).length ? [`values: ${JSON.stringify(kept)}`] : []),
     ...(dropped.length ? [`left out (over 64 KB): ${JSON.stringify(dropped)}`] : []),
     ...(comments?.length ? [`comments: ${JSON.stringify(comments)}`] : []),
     ...(flat(note) ? [`note: ${flat(note)}`] : []),
-    PROTO_SCOPE,
+    protoScope(),
   ].join('\n');
 }
 
@@ -213,15 +229,16 @@ function protoAnswer(text: string): ProtoAnswer {
 
 const CHECK_TICKED = /^\[x\] (\d+)\. /gm;
 // A note with nothing ticked is a chat message, as with ask_round.
-const CHECK_TALK = 'Nothing was ticked: the user wrote a message instead. Treat it as a chat message: answer it in prose and end your turn. Do not call ask_checklist again in this turn.';
+const checkTalk = () => say('Nothing was ticked: the user wrote a message instead. Treat it as a chat message: answer it in prose and end your turn. Do not call ask_checklist again in this turn.',
+  'Nada foi marcado: o usuário escreveu uma mensagem. Trate-a como uma mensagem de chat: responda em prosa e termine o turno. Não chame ask_checklist de novo neste turno.');
 
 // What ask_checklist returns to the model, one line per item; checklistAnswer reads it back for the card.
 export function checklistText(items: { label: string }[], ticked: number[], note: string) {
   const on = new Set(ticked);
   const said = flat(note);
   const lines = items.map((it, i) => `[${on.has(i) ? 'x' : ' '}] ${i + 1}. ${flat(it.label)}`);
-  const tail = !on.size ? [CHECK_TALK] : ['Do the ticked items only. Leave the unticked ones alone unless the user asks for them later.'];
-  return ['The user sent the checklist ([x] ticked, [ ] not ticked):', ...lines, ...(said ? [`note: ${said}`] : []), ...tail].join('\n');
+  const tail = !on.size ? [checkTalk()] : [say('Do the ticked items only. Leave the unticked ones alone unless the user asks for them later.', 'Faça só os itens marcados. Deixe os não marcados como estão, a menos que o usuário os peça depois.')];
+  return [say('The user sent the checklist ([x] ticked, [ ] not ticked):', 'O usuário enviou a checklist ([x] marcado, [ ] não marcado):'), ...lines, ...(said ? [`note: ${said}`] : []), ...tail].join('\n');
 }
 
 function checklistAnswer(text: string): ChecklistAnswer {
@@ -264,9 +281,10 @@ export function summarizeFor(cwd: string, name: string, input: unknown): string 
   if (name === APP_TOOLS.prototype) return oneLine(str(o.title) || str(o.question) || 'Prototype');
   if (name === APP_TOOLS.predict) return oneLine(str(o.title) || str(o.question));
   if (name === APP_TOOLS.checklist) return oneLine(str(o.title) || arr(o.items).map((x) => str(obj(x).label)).join(' · '));
-  if (name === APP_TOOLS.chart || name === APP_TOOLS.table || name === APP_TOOLS.plan) return oneLine(str(o.title));
+  if (name === APP_TOOLS.chart || name === APP_TOOLS.table || name === APP_TOOLS.plan || name === PRACTICE_TOOLS.offer) return oneLine(str(o.title));
+  if (name === PRACTICE_TOOLS.open) return oneLine(str(obj(o.topic).title));
   if (name === CODEX_TOOLS.message || name === CLAUDE_TOOLS.message || name === OPENCODE_TOOLS.message) return oneLine(str(o.message));
-  if (name === BROWSER_RECORD) return oneLine(`${str(o.action) === 'stop' ? 'Stop recording' : 'Record the browser'}${str(o.title) ? ` · ${str(o.title)}` : ''}`);
+  if (name === BROWSER_RECORD) return oneLine(`${str(o.action) === 'stop' ? tr('Stop recording') : tr('Record the browser')}${str(o.title) ? ` · ${str(o.title)}` : ''}`);
   for (const key of ['command', 'path', 'url', 'query', 'description', 'prompt', 'skill']) {
     if (typeof o[key] === 'string') return oneLine(relText(cwd, o[key] as string));
   }
@@ -274,8 +292,8 @@ export function summarizeFor(cwd: string, name: string, input: unknown): string 
   return typeof first === 'string' ? oneLine(relText(cwd, first)) : '';
 }
 
-// Tools that only load schemas, report progress or route a visual; never shown as work.
-export const PLUMBING = new Set([PROGRESS_TOOL, 'ToolSearch', VISUAL_MODE]);
+// Tools that only load schemas, report progress, route a visual or feed practice mode; never shown as work.
+export const PLUMBING = new Set([PROGRESS_TOOL, 'ToolSearch', VISUAL_MODE, PRACTICE_TOOLS.item, PRACTICE_TOOLS.wait, PRACTICE_TOOLS.close]);
 
 const words = (s: string) => s.replace(/[_-]+/g, ' ').trim();
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
@@ -294,14 +312,18 @@ const NAMED: Record<string, string> = {
   [APP_TOOLS.image]: 'Showing an image', [APP_TOOLS.url]: 'Opening a page in the Browser panel', [APP_TOOLS.upload]: 'Asking you for files',
   [APP_TOOLS.prototype]: 'Asking you to try a prototype', [APP_TOOLS.checklist]: 'Asking you to pick from a checklist',
   [APP_TOOLS.predict]: 'Asking you to predict what happens',
+  [PRACTICE_TOOLS.offer]: 'Offering practice', [PRACTICE_TOOLS.open]: 'Opening practice', [PRACTICE_TOOLS.profile]: 'Reading your learning profile',
   TodoWrite: 'Updating the plan', ExitPlanMode: 'Presenting a plan', AskUserQuestion: 'Asking you a question',
   BashOutput: 'Reading process output', KillShell: 'Stopping a process', TaskStop: 'Stopping a process',
   [CODEX_TOOLS.message]: 'Messaging a Codex agent', [CODEX_TOOLS.stop]: 'Stopping a Codex agent', [CODEX_TOOLS.image]: 'Generating an image',
   [CLAUDE_TOOLS.message]: 'Messaging a Claude agent', [CLAUDE_TOOLS.stop]: 'Stopping a Claude agent',
   [OPENCODE_TOOLS.message]: 'Messaging an OpenCode agent', [OPENCODE_TOOLS.stop]: 'Stopping an OpenCode agent',
+  // A linked peer sees this line, so it must never carry an unsent draft.
+  mcp__app__remote_send: 'Writing a note',
 };
 
-// "Reading src/App.tsx", "Running pnpm test": a call as one present-tense line.
+// "Reading src/App.tsx", "Running pnpm test": a call as one present-tense line. It stays English: the clients pick the
+// LED pattern by its first word (web/src/led.tsx, desktop dock/led.rs).
 export function describeTool(cwd: string, name: string, input: unknown): string {
   if (BUILDERS.has(name) && obj(input).check === true) return name === VISUAL_TOOL ? 'Checking the visual' : 'Checking the prototype';
   if (NAMED[name]) return NAMED[name];
@@ -423,8 +445,9 @@ function planSpec(o: Obj): PlanSpec {
 }
 
 // "200 of 340 rows": what a card left out, for the tool's reply.
-const ofN = (n: number, max: number, what: string) => (n > max ? [`${max} of ${n} ${what}`] : []);
-const longs = (n: number, what: string, max: number) => (n ? [`${n} ${what}${n > 1 ? 's' : ''} cut to ${max} characters`] : []);
+const ofN = (n: number, max: number, what: string) => (n > max ? [`${max} ${say('of', 'de')} ${n} ${what}`] : []);
+const longs = (n: number, what: [en: string, one: string, many: string], max: number) =>
+  (n ? [say(`${n} ${what[0]}${n > 1 ? 's' : ''} cut to ${max} characters`, n > 1 ? `${n} ${what[2]} cortados em ${max} caracteres` : `1 ${what[1]} cortado em ${max} caracteres`)] : []);
 
 export function chartCuts(input: unknown): string[] {
   const o = obj(input);
@@ -432,7 +455,7 @@ export function chartCuts(input: unknown): string[] {
   const labels = arr(o.labels);
   const points = Math.max(labels.length, ...series.slice(0, CHART_MAX.series).map((s) => arr(obj(s).values).length));
   const long = labels.slice(0, CHART_MAX.points).filter((l) => String(l ?? '').trim().length > CHART_MAX.label).length;
-  return [...ofN(series.length, CHART_MAX.series, 'series'), ...ofN(points, CHART_MAX.points, 'points'), ...longs(long, 'label', CHART_MAX.label)];
+  return [...ofN(series.length, CHART_MAX.series, say('series', 'séries')), ...ofN(points, CHART_MAX.points, say('points', 'pontos')), ...longs(long, ['label', 'rótulo', 'rótulos'], CHART_MAX.label)];
 }
 
 export function tableCuts(input: unknown): string[] {
@@ -441,10 +464,10 @@ export function tableCuts(input: unknown): string[] {
   const columns = Math.max(arr(o.columns).length, ...rows.map((r) => arr(r).length));
   const kept = [o.columns, ...rows.slice(0, TABLE_MAX.rows)].flatMap((r) => arr(r).slice(0, TABLE_MAX.columns));
   const long = kept.filter((c) => cellText(c).length > TABLE_MAX.cell).length;
-  return [...ofN(rows.length, TABLE_MAX.rows, 'rows'), ...ofN(columns, TABLE_MAX.columns, 'columns'), ...longs(long, 'cell', TABLE_MAX.cell)];
+  return [...ofN(rows.length, TABLE_MAX.rows, say('rows', 'linhas')), ...ofN(columns, TABLE_MAX.columns, say('columns', 'colunas')), ...longs(long, ['cell', 'campo', 'campos'], TABLE_MAX.cell)];
 }
 
-export const planCuts = (input: unknown): string[] => ofN(arr(obj(input).steps).length, PLAN_STEPS_MAX, 'steps');
+export const planCuts = (input: unknown): string[] => ofN(arr(obj(input).steps).length, PLAN_STEPS_MAX, say('steps', 'passos'));
 
 // TodoWrite's list in show_plan's shape; the step text is `content`, which stays the same as a step's status moves.
 function todoSpec(o: Obj): PlanSpec | null {
@@ -497,7 +520,7 @@ function checklistSpec(o: Obj): ChecklistSpec {
 // A render_ui-sized canvas: width px and rows of 19 px. 60 rows fits a 390x844 phone screen at real size.
 export const VISUAL_ROWS_MAX = 60;
 export const PROTO_ROWS_MAX = 60;
-const canvasOf = (o: Obj, maxRows = VISUAL_ROWS_MAX) => ({ width: Math.ceil(clamp(o.width, 320, 1800, 960) / 9) * 9, height: clamp(o.rows, 4, maxRows, 20) * 19 });
+export const canvasOf = (o: Obj, maxRows = VISUAL_ROWS_MAX) => ({ width: Math.ceil(clamp(o.width, 320, 1800, 960) / 9) * 9, height: clamp(o.rows, 4, maxRows, 20) * 19 });
 
 // ask_prototype's path: an absolute .html file, read each time the page is drawn so an edit shows without resending it.
 export const protoPath = (p: string) => isAbsolute(p) && /\.html?$/i.test(p);
@@ -547,9 +570,49 @@ function protoDetail(o: Obj, partial: boolean): Extract<RichDetail, { kind: 'pro
   };
 }
 
+// practice_wait's closing data, one line per concept, unsolved item and attempt; practiceClosing reads it back for the row.
+// Free text is JSON-quoted, so quotes and newlines round-trip.
+export type ClosingAttempt = { itemId: string; kind: 'first' | 'retry' | 'review'; correct: boolean; hintDepth: number; chose?: number };
+const Q = '"(?:[^"\\\\]|\\\\.)*"';
+const P_ENDED = /^ended answered=\d+ of \d+$/m;
+const P_CONCEPT = new RegExp(`^concept (\\S+) (${Q}): (understood|again|not-yet|skipped)$`);
+const P_UNSOLVED = new RegExp(`^unsolved \\S+ (${Q}) answer=(${Q}) explain=(${Q}) review=(\\d{4}-\\d\\d-\\d\\d)$`);
+export function practiceClosingText(c: PracticeClosing, unsolvedIds: string[], attempts: ClosingAttempt[]) {
+  const q = (s: string) => JSON.stringify(s);
+  return [
+    ...c.rows.map((r) => `concept ${r.concept} ${q(r.title)}: ${r.mark}`),
+    ...c.unsolved.map((u, i) => `unsolved ${unsolvedIds[i]} ${q(u.question)} answer=${q(u.answer)} explain=${q(u.explain)} review=${u.review}`),
+    ...attempts.map((a) => `attempt ${a.itemId} ${a.kind} ${a.correct ? 'right' : 'wrong'} hint=${a.hintDepth}${a.chose === undefined ? '' : ` chose=${a.chose}`}`),
+  ].join('\n');
+}
+
+export function practiceClosing(text: string): PracticeClosing | null {
+  if (!P_ENDED.test(text)) return null;
+  const s = (v: string) => {
+    const x: unknown = JSON.parse(v);
+    return typeof x === 'string' ? x : '';
+  };
+  const out: PracticeClosing = { rows: [], unsolved: [] };
+  for (const line of text.split('\n')) {
+    const c = P_CONCEPT.exec(line);
+    if (c) out.rows.push({ concept: c[1], title: s(c[2]), mark: c[3] as PracticeMark });
+    const u = P_UNSOLVED.exec(line);
+    if (u) out.unsolved.push({ question: s(u[1]), answer: s(u[2]), explain: s(u[3]), review: u[4] });
+  }
+  return out;
+}
+
 // The frame a rich tool renders; the mod's own clamps keep the size the same as in the terminal.
-function richDetail(name: string, o: Obj, partial: boolean): RichDetail | null {
+// id: the call's, which practice_open's row carries as its block id.
+function richDetail(name: string, o: Obj, partial: boolean, id = ''): RichDetail | null {
   switch (name) {
+    case PRACTICE_TOOLS.open:
+      return {
+        kind: 'practice', blockId: id, topic: oneLine(str(obj(o.topic).title), 120),
+        concepts: arr(o.concepts).slice(0, 8).map((c) => ({ id: oneLine(str(obj(c).id), 80), title: oneLine(str(obj(c).title), 120) })),
+      };
+    case PRACTICE_TOOLS.offer:
+      return { kind: 'practice-offer', topic: oneLine(str(o.topic), 80), concept: oneLine(str(o.concept), 80), title: oneLine(str(o.title), 120), questions: clamp(o.questions, 3, 6, 4) };
     case VISUAL_TOOL:
       return visualDetail(o, partial);
     case APP_TOOLS.prototype:
@@ -622,6 +685,8 @@ export class ToolLog {
   private checks = new Map<string, Obj>();
   // Subagents' code call ids; capped at TOOL_LOG_MAX.
   private subCode = new Map<string, true>();
+  // practice_wait calls (hidden) by id, with their block id: an ended result fills practice_open's row; capped at TOOL_LOG_MAX.
+  private practiceWaits = new Map<string, string>();
 
   constructor(cwd: string) {
     this.cwd = cwd;
@@ -661,6 +726,7 @@ export class ToolLog {
   }
 
   call(id: string, name: string, input: unknown, partial = false): Extract<ServerEvent, { type: 'tool' }> | null {
+    if (name === PRACTICE_TOOLS.wait && !partial) capSet(this.practiceWaits, id, str(obj(input).blockId));
     // Plumbing the reader does not need: progress goes to the agents panel, ToolSearch only loads tool schemas.
     if (PLUMBING.has(name)) return null;
     const { o, fromId, from } = this.withCheck(name, input);
@@ -690,7 +756,7 @@ export class ToolLog {
         return { type: 'tool', id, name, verb: name === VISUAL_TOOL ? 'Checking the visual' : 'Checking the prototype', summary };
       }
       // Its check is not in this log (it came before a compaction): no page to draw, so a plain row.
-      if (fromId && !from) return { type: 'tool', id, name, verb, summary: `${summary} (checked page not kept)` };
+      if (fromId && !from) return { type: 'tool', id, name, verb, summary: tr('{summary} (checked page not kept)', { summary }) };
     }
     // TodoWrite is not streamed; a list without steps stays a plain row instead of an empty plan.
     if (name === 'TodoWrite') {
@@ -698,7 +764,7 @@ export class ToolLog {
       return { type: 'tool', id, name, verb, summary, ...(plan ? { detail: { kind: 'plan', plan } } : {}) };
     }
     if (RICH.has(name)) {
-      const detail = richDetail(name, o, partial);
+      const detail = richDetail(name, o, partial, id);
       const replaces = name === VISUAL_TOOL && !partial ? this.renders.get(str(o.replace)) : undefined;
       return { type: 'tool', id, name, verb, summary, ...(detail ? { detail } : {}), ...(partial ? { partial: true } : {}), ...(replaces ? { replaces } : {}) };
     }
@@ -723,6 +789,13 @@ export class ToolLog {
   }
 
   result(id: string, content: unknown, isError: boolean): Extract<ServerEvent, { type: 'tool-result' }> | null {
+    const block = this.practiceWaits.get(id);
+    if (block !== undefined) {
+      this.practiceWaits.delete(id);
+      // The block id is practice_open's call id, so the closing data lands on that row as its late result.
+      const practice = isError || this.names.get(block) !== PRACTICE_TOOLS.open ? null : practiceClosing(resultText(content));
+      return practice ? { type: 'tool-result', id: block, error: null, practice } : null;
+    }
     const name = this.names.get(id);
     if (!name) return null;
     const text = resultText(content);
@@ -731,7 +804,7 @@ export class ToolLog {
     // A prototype's cancel also ends in the theme line; strip it so the error still reads as the cancel.
     const themedProto = name === APP_TOOLS.prototype && PROTO_THEMED.test(text);
     const body = themedProto ? text.replace(PROTO_THEMED, '') : text;
-    const error = isError ? oneLine(body.replace(/<\/?tool_use_error>/g, ''), 200) || 'Failed' : null;
+    const error = isError ? oneLine(body.replace(/<\/?tool_use_error>/g, ''), 200) || tr('Failed') : null;
     const ev: Extract<ServerEvent, { type: 'tool-result' }> = { type: 'tool-result', id, error };
     if (name === 'Bash' && isError) {
       ev.brief = failBrief(text);

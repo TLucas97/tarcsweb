@@ -1,3 +1,4 @@
+import { tr } from './i18n.ts';
 import { create } from 'zustand';
 import type { ClientMessage } from '../../server/protocol.ts';
 import { useStore } from './store.ts';
@@ -98,10 +99,10 @@ export function resend(id: string) {
 
 // The label of a row that is not on the wire; failed ones name the attachments to add again.
 export function outgoingNote(o: Outgoing) {
-  if (o.state === 'pending') return 'Waiting for connection';
+  if (o.state === 'pending') return tr('Waiting for connection');
   if (o.state !== 'failed') return null;
-  const base = o.why === 'closed' ? 'This session was closed elsewhere' : o.why === 'restart' ? 'Not sent · the server restarted' : 'Not sent before the page reloaded';
-  return o.missing?.length ? `${base} · re-add ${o.missing.join(', ')}` : base;
+  const base = tr(o.why === 'closed' ? 'This session was closed elsewhere' : o.why === 'restart' ? 'Not sent · the server restarted' : 'Not sent before the page reloaded');
+  return o.missing?.length ? tr('{status} · re-add {files}', { status: base, files: o.missing.join(', ') }) : base;
 }
 
 export function discard(id: string) {

@@ -1,3 +1,5 @@
+import { tr } from '../i18n.ts';
+import { toolLabel } from '../agentActivity.ts';
 import { memo, useState, type ReactNode } from 'react';
 import ReactMarkdown, { type Components, type ExtraProps } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -19,14 +21,14 @@ const langOf = (node: unknown) => {
 };
 
 function Pre({ node, children }: ExtraProps & { children?: ReactNode }) {
-  if (langOf(node) === 'ui') return <span className="wg-chip">Visual · open the session to see it</span>;
+  if (langOf(node) === 'ui') return <span className="wg-chip">{tr("Visual · open the session to see it")}</span>;
   return <pre className="wg-code mono">{children}</pre>;
 }
 
 const components: Components = {
   pre: Pre,
   a: ({ node: _, ...p }) => <a {...p} target="_blank" rel="noreferrer" />,
-  img: ({ alt }) => <span className="wg-chip">{alt || 'Image'}</span>,
+  img: ({ alt }) => <span className="wg-chip">{alt || tr("Image")}</span>,
   table: ({ node: _, ...p }) => <div className="wg-tbl"><table {...p} /></div>,
 };
 const plugins = [remarkGfm];
@@ -54,19 +56,21 @@ const AgentText = memo(function AgentText({ text, live }: { text: string; live: 
 
 function richLabel(d: RichDetail): [string, string] {
   switch (d.kind) {
-    case 'visual': return ['Visual', d.title];
-    case 'chart': return ['Chart', d.chart.title];
-    case 'table': return ['Table', d.table.title];
-    case 'plan': return ['Plan', d.plan.title];
-    case 'choice': return ['Question', d.choice.question];
-    case 'round': return ['Questions', d.round.title];
-    case 'image': return ['Image', d.prompt];
-    case 'replay': return ['Replay', d.title];
-    case 'picture': return ['Image', d.caption || d.path.split('/').pop() || ''];
-    case 'upload': return ['File request', d.prompt];
-    case 'prototype': return ['Prototype', d.title || d.question];
-    case 'checklist': return ['Checklist', d.checklist.title || d.checklist.items[0]?.label || ''];
-    case 'visual-mode': return ['Question', d.mode.title || 'Where to build'];
+    case 'visual': return [tr("Visual"), d.title];
+    case 'chart': return [tr("Chart"), d.chart.title];
+    case 'table': return [tr("Table"), d.table.title];
+    case 'plan': return [tr("Plan"), d.plan.title];
+    case 'choice': return [tr("Question"), d.choice.question];
+    case 'round': return [tr("Questions"), d.round.title];
+    case 'image': return [tr("Image"), d.prompt];
+    case 'replay': return [tr("Replay"), d.title];
+    case 'picture': return [tr("Image"), d.caption || d.path.split('/').pop() || ''];
+    case 'upload': return [tr("File request"), d.prompt];
+    case 'prototype': return [tr("Prototype"), d.title || d.question];
+    case 'checklist': return [tr("Checklist"), d.checklist.title || d.checklist.items[0]?.label || ''];
+    case 'visual-mode': return [tr("Question"), d.mode.title || tr("Where to build")];
+    case 'practice': return [tr("Practice"), d.topic];
+    case 'practice-offer': return [tr("Practice"), d.title];
   }
 }
 
@@ -80,22 +84,22 @@ function Ask({ sid, it }: { sid: string; it: Extract<Item, { kind: 'permission' 
     if (send({ type: 'permission-answer', sessionId: sid, id: it.id, allow })) setSent(true);
   };
   if (it.answer !== null || it.cancelled) {
-    const word = it.cancelled ? 'Cancelled' : it.elsewhere ? 'Answered elsewhere' : it.answer ? 'Allowed' : 'Denied';
+    const word = tr(it.cancelled ? "Cancelled" : it.elsewhere ? "Answered elsewhere" : it.answer ? "Allowed" : "Denied");
     return <p className="wg-line"><b>{word}</b> {it.summary}</p>;
   }
   // Questions and plans need the full card.
   const complex = !!it.questions || it.plan !== undefined;
   return (
     <div className="wg-ask">
-      <p className="wg-ask-t">{it.title ?? (it.questions ? 'Claude has a question' : it.plan !== undefined ? 'Plan ready for review' : `Allow ${it.tool}?`)}</p>
+      <p className="wg-ask-t">{it.title ?? (it.questions ? tr("Claude has a question") : it.plan !== undefined ? tr("Plan ready for review") : tr("Allow {tool}?", { tool: it.tool }))}</p>
       {!complex && it.summary && <p className="wg-ask-s mono">{it.summary}</p>}
       <div className="wg-ask-b">
         {complex ? (
-          <OpenBtn sid={sid} label="Answer in session" />
+          <OpenBtn sid={sid} label={tr("Answer in session")} />
         ) : (
           <>
-            <button type="button" className="wg-act" disabled={sent} onClick={() => answer(false)}>Deny</button>
-            <button type="button" className={`wg-act${it.defaultToNo ? '' : ' pri'}`} disabled={sent} onClick={() => answer(true)}>Allow</button>
+            <button type="button" className="wg-act" disabled={sent} onClick={() => answer(false)}>{tr("Deny")}</button>
+            <button type="button" className={`wg-act${it.defaultToNo ? '' : ' pri'}`} disabled={sent} onClick={() => answer(true)}>{tr("Allow")}</button>
           </>
         )}
       </div>
@@ -110,7 +114,7 @@ function Steps({ sid, tools }: { sid: string; tools: string[] }) {
   const running = !last.result;
   return (
     <p className={`wg-line wg-step${running ? ' run' : ''}${last.result?.error ? ' bad' : ''}`}>
-      <span className="wg-verb">{last.verb}</span> <span className="wg-sum mono">{last.desc || last.summary}</span>
+      <span className="wg-verb">{toolLabel(last.verb)}</span> <span className="wg-sum mono">{last.desc || last.summary}</span>
       {tools.length > 1 && <span className="wg-n">+{tools.length - 1}</span>}
     </p>
   );
@@ -125,8 +129,8 @@ export const Row = memo(function Row({ sid, id, live }: { sid: string; id: strin
       const extra = (it.files?.length ?? 0) + (it.pastes?.length ?? 0);
       return (
         <div className={`wg-u${it.queued ? ' q' : ''}`}>
-          <p>{text}{extra > 0 && <span className="wg-n"> +{extra} attached</span>}</p>
-          {it.stopped && <small>Stopped</small>}
+          <p>{text}{extra > 0 && <span className="wg-n">{tr(extra === 1 ? " +{n} attached##singular" : " +{n} attached", { n: extra })}</span>}</p>
+          {it.stopped && <small>{tr("Stopped")}</small>}
         </div>
       );
     }
@@ -135,7 +139,7 @@ export const Row = memo(function Row({ sid, id, live }: { sid: string; id: strin
     case 'group':
       return <Steps sid={sid} tools={it.tools} />;
     case 'tool':
-      return <p className="wg-line wg-step"><span className="wg-verb">{it.verb}</span> <span className="wg-sum mono">{it.desc || it.summary}</span></p>;
+      return <p className="wg-line wg-step"><span className="wg-verb">{toolLabel(it.verb)}</span> <span className="wg-sum mono">{it.desc || it.summary}</span></p>;
     case 'rich': {
       if (it.replaced) return null;
       const [kind, title] = richLabel(it.detail);
@@ -144,7 +148,7 @@ export const Row = memo(function Row({ sid, id, live }: { sid: string; id: strin
         <div className={`wg-rich${asking ? ' ask' : ''}`}>
           <span className="wg-chip">{kind}</span>
           <span className="wg-sum">{title}</span>
-          {asking && <OpenBtn sid={sid} label="Answer in session" />}
+          {asking && <OpenBtn sid={sid} label={tr("Answer in session")} />}
         </div>
       );
     }

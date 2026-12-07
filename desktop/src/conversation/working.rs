@@ -1,10 +1,11 @@
+use crate::i18n::{tr, trf};
 use crate::{
     protocol::{AgentState, HandoffPhase, LimitsStatus, Status},
     shell::Desktop,
     theme::{CODE_FONT, Palette, TypeRole},
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, ContentMask, Context, InteractiveElement,
+    Animation, AnimationExt, AnyElement, App, AppContext as _, Bounds, ContentMask, Context, InteractiveElement,
     IntoElement, ParentElement, Render, RenderOnce, Role, SharedString, StatefulInteractiveElement,
     Styled, Task, Window, div, point, prelude::FluentBuilder, px, size,
 };
@@ -51,7 +52,7 @@ impl Desktop {
             )
         });
         let online = self.store.connected() || self.capture_has_session();
-        let limits = self.panel_ui.limits.as_ref().filter(|limits| {
+        let limits = self.current_limits().filter(|limits| {
             online && !compacting && limits.status == LimitsStatus::Rejected
         });
         let step = if !online {
@@ -68,6 +69,16 @@ impl Desktop {
                         && !step.starts_with("Waiting for")
                 })
                 .unwrap_or("Thinking")
+        };
+        let display_step = match step {
+            "Reconnecting…" => tr("Reconnecting…"),
+            "Compacting the conversation" => tr("Compacting the conversation"),
+            "Rate limited" => tr("Rate limited"),
+            "Thinking" => tr("Thinking"),
+            "Writing a reply" => tr("Writing a reply"),
+            "Writing a visual" => tr("Writing a visual"),
+            "Writing a prototype" => tr("Writing a prototype"),
+            _ => step,
         };
         let started = (online && limits.is_none())
             .then(|| {
@@ -96,9 +107,9 @@ impl Desktop {
         let motion = !self.lite_mode() && !cx.reduce_motion() && self.window_visible;
         let line = (running && (!asks || (inline && compacting)) && !handoff).then(|| {
             style
-                .line(if online && !compacting && limits.is_none() { "Working" } else { step })
+                .line(if online && !compacting && limits.is_none() { tr("Working") } else { display_step })
                 .child(style.text().child(WorkingBoard {
-                    source: BoardSource::Step(step.into()), style, motion,
+                    source: BoardSource::Step(display_step.into()), style, motion,
                 }).children(
                     limits.and_then(|limits| limits.resets_at).map(|until| ResetClock { until }),
                 ))
@@ -122,8 +133,8 @@ impl Desktop {
                                 .text_size(style.meta)
                                 .text_color(self.palette.ink)
                                 .child("esc"))
-                            .child(div().text_size(style.meta).child("stop"))
-                            .tooltip("Stop (Esc)")
+                            .child(div().text_size(style.meta).child(tr("stop")))
+                            .tooltip(tr("Stop (Esc)"))
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.interrupt();
                                 cx.notify();
@@ -148,7 +159,7 @@ impl Desktop {
                 !self.lite_mode() && self.window_visible && !cx.reduce_motion(),
             ).in_slot(10.);
             style.line("Agents running in the background")
-                .child(style.text().gap(px(8.)).child(led).child("Agents running in the background")).into_any_element()
+                .child(style.text().gap(px(8.)).child(led).child(tr("Agents running in the background"))).into_any_element()
         });
         let calling = !inline && self.store.roster.iter().any(|row| row.id != *id && row.needs_you);
         let pose = if !online {
@@ -290,8 +301,8 @@ impl RenderOnce for TurnLine {
         let (pose, line) = if let Some((until, kind)) = ending {
             let p = self.style.palette;
             let (pose, text) = match kind {
-                EndingKind::Done => (RobotPose::Done, Some("Done")),
-                EndingKind::Error => (RobotPose::Error, Some("Stopped on an error")),
+                EndingKind::Done => (RobotPose::Done, Some(tr("Done"))),
+                EndingKind::Error => (RobotPose::Error, Some(tr("Stopped on an error"))),
                 EndingKind::Stopped => (RobotPose::Stopped, None),
             };
             let line = text.map(|text| {
@@ -518,7 +529,9 @@ impl RenderOnce for WorkingRobot {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let lite = Robot::desktop(window, cx).is_some_and(|app| app.lite_mode());
         let handle = window.window_handle();
-        let robot = window.use_keyed_state("working-robot", cx, |_, cx| Robot {
+        // Held one level down: gpui notifies the rendering view whenever keyed state notifies,
+        // and the robot notifies on every animation frame.
+        let holder = window.use_keyed_state("working-robot", cx, |_, cx| cx.new(|cx| Robot {
             pose: self.pose,
             palette: self.style.palette,
             motion: self.motion,
@@ -548,7 +561,8 @@ impl RenderOnce for WorkingRobot {
                     }
                 })
             }),
-        });
+        }));
+        let robot = holder.read(cx).clone();
         robot.update(cx, |robot, cx| {
             robot.reveal = self.reveal;
             if robot.pose != self.pose {
@@ -708,6 +722,7 @@ impl Render for Robot {
         if animating {
             self.schedule(f32::INFINITY, cx);
             if line_owner.is_none() {
+                crate::shell::part::mark_ambient_frame(window, cx);
                 window.request_animation_frame();
             }
         } else if lite {
@@ -1235,6 +1250,9 @@ impl RenderOnce for WorkingBoard {
                 board.style = self.style;
             }
             if restyle || board.source != self.source || board.motion != self.motion {
+                if board.source != self.source {
+                    board.redraw = None;
+                }
                 board.source = self.source;
                 board.motion = self.motion;
                 cx.notify();
@@ -1431,21 +1449,7 @@ impl RenderOnce for ResetClock {
 impl Clock {
     fn mount(self, window: &mut Window, cx: &mut App) -> gpui::Entity<Clock> {
         let key = (if self.countdown { "reset" } else { "elapsed" }, self.since.to_bits() as usize);
-        window.use_keyed_state(key, cx, |_, cx| {
-            cx.spawn(async move |clock, cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
-                    if clock.update(cx, |clock: &mut Clock, cx| {
-                        cx.notify();
-                        clock.countdown && clock.since <= Clock::now()
-                    }).unwrap_or(true) {
-                        break;
-                    }
-                }
-            })
-            .detach();
-            self
-        })
+        window.use_keyed_state(key, cx, |_, _| self)
     }
 
     fn now() -> f64 {
@@ -1454,9 +1458,19 @@ impl Clock {
 }
 
 impl Render for Clock {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Self::now();
         let elapsed = if self.countdown { self.since - now } else { now - self.since };
+        crate::display_time::render(window, cx, |_, _| {
+            let step = if self.stopwatch { 1000. } else { crate::display_time::duration_step(elapsed) };
+            if self.countdown {
+                if elapsed >= 1000. {
+                    crate::display_time::remaining(self.since, now, step);
+                }
+            } else {
+                crate::display_time::elapsed(self.since, now, step);
+            }
+        });
         let seconds = elapsed.max(0.) as u64 / 1000;
         let minutes = seconds / 60;
         let text = if !self.stopwatch {
@@ -1489,7 +1503,7 @@ impl Render for Clock {
                     .child(div().absolute().top(px(8.)).left_0().right_0().h(px(1.)).bg(p.line))
             }))
         }).when(self.tiles.is_none(), |line| {
-            line.child(if self.countdown { format!("· resets in {text}") } else { text.clone() })
+            line.child(if self.countdown { trf("· resets in {text}", &[("text", &text)]) } else { text.clone() })
         })
     }
 }

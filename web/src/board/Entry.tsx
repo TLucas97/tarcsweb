@@ -1,3 +1,4 @@
+import { tr } from '../i18n.ts';
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { anchorOf } from '../Menus.tsx';
@@ -23,7 +24,7 @@ export function BoardButton() {
   return (
     <>
       <button type="button" ref={btnRef} className="mi" role="menuitem" aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(true)}>
-        <span className="nm2"><PencilIcon />Drawing board</span>
+        <span className="nm2"><PencilIcon />{tr("Drawing board")}</span>
       </button>
       {open && createPortal(<Suspense fallback={null}><Board onClose={() => setOpen(false)} /></Suspense>, document.body)}
     </>

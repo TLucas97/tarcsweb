@@ -1,3 +1,4 @@
+import { tr, trx } from './i18n.ts';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { PROTO_COMMENT_LEN, PROTO_COMMENTS_MAX, ROUND_CANCELLED, type ProtoAnswer, type ProtoComment, type RichDetail } from '../../server/protocol.ts';
@@ -69,7 +70,7 @@ const drafts = new Map<string, Draft>();
 const DRAFTS_MAX = 40;
 const VALUE_SHOWN = 200;
 // Narrower widths the card offers; inline only those under the canvas width, full screen all of them.
-const WIDTHS = [{ px: 390, label: 'Phone', title: 'Phone width, 390px' }, { px: 768, label: 'Tablet', title: 'Tablet width, 768px' }];
+const WIDTHS = [{ px: 390, label: tr('Phone'), title: tr('Phone width, 390px') }, { px: 768, label: tr('Tablet'), title: tr('Tablet width, 768px') }];
 // Full screen: the card takes the whole stage at 1:1 and the page reflows into it.
 const PROTO_STAGE: Stage = { kind: 'prototype', fit: 'fill' };
 
@@ -139,7 +140,7 @@ function CommentList({ pins, onRemove }: { pins: Pin[]; onRemove?: (i: number) =
             {p.variant && <span className="pro-cv">{p.variant}</span>}<span className="mono pro-on">{p.on}</span> {p.text}
           </span>
           {onRemove && (
-            <button type="button" className="pro-cx" aria-label={`Remove comment ${i + 1}`} title="Remove" onClick={() => onRemove(i)}>×</button>
+            <button type="button" className="pro-cx" aria-label={tr('Remove comment {n}', { n: i + 1 })} title={tr('Remove')} onClick={() => onRemove(i)}>×</button>
           )}
         </li>
       ))}
@@ -169,26 +170,26 @@ function DraftChip({ text }: { text: string }) {
   }, []);
   return (
     <>
-      <button ref={btn} type="button" className="pro-dr" popoverTarget={id} aria-describedby={id}>Draft</button>
-      <div ref={pop} id={id} popover="auto" role="note" className="pop hint-pop pro-dpop"><b>Not final.</b> {text}</div>
+      <button ref={btn} type="button" className="pro-dr" popoverTarget={id} aria-describedby={id}>{tr('Draft')}</button>
+      <div ref={pop} id={id} popover="auto" role="note" className="pop hint-pop pro-dpop"><b>{tr('Not final.')}</b> {text}</div>
     </>
   );
 }
 
 // What the frozen card lists under the frame: the pick, each value sent, the comments, the note, or why nothing was.
 function Sent({ answer, error, fresh, pins }: { answer: ProtoAnswer | null; error: string | null; fresh: boolean; pins: Pin[] }) {
-  if (error) return <div className="pro-sent"><span className={cancelled(error) ? 'pro-none' : 'pro-err'}>{cancelled(error) ? 'Prototype cancelled' : error}</span></div>;
+  if (error) return <div className="pro-sent"><span className={cancelled(error) ? 'pro-none' : 'pro-err'}>{cancelled(error) ? tr('Prototype cancelled') : error}</span></div>;
   const keys = answer ? Object.keys(answer.values) : [];
-  if (!answer || (!keys.length && !answer.note && !answer.variant && !pins.length)) return <div className={`pro-sent${fresh ? ' in' : ''}`}><span className="pro-none">Closed to reply in chat</span></div>;
+  if (!answer || (!keys.length && !answer.note && !answer.variant && !pins.length)) return <div className={`pro-sent${fresh ? ' in' : ''}`}><span className="pro-none">{tr('Closed to reply in chat')}</span></div>;
   return (
     <div className={`pro-sent${fresh ? ' in' : ''}`}>
-      {answer.variant && <div className="pro-kv">Picked <b>{answer.variant}</b></div>}
+      {answer.variant && <div className="pro-kv">{trx('Picked {variant}', { variant: <b>{answer.variant}</b> })}</div>}
       {keys.map((k) => (
         <div key={k} className="pro-kv">
           <span className="mono">{k}</span> <span className="pro-to" aria-hidden="true">→</span> <b className="mono">{shown(answer.values[k])}</b>
         </div>
       ))}
-      {answer.dropped?.length ? <div className="pro-none">Too large to send: {answer.dropped.join(', ')}</div> : null}
+      {answer.dropped?.length ? <div className="pro-none">{tr('Too large to send: {values}', { values: answer.dropped.join(', ') })}</div> : null}
       {pins.length ? <CommentList pins={pins} /> : null}
       {answer.note && <div className="pro-note">{answer.note}</div>}
     </div>
@@ -275,7 +276,7 @@ function ProtoPage({ html, title, themed, frozen, restoreValues, pins, picking, 
     if (latest.current.picking) say({ op: 'pick', on: true });
   };
 
-  if (lost) return <div className="vmsg"><span>The prototype left its page.</span> <button type="button" className="opt" onClick={reload}>Reload it</button></div>;
+  if (lost) return <div className="vmsg"><span>{tr('The prototype left its page.')}</span> <button type="button" className="opt" onClick={reload}>{tr('Reload it')}</button></div>;
   return (
     <iframe
       key={gen} ref={frame} className="live-vis" sandbox="allow-scripts" title={title} srcDoc={compose(html, title, true, BRIDGE, theme)}
@@ -421,7 +422,7 @@ export function Prototype({ item }: { item: RichItem }) {
   };
 
   const live = ready && near;
-  const title = d.title || 'Prototype';
+  const title = d.title || tr('Prototype');
   // While the input streams its size is unknown, so a short card names the step; ref stays on it for useFit's column.
   if (item.partial) {
     return (
@@ -430,7 +431,7 @@ export function Prototype({ item }: { item: RichItem }) {
           <span className="tool mono">prototype</span><span className="n">{title}</span>
           {!!d.wrote && <span className="end ig-t">{d.wrote} KB</span>}
         </div>
-        {r?.error ? <div className="vmsg bad">{r.error}</div> : <div className="vmsg"><Pending text="Writing the page…" /></div>}
+        {r?.error ? <div className="vmsg bad">{r.error}</div> : <div className="vmsg"><Pending text={tr('Writing the page…')} /></div>}
       </div>
     );
   }
@@ -459,7 +460,7 @@ export function Prototype({ item }: { item: RichItem }) {
   // The controls below render in one place at a time, the header or the viewer's slots, so their ids stay unique.
   const tabs = many && live && (
     <span className="pro-tg">
-      <span className="pro-tabs" role="tablist" aria-label="Variants" onKeyDown={onTabKey}>
+      <span className="pro-tabs" role="tablist" aria-label={tr('Variants')} onKeyDown={onTabKey}>
         {pages.map((p, i) => {
           const picked = shownVariant === p.label;
           return (
@@ -467,21 +468,21 @@ export function Prototype({ item }: { item: RichItem }) {
               key={i} id={`${uid}t${i}`} type="button" role="tab" className="pro-tab" aria-selected={i === cur} aria-controls={`${uid}p${i}`}
               tabIndex={i === cur ? 0 : -1} title={p.label} onClick={() => showTab(i)}
             >
-              {picked && CHECK}<span className="pro-tl">{p.label}</span>{picked && <span className="sr">, picked</span>}
+              {picked && CHECK}<span className="pro-tl">{p.label}</span>{picked && <span className="sr">{tr(', picked')}</span>}
             </button>
           );
         })}
       </span>
       {!frozen && (
         <button type="button" className="pro-pk" aria-pressed={shownVariant === shown.label} onClick={() => pickVariant(shown.label)}>
-          {shownVariant === shown.label ? <>{CHECK}Picked</> : 'Pick'}<span className="sr"> {shown.label}</span>
+          {shownVariant === shown.label ? <>{CHECK}{tr('Picked')}</> : tr('Pick')}<span className="sr"> {shown.label}</span>
         </button>
       )}
     </span>
   );
   const widthCtl = live && widths.length > 0 && (
-    <span className="pro-ws" role="group" aria-label="Page width">
-      {[...widths, { px: 0, label: 'Fit', title: full ? 'Full width' : 'Canvas width' }].map((w) => (
+    <span className="pro-ws" role="group" aria-label={tr('Page width')}>
+      {[...widths, { px: 0, label: tr('Fit'), title: tr(full ? 'Full width' : 'Canvas width') }].map((w) => (
         <button key={w.px} type="button" className="pro-w" aria-pressed={(narrow ?? 0) === w.px} title={w.title} onClick={() => setVw(w.px || null)}>{w.label}</button>
       ))}
     </span>
@@ -490,16 +491,16 @@ export function Prototype({ item }: { item: RichItem }) {
     <>
       {live && !frozen && (
         <button
-          type="button" className={`${cls} pro-cm`} aria-pressed={picking} aria-label="Comment on a part of the prototype"
-          title={pins.length >= PROTO_COMMENTS_MAX ? `${PROTO_COMMENTS_MAX} comments max` : 'Comment on a part of the prototype'}
+          type="button" className={`${cls} pro-cm`} aria-pressed={picking} aria-label={tr('Comment on a part of the prototype')}
+          title={pins.length >= PROTO_COMMENTS_MAX ? tr('{n} comments max', { n: PROTO_COMMENTS_MAX }) : tr('Comment on a part of the prototype')}
           disabled={!picking && pins.length >= PROTO_COMMENTS_MAX}
           onClick={() => (setPending(null), setPicking((p) => !p))}
         >
           {COMMENT}
         </button>
       )}
-      {live && <button type="button" className={cls} title={many ? 'Replay this variant, keeping the values set' : 'Reload, keeping the values set'} aria-label={many ? 'Replay this variant' : 'Reload the prototype'} onClick={() => setTicks((t) => ({ ...t, [cur]: (t[cur] ?? 0) + 1 }))}>{RELOAD}</button>}
-      {ready && <SendTextBtn icon className={cls} text={toChat} what="the prototype and its values" />}
+      {live && <button type="button" className={cls} title={tr(many ? 'Replay this variant, keeping the values set' : 'Reload, keeping the values set')} aria-label={tr(many ? 'Replay this variant' : 'Reload the prototype')} onClick={() => setTicks((t) => ({ ...t, [cur]: (t[cur] ?? 0) + 1 }))}>{RELOAD}</button>}
+      {ready && <SendTextBtn icon className={cls} text={toChat} what={tr('the prototype and its values')} />}
       {ready && <OpenTabBtn className={cls} page={() => ({ html: compose(shown.html, tabTitle, true, TAB_SHIM, themed ? pageTheme() : null), title: tabTitle })} />}
     </>
   );
@@ -509,12 +510,12 @@ export function Prototype({ item }: { item: RichItem }) {
     <form className={cls} onSubmit={(e) => (e.preventDefault(), void submit())} onKeyDown={onKey}>
       {question}
       <input
-        className="aqo pro-nt" aria-label="Note" aria-describedby={question ? qid : undefined} placeholder="Note (optional)" value={note}
+        className="aqo pro-nt" aria-label={tr('Note')} aria-describedby={question ? qid : undefined} placeholder={tr('Note (optional)')} value={note}
         onChange={(e) => (setNote(e.target.value), remember(item.id, { note: e.target.value }))}
       />
       <span className="rnd-acts">
-        <button type="button" className="opt" disabled={item.partial || busy} onClick={() => void submit(true)}>Reply in chat</button>
-        <button className="go2" type="submit" disabled={item.partial || busy || !near} data-robot-react="happy">Send<kbd aria-hidden="true">Ctrl ↵</kbd></button>
+        <button type="button" className="opt" disabled={item.partial || busy} onClick={() => void submit(true)}>{tr('Reply in chat')}</button>
+        <button className="go2" type="submit" disabled={item.partial || busy || !near} data-robot-react="happy">{tr('Send')}<kbd aria-hidden="true">Ctrl ↵</kbd></button>
       </span>
     </form>
   );
@@ -541,13 +542,13 @@ export function Prototype({ item }: { item: RichItem }) {
       {full && (frozen ? question && createPortal(<div className="pro-ff">{question}</div>, full.foot) : createPortal(form('pro-ff'), full.foot))}
       {picking && (
         <div className="pro-hint">
-          <span>Click a part of the prototype to comment on it.</span>
-          <button type="button" className="opt" onClick={() => setPicking(false)}>Cancel</button>
+          <span>{tr('Click a part of the prototype to comment on it.')}</span>
+          <button type="button" className="opt" onClick={() => setPicking(false)}>{tr('Cancel')}</button>
         </div>
       )}
       <div className={`vbox pro-box${many ? ' many' : ''}`} style={boxStyle} inert={frozen}>
         {!live ? (
-          <div className="vmsg"><span className="think" ref={pauseOffscreen}>Loading…</span></div>
+          <div className="vmsg"><span className="think" ref={pauseOffscreen}>{tr('Loading…')}</span></div>
         ) : (
           pages.map((p, i) => {
             const page = (!many || i === cur || ticks[i] !== undefined) && (
@@ -574,11 +575,11 @@ export function Prototype({ item }: { item: RichItem }) {
       </div>
       {pending && !frozen && (
         <div className="pro-pend" onKeyDown={onPendingKey}>
-          <span className="pro-pon">Comment on {many && <span className="pro-cv">{pages[pending.page].label}</span>}<span className="mono pro-on">{pending.on}</span></span>
-          <input className="aqo pro-nt" aria-label="Comment" placeholder="What should change here?" value={pendingText} maxLength={PROTO_COMMENT_LEN.text} autoFocus onChange={(e) => setPendingText(e.target.value)} />
+          <span className="pro-pon">{trx('Comment on {target}', { target: <>{many && <span className="pro-cv">{pages[pending.page].label}</span>}<span className="mono pro-on">{pending.on}</span></> })}</span>
+          <input className="aqo pro-nt" aria-label={tr('Comment')} placeholder={tr('What should change here?')} value={pendingText} maxLength={PROTO_COMMENT_LEN.text} autoFocus onChange={(e) => setPendingText(e.target.value)} />
           <span className="rnd-acts">
-            <button type="button" className="opt" onClick={() => setPending(null)}>Cancel</button>
-            <button type="button" className="go2" disabled={!pendingText.trim()} onClick={addPending}>Add</button>
+            <button type="button" className="opt" onClick={() => setPending(null)}>{tr('Cancel')}</button>
+            <button type="button" className="go2" disabled={!pendingText.trim()} onClick={addPending}>{tr('Add')}</button>
           </span>
         </div>
       )}
