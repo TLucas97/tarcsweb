@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState, type PointerEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type PointerEvent } from 'react';
 import type { Incident, IncidentDryRun, IncidentKind, MetricRow, MetricsCompare, ToolCategory, TurnSpan, TurnTimeline } from '../../server/protocol.ts';
 import { tr, locale } from './i18n.ts';
 import { openSession, send } from './socket.ts';
@@ -201,8 +201,7 @@ function Incidents() {
 
 function IncidentRow({ item, open, onPick }: { item: Incident; open: boolean; onPick: () => void }) {
   const filing = useMetrics((s) => (s.filing?.id === item.id ? s.filing : null));
-  const [context, setContext] = useState('');
-  const [noting, setNoting] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const icon = item.kind === 'stuck' ? <StuckIcon /> : <XIcon />;
   const ms = item.ms ?? (item.open ? Date.now() - item.at : null);
   const meta = [kindWord(item.kind), item.sessionName, item.provider === 'claude' ? 'Claude' : item.provider === 'codex' ? 'Codex' : 'OpenCode', when(item.at)];
@@ -221,29 +220,48 @@ function IncidentRow({ item, open, onPick }: { item: Incident; open: boolean; on
               <span className="mono">{l.path.split('/').pop()}</span><em>{l.label}</em>
             </button>
           ))}
-          {noting && !item.issue && (
-            <textarea
-              className="mx-note-in" rows={2} value={context} maxLength={4000} placeholder={tr('Anything to add (optional)')}
-              aria-label={tr('Anything to add (optional)')} disabled={filing?.state === 'filing'} onChange={(e) => setContext(e.target.value)}
-            />
-          )}
           <div className="mx-acts">
             <button type="button" className="btnx" onClick={() => openSession(item.sessionId)}>{tr('Open session')}</button>
             {item.issue
               ? <a className="btnx" href={item.issue.url} target="_blank" rel="noreferrer">{tr('Issue #{n}', { n: item.issue.number })}</a>
-              : filing?.state !== 'dry' && <>
-                {!noting && <button type="button" className="btnx" onClick={() => setNoting(true)}>{tr('Add a note')}</button>}
-                <button type="button" className="mx-pri" disabled={filing?.state === 'filing'} onClick={() => fileIssue(item.id, context)}>
+              : filing?.state !== 'dry' && (
+                <button type="button" className="mx-pri" disabled={filing?.state === 'filing'} onClick={() => setConfirming(true)}>
                   {filing?.state === 'filing' ? tr('Filing…') : tr('File issue')}
                 </button>
-              </>}
+              )}
             <button type="button" className="btnx mx-end" onClick={() => dismissMetric('incident', item.id)}>{tr('Dismiss')}</button>
           </div>
           {filing?.state === 'failed' && <p className="mx-err">{filing.error}</p>}
           {filing?.state === 'dry' && filing.dryRun && <DryRun run={filing.dryRun} />}
+          {confirming && !item.issue && <FileIssueDialog id={item.id} onClose={() => setConfirming(false)} />}
         </div>
       )}
     </li>
+  );
+}
+
+function FileIssueDialog({ id, onClose }: { id: string; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const title = useId();
+  const [context, setContext] = useState('');
+  useEffect(() => {
+    const node = dialog.current!;
+    node.showModal();
+    return () => node.close();
+  }, []);
+  return (
+    <dialog ref={dialog} className="pal quit-dialog mx-file-dialog" aria-labelledby={title} onCancel={(e) => { e.preventDefault(); onClose(); }}>
+      <div className="qd">
+        <h2 id={title}>{tr('File issue')}</h2>
+        <textarea className="set-in mx-note-in" rows={3} value={context} maxLength={4000}
+          placeholder={tr('Anything to add (optional)')} aria-label={tr('Anything to add (optional)')}
+          onChange={(e) => setContext(e.target.value)} />
+        <div className="qd-acts">
+          <button type="button" className="set-clear" autoFocus onClick={onClose}>{tr('Cancel')}</button>
+          <button type="button" className="set-btn" onClick={() => { onClose(); fileIssue(id, context); }}>{tr('File issue')}</button>
+        </div>
+      </div>
+    </dialog>
   );
 }
 

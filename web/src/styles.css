@@ -7237,7 +7237,7 @@ body:has(.pr-mode) .bd-p{display:none}
 .mx-top>:last-child{margin-left:auto}
 .mx-chips>.mx-clear{margin-left:auto}
 .mx-clear.armed{border-color:var(--red);color:var(--red)}
-.mx-note-in{width:100%;min-height:56px;padding:8px 10px;border:1px solid var(--line2);border-radius:8px;background:var(--surface);color:var(--ink);font:inherit;font-size:var(--fs-meta);resize:vertical}
+.mx-file-dialog .mx-note-in{height:auto;min-height:72px;padding:8px 11px;line-height:1.45;resize:vertical}
 .mx-sheet{display:flex;flex-direction:column;gap:7px;padding:10px 12px;border:1px solid var(--line2);border-radius:12px;background:var(--bg)}
 .mx-sheet p{margin:0;overflow-wrap:anywhere}
 .mx-cmd{margin:0;max-height:220px;overflow:auto;padding:8px 10px;border-radius:8px;background:var(--surface);font-size:var(--fs-caption);white-space:pre-wrap;overflow-wrap:anywhere}

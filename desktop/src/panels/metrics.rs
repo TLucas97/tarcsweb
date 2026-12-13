@@ -5,10 +5,12 @@ use crate::protocol::{
     IncidentDryRun, IncidentKind, MetricRow, ServerMessage, ToolCategory, ToolOutcome, TurnSpan, TurnTimeline,
 };
 use crate::shell::Desktop;
+use crate::theme::dialog as kit;
 use gpui::{
-    AnyElement, ClipboardItem, Hsla, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
+    AnyElement, AppContext as _, ClipboardItem, Hsla, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, relative, rgb,
 };
+use gpui_component::{WindowExt as _, input::TextareaState};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum View {
@@ -226,9 +228,10 @@ impl Desktop {
         let first = m.incidents.as_ref().and_then(|items| items.first()).map(|i| i.id.clone());
         let row = m.compare.as_ref().and_then(|c| c.rows.iter().find(|r| !r.key.starts_with("category:"))).map(|r| r.key.clone());
         let ready = match act.as_str() {
-            "file" | "dismiss" | "clear" => first.is_some(),
+            "dismiss" | "clear" => first.is_some(),
             "dismiss-row" | "clear-weeks" => row.is_some(),
-            _ => m.turns.is_some(),
+            "clear-turns" => m.turns.is_some(),
+            _ => false,
         };
         if m.acted || !ready {
             return;
@@ -236,12 +239,6 @@ impl Desktop {
         self.panel_ui.metrics.acted = true;
         let session_id = self.store.current.clone();
         let message = match act.as_str() {
-            "file" => {
-                let id = first.unwrap_or_default();
-                self.panel_ui.metrics.picked_incident = Some(id.clone());
-                self.panel_ui.metrics.filing = Some(Filing { id: id.clone(), req: "capture".into(), url: None, error: None, dry_run: None, done: false });
-                ClientMessage::IncidentFile { id, req: "capture".into(), context: None }
-            }
             "dismiss" => ClientMessage::MetricsDismiss { scope: DismissScope::Incident, id: first.unwrap_or_default(), session_id: None, weeks: None },
             "clear" => ClientMessage::MetricsClear { scope: ClearScope::Incidents, session_id: None, weeks: None },
             "dismiss-row" => ClientMessage::MetricsDismiss { scope: DismissScope::Week, id: row.unwrap_or_default(), session_id: None, weeks: None },
@@ -249,6 +246,50 @@ impl Desktop {
             _ => ClientMessage::MetricsClear { scope: ClearScope::Turns, session_id, weeks: None },
         };
         self.request(message);
+    }
+
+    fn confirm_incident_issue(&self, id: String, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        if self.panel_ui.metrics.filing.as_ref().is_some_and(|f| !f.done) {
+            return;
+        }
+        let app = cx.weak_entity();
+        let p = self.palette;
+        let note = tr("Anything to add (optional)");
+        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder(note).rows(3));
+        let cancel = cx.focus_handle();
+        let first = std::cell::Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                cancel.focus(window, cx);
+            }
+            let (app, id, input) = (app.clone(), id.clone(), input.clone());
+            kit::compact_frame(dialog, 460., p, window, cx)
+                .on_ok(|_, _, _| false)
+                .child(kit::compact_body(tr("File issue"), None, p)
+                    .child(kit::text_area(&input, note, false, p, window, cx))
+                    .child(kit::actions()
+                        .child(kit::secondary_button("mx-file-cancel", tr("Cancel"), p)
+                            .track_focus(&cancel)
+                            .on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(kit::primary_button("mx-file-confirm", tr("File issue"), p, cx)
+                            .on_click(move |_, window, cx| {
+                                let value = input.read(cx).value();
+                                let mut units = 0;
+                                let context: String = value.trim().chars().take_while(|c| {
+                                    units += c.len_utf16();
+                                    units <= 4000
+                                }).collect();
+                                let _ = app.update(cx, |app, cx| {
+                                    let req = format!("{:x}", crate::display_time::now() as u64);
+                                    let context = (!context.is_empty()).then_some(context);
+                                    if app.request(ClientMessage::IncidentFile { id: id.clone(), req: req.clone(), context }) {
+                                        app.panel_ui.metrics.filing = Some(Filing { id: id.clone(), req, url: None, error: None, dry_run: None, done: false });
+                                        cx.notify();
+                                    }
+                                });
+                                window.close_dialog(cx);
+                            }))))
+        });
     }
 
     // Asks for whatever the shown view needs; the incidents list stays live for the socket after the first load.
@@ -529,20 +570,13 @@ impl Desktop {
                     let url = issue.url.clone();
                     row.child(button(format!("mx-issue-{}", i.id), trf("Issue #{n}", &[("n", &(issue.number as i64))])).on_click(move |_, _, cx| cx.open_url(&url)))
                 })
-                // One click files it: an agent writes the issue from the incident and files it to this build's repo.
                 .when(i.issue.is_none() && filing.is_none_or(|f| f.dry_run.is_none()), |row| row.child(
                     div().id(SharedString::from(format!("mx-file-{}", i.id))).flex().items_center().h(px(32.)).px(px(14.)).rounded(px(8.))
                         .bg(p.fill).text_color(p.on_fill).text_size(meta)
                         .when(busy, |b| b.opacity(0.45)).when(!busy, |b| b.cursor_pointer())
                         .child(if busy { tr("Filing…") } else { tr("File issue") })
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            if app.panel_ui.metrics.filing.as_ref().is_some_and(|f| !f.done) {
-                                return;
-                            }
-                            let req = format!("{:x}", crate::display_time::now() as u64);
-                            app.panel_ui.metrics.filing = Some(Filing { id: incident.clone(), req: req.clone(), url: None, error: None, dry_run: None, done: false });
-                            app.request(ClientMessage::IncidentFile { id: incident.clone(), req, context: None });
-                            cx.notify();
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.confirm_incident_issue(incident.clone(), window, cx);
                         }))))
                 .child(div().ml_auto().child(button(format!("mx-dismiss-{}", i.id), tr("Dismiss").to_owned())
                     .on_click(cx.listener(move |app, _, _, cx| {

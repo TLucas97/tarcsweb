@@ -1693,18 +1693,18 @@ struct TextSlot {
     _observe: gpui::Subscription,
 }
 
-/// A message's text view state and the marks painted on it, kept across unmounts. A kept state is
-/// reused only while it shows `source` unmarked and unselected, so it draws what a fresh one would.
+// Keep the text and its stretch tint together when the list remounts the row.
 fn retained_text(
     source: &SharedString,
-    plain: bool,
+    unmarked: bool,
+    tint_source: &[(usize, Range<usize>)],
     window: &mut Window,
     cx: &mut App,
 ) -> (Entity<TextViewState>, Entity<PaintedMark>) {
     let key = window.with_global_id("message-text".into(), |id, _| id.clone());
     let lookup = key.clone();
     let slot = window.use_keyed_state("message-text", cx, |_, cx| {
-        let kept = plain
+        let kept = unmarked
             .then(|| RETAINED_TEXT.with_borrow(|retained| retained.get(&lookup).cloned()))
             .flatten()
             .filter(|(state, painted)| {
@@ -1713,14 +1713,21 @@ fn retained_text(
                     && painted.mark.is_none()
                     && painted.read_fill.is_none()
                     && painted.ranges.is_empty()
-                    && painted.tints.is_empty()
+                    && painted.tint_source.as_slice() == tint_source
                     && painted.injected.is_none()
-                    && state.rendered_text().source() == source.as_ref()
                     && state.selected_text().is_empty()
+                    && {
+                        let document = state.rendered_text();
+                        document.source() == source.as_ref()
+                            && (tint_source.is_empty() || painted.document.as_ref() == Some(&document))
+                    }
             });
         let (state, painted) = match kept {
             Some((state, painted)) => {
-                painted.update(cx, |painted, _| *painted = PaintedMark { supplied: source.clone(), ..Default::default() });
+                painted.update(cx, |painted, _| {
+                    painted.revealed = None;
+                    painted.revealed_at = None;
+                });
                 (state, painted)
             }
             None => (
@@ -1748,7 +1755,9 @@ struct PaintedMark {
     mark: Option<TextMark>,
     read_fill: Option<gpui::Hsla>,
     ranges: Vec<Range<usize>>,
+    tint_source: Vec<(usize, Range<usize>)>,
     tints: Vec<(Range<usize>, f32)>,
+    tint_color: Option<gpui::Hsla>,
     supplied: SharedString,
     document: Option<gpui_component::text::RenderedText>,
     revealed: Option<TextMark>,
@@ -1901,7 +1910,13 @@ impl<F: FnOnce(TextView, &App, &gpui_component::text::RenderedText, Option<f32>)
         let read_row = self.row.clone();
         let probe = matches!(&self.mark, Some(TextMark::Find { selected: Some(_), .. }))
             .then(|| (self.desktop.clone(), self.row.clone()));
-        let (state, painted) = retained_text(&self.source, self.mark.is_none() && self.tint_source.is_empty(), window, cx);
+        let (state, painted) = retained_text(
+            &self.source,
+            self.mark.is_none(),
+            &self.tint_source,
+            window,
+            cx,
+        );
         let document = state.read(cx).rendered_text();
         let (ranges, selected, reveal, exhausted) = match &self.mark {
             Some(TextMark::Find {
@@ -2049,19 +2064,25 @@ impl<F: FnOnce(TextView, &App, &gpui_component::text::RenderedText, Option<f32>)
                     .revealed_at
                     .is_some_and(|at| at.elapsed() < Duration::from_millis(1200))
         });
+        let tint_color = (!tints.is_empty()).then_some(coral);
         let changed = previous.mark != self.mark
             || previous.read_fill != read_fill
             || previous.ranges != ranges
+            || previous.tint_source != self.tint_source
             || previous.tints != tints
-            || (self.mark.is_some() && previous.document.as_ref() != Some(&document));
+            || previous.tint_color != tint_color
+            || ((self.mark.is_some() || !self.tint_source.is_empty())
+                && previous.document.as_ref() != Some(&document));
         let reinjected = previous.injected.as_ref().map(|injected| &injected.source)
             != injected.as_ref().map(|injected| &injected.source);
         if changed || reveal_now {
+            let paint_now =
+                self.mark.is_none() && previous.mark.is_none() && !self.tint_source.is_empty();
             let search = self.mark;
             let state = state.downgrade();
             let painted = painted.downgrade();
             let marked_document = document.clone();
-            window.defer(cx, move |_, cx| {
+            let paint = move |_: &mut Window, cx: &mut App| {
                 if changed && let Some(word) = exhausted {
                     let _ = self
                         .desktop
@@ -2070,7 +2091,7 @@ impl<F: FnOnce(TextView, &App, &gpui_component::text::RenderedText, Option<f32>)
                 if state
                     .update(cx, |text, cx| {
                         let current = text.rendered_text();
-                        if current.as_str() != marked_document.as_str() {
+                        if current != marked_document {
                             return false;
                         }
                         let _ =
@@ -2110,11 +2131,19 @@ impl<F: FnOnce(TextView, &App, &gpui_component::text::RenderedText, Option<f32>)
                         previous.mark = search;
                         previous.read_fill = read_fill;
                         previous.ranges = ranges;
+                        previous.tint_source = self.tint_source;
                         previous.tints = tints;
+                        previous.tint_color = tint_color;
                         previous.document = Some(marked_document);
                     });
                 }
-            });
+            };
+            if paint_now {
+                // A cache miss still needs its tint on the first frame.
+                paint(window, cx);
+            } else {
+                window.defer(cx, paint);
+            }
         }
         if supplied != effective || reinjected {
             let source = effective;
