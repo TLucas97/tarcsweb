@@ -26,6 +26,8 @@ $captured = $false
 $reported = $false
 $deadline = [DateTime]::UtcNow.AddSeconds(62)
 $app = Start-Process -FilePath $exe -NoNewWindow -PassThru
+# Windows PowerShell needs the handle open before exit to read ExitCode.
+$null = $app.Handle
 try {
     while (!$app.HasExited -and [DateTime]::UtcNow -lt $deadline) {
         if (!$reported -and (Test-Path smoke/smoke.json)) {
