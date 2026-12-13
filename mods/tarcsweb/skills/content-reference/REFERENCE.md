@@ -26,7 +26,7 @@ A claim is what a creator says works. Numbers are what posts show. Keep them apa
 
 Use this list to turn down promises, including ones the owner asks for.
 
-- **Expected views.** Recent app-marketing TikTok posts: median 842 views, 12 of 20 under 1,000 [TS2, numbers]. Recent hook-tip posts: median 25,423, with winners about 28 times higher [TS1, numbers]. Indie accounts have outliers at 10-30 times their median [T20, T21, numbers]. Tell the owner most posts land near the account's median and about one in ten breaks out. Never set a winner's views as a target.
+- **Expected views.** Most recent app-marketing posts stay under about a thousand views [TS2]. Winners run many times above an account's median [TS1, T20, T21]. Tell the owner most posts land near the account's median and about one in ten breaks out. Never set a winner's views as a target.
 - **Ideal length** for any format: no controlled test (see Pacing and length).
 - **Slide count causing reach**: the slide-count numbers are confounded by account size and bait [IS1].
 - **Saves, shares, retention, click-through**: not in the data.
@@ -151,7 +151,7 @@ These hold across formats. Format-specific patterns follow in the next section.
 ### Hooks
 
 - Get to the point in the first 1-3 s; start talking in the first second. converging [T2, X5, X6, X7, T9, Y7]
-- A visual or physical pattern interrupt opens well. converging [T8, T10, T11, T1]. Numbers: 911,534 views [T8]; 174,095 views on a 1,690-follower account [T11] (winners).
+- A visual or physical pattern interrupt opens well. converging [T8, T10, T11, T1]. Winners include small accounts [T11].
 - On-screen text can carry the hook. single [T9]
 - Interactive or open-question hooks that invite an opinion. single [T5]
 - Opener templates ("No one told you about this", "You are doing this wrong", "Watch this before you X"). single [T7]. Borrow the shape, write the words from the owner's facts.
@@ -165,15 +165,15 @@ HyperFrames covers frame 0 and the first 2 seconds of a video (`references/types
 - Hook list or "save this" list. converging [T6, T7, T9, T10, T11]. Numbers: saves per view 5.1-10.4%, median 6.1%, against 1.3% for [T2, T17] (winners sample).
 - Talking head with cutaways, zooms and captions. converging [T3, T4, X6]. Numbers: saves per view 7.6% [T3], 7.1% [T4].
 - Screen recording with narration and callouts, 30-60 s, hook in 2 s. single [X7]
-- App demo, "I found this app". single [T19, T24]. Numbers: 444k views on a 154-follower account [T19]; a launch update at about 10x that account's usual post [T24].
-- Indie founder diary, build in public. converging [T20, T21, I22, T23]. Numbers: median 2,866 views over 30 posts [T20]. Posts that teach beat diary posts on saves: a "$0.30 cost per install" guide had 12,951 views and 736 saves, a day-in-my-life post 997 views and 1 save [T20].
-- UGC and creator programs. converging, self-reports [X2, X3, X4, X14, X16, T23]. The numbers inside are company self-reports; [T23] claims 10M views while its own post had 4,519.
+- App demo, "I found this app". single [T19, T24]. It has broken out on accounts with few followers [T19, T24].
+- Indie founder diary, build in public. converging [T20, T21, I22, T23]. Posts that teach beat diary posts on saves by a wide margin [T20].
+- UGC and creator programs. converging, self-reports [X2, X3, X4, X14, X16, T23]. The numbers inside are company self-reports; one source's claimed reach is far above its own post's [T23].
 
 ### Pacing and length
 
 - Cut dead space, then cut 20% more. converging [T4, X6, T2]
 - Fast cuts at the start, clips of 0.4-0.7 s. single [T3]
-- Length has no clear winner. Claims: 30-60 s [X7], 90 s or less [X6]. Numbers: 59 Reels by length, up to 15 s median 1.25M plays, 15-35 s 443k, 35-60 s 286k, over 60 s 623k [IS1]; not monotonic, and the shortest bucket is skewed by one copied template [I17, I18]. A 7.6M-follower creator posts 20-35 s [T22]; an indie app account posts 60-100 s at a 2.9k median [T20]. Most big posts in both samples run under 35 s, with no controlled test.
+- Length has no clear winner. Claims: 30-60 s [X7], 90 s or less [X6]. A sample of Reels by length showed no steady trend [IS1, I17, I18]. Most big posts in the samples run under 35 s, with no controlled test.
 
 ### Captions and CTA
 
@@ -184,7 +184,7 @@ HyperFrames covers frame 0 and the first 2 seconds of a video (`references/types
 ### Frequency
 
 - Consistency over volume. converging, claims [T12, X9, X11, I1]. Claimed cadences: once a week [X9], 3 a week with one pillar per day [T12], 2-3 carousels a week [I1].
-- Numbers: two small app accounts post 3-4 a week at a 1k-3k median [T20, T21]; a 7.6M-follower creator posts about 4 a day [T22]. No cause shown.
+- Small app accounts post a few times a week; large creators post daily or more [T20, T21, T22]. No cause shown.
 - Start with 3-5 pillars, run a one-month control month, then rank the pillars. single [T12]
 - Post the video that feels too low quality. single [T2]
 
@@ -211,7 +211,7 @@ HyperFrames covers frame 0 and the first 2 seconds of a video (`references/types
 
 ### Short video
 
-- Reels seem to reward repeating a proven template: the same "set this up for more reach" reel ran on 4 accounts at 3.9M-58.4M plays. single observation [I17, I18]
+- Reels seem to reward repeating a proven template: the same "set this up for more reach" reel ran on several accounts with millions of plays. single observation [I17, I18]
 - Trending audio with niche value. single, caption only [T25]
 - Settings and non-follower reach dominate Reels advice: a popular topic, not tested advice [I20].
 - Cover frame: no evidence.
@@ -225,14 +225,14 @@ HyperFrames covers frame 0 and the first 2 seconds of a video (`references/types
 - Intro of 10-45 s, 25 s or less for the most popular. single [Y1]
 - Show effort early. single [Y1]
 - Chapters in the description. converging as practice [Y2, Y5, Y7, Y13, Y10]; no numbers on their effect.
-- Demo plan: what it does, the problem it solves, how it works, CTA; record the screen; add annotations and captions. single, a vendor tutorial [Y10]. Explainer order: intro, problem, use case, CTA. single [I23]. Numbers: a 22 s polished SaaS demo had 54,181 views [Y11]; most recent "AI-made demo" tutorials had under 1,000.
+- Demo plan: what it does, the problem it solves, how it works, CTA; record the screen; add annotations and captions. single, a vendor tutorial [Y10]. Explainer order: intro, problem, use case, CTA. single [I23]. A short polished demo did well [Y11]; most recent "AI-made demo" tutorials did not.
 - Length: advice videos in one search ran 184-870 s, median about 6 min. Not a measure of ideal length.
 
 ### Audio
 
 Evidence is thin.
 
-- A clip of about 15 s worked in one reported case: one 15 s Short got 2.5M views. single, vendor self-report [Y12]
+- A clip of about 15 s worked in one reported case: one 15 s Short did very well. single, vendor self-report [Y12]
 - Hook the first 30 s of a video podcast, lead with the point, feature the guest, state the value. single [Y13]
 - Captions help. converging from short-video advice [T2, X6]; nothing audiogram-specific.
 - Clip-editing tutorials draw views [Y14]: that shows demand, not what works.
