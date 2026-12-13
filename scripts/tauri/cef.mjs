@@ -55,7 +55,8 @@ export async function installCef(app, target) {
   if (!archives[target]) return;
   const [platform, digest] = archives[target];
   const dist = await distribution(platform, digest);
-  const output = join(cache, 'target');
+  // MSVC needs room for CMake's long libcef_dll_wrapper object names.
+  const output = windows ? join(process.env.LOCALAPPDATA || homedir(), 'tw-cef') : join(cache, 'target');
   const release = join(output, target, 'release');
   const env = { ...process.env, CEF_PATH: dist };
   if (windows) {

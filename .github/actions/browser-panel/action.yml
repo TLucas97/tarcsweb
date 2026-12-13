@@ -15,6 +15,10 @@ runs:
       run: |
         set -euo pipefail
         runtime=desktop/browser-host/runtime
+        # CEF can use Chrome's sandbox helper when Ubuntu restricts user namespaces.
+        if [[ "$RUNNER_OS" == Linux && -u /opt/google/chrome/chrome-sandbox ]]; then
+          export CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox
+        fi
         engines=(chrome)
         if [[ "$RUNNER_OS" != macOS ]]; then
           engines=(cef failed-start chrome)

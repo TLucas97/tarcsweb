@@ -1473,13 +1473,12 @@ class BrowserHost {
         this.track(chrome, true);
         let log = '';
         chrome.stderr!.on('data', d => (log = (log + d).slice(-4000)));
-        const stopped = () => {
+        chrome.once('error', e => !stale() && this.fail(`CEF failed to start: ${e.message}`, true));
+        chrome.once('close', (code, sig) => {
           if (stale()) return;
-          console.log('browser: CEF stopped', tail(log));
+          console.log(`browser: CEF stopped (${sig ?? `exit code ${code}`})`, log.trim());
           this.fail('The CEF browser stopped.', true);
-        };
-        chrome.once('exit', stopped);
-        chrome.once('error', stopped);
+        });
         const { memfd } = await host.ready;
         if (stale()) return;
         if (memfd) r.surface = { memfd, socket: `/proc/${chrome.pid}/cwd/events` };
