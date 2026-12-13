@@ -15,9 +15,12 @@ runs:
       run: |
         set -euo pipefail
         runtime=desktop/browser-host/runtime
-        # CEF can use Chrome's sandbox helper when Ubuntu restricts user namespaces.
-        if [[ "$RUNNER_OS" == Linux && -u /opt/google/chrome/chrome-sandbox ]]; then
-          export CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox
+        if [[ "$RUNNER_OS" == Linux && -f /etc/apparmor.d/abi/4.0 ]] && sudo aa-enabled --quiet; then
+          profile=tarcsweb-browser-host
+          host=$(realpath "$runtime/browser-host")
+          sed "s|/usr/lib/tarcsweb/app/$runtime/browser-host|\"$host\"|" "$GITHUB_WORKSPACE/src-tauri/linux/$profile" |
+            sudo tee "/etc/apparmor.d/$profile"
+          sudo apparmor_parser -r "/etc/apparmor.d/$profile"
         fi
         engines=(chrome)
         if [[ "$RUNNER_OS" != macOS ]]; then

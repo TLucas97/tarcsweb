@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    remove|purge) ;;
+    *) exit 0 ;;
+esac
+profile=/etc/apparmor.d/tarcsweb-browser-host
+[ -f "$profile" ] || exit 0
+if command -v apparmor_parser >/dev/null && aa-enabled --quiet; then
+    apparmor_parser -R "$profile" || echo "Could not unload $profile" >&2
+fi
+rm "$profile"

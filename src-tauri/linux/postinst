@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+
+# Older AppArmor parsers cannot read userns rules during boot.
+[ "$1" = configure ] && [ -f /etc/apparmor.d/abi/4.0 ] || exit 0
+profile=/etc/apparmor.d/tarcsweb-browser-host
+install -m 0644 /usr/share/tarcsweb/tarcsweb-browser-host "$profile"
+if command -v apparmor_parser >/dev/null && aa-enabled --quiet; then
+    apparmor_parser -r "$profile" || echo "Could not load $profile" >&2
+fi

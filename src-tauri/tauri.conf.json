@@ -24,8 +24,11 @@
     "linux": {
       "appimage": { "bundleMediaFramework": true },
       "deb": {
-        "recommends": ["libxcb1", "libxkbcommon0", "libxkbcommon-x11-0", "libasound2 | libasound2t64", "libvulkan1"],
+        "recommends": ["libxcb1", "libxkbcommon0", "libxkbcommon-x11-0", "libasound2 | libasound2t64", "libvulkan1", "libnss3"],
+        "postInstallScript": "linux/postinst",
+        "postRemoveScript": "linux/postrm",
         "files": {
+          "/usr/share/tarcsweb/tarcsweb-browser-host": "linux/tarcsweb-browser-host",
           "/usr/share/applications/dev.tarcsweb.gpui.desktop": "linux/dev.tarcsweb.gpui.desktop"
         }
       }
