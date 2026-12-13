@@ -2,7 +2,7 @@ import type { CanUseTool, PermissionResult } from '@anthropic-ai/claude-agent-sd
 import type { Mode, ServerEvent } from '../protocol.ts';
 import { summarizeFor, verbOf } from '../tools.ts';
 import { oneLine } from '../text.ts';
-import { after, before } from './gate.ts';
+import { after, before, plainReadOnly } from './gate.ts';
 import { GUEST_API, GUEST_API_PT, runScript } from './sandbox.ts';
 import { say } from '../modelText.ts';
 import { tr } from '../i18n.ts';
@@ -10,6 +10,7 @@ import { accountEnv, nestedClaude, outsideAccountPath } from '../claudeAccounts.
 import { basename } from 'node:path';
 import { execute, normalize, SHELL } from './tools.ts';
 import type { GateContext, InnerCall, InnerData, InnerTool, RunLimits } from './types.ts';
+import type { CodeCommand, CodeExit } from '../agents.ts';
 import { INNER_TOOLS } from './types.ts';
 
 export const CODE_TOOL_NAME = 'code';
@@ -55,7 +56,9 @@ export type CodeReply = { text: string; isError: boolean };
 export type CodeBroker = (args: CodeArgs, callId: string | undefined, signal: AbortSignal | undefined) => Promise<CodeReply>;
 
 export type CodeHost = {
+  readOnly?: () => boolean;
   accountId: () => string;
+  tabId: () => string;
   cwd: () => string;
   mode: () => Mode;
   hookRewrites: () => boolean;
@@ -63,6 +66,8 @@ export type CodeHost = {
   transcriptPath: () => Promise<string>;
   push: (e: ServerEvent) => void;
   askTool: (tool: string, input: Record<string, unknown>, opts: Parameters<CanUseTool>[2]) => Promise<PermissionResult>;
+  // Shell commands the turn waits on, so long ones show in Processes, where stop kills just that command.
+  command?: (id: string, cmd: CodeCommand) => { output: (chunk: string) => void; end: (r: CodeExit) => void };
 };
 
 const CPU_MS = 30_000;
@@ -81,7 +86,8 @@ function failure(tool: InnerTool, data: InnerData) {
 
 // One mcp__app__code call: the program runs in the sandbox; each inner call is gated, run and shown as its own row.
 export function codeBroker(host: CodeHost): CodeBroker {
-  return async ({ code, timeout }, callId, outer) => {
+  return async ({ code, timeout, description }, callId, outer) => {
+    const readOnly = host.readOnly?.();
     const ctl = new AbortController();
     const stop = () => ctl.abort();
     if (outer?.aborted) return { text: say('The program was stopped before it started.', 'O programa foi parado antes de começar.'), isError: true };
@@ -134,14 +140,34 @@ export function codeBroker(host: CodeHost): CodeBroker {
         throw new Error(decision.message);
       }
       const ran = normalize({ ...first, input: decision.input }, ctx.cwd);
+      // Check the command after any hook rewrites, even in bypass mode.
+      if (readOnly && ran.tool === 'Bash' && (typeof ran.input.command !== 'string'
+        || !await plainReadOnly(ran.input.command, ctx.cwd, ctx.accountId).catch(() => false))) {
+        throw new Error(say('Only local reads are allowed this turn.', 'Neste turno só são permitidas leituras locais.'));
+      }
       if (ran.tool === 'Bash' && host.accountId() !== 'main' && nestedClaude(ran.input.command)) throw new Error(tr('Start Claude from this account’s session instead of the terminal.'));
-      const outside = await outsideAccountPath(host.accountId(), ctx.cwd, ctx.cwd, ran.tool, ran.input);
+      const outside = await outsideAccountPath(host.accountId(), ctx.cwd, ctx.cwd, ran.tool, ran.input, host.tabId(), host.sessionId());
       if (outside) {
         const permission = await host.askTool(ran.tool, ran.input, { signal: ctl.signal, requestId: ran.id, toolUseID: ran.id, title: tr('Outside account folders: {path}', { path: outside }) });
         if (permission.behavior === 'deny') throw new Error(permission.message);
       }
       host.push(row(ran));
-      const out = await execute(ran, ctx.cwd, ctl.signal, decision.searchPathAllowed, accountEnv(host.accountId()));
+      // A shell command gets its own stop, so the Processes panel can end it while the program goes on.
+      const own = ran.tool === 'Bash' ? new AbortController() : null;
+      const track = own && host.command?.(ran.id, {
+        command: String(ran.input.command ?? ''), cwd: ctx.cwd, callId,
+        label: (typeof ran.input.description === 'string' && ran.input.description) || description || null,
+        stop: () => own.abort(),
+      });
+      const signal = own ? AbortSignal.any([ctl.signal, own.signal]) : ctl.signal;
+      const out = await execute(ran, ctx.cwd, signal, decision.searchPathAllowed, accountEnv(host.accountId()), track?.output);
+      if (track && 'exitCode' in out.data) {
+        track.end({ exit: out.data.exitCode, interrupted: out.data.interrupted, ...(out.isError && !out.data.interrupted && out.data.stderr ? { error: out.data.stderr } : {}) });
+      }
+      if (own?.signal.aborted && !ctl.signal.aborted) {
+        host.push({ type: 'tool-result', id: ran.id, error: tr('Stopped'), parent: base });
+        throw new Error(say('The user stopped this command from the Processes panel.', 'O usuário parou este comando pelo painel Processos.'));
+      }
       const skipped = decision.searchNote?.();
       if (skipped) notes.push(skipped);
       const post = await after(ran, ran.input, out, ctx);

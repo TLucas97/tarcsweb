@@ -160,6 +160,8 @@ impl Chooser {
                     return;
                 }
                 if matches!(self.step, Step::Connecting) {
+                    // Asked on purpose: keep asking unless the user ticks the box.
+                    self.remember = settings.ask_engine != Some(true);
                     self.engines = settings
                         .engines
                         .unwrap_or_default()

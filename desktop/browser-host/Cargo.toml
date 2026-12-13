@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "browser-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+libc = "0.2"
+cef = "=158.1.1"
+serde_json = "1"
+
+[profile.dev]
+debug = 0
+incremental = false

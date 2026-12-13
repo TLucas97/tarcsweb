@@ -8,15 +8,30 @@ export const CACHE = join(homedir(), '.cache', 'visual')
 
 // The page colors model CSS paints with; tarcsweb's web/src/frameDoc.ts keeps the same values.
 // :where() keeps them at zero specificity, so a page's own :root tokens win.
-const PAGE_TOKENS = `:where(:root){color-scheme:light;--bg:#fff;--ink:#1d2520;--muted:#5f6561;--faint:#9aa19c;--line:#e4e4e0;--tint:#f4f2ef;--accent:#3b7a57;--bad:#9a4b3c}
-:where(:root[data-theme=dark]){color-scheme:dark;--bg:#262420;--ink:#dcd7cc;--muted:#a09b8f;--faint:#7d786d;--line:#46433c;--tint:#32302a;--accent:#8fae8c;--bad:#d08a80}
-:where(:root[data-theme=dark][data-skin=carbon]){--bg:#111316;--ink:#d5d9de;--muted:#8a919a;--faint:#6e757f;--line:#2b2f35;--tint:#1c1f24;--accent:#9cc0d6;--bad:#d4898a}`
+const PAGE_TOKENS = `:where(:root){color-scheme:light;--bg:#fff;--ink:#1d2520;--muted:#5f6561;--faint:#9aa19c;--line:#e4e4e0;--tint:#f4f2ef;--accent:#3b7a57;--bad:#9a4b3c;--ok:#3f7a45;--warn:#8a5a00}
+:where(:root[data-theme=dark]){color-scheme:dark;--bg:#262420;--ink:#dcd7cc;--muted:#a09b8f;--faint:#7d786d;--line:#46433c;--tint:#32302a;--accent:#8fae8c;--bad:#d08a80;--ok:#8fae8c;--warn:#d9a441}
+:where(:root[data-theme=dark][data-skin=carbon]){--bg:#111316;--ink:#d5d9de;--muted:#8a919a;--faint:#6e757f;--line:#2b2f35;--tint:#1c1f24;--accent:#9cc0d6;--bad:#d4898a;--ok:#8db59a;--warn:#d0a85a}`
 
 // A themed render (tarcsweb) paints with the tokens; without a theme it keeps the old white base, as the terminal does.
 const baseCss = themed => `${PAGE_TOKENS}
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;height:100%;background:${themed ? 'var(--bg)' : '#ffffff'};color:${themed ? 'var(--ink)' : '#1a1a1a'};overflow:hidden}
 body{padding:16px;font:18px/1.45 "Atkinson Hyperlegible",system-ui,sans-serif}`
+// fit: "content" pages grow with their content instead of filling a fixed canvas (tarcsweb's frameDoc.ts FIT_HEAD).
+const FIT_CSS = 'html,body{height:auto;min-height:0}'
+// The page's natural height: the base pins html/body to the canvas, so lift that for the read and put it back.
+const measureHeight = `(() => {
+  const r = document.documentElement, b = document.body
+  // Keep the author's own inline height styles, so the capture matches the checked layout.
+  const kept = [r, b].map(e => e.style.cssText)
+  for (const e of [r, b]) { e.style.setProperty('height', 'auto', 'important'); e.style.setProperty('min-height', '0', 'important') }
+  const h = Math.max(r.getBoundingClientRect().height, b.getBoundingClientRect().height, b.scrollHeight)
+  ;[r, b].forEach((e, i) => { e.style.cssText = kept[i] })
+  return Math.ceil(h)
+})()`
+// Height bounds of a fit: "content" frame, rows 4 to 60.
+const FIT_MIN = 76
+const FIT_MAX = 1140
 const THEMES = new Set(['light', 'dark', 'carbon'])
 // The blank page behind the document, per theme: --bg.
 const CANVAS_BG = { light: { r: 255, g: 255, b: 255, a: 1 }, dark: { r: 38, g: 36, b: 32, a: 1 }, carbon: { r: 17, g: 19, b: 22, a: 1 } }
@@ -153,11 +168,11 @@ export function findChromium(explicit) {
 
 // The agent's HTML with the base stylesheet placed first, so its own CSS wins; theme sets data-theme on <html>,
 // and carbon, a skin over dark as in tarcsweb, adds data-skin.
-export function compose(html, title, theme) {
+export function compose(html, title, theme, fit = false) {
   const themed = THEMES.has(theme)
   const dataset = theme === 'carbon' ? `.theme='dark';document.documentElement.dataset.skin='carbon'` : `.theme='${theme}'`
   const mark = themed ? `<script>document.documentElement.dataset${dataset}</script>` : ''
-  const head = `<meta charset="utf-8"><title>${(title ?? 'visual').replace(/</g, '&lt;')}</title><style id="visual-base">${baseCss(themed)}</style>${mark}`
+  const head = `<meta charset="utf-8"><title>${(title ?? 'visual').replace(/</g, '&lt;')}</title><style id="visual-base">${baseCss(themed)}${fit ? FIT_CSS : ''}</style>${mark}`
   if (/<head[\s>]/i.test(html)) return html.replace(/<head(\s[^>]*)?>/i, match => `${match}${head}`)
   if (/<html[\s>]/i.test(html)) return html.replace(/<html(\s[^>]*)?>/i, match => `${match}<head>${head}</head>`)
   return `<!doctype html><html><head>${head}</head><body>${html}</body></html>`
@@ -351,16 +366,17 @@ export class Renderer {
     writeFileSync(path, Buffer.from(data, 'base64'))
   }
 
-  write(id, html, title, theme) {
+  write(id, html, title, theme, fit) {
     mkdirSync(CACHE, { recursive: true })
     const file = join(CACHE, `${id}.html`)
-    writeFileSync(file, compose(html, title, theme))
+    writeFileSync(file, compose(html, title, theme, fit))
     return file
   }
 
   // The settled page, or its state at `durationMs`, saved as `<id>.png`. theme: tarcsweb's page theme; none keeps the light base.
-  async render({ id, html, title, width, height, durationMs, settleMs = 200, checkLayout, theme }) {
-    const file = this.write(id, html, title, theme)
+  // fit: the canvas height follows the content (clamped), so the PNG shows the whole page. contentHeight comes back either way.
+  async render({ id, html, title, width, height, durationMs, settleMs = 200, checkLayout, theme, fit = false }) {
+    const file = this.write(id, html, title, theme, fit)
     const png = join(CACHE, `${id}.png`)
     const page = await this.openPage(width, height, theme)
     try {
@@ -376,8 +392,17 @@ export class Renderer {
         const failed = found.exceptionDetails && `layout check failed: ${found.exceptionDetails.exception?.description ?? found.exceptionDetails.text}`
         page.problems.push(...(failed ? [failed] : (found.result?.value ?? [])))
       }
+      const measured = await page.cdp.send('Runtime.evaluate', { expression: measureHeight, returnByValue: true }, page.sessionId).catch(() => undefined)
+      const contentHeight = Number(measured?.result?.value) || 0
+      let shotHeight = height
+      if (fit && contentHeight) {
+        shotHeight = Math.min(FIT_MAX, Math.max(FIT_MIN, contentHeight))
+        if (contentHeight > FIT_MAX) page.problems.push(`layout: content is ${contentHeight}px tall, past the ${FIT_MAX}px a fit: "content" card shows; the bottom is cut`)
+        await page.cdp.send('Emulation.setDeviceMetricsOverride', { width, height: shotHeight, deviceScaleFactor: 1, mobile: false }, page.sessionId)
+        await sleep(50)
+      }
       await this.capture(page, png)
-      return { html: file, png, problems: [...new Set(page.problems)] }
+      return { html: file, png, problems: [...new Set(page.problems)], contentHeight, width, height: shotHeight }
     } finally {
       await page.close()
     }

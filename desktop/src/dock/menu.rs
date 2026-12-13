@@ -1,7 +1,7 @@
 use super::{ChromeMenu, basename, chrome_icon};
 use crate::{
     i18n::{tr, trf},
-    protocol::{ClientMessage, DockState, HandoffPhase, PastSession, Provider, RemoteStateState, SessionKind, SessionSummary, WorkRoot},
+    protocol::{ClientMessage, DockState, HandoffPhase, PastSession, Provider, RemoteStateState, SessionSummary, WorkRoot},
     shell::Desktop,
     theme::dialog::KitDisabled as _,
 };
@@ -16,7 +16,6 @@ use gpui_component::{
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
 };
 use gpui_kit_assets::IconName;
-use std::cell::Cell;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RenameSpot {
@@ -107,7 +106,6 @@ struct SessionTitle {
     width: Pixels,
     font_size: Pixels,
     editable: bool,
-    commander: bool,
     editing: Option<Entity<InputState>>,
     focus: FocusHandle,
     palette: crate::theme::Palette,
@@ -140,7 +138,7 @@ impl RenderOnce for RemoteActivity {
 
 impl RenderOnce for SessionTitle {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        let Self { id, name, width, font_size, editable, commander, editing, focus, palette, desktop } = self;
+        let Self { id, name, width, font_size, editable, editing, focus, palette, desktop } = self;
         if let Some(input) = editing {
             // Web `.ttl-nm`: soft fill, radius 6, 6px sides pulled out by -6px, 80px to min(560px, 36vw).
             let max = px(560.).min(window.viewport_size().width * 0.36).min(width).max(px(80.));
@@ -151,7 +149,7 @@ impl RenderOnce for SessionTitle {
         }
         let heading = div().id("session-title").role(Role::Heading).max_w(width).truncate()
             .text_size(font_size).font_weight(gpui::FontWeight::BOLD).child(name.clone());
-        if commander || !editable {
+        if !editable {
             return heading.into_any_element();
         }
         Button::new("rename-title").cursor_pointer()
@@ -435,40 +433,11 @@ impl Desktop {
                         width: max_width,
                         font_size: px(12.),
                         editable: self.can_write(),
-                        commander: session.kind == Some(SessionKind::Commander),
                         editing,
                         focus: self.rename_title_focus.clone(),
                         palette: self.palette,
                         desktop: cx.weak_entity(),
                     }))
-                    .child(
-                        div().relative().child(
-                        Button::new("session-menu").cursor_pointer()
-                            .when_some(self.dock_motion.chrome_trigger(&ChromeMenu::App), |button, focus| button.track_focus(focus))
-                            .xsmall()
-                            .ghost()
-                            .w(px(20.))
-                            .child(self.chrome_chevron(ChromeMenu::App, 180, 9., cx)
-                                .text_color(self.palette.muted.opacity(0.7)))
-                            .when(self.dock_motion.menu_open(&ChromeMenu::App), |button| {
-                                button.bg(self.palette.soft)
-                            })
-                            .accessibility_label(tr("Session tools"))
-                            .on_click(cx.listener(|app, event: &gpui::ClickEvent, window, cx| {
-                                let at = app.dock_motion.app_menu_anchor.get()
-                                    .unwrap_or_else(|| point(event.position().x, event.position().y + px(18.)));
-                                app.toggle_chrome_menu(
-                                    ChromeMenu::App,
-                                    at,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                        ).child(gpui::canvas({
-                            let anchor = self.dock_motion.app_menu_anchor.clone();
-                            move |bounds, _, _| anchor.set(Some(point(bounds.center().x, bounds.bottom() + px(8.))))
-                        }, |_, _, _, _| {}).absolute().inset_0()),
-                    )
                     .children(branch.filter(|_| viewport >= px(400.)).map(|branch| {
                         let repo = basename(selected.map_or_else(|| super::folder_path(session), |root| root.path.as_str()));
                         let tooltip = format!("{repo} · {branch}");
@@ -481,7 +450,7 @@ impl Desktop {
                             .text_size(self.text_scale.size(crate::theme::TypeRole::Meta))
                             .text_color(self.palette.muted)
                             .font_family(crate::theme::CODE_FONT)
-                            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
+                            .tooltip(move |window, cx| crate::theme::Tip::new(tooltip.clone()).build(window, cx))
                             .child(div().min_w_0().truncate().child(repo.to_owned()))
                             .child(div().flex_none().text_color(self.palette.faint)
                                 .child(chrome_icon(IconName::GitBranch).size(px(12.))))
@@ -552,7 +521,7 @@ impl Desktop {
         };
         let action = |label, on| {
             let session_id = session_id.clone();
-            Button::new(label).cursor_pointer().ghost().small().h(px(28.)).rounded(px(7.))
+            Button::new(label).cursor_pointer().ghost().small().h(px(32.)).px(px(12.)).rounded(px(7.))
                 .label(tr(label)).disabled(!self.can_write())
                 .on_click(cx.listener(move |app, _, window, cx| {
                     if app.can_write() && app.request(ClientMessage::RemoteControl { session_id: session_id.clone(), on }) && !on {
@@ -578,7 +547,7 @@ impl Desktop {
                     .rounded(px(8.)).bg(p.soft)
                     .child(div().id("remote-address").flex_1().min_w_0().truncate()
                         .font_family(crate::theme::CODE_FONT).text_size(px(12.))
-                        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
+                        .tooltip(move |window, cx| crate::theme::Tip::new(tooltip.clone()).build(window, cx))
                         .child(url.trim_start_matches("https://").to_owned()))
                     .child(Button::new("copy-remote-address").cursor_pointer().ghost().small().size(px(26.))
                         .icon(IconName::Copy).tooltip(tr("Copy link")).accessibility_label(tr("Copy link"))
@@ -589,7 +558,7 @@ impl Desktop {
                 .children(failed.then(|| action("Try again", true).bg(p.fill).text_color(p.on_fill)))
                 .children(remote.url.as_ref().filter(|_| !failed).map(|url| {
                     let url = url.clone();
-                    Button::new("open-remote").cursor_pointer().ghost().small().h(px(28.)).rounded(px(7.))
+                    Button::new("open-remote").cursor_pointer().ghost().small().h(px(32.)).px(px(12.)).rounded(px(7.))
                         .bg(p.fill).text_color(p.on_fill).label(tr("Open"))
                         .on_click(cx.listener(move |app, _, window, cx| {
                             cx.open_url(&url);
@@ -669,10 +638,12 @@ impl Desktop {
                 }
                 app.dock_motion.menu_armed = None;
                 app.close_chrome_menu(window, cx);
-                if app.stress.is_none() && app.request(message.clone())
-                    && let ClientMessage::Close { session_id } = &message
-                {
-                    app.dock_motion.last_closed = Some(session_id.clone());
+                if let ClientMessage::Close { session_id, .. } = &message {
+                    if app.stress.is_none() {
+                        app.send_close(session_id.clone(), window, cx);
+                    }
+                } else if app.stress.is_none() {
+                    app.request(message.clone());
                 }
                 cx.notify();
             }))
@@ -712,7 +683,7 @@ impl Desktop {
                 IconName::Close,
                 Some("alt W"),
                 ("Stops it here; the history stays", "Click again. Its turn and agents stop"),
-                ClientMessage::Close { session_id: id.clone() },
+                ClientMessage::Close { session_id: id.clone(), unpair: Some(false) },
             ))
             .child(action(
                 "Rename",
@@ -819,6 +790,12 @@ impl Desktop {
                 let id = id.clone();
                 move |app, window, cx| app.open_link(id.clone(), window, cx)
             }))
+            .map(|menu| {
+                let id = id.to_owned();
+                menu.child(self.chrome_menu_row("Pair sessions", IconName::ExternalLink, None, None, enabled, cx, move |app, window, cx| {
+                    app.open_pair_dialog(&id, window, cx);
+                }))
+            })
             .when(!self.store.links.contains_key(id), |menu| menu.children(
                 self.store.roster.iter().filter(|source| source.id != *id).filter_map(|source| {
                     let Some(crate::protocol::LinkState::Case3 { peer, .. }) = self.store.links.get(&source.id) else {
@@ -978,7 +955,7 @@ impl Desktop {
                     }).collect::<Vec<_>>().join("\n"),
                 }
             }).unwrap_or_default();
-            kit::compact_frame(dialog, 760., p, window)
+            kit::compact_frame(dialog, 760., p, window, cx)
                 .child(kit::titled_body(tr("Shared group summary"), p)
                     .child(div().id("dock-group-summary").role(Role::Document).aria_label(tr("Shared group summary"))
                         .max_h((window.viewport_size().height - px(160.)).max(px(100.)))
@@ -987,9 +964,7 @@ impl Desktop {
     }
 
     pub(crate) fn confirm_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let opened = self.begin_dialog_scrim(0.10, cx);
-        let height = std::rc::Rc::new(Cell::new(px(139.)));
-        let first = Cell::new(true);
+        self.begin_dialog_scrim(0.10, cx);
         let p = self.palette;
         // Quitting drops an owned server (SIGTERM to its group); an attached one keeps running.
         let owned = match self.store.connection {
@@ -1004,22 +979,6 @@ impl Desktop {
         let quit_focus = cx.focus_handle();
         window.open_dialog(cx, move |dialog, window, cx| {
             use gpui::InteractiveElement as _;
-            if first.replace(false) {
-                let opened = opened.clone();
-                window.on_next_frame(move |window, _| {
-                    opened.set(Some(std::time::Instant::now()));
-                    window.refresh();
-                });
-            }
-            let elapsed = opened.get().map_or(0., |start| start.elapsed().as_secs_f32() * 1000.);
-            let reduced = cx.reduce_motion();
-            if !reduced && elapsed < 160. {
-                window.on_next_frame(|window, _| window.refresh());
-            }
-            let opacity = if reduced { 1. } else { super::css_ease((elapsed / 140.).min(1.)) };
-            let shift = if reduced { 0. } else { 4. * (1. - super::css_out((elapsed / 160.).min(1.))) };
-            let measured = height.clone();
-            let top = (window.viewport_size().height - height.get()) / 2. - px(shift);
             let work = app
                 .upgrade()
                 .and_then(|app| app.read(cx).panel_ui.quit_work.clone());
@@ -1084,25 +1043,23 @@ impl Desktop {
             let can_quit = owned != Some(true) || work.is_some() || !checking;
             // The dialog maps Enter to Confirm before the focused button sees it, so act for that button here.
             let (on_cancel, on_quit) = (cancel_focus.clone(), quit_focus.clone());
-            dialog
+            let width = px(460.).min(window.viewport_size().width - px(32.));
+            crate::theme::dialog::present(dialog, window, cx)
                 .on_ok(move |_, window, _| {
                     if on_quit.is_focused(window) && can_quit {
                         window.remove_window();
                     }
                     on_cancel.is_focused(window)
                 })
-                .entrance(gpui_component::dialog::DialogEntrance::None)
                 .close_button(false)
-                .margin_top(top.max(px(24.)))
-                .width(px(460.).min(window.viewport_size().width - px(32.)))
+                .width(width)
                 .bg(gpui::black().opacity(0.))
-                .border_color(p.line.opacity(opacity))
+                .border_color(p.line)
                 .p(px(0.))
                 .rounded(px(14.))
                 .child(
                     div()
                         .relative()
-                        .opacity(opacity)
                         .bg(p.surface)
                         .rounded(px(14.))
                         .flex()
@@ -1152,19 +1109,6 @@ impl Desktop {
                                         .kit_disabled(!can_quit)
                                         .on_click(|_, window, _| window.remove_window()),
                                 ),
-                        )
-                        .child(
-                            gpui::canvas(
-                                move |bounds, window, _| {
-                                    let next = bounds.size.height + px(2.);
-                                    if measured.replace(next) != next {
-                                        window.refresh();
-                                    }
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .inset_0(),
                         ),
                 )
         });
@@ -1276,8 +1220,11 @@ impl Desktop {
             });
         let message = ClientMessage::Close {
             session_id: id.clone(),
+            unpair: Some(false),
         };
-        if busy {
+        if self.paired_target(&id) {
+            self.send_close(id, window, cx);
+        } else if busy {
             self.confirm_session_change(
                 "Stop and close session?",
                 "Its turn and agents will stop. The history stays.",
@@ -1293,8 +1240,41 @@ impl Desktop {
         }
     }
 
-    pub(super) fn close_tab_direct(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn paired_target(&self, id: &str) -> bool {
+        self.store.roster.iter().any(|session| session.id == id && matches!(session.pair, Some(crate::protocol::pairing::Pair::Target { .. })))
+    }
+
+    /// Web `closeSession`: a paired target asks whether to keep its pairing; anything else closes now.
+    pub(crate) fn send_close(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.paired_target(&id) {
+            if self.request(ClientMessage::Close { session_id: id.clone(), unpair: Some(false) }) {
+                self.dock_motion.last_closed = Some(id);
+            }
+            cx.notify();
+            return;
+        }
+        let desktop = cx.weak_entity();
+        let close = move |unpair: bool| {
+            let (desktop, id) = (desktop.clone(), id.clone());
+            move |_: &mut Window, cx: &mut gpui::App| {
+                let _ = desktop.update(cx, |app, cx| {
+                    if app.stress.is_none() && app.request(ClientMessage::Close { session_id: id.clone(), unpair: Some(unpair) }) {
+                        app.dock_motion.last_closed = Some(id.clone());
+                    }
+                    cx.notify();
+                });
+            }
+        };
+        crate::theme::dialog::confirm_or(window, cx, self.palette, tr("Close this paired session?"), None,
+            tr("Keep pairing"), close(false), tr("Unpair"), close(true));
+    }
+
+    pub(super) fn close_tab_direct(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.stress.is_some() || !self.store.connected() {
+            return;
+        }
+        if self.paired_target(id) {
+            self.send_close(id.to_owned(), window, cx);
             return;
         }
         let busy = self.store.roster.iter().find(|session| session.id == id)
@@ -1311,7 +1291,7 @@ impl Desktop {
         } else {
             self.dock_motion.tab_close_armed = None;
             self.dock_motion.tab_close_timer = None;
-            if self.request(ClientMessage::Close { session_id: id.to_owned() }) {
+            if self.request(ClientMessage::Close { session_id: id.to_owned(), unpair: Some(false) }) {
                 self.dock_motion.last_closed = Some(id.to_owned());
             }
         }

@@ -4,7 +4,7 @@ use crate::{
     conversation::Transcript,
     protocol::{
         ClientMessage, DockState, Folder, GroupState, HeadsUp, Panel, PanelPatch, PastSession,
-        PinnedAsk, SeqEvent, ServerEvent, ServerMessage, ServerMessageMapCutTurn, SessionKind,
+        PinnedAsk, SeqEvent, ServerEvent, ServerMessage, ServerMessageMapCutTurn,
         SessionSummary, Settings, SettingsView, TerminalSession, Toast, ToolDetail, UiNode,
     },
 };
@@ -70,6 +70,7 @@ impl SessionState {
         self.loaded_events += page_len;
         self.older = older;
         let mut page = Transcript::default();
+        page.root = self.transcript.root.clone();
         for event in &events {
             if let Some(index) = page.apply_at(&event.body, event.at) {
                 page.rows[index].first_seq.get_or_insert(event.seq);
@@ -120,8 +121,8 @@ impl SessionState {
 #[derive(Default)]
 pub struct Notifications {
     pub heads_ups: Vec<HeadsUp>,
+    pub pairs: Vec<crate::protocol::pairing::PairRow>,
     pub group_asks: Vec<PinnedAsk>,
-    pub commander_asks: Vec<PinnedAsk>,
     pub toasts: Vec<Toast>,
     pub dismissed_toasts: HashSet<String>,
     pub cut_turn: Option<ServerMessageMapCutTurn>,
@@ -133,6 +134,7 @@ pub struct Notifications {
 #[derive(Default)]
 pub struct Store {
     pub roster: Vec<SessionSummary>,
+    pub accounts: Vec<crate::protocol::ClaudeAccountView>,
     pub view_roots: HashMap<String, String>,
     pub tab_order: Vec<String>,
     pub recent: VecDeque<String>,
@@ -190,6 +192,18 @@ impl Store {
         self.roster.iter().find(|session| session.id == id)
     }
 
+    pub(crate) fn active_account_id(&self) -> &str {
+        self.selected().and_then(|session| session.account_id.as_deref()).unwrap_or("main")
+    }
+
+    pub(crate) fn past_for_active_account(&self) -> impl Iterator<Item = &PastSession> {
+        self.past_for_account(self.active_account_id())
+    }
+
+    pub(crate) fn past_for_account<'a>(&'a self, account: &'a str) -> impl Iterator<Item = &'a PastSession> {
+        self.past.iter().filter(move |session| session.account_id.as_deref().unwrap_or("main") == account)
+    }
+
     pub fn connected(&self) -> bool {
         matches!(self.connection, ConnectionState::Connected { .. })
     }
@@ -226,6 +240,11 @@ impl Store {
             .map(|(_, session)| session)
             .unwrap_or_default();
         self.leave_session();
+        let mut next = next;
+        next.transcript.root.home.clone_from(&self.home);
+        if let Some(session) = self.roster.iter().find(|session| session.id == id) {
+            next.transcript.root.cwd.clone_from(&session.cwd);
+        }
         self.current = Some(id);
         self.active = next;
     }
@@ -286,6 +305,12 @@ impl Store {
         self.links.retain(|id, _| keep.contains(id.as_str()));
         self.practice.retain(|id, _| keep.contains(id.as_str()));
         roster.sort_by_key(|session| std::cmp::Reverse(session.last_active));
+        // A session selected before the roster listed it learns its folder here.
+        if self.active.transcript.root.cwd.is_empty()
+            && let Some(session) = roster.iter().find(|session| Some(&session.id) == self.current.as_ref())
+        {
+            self.active.transcript.root.cwd.clone_from(&session.cwd);
+        }
         self.roster = roster;
         let order = std::mem::take(&mut self.tab_order);
         self.reorder_tabs(order);
@@ -307,9 +332,7 @@ impl Store {
         self.tab_order = order;
         self.folder_tabs.clear();
         for id in &self.tab_order {
-            if let Some(session) = self.roster.iter().find(|session| &session.id == id)
-                && session.kind != Some(SessionKind::Commander)
-            {
+            if let Some(session) = self.roster.iter().find(|session| &session.id == id) {
                 let folder = session.worktree_repo.as_ref().unwrap_or(&session.cwd);
                 self.folder_tabs
                     .entry(folder.clone())
@@ -333,6 +356,7 @@ impl Store {
                 self.past = sessions;
                 self.past_loaded = true;
                 self.folders = folders;
+                self.active.transcript.root.home.clone_from(&home);
                 self.home = home;
             }
             ServerMessage::Terminal { sessions } => self.terminal = sessions,
@@ -405,9 +429,8 @@ impl Store {
                 usage,
                 handoff,
                 group_asks,
+                pairs,
                 group_ask_order,
-                cmdr,
-                cmdr_order,
                 full,
                 ..
             } => {
@@ -421,16 +444,7 @@ impl Store {
                 notices.working_step = now;
                 notices.compacting = usage.compacting;
                 notices.handoff = handoff;
-                if full {
-                    notices.commander_asks = cmdr.map_or_else(Vec::new, |cmdr| cmdr.asks);
-                } else if let Some(cmdr) = cmdr {
-                    merge_rows(
-                        &mut notices.commander_asks,
-                        cmdr.asks,
-                        cmdr_order.and_then(|order| order.asks),
-                        |pin| &pin.id,
-                    );
-                }
+                notices.pairs = pairs.unwrap_or_default();
                 if full {
                     notices.group_asks = group_asks.unwrap_or_default();
                 } else if group_asks.is_some() || group_ask_order.is_some() {
@@ -506,6 +520,52 @@ fn merge_rows<T>(
             }
         }
         rows.extend(changes.into_values());
+    }
+}
+
+impl SessionSummary {
+    // Agents or background commands still at work after the turn ended; the server leaves dev servers out.
+    pub fn at_background(&self) -> bool {
+        self.background || self.background_procs.is_some()
+    }
+
+    // The session list's word for a stuck call (web: subLabel's "stuck · N min").
+    pub fn stuck_label(&self) -> Option<String> {
+        self.stuck.as_ref().map(|call| crate::i18n::trf("stuck · {time}", &[("time", &run_for(call.since))]))
+    }
+
+    // A background command that exited right after starting; shown once the session is idle.
+    pub fn early_exit_label(&self) -> Option<String> {
+        self.early_exit.as_ref().map(|exit| crate::i18n::trf("{name} exited · code {code}", &[("name", &exit.name), ("code", &(exit.code as i64))]))
+    }
+}
+
+// Seconds under a minute, then minutes; the view redraws when the text would change.
+pub fn run_for(since: f64) -> String {
+    use crate::{display_time, i18n::trf};
+    let now = display_time::now();
+    let seconds = ((now - since).max(0.) / 1000.).floor() as i64;
+    if seconds < 60 {
+        display_time::elapsed(since, now, 1000.);
+        return trf("{n} s", &[("n", &seconds)]);
+    }
+    display_time::elapsed(since, now, 60_000.);
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        trf("{n} min", &[("n", &minutes)])
+    } else {
+        trf("{h} h {m} min", &[("h", &(minutes / 60)), ("m", &(minutes % 60))])
+    }
+}
+
+// What a session runs in the background: agents keep their words, commands get count, name and time.
+pub fn background_title(session: &SessionSummary) -> String {
+    match &session.background_procs {
+        Some(procs) if !session.background => {
+            let key = if procs.count == 1. { "{n} process · {name} · {time}" } else { "{n} processes · {name} · {time}" };
+            crate::i18n::trf(key, &[("n", &(procs.count as i64)), ("name", &procs.name), ("time", &run_for(procs.since))])
+        }
+        _ => crate::i18n::tr("Agents running in the background").to_owned(),
     }
 }
 

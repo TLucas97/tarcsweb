@@ -9,6 +9,7 @@ const ROOTS_MAX = 3;
 const PENDING_MAX = 24;
 const TOOL_CALLS_MAX = 100;
 type Signal = { strong: boolean; at: number };
+export type SavedRoot = { path: string } & Signal;
 type ToolCall = { command: string } | { path: string; strong: boolean };
 
 const real = (path: string | null) => path ? realpath(resolve(path)).catch(() => null) : Promise.resolve(null);
@@ -21,6 +22,8 @@ export class WorkRoots {
   // Only keep inputs relevant to discovery, up to TOOL_CALLS_MAX, until their results arrive.
   private toolCalls = new Map<string, ToolCall>();
   private entries: (WorkRoot & Signal)[] = [];
+  // Saved roots still being checked, so a save during a restore keeps them.
+  private restoring: SavedRoot[] = [];
   private running = false;
   private readonly cwd: string;
   private readonly changed: () => void;
@@ -28,6 +31,24 @@ export class WorkRoots {
   constructor(cwd: string, changed: () => void) {
     this.cwd = cwd;
     this.changed = changed;
+  }
+
+  saved(): SavedRoot[] {
+    const missing = this.restoring.filter((root) => !this.entries.some((entry) => entry.path === root.path));
+    return [...this.entries, ...missing].slice(0, ROOTS_MAX).map(({ path, at, strong }) => ({ path, at, strong }));
+  }
+
+  // Brings back a restarted tab's roots that are still the top of a git checkout.
+  async restore(saved: SavedRoot[]) {
+    this.restoring = saved;
+    const found = await Promise.all(saved.map(async (root) => {
+      const [path, top] = await Promise.all([real(root.path), repoRoot(root.path).then(real)]);
+      return path && path === root.path && path === top ? { ...root, branch: await gitBranch(path) } : null;
+    })).catch(() => []);
+    this.restoring = [];
+    for (const root of found) if (root && !this.entries.some((entry) => entry.path === root.path)) this.entries.push(root);
+    this.entries = this.entries.sort((a, b) => b.at - a.at).slice(0, ROOTS_MAX);
+    this.publish();
   }
 
   refreshBranches() {

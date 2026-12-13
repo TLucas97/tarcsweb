@@ -291,11 +291,9 @@ fn open_websocket(
     request
         .headers_mut()
         .insert("Origin", format!("http://127.0.0.1:{origin_port}").parse()?);
-    if cfg!(target_os = "linux") {
-        request
-            .headers_mut()
-            .insert("x-tarcsweb-client", "gpui".parse()?);
-    }
+    request
+        .headers_mut()
+        .insert("x-tarcsweb-client", "gpui".parse()?);
     let tcp = Socket {
         tcp,
         read_until: None,

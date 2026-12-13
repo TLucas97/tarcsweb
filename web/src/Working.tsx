@@ -2,9 +2,12 @@ import { tr } from './i18n.ts';
 import { useEffect, useRef, useState, type Ref, type RefObject } from 'react';
 import { currentLimits, lastRow, useStore } from './store.ts';
 import { send } from './socket.ts';
-import { reduceMotion, useTicker } from './bits.tsx';
+import { Check, StuckIcon, XIcon, reduceMotion, useTicker } from './bits.tsx';
+import { usePref } from './prefs.ts';
 import { handoffLive } from './handoff.ts';
-import { activityOf, type LedPattern } from './led.tsx';
+import { Led, activityOf, type LedPattern } from './led.tsx';
+import { runFor } from './bgWork.ts';
+import type { SessionSummary } from '../../server/protocol.ts';
 import { Robot, type RobotState } from './robot.tsx';
 import { StripRobot } from './robotStrip.tsx';
 import { Flap } from './flap.tsx';
@@ -45,17 +48,22 @@ function useStrip() {
   return !useNarrow();
 }
 
-function Line({ mode, end, bot, ref }: { mode: Mode; end: End | null; bot: boolean; ref: Ref<HTMLDivElement> }) {
+// thin: robot off. A dot, the clock and Stop on one line; the chat already shows each step, so the step text stays out.
+function Line({ mode, end, bot, ref, thin }: { mode: Mode; end: End | null; bot: boolean; ref: Ref<HTMLDivElement>; thin?: boolean }) {
   const sid = useStore((s) => s.current);
   const step = useStore((s) => (s.current ? s.maps[s.current]?.now : undefined));
   const main = useStore((s) => (s.current ? s.panels[s.current]?.agents.find((a) => a.main) : undefined));
   const resetsAt = useStore((s) => currentLimits(s)?.resetsAt ?? null);
   // Offline, nothing on screen can still be true, so the clock stops and the line says so.
   const offline = useStore((s) => !s.connected);
+  const stuckCall = useStore((s) => s.roster.find((r) => r.id === s.current)?.stuck);
   const now = useTicker(!end && !offline, 1000);
+  // A call past its category's limit replaces the step: how long first, so a long command cannot push it out of view.
+  const stuck = !end && !offline && mode === 'work' ? stuckCall : undefined;
   const text =
     end ? tr(end === 'done' ? 'Done' : 'Stopped on an error')
     : offline ? tr('Reconnecting…')
+    : stuck ? tr('Stuck for {time} · {label}', { time: runFor(now - stuck.since), label: stuck.label })
     : mode === 'limited'
       ? tr('Rate limited') + (resetsAt ? tr(' · resets in {time}', { time: dur(resetsAt - now) }) : '')
       // The line only shows with nothing left to answer, so a "Waiting for" step is from before the click.
@@ -64,15 +72,33 @@ function Line({ mode, end, bot, ref }: { mode: Mode; end: End | null; bot: boole
   const label = end || offline ? text : mode === 'compact' ? tr('Compacting the conversation') : mode === 'limited' ? text : tr('Working');
   // Compacting folds the robot into its wheel; the LED keeps the calm it had before.
   const robot: RobotState = end === 'stopped' ? 'idle' : end ?? (offline ? 'calm' : mode === 'work' ? activityOf(step) : mode === 'compact' ? 'handoff' : 'calm');
+  if (thin) {
+    // Status words (offline, compacting, rate limit, the ending) still show; a plain step does not.
+    const words = !!end || offline || mode !== 'work' || !!stuck;
+    return (
+      <div ref={ref} className={`working thin ${mode}${end ? ` end ${end}` : ''}${stuck ? ' stuck' : ''}`}>
+        <span className="wk-mk" data-end={end ?? undefined} aria-hidden="true">{end === 'error' ? <XIcon /> : end ? <Check /> : stuck ? <StuckIcon /> : <i />}</span>
+        {words && <span className="step" aria-hidden="true">{text}</span>}
+        <span className="sr" role="status">{stuck ? text : label}</span>
+        {!end && running && mode !== 'limited' && <span className="st mono">{clock(now - main.startedAt)}</span>}
+        {!end && !offline && (
+          <button type="button" className="k" title={tr('Stop (Esc)')} aria-label={tr('Stop')} onClick={() => sid && send({ type: 'interrupt', sessionId: sid })}>
+            <kbd>esc</kbd>{tr('stop')}
+          </button>
+        )}
+      </div>
+    );
+  }
   return (
-    <div ref={ref} className={`working ${mode}${end ? ` end ${end}` : ''}`}>
+    <div ref={ref} className={`working ${mode}${end ? ` end ${end}` : ''}${stuck ? ' stuck' : ''}`}>
       {bot && <Robot size={SIZE} state={robot} led={!end && mode === 'compact' ? 'calm' : undefined} lead working />}
+      {stuck && <span className="wk-stuck" aria-hidden="true"><StuckIcon /></span>}
       <span className="step mono" title={text} aria-hidden="true">
-        {/* The countdown changes every second, so only the leading words flip. */}
-        <Flap text={!end && !offline && mode === 'limited' ? tr('Rate limited') : text} hold={HOLD} />
+        {/* The countdown changes every second, so only the leading words flip; a stuck line ticks as plain text. */}
+        {stuck ? text : <Flap text={!end && !offline && mode === 'limited' ? tr('Rate limited') : text} hold={HOLD} />}
         {!end && !offline && mode === 'limited' && resetsAt && <span className="rest">{text.slice(tr('Rate limited').length)}</span>}
       </span>
-      <span className="sr" role="status">{label}</span>
+      <span className="sr" role="status">{stuck ? text : label}</span>
       {!end && running && mode !== 'limited' && (
         <span className="st mono"><Flap tiles text={clock(now - main.startedAt)} hops={TIMER_HOPS} /></span>
       )}
@@ -154,6 +180,20 @@ export function Working() {
   return useStrip() ? null : <InlineWorking />;
 }
 
+// After the turn: agents keep their words; background commands get their name and how long they have run.
+function BgLine({ procs, thin }: { procs: SessionSummary['backgroundProcs']; thin: boolean }) {
+  const now = useTicker(!!procs, 1000);
+  const text = procs
+    ? tr(procs.count === 1 ? 'Background process · {name} · {time}' : '{n} background processes · {name} · {time}', { n: procs.count, name: procs.name, time: runFor(now - procs.since) })
+    : tr('Agents running in the background');
+  return (
+    <div className={`working bg${thin ? ' thin' : ''}`} role="status">
+      <Led size="sm" pattern="delegating" />
+      <span className="step" title={text}>{text}</span>
+    </div>
+  );
+}
+
 // The strip above the composer: the robot's floor, with the working line in its top row next to the start spot.
 function Strip() {
   const { compacting, working, asks, handoff, mode } = useTurnFacts();
@@ -165,8 +205,11 @@ function Strip() {
   const strip = useRef<HTMLDivElement>(null);
   const stripEl = useLayoutVars(strip);
   // Delegating: no turn running (nor its ending), and at least one subagent still at work.
-  const delegating = !on && !ending && !!agents?.some((a) => !a.main && a.state === 'running');
+  const agentsOut = !on && !ending && !!agents?.some((a) => !a.main && a.state === 'running');
+  const procs = useStore((s) => s.roster.find((r) => r.id === s.current)?.backgroundProcs);
+  const delegating = agentsOut || (!on && !ending && !!procs);
   const offline = useStore((s) => !s.connected);
+  const robot = usePref('robot');
   // Another session waiting on an answer; the roster holds open sessions, not conversation rows.
   const calling = useStore((s) => s.roster.find((r) => r.needsYou && r.id !== s.current)?.id ?? null);
   // A pending question keeps him up, showing that it needs you; the ask card has the words. Offline he rests.
@@ -188,10 +231,19 @@ function Strip() {
     box.current = el;
     paint(el);
   };
+  if (!robot) {
+    return (
+      <div className={`rstrip thin${line || delegating ? ' on' : ''}`} ref={stripEl}>
+        {line && <Line ref={lineRef} mode={mode} end={on ? null : ending} bot={false} thin />}
+        {!line && delegating && <BgLine procs={agentsOut ? undefined : procs} thin />}
+      </div>
+    );
+  }
   return (
     <div className="rstrip" ref={stripEl}>
       <StripRobot state={state} led={led} ask={asks} calling={calling} onClip={onClip} />
       {line && <Line ref={lineRef} mode={mode} end={on ? null : ending} bot={false} />}
+      {!line && delegating && <BgLine procs={agentsOut ? undefined : procs} thin={false} />}
     </div>
   );
 }

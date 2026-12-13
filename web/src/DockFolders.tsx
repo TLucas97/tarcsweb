@@ -3,6 +3,7 @@ import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useSta
 import type { SessionSummary, TerminalSession } from '../../server/protocol.ts';
 import { heavy } from './perf.ts';
 import { folderTabs, moveSession, sessionOrder, setPalette, useStore } from './store.ts';
+import { useAccountPast } from './historyAccount.ts';
 import { openSession } from './socket.ts';
 import { ownsCtrlKeys } from './appWindow.ts';
 import { usePins } from './prefs.ts';
@@ -11,7 +12,9 @@ import { Check, Chev, GLYPH, Glyph, ago, baseName, tilde, useArm } from './bits.
 import { HistIcon } from './SessionMenu.tsx';
 import { Robot } from './robot.tsx';
 import { SessionTile, Swatches } from './sessionColor.tsx';
+import { atBackground, backgroundTitle, runFor } from './bgWork.ts';
 import { WidgetButton } from './widgets/WidgetButton.tsx';
+import { controllerOf } from './pairing.ts';
 
 // Drill in/out: the views slide this far and this long; EASE is var(--out).
 const SLIDE_MS = 200;
@@ -224,9 +227,14 @@ export const FolderIcon = ({ size = 14 }: { size?: number }) => (
 type Row = { cwd: string; here: boolean; right: React.ReactNode; needs?: boolean };
 
 export const needsYou = (r: SessionSummary) => r.needsYou || r.state === 'waiting';
+// stuck and earlyExit come back translated (they carry values); tr() passes translated text through unchanged.
 export const subLabel = (r: SessionSummary) =>
-  needsYou(r) ? 'needs you' : r.state === 'working' ? 'working' : r.state === 'done' ? 'done' : r.background ? 'agents running' : ago(r.lastActive);
-const subTone = (r: SessionSummary) => (needsYou(r) ? ' needs' : r.state === 'done' ? ' done' : '');
+  needsYou(r) ? 'needs you'
+  : r.stuck ? tr('stuck · {time}', { time: runFor(Date.now() - r.stuck.since) })
+  : r.state === 'working' ? 'working' : r.state === 'done' ? 'done' : r.background ? 'agents running' : r.backgroundProcs ? 'in the background'
+  : r.earlyExit ? tr('{name} exited · code {code}', { name: r.earlyExit.name, code: r.earlyExit.code })
+  : ago(r.lastActive);
+const subTone = (r: SessionSummary) => (needsYou(r) ? ' needs' : r.stuck ? ' stuck' : r.state === 'done' ? ' done' : '');
 
 // A prompt glyph with a dot that says the terminal session's state; the rail and the large sidebar list them under the tabs.
 export const TermIcon = ({ tone }: { tone: string }) => (
@@ -264,13 +272,18 @@ function ColorPop({ at, onClose }: { at: { id: string; x: number; y: number } | 
   );
 }
 
+export function sidebarOwner(roster: SessionSummary[], selected: SessionSummary | undefined) {
+  const owner = controllerOf(selected);
+  return owner ? roster.find((r) => r.id === owner) : undefined;
+}
+
 // Folder chip with a popover: every open session (numbered, draggable), folders that have open sessions, a few recent ones, and the full picker.
 // side: the dock is a left rail, so the menu opens to its right.
-export function FolderChip({ folder, displayFolder = folder, side = false }: { folder: string; displayFolder?: string; side?: boolean }) {
+export function FolderChip({ folder, displayFolder = folder, account, side = false }: { folder: string; displayFolder?: string; account?: string; side?: boolean }) {
   const roster = useStore(folderTabs);
   const dockOrder = useStore((s) => s.dockOrder);
   const pins = usePins();
-  const past = useStore((s) => s.past);
+  const past = useAccountPast(account);
   const home = useStore((s) => s.home);
   const current = useStore((s) => s.current);
   const popRef = useRef<HTMLDivElement>(null);
@@ -393,19 +406,22 @@ export function FolderChip({ folder, displayFolder = folder, side = false }: { f
 
   const groups = new Map<string, typeof roster>();
   for (const r of roster) groups.set(r.cwd, [...(groups.get(r.cwd) ?? []), r]);
+  // A paired child anchors on its owner's folder, so switching between them never reorders the list.
+  const anchor = sidebarOwner(roster, roster.find((r) => r.id === current))?.cwd ?? folder;
   const openRows: Row[] = [...groups.entries()]
-    .sort((a, b) => Number(b[0] === folder) - Number(a[0] === folder) || Math.max(...b[1].map((r) => r.lastActive)) - Math.max(...a[1].map((r) => r.lastActive)))
+    .sort((a, b) => Number(b[0] === anchor) - Number(a[0] === anchor) || Math.max(...b[1].map((r) => r.lastActive)) - Math.max(...a[1].map((r) => r.lastActive)))
     .map(([cwd, rs]) => {
       const here = cwd === folder;
       const needs = rs.some((r) => r.needsYou || r.state === 'waiting');
       const working = rs.some((r) => r.state === 'working');
       const background = rs.some((r) => r.background);
+      const commands = !background && rs.some((r) => r.backgroundProcs);
       const right = needs ? (
         <><Glyph state="waiting" />{tr("needs you")}</>
       ) : working ? (
         <><Robot size={GLYPH} state="think" />{tr("working")}</>
-      ) : background ? (
-        <><Robot size={GLYPH} state="delegating" />{tr("agents running")}</>
+      ) : background || commands ? (
+        <><Robot size={GLYPH} state="delegating" />{tr(background ? "agents running" : "in the background")}</>
       ) : (
         <>{tr(rs.length === 1 ? '{n} open##singular' : '{n} open', { n: rs.length })}</>
       );
@@ -422,7 +438,7 @@ export function FolderChip({ folder, displayFolder = folder, side = false }: { f
 
   const elsewhere = roster.some((r) => r.cwd !== folder && (r.needsYou || r.state === 'waiting'));
   // Work still running in another folder is easy to forget, so the chip says so too.
-  const busy = !elsewhere && roster.some((r) => r.cwd !== folder && (r.state === 'working' || r.background));
+  const busy = !elsewhere && roster.some((r) => r.cwd !== folder && (r.state === 'working' || atBackground(r)));
   const busyMain = busy && roster.some((r) => r.cwd !== folder && r.state === 'working');
   // Finished turns nobody has looked at yet, outside the session on screen.
   const doneN = roster.filter((r) => r.id !== current && r.state === 'done' && !needsYou(r)).length;
@@ -431,7 +447,7 @@ export function FolderChip({ folder, displayFolder = folder, side = false }: { f
   const num = new Map(sessionOrder({ roster, dockOrder }, pins).map((id, i) => [id, i + 1]));
   const pinned = new Set(pins);
   const byNum = (a: SessionSummary, b: SessionSummary) => (num.get(a.id) ?? Infinity) - (num.get(b.id) ?? Infinity);
-  const atWork = (r: SessionSummary) => !needsYou(r) && (r.state === 'working' || r.background);
+  const atWork = (r: SessionSummary) => !needsYou(r) && (r.state === 'working' || atBackground(r));
   const activeWork = roster.filter(atWork).sort(byNum);
   const activeRest = roster.filter((r) => !atWork(r)).sort(byNum);
   const mod = ownsCtrlKeys() ? 'Ctrl' : 'Alt';
@@ -518,7 +534,7 @@ export function FolderChip({ folder, displayFolder = folder, side = false }: { f
               type="button" role="menuitem" className={`fr ss${r.needsYou ? ' needs' : ''}`} title={r.name} aria-current={r.id === current || undefined}
               onClick={() => pick(r.id)} onContextMenu={(e) => onColor(e, r.id)} {...aux(r.id)}
             >
-              <SessionTile id={r.id} state={r.state} needsYou={r.needsYou} background={r.background} />
+              <SessionTile id={r.id} state={r.state} needsYou={r.needsYou} background={atBackground(r)} bgTitle={backgroundTitle(r)} />
               <span className="fn" dir="auto">{r.name}</span>
               {sub(r, r.needsYou ? 'needs you' : r.state === 'working' ? 'working' : ago(r.lastActive))}
               <span className="fck" aria-hidden="true">{r.id === current && <Check />}</span>
@@ -560,7 +576,7 @@ export function FolderChip({ folder, displayFolder = folder, side = false }: { f
         key={r.id} type="button" role="menuitem" title={r.name} aria-current={r.id === current || undefined} data-id={r.id} data-grp={grp} data-pin={pinned.has(r.id) ? '' : undefined}
         className={`fr ss fact${subTone(r)}`} onClick={() => pick(r.id)} onContextMenu={(e) => onColor(e, r.id)} {...aux(r.id)}
       >
-        <SessionTile id={r.id} state={r.state} needsYou={r.needsYou} background={r.background} />
+        <SessionTile id={r.id} state={r.state} needsYou={r.needsYou} background={atBackground(r)} bgTitle={backgroundTitle(r)} />
         <span className="fn" dir="auto">{r.name}</span>
         <span className="ff">{baseName(r.cwd)}</span>
         {sub(r, r.state === 'done' && !needsYou(r) ? tr('done · {time}', { time: ago(r.doneAt) }) : subLabel(r))}

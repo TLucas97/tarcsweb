@@ -207,7 +207,8 @@ export function ListenBtn({ id, text }: { id: string; text: string }) {
       title={tr(busy ? "Preparing audio…" : "Listen to a spoken summary")} onClick={click}
     >
       {busy ? <span className="g spin"></span> : <SpeakerIcon size={13} />}
-      <span>{tr(busy ? "Preparing" : state ? "Replay##animation" : "Listen")}</span>
+      {/* One label in every state: the icon carries the wait, so the button never changes width. */}
+      <span>{tr("Listen")}</span>
     </button>
   );
 }

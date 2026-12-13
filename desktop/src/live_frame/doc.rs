@@ -1,7 +1,7 @@
 // The page document, built like the web's frameDoc.ts compose() so a live card matches the web iframe.
 use crate::theme::Appearance;
 
-const PAGE_TOKENS: &str = ":where(:root){color-scheme:light;--bg:#fff;--ink:#1d2520;--muted:#5f6561;--faint:#9aa19c;--line:#e4e4e0;--tint:#f4f2ef;--accent:#3b7a57;--bad:#9a4b3c}\n:where(:root[data-theme=dark]){color-scheme:dark;--bg:#262420;--ink:#dcd7cc;--muted:#a09b8f;--faint:#7d786d;--line:#46433c;--tint:#32302a;--accent:#8fae8c;--bad:#d08a80}\n:where(:root[data-theme=dark][data-skin=carbon]){--bg:#111316;--ink:#d5d9de;--muted:#8a919a;--faint:#6e757f;--line:#2b2f35;--tint:#1c1f24;--accent:#9cc0d6;--bad:#d4898a}";
+const PAGE_TOKENS: &str = ":where(:root){color-scheme:light;--bg:#fff;--ink:#1d2520;--muted:#5f6561;--faint:#9aa19c;--line:#e4e4e0;--tint:#f4f2ef;--accent:#3b7a57;--bad:#9a4b3c;--ok:#3f7a45;--warn:#8a5a00}\n:where(:root[data-theme=dark]){color-scheme:dark;--bg:#262420;--ink:#dcd7cc;--muted:#a09b8f;--faint:#7d786d;--line:#46433c;--tint:#32302a;--accent:#8fae8c;--bad:#d08a80;--ok:#8fae8c;--warn:#d9a441}\n:where(:root[data-theme=dark][data-skin=carbon]){--bg:#111316;--ink:#d5d9de;--muted:#8a919a;--faint:#6e757f;--line:#2b2f35;--tint:#1c1f24;--accent:#9cc0d6;--bad:#d4898a;--ok:#8db59a;--warn:#d0a85a}";
 
 const SCROLL_CSS: &str = "html{overflow:auto;overscroll-behavior:contain}body{height:auto;min-height:100%;overflow:visible}";
 
@@ -72,10 +72,42 @@ const PICKER_CSS: &str = ":where(select:not([multiple]):not([size])),::picker(se
 
 const ESC_BRIDGE: &str = "<script>addEventListener('keydown',e=>{if(e.key==='Escape'&&e.isTrusted&&!document.querySelector('select:open,dialog:modal,:popover-open'))setTimeout(()=>{if(!e.defaultPrevented)window.__protoHost?.('\"escape\"')},0)})</script>";
 
+pub(super) const LINK_BRIDGE: &str = r#"(() => {
+  if (window !== top) return;
+  const follow = (e) => {
+    const a = e.target.closest?.('a[href]');
+    if (!a || e.defaultPrevented) return;
+    e.preventDefault();
+    if (!e.isTrusted) return;
+    const href = a.getAttribute('href').trim();
+    if (href.startsWith('#')) {
+      if (href.length === 1) return;
+      try { a.ownerDocument.getElementById(decodeURIComponent(href.slice(1)))?.scrollIntoView(); } catch {}
+    } else if (/^https?:[/][/]/i.test(href) && URL.canParse(href)) {
+      window.__visualLinkHost(JSON.stringify({fxLink: new URL(href).href}));
+    }
+  };
+  const attach = (page) => {
+    page.addEventListener('click', follow);
+    page.addEventListener('auxclick', (e) => { if (e.button === 1) follow(e); });
+    page.addEventListener('submit', (e) => e.preventDefault(), true);
+  };
+  if (fixed) {
+    document.addEventListener('DOMContentLoaded', () => {
+      const frame = document.getElementById('canvas');
+      const attachFrame = () => { if (frame.contentWindow) attach(frame.contentWindow); };
+      frame.addEventListener('load', attachFrame);
+      attachFrame();
+    });
+  } else {
+    attach(window);
+  }
+})()"#;
+
 pub(crate) fn theme_name(appearance: Appearance) -> &'static str {
     match appearance {
-        Appearance::Light => "light",
-        Appearance::Dark => "dark",
+        Appearance::Light | Appearance::Mist => "light",
+        Appearance::Dark | Appearance::Forest | Appearance::Kanagawa | Appearance::Flexoki | Appearance::Gruvbox | Appearance::Nord => "dark",
         Appearance::Carbon => "carbon",
     }
 }
@@ -153,6 +185,14 @@ fit();frame.addEventListener('load',fit);addEventListener('resize',fit);
 addEventListener('message',e=>{{if(e.source===window&&(e.data?.fxTheme||e.data?.practice===1))frame.contentWindow.postMessage(e.data,'*')}});
 </script>"#)
 }
+
+// Like replay, a top-level document posts to itself and relays its own messages to the native binding.
+pub(super) const CONTENT_FIT_HEAD: &str = r#"<style>html,body{height:auto;min-height:0}</style>
+<script>(()=>{const root=document.documentElement;let last=0;
+addEventListener('message',e=>{const h=e.data?.fxHeight;if(e.source===window&&Number.isFinite(h))window.__protoHost?.(JSON.stringify({fxHeight:h}))});
+const send=()=>{const h=Math.ceil(root.getBoundingClientRect().height);if(Math.abs(h-last)<2)return;last=h;parent.postMessage({fxHeight:h},'*')};
+new ResizeObserver(send).observe(root);addEventListener('load',send)
+})()</script>"#;
 
 // The web Prototype.tsx BRIDGE, verbatim, after a script that relays its messages to the app through a DevTools binding.
 pub(crate) const PROTO_BRIDGE: &str = concat!(

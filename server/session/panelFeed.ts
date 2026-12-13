@@ -46,7 +46,8 @@ export class PanelFeed {
   // Failed subagent rows for the heads-up list, refreshed with the panel; newest first, capped at FAILED_MAX.
   failedAgents: { id: string; name: string; error: string; endedAt: number }[] = [];
   private failedKey = '';
-  private background = false;
+  // Agents running and the background commands the roster shows, as one key.
+  private background = 'false|';
   // The tracker's process key the map was last asked to rebuild for.
   private mapProcs = '';
   // Only names present in the latest panel are retained.
@@ -136,7 +137,8 @@ export class PanelFeed {
     // The map reads only process counts from the tracker; subagent text deltas leave it as it was.
     const procs = tracker.procState().key;
     // The dock shows background work, so the roster hears when it starts or stops.
-    const bg = tracker.agentsRunning();
+    const work = tracker.backgroundProcs();
+    const bg = `${tracker.agentsRunning()}|${work ? `${work.count}|${work.since}|${work.name}` : ''}`;
     if (procs !== this.mapProcs || bg !== this.background) {
       this.mapProcs = procs;
       this.host.mapChanged();

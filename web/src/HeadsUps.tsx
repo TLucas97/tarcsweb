@@ -2,7 +2,7 @@ import { tr } from './i18n.ts';
 import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, type Ref } from 'react';
 import { create } from 'zustand';
 import { CLAIMS_CHALLENGE, CLAIMS_MODEL, claimAgent, claimAgentLabel, isClaimCorrection, type ClaimAgent, type ClaimCheck, type ClaimClosing, type HeadsUp, type PeerAsk, type UiElement, type UiNode } from '../../server/protocol.ts';
-import { dismissLocal, onCommander, pickAgent, sent, useStore } from './store.ts';
+import { dismissLocal, pickAgent, sent, useStore } from './store.ts';
 import { submit } from './outbox.ts';
 import { ChunkGuard } from './Stale.tsx';
 import { openSession, send } from './socket.ts';
@@ -17,11 +17,11 @@ import { pushEscape } from './escape.ts';
 import { attachText } from './SendToChat.tsx';
 import { openLink } from './LinkChat.tsx';
 import { reveal } from './linkReplies.ts';
+import { openText } from './Focus.tsx';
 
 const ACTION = { review: 'Review', log: 'Open log', switch: 'Switch', 'force-stop': 'Force stop', agent: 'Open agent', model: 'Change model', challenge: 'Are you sure about that?', link: 'Open', 'link-copy': 'Copy' } as const;
-// Loads with the commander's tab, or in a main session while a sub-session's ask waits.
-const CommanderPins = lazy(() => import('./Commander.tsx').then((m) => ({ default: m.CommanderPins })));
-const GroupPins = lazy(() => import('./Commander.tsx').then((m) => ({ default: m.GroupPins })));
+// Loads in a main session while a sub-session's ask waits.
+const GroupPins = lazy(() => import('./Relays.tsx').then((m) => ({ default: m.GroupPins })));
 // How long a new heads-up takes the badge before the most urgent one comes back.
 const FRESH_MS = 4000;
 const PLUGIN = 'plugin';
@@ -78,21 +78,32 @@ function fullText(n: UiNode): string {
 
 const btnLabel = (n: UiElement): string => (n.children?.length ? n.children.map((c) => (typeof c === 'string' ? c : btnLabel(c))).join('') : String(n.props?.label ?? ''));
 
-// The plugin's "Learn more" button and its path in the tree the plugin sent, so a press reaches the right node.
-function learnMore(n: UiNode, path: number[] = []): { el: UiElement; path: number[] } | null {
+// A plugin button that passes `test`, and its path in the tree the plugin sent, so a press reaches the right node.
+function pluginButton(n: UiNode, test: (b: UiElement) => boolean, path: number[] = []): { el: UiElement; path: number[] } | null {
   if (typeof n === 'string') return null;
-  if (n.type === 'Button') return /learn more/i.test(btnLabel(n)) ? { el: n, path } : null;
+  if (n.type === 'Button') return test(n) ? { el: n, path } : null;
   for (const [i, c] of (n.children ?? []).entries()) {
-    const hit = learnMore(c, [...path, i]);
+    const hit = pluginButton(c, test, [...path, i]);
     if (hit) return hit;
   }
   return null;
 }
+const learnMore = (n: UiNode) => pluginButton(n, (b) => /learn more/i.test(btnLabel(b)));
 
 const hasButton = (n: UiNode): boolean => typeof n !== 'string' && (n.type === 'Button' || !!n.children?.some(hasButton));
 const EXPLAIN_MS = 60000;
 const pluginText = (t: UiNode, tag: string | null) => fullText(tag ? dropTag(t, tag) : t).replace(/\n{3,}/g, '\n\n').trim();
 const putText = (text: string) => attachText(text) || useStore.setState({ notice: tr('No composer open'), noticeInfo: true });
+
+// Once attached, the notice has done its job: press its own Dismiss, as the user would.
+function attachAndDismiss(sid: string, text: string) {
+  if (!attachText(text)) return void putText(text);
+  const tree = useStore.getState().maps[sid]?.above;
+  const label = new RegExp(`dismiss|${tr('Dismiss')}`, 'i');
+  // Plugins mark it with role "dismiss" (PluginBand.tsx keeps the app's actions ahead of it); the label is the fallback.
+  const dismiss = tree && pluginButton(tree, (b) => b.props?.role === 'dismiss' || label.test(btnLabel(b)));
+  if (dismiss) press(sid, dismiss.el, dismiss.path);
+}
 
 // One wait per session, outside the rows, so closing the heads-up panel does not drop it; each ends within EXPLAIN_MS.
 const usePendingAttach = create<{ ids: Record<string, () => void> }>(() => ({ ids: {} }));
@@ -110,7 +121,7 @@ function attachWhenExplained(sid: string, first: UiNode, short: string, tag: str
       const { [sid]: _done, ...ids } = s.ids;
       return { ids };
     });
-    if (text && useStore.getState().current === sid) putText(text);
+    if (text && useStore.getState().current === sid) attachAndDismiss(sid, text);
   };
   const stop = useStore.subscribe((s) => {
     if (s.current !== sid) return end(null);
@@ -378,12 +389,14 @@ function ClaimClosingBody({ closing }: { closing: ClaimClosing }) {
 }
 
 // One line in the open list; a diff or a plugin's full notice unfolds under it.
-function Row({ sessionId, e, open, onToggle, ref }: { sessionId: string | null; e: Entry; open: boolean; onToggle: () => void; ref?: Ref<HTMLDivElement> }) {
+function Row({ sessionId, e, open, onToggle, ref, info, collapse }: { sessionId: string | null; e: Entry; open: boolean; onToggle: () => void; ref?: Ref<HTMLDivElement>; info?: boolean; collapse?: () => void }) {
   const past = useStore((s) => s.past);
   const detail = e.kind === 'term' ? e.x.ask.detail : e.kind === 'hu' ? e.h.ask?.detail : undefined;
   const plugin = e.kind === 'plugin';
   const claims = e.kind === 'hu' ? e.h.claims : undefined;
   const closing = e.kind === 'hu' ? e.h.closing : undefined;
+  const notice = info && e.kind === 'hu' ? e.h : null;
+  const title = notice?.text ?? label(e, past);
   const tag = plugin ? splitTag(e.text)[0] : null;
   const tree = plugin ? (tag ? dropTag(e.tree, tag) : e.tree) : null;
   // The explanation being waited for; the wait ends with this row or when its session is no longer on screen.
@@ -394,15 +407,25 @@ function Row({ sessionId, e, open, onToggle, ref }: { sessionId: string | null; 
     const first = e.tree;
     const short = pluginText(first, tag);
     const more = learnMore(first);
-    if (!more) return putText(short);
+    if (!more) return attachAndDismiss(sessionId, short);
     attachWhenExplained(sessionId, first, short, tag);
     press(sessionId, more.el, more.path);
   };
   return (
     <div ref={ref} className={`hub${e.need ? ' need' : ''}${detail || plugin || claims || closing ? ' tq' : ''}`}>
-      <i className="d"></i>
-      {/* An open plugin notice shows its full text below, so the line keeps only its title. */}
-      <span className="tx">{open && plugin ? <span className="tq-w">{tr(tag ?? 'Heads up')}</span> : label(e, past)}</span>
+      {collapse ? (
+        <button type="button" className="hin-collapse" title={tr("Hide notices")} aria-expanded="true" onClick={collapse}>
+          <i className="d"></i><span className="tx">{title}</span>
+        </button>
+      ) : (
+        <>
+          <i className="d"></i>
+          <span className="tx">{open && plugin ? <span className="tq-w">{tr(tag ?? 'Heads up')}</span> : title}</span>
+        </>
+      )}
+      {notice?.detail && (
+        <button className="hu-act" onClick={(event) => openText({ paste: notice.detail, label: tr("Notice") }, event.currentTarget)}>{tr("Details")}</button>
+      )}
       {detail && <button className="hu-act" aria-expanded={open} onClick={onToggle}>{tr(open ? 'Hide' : 'Diff')}</button>}
       {(claims?.length || closing) ? <button className="hu-act" aria-expanded={open} onClick={onToggle}>{tr(open ? 'Hide' : 'Show')}</button> : null}
       {plugin ? <button className="hu-act" aria-expanded={open} onClick={onToggle}>{tr(open ? 'Hide' : 'Open')}</button> : <Actions sessionId={sessionId} e={e} onOpen={onToggle} />}
@@ -453,7 +476,7 @@ function ActionHeadsUps() {
   const group = useStore((s) => (s.current ? s.maps[s.current]?.groupAsks : undefined));
   const pinned = (a: PeerAsk) => !!group?.some((p) => p.ask.sessionId === a.sessionId && p.ask.id === a.id);
   // A permission whose card is in view already shows its buttons there.
-  const hus = sessionId ? raw.filter((h) => !(h.action?.kind === 'review' && h.id.startsWith('perm:') && onScreen[h.action.target]) && !(h.ask && pinned(h.ask))) : [];
+  const hus = sessionId ? raw.filter((h) => !(h.action?.kind === 'review' && h.id.startsWith('perm:') && onScreen[h.action.target]) && !(h.ask && (pinned(h.ask) || onScreen[h.ask.id]))) : [];
   const entries: Entry[] = [
     ...terminalAsks(terminal).map((x): Entry => ({ key: `term:${x.ask.id}`, need: true, kind: 'term', x })),
     ...hus.filter((h) => h.need || h.claims || h.closing).map((h): Entry => ({ key: h.id, need: h.need, kind: 'hu', h })),
@@ -463,11 +486,10 @@ function ActionHeadsUps() {
   const has = entries.length > 0;
   const many = entries.length > 1;
   const replyCheck = hus.find((h) => h.claimReplyId && !h.claimExtracting)?.id;
-  // The commander pins other sessions' asks in the same column, above its own heads-ups; a main session its sub-sessions'.
-  const commander = useStore(onCommander);
+  // A main session pins its sub-sessions' asks in the same column, above its own heads-ups.
   const grouped = !!group?.length;
-  const shown = has || commander || grouped;
-  const pins = (commander || grouped) && <ChunkGuard><Suspense fallback={null}>{commander ? <CommanderPins /> : <GroupPins />}</Suspense></ChunkGuard>;
+  const shown = has || grouped;
+  const pins = grouped && <ChunkGuard><Suspense fallback={null}><GroupPins /></Suspense></ChunkGuard>;
 
   // A key not seen before in this session takes the badge for FRESH_MS; switching sessions marks everything seen.
   const seen = useRef<{ sid: string | null; keys: Set<string> } | null>(null);
@@ -491,7 +513,6 @@ function ActionHeadsUps() {
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return setLayoutVar('--hh', null);
-    // The commander's column stays mounted with no pins, and then lifts nothing.
     const ro = new ResizeObserver(([e]) => {
       const h = Math.round(e.borderBoxSize[0].blockSize);
       setLayoutVar('--hh', h ? h + 8 + 'px' : null);
@@ -564,11 +585,11 @@ const infoEntry = (h: HeadsUp): Entry => ({ key: h.id, need: false, kind: 'hu', 
 const noticeText = (n: number) => tr(n === 1 ? '{n} notice' : '{n} notices', { n });
 
 // The stack's chip; a new count crossfades in over the old one.
-function Chip({ n, wait, open, onClick }: { n: number; wait: boolean; open: boolean; onClick: () => void }) {
+function Chip({ n, wait, onClick }: { n: number; wait: boolean; onClick: () => void }) {
   const [num, setNum] = useState<{ now: number; was: number | null }>({ now: n, was: null });
   if (num.now !== n) setNum({ now: n, was: num.now });
   return (
-    <button className={`hin-chip${wait ? ' wait' : ''}`} aria-expanded={open} aria-controls="hin-panel" title={tr(open ? 'Hide notices' : 'Show notices')} onClick={onClick}>
+    <button className={`hin-chip${wait ? ' wait' : ''}`} aria-expanded="false" title={tr('Show notices')} disabled={wait} onClick={onClick}>
       <i className="d"></i>
       <span className="hin-ct">
         {num.was !== null && (
@@ -589,22 +610,15 @@ function InfoHeadsUps() {
   const keys = info.map((h) => h.id).join('\n');
   // solo shows alone with its timer; leaving is the card playing its merge into the chip.
   const [stage, setStage] = useState<{ solo: string | null; leaving: string | null }>({ solo: null, leaving: null });
-  // The commander's header bar holds the notices in its slot; with no room for a card there, each goes straight to the chip.
+  // A header notice slot holds the notices when set; with no room for a card there, each goes straight to the chip.
   const slot = useNoticeSlot();
   const tight = !!slot?.tight;
-  const [open, setOpen] = useState(false);
+  const [openSessionId, setOpenSessionId] = useState<string | null>(null);
+  const open = openSessionId !== null && openSessionId === sessionId;
   const [hidden, setHidden] = useState(false);
+  const bandRef = useRef<HTMLDivElement>(null);
   const stackRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  // The list centres under the chip; it shifts only by what would leave the window.
-  useLayoutEffect(() => {
-    const p = panelRef.current;
-    const s = stackRef.current;
-    if (!open || !p || !s) return;
-    const r = s.getBoundingClientRect();
-    const x = Math.max(12, Math.min(r.left + (r.width - p.offsetWidth) / 2, innerWidth - 12 - p.offsetWidth));
-    p.style.left = Math.round(x - r.left) + 'px';
-  }, [open]);
+  const restoreFocus = useRef(false);
   // Ids already seen in the session on screen; opening or switching to a session counts everything present as seen.
   const seen = useRef<{ sid: string; ids: Set<string>; until: number } | null>(null);
 
@@ -617,8 +631,8 @@ function InfoHeadsUps() {
     const now = Date.now();
     const prev = seen.current?.sid === sessionId ? seen.current : null;
     seen.current = { sid: sessionId, ids: new Set(ids), until: prev?.until ?? now + SETTLE_MS };
-    if (!prev) setOpen(false);
-    if (!prev || tight) return setStage((s) => (s.solo || s.leaving ? { solo: null, leaving: null } : s));
+    if (!prev) setOpenSessionId(null);
+    if (!prev || tight || open) return setStage((s) => (s.solo || s.leaving ? { solo: null, leaving: null } : s));
     const added = now >= prev.until ? ids.filter((id) => !prev.ids.has(id)) : [];
     const live = (id: string | null) => (id && ids.includes(id) ? id : null);
     setStage((s) => {
@@ -629,7 +643,7 @@ function InfoHeadsUps() {
       const leaving = live(s.leaving);
       return solo === s.solo && leaving === s.leaving ? s : { solo, leaving };
     });
-  }, [sessionId, loaded, keys, tight]);
+  }, [sessionId, loaded, keys, tight, open]);
 
   // The bar's animation pauses while the tab is hidden, so a notice is never timed out unseen.
   const showing = !!stage.solo;
@@ -644,35 +658,119 @@ function InfoHeadsUps() {
   const n = info.filter((h) => h.id !== stage.solo && h.id !== stage.leaving).length;
   const chip = n > 0 || !!stage.leaving;
   useEffect(() => {
-    if (!chip) setOpen(false);
+    if (!chip) setOpenSessionId(null);
   }, [chip]);
+  const close = () => {
+    restoreFocus.current = !!stackRef.current?.contains(document.activeElement);
+    setOpenSessionId(null);
+  };
   useEffect(() => {
     if (!open) return;
-    const down = (e: PointerEvent) => !stackRef.current?.contains(e.target as Node) && setOpen(false);
+    const down = (e: PointerEvent) => !stackRef.current?.contains(e.target as Node) && setOpenSessionId(null);
     document.addEventListener('pointerdown', down);
-    const off = pushEscape(() => setOpen(false));
+    const off = pushEscape(close);
     return () => {
       document.removeEventListener('pointerdown', down);
       off();
     };
   }, [open]);
+  useLayoutEffect(() => {
+    if (!restoreFocus.current) return;
+    restoreFocus.current = false;
+    stackRef.current?.querySelector<HTMLButtonElement>(open ? '.hin-collapse' : '.hin-chip')?.focus();
+  }, [open]);
 
-  const cards = [stage.leaving, stage.solo].flatMap((id) => info.filter((h) => h.id === id));
-  if (!sessionId || (!chip && !cards.length)) return null;
+  const cards = open ? [] : [stage.leaving, stage.solo].flatMap((id) => info.filter((h) => h.id === id));
+  const shown = !!sessionId && (chip || cards.length > 0);
+  useEffect(() => {
+    if (!shown) return;
+    let conversation: HTMLElement | null = null;
+    let stack: HTMLDivElement | null = null;
+    let previous: { width: number; height: number; open: boolean } | undefined;
+    let animation: Animation | undefined;
+    let heldHeight = 0;
+    let frame = 0;
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+    const updateGap = () => {
+      frame = 0;
+      const band = bandRef.current;
+      if (!band) return;
+      const next = document.querySelector<HTMLElement>('main.conv');
+      if (next !== conversation) conversation?.style.removeProperty('--hin-offset');
+      conversation = next;
+      if (conversation) {
+        const top = Number.parseFloat(getComputedStyle(conversation).top);
+        const bounds = band.getBoundingClientRect();
+        const gap = `${Math.max(0, Math.ceil(bounds.top + Math.max(bounds.height, heldHeight) + 8 - top))}px`;
+        if (conversation.style.getPropertyValue('--hin-offset') !== gap) conversation.style.setProperty('--hin-offset', gap);
+      }
+    };
+    const scheduleGap = () => {
+      if (!frame) frame = requestAnimationFrame(updateGap);
+    };
+    const update = () => {
+      scheduleGap();
+      const current = stackRef.current;
+      if (current !== stack) {
+        if (stack) observer.unobserve(stack);
+        stack = current;
+        previous = undefined;
+        if (stack) observer.observe(stack);
+      }
+      if (!stack) return;
+      const { offsetWidth: width, offsetHeight: height } = stack;
+      const open = stack.hasAttribute('data-open');
+      const before = previous;
+      previous = { width, height, open };
+      if (!before || before.open === open || reduced.matches || !width || !height) return;
+      animation?.cancel();
+      heldHeight = Math.max(before.height, height);
+      animation = stack.animate(
+        [{ transform: `scale(${before.width / width}, ${before.height / height})`, opacity: 0.8 }, { transform: 'none', opacity: 1 }],
+        { duration: 180, easing: 'cubic-bezier(.2,.7,.2,1)' },
+      );
+      animation.onfinish = () => {
+        heldHeight = 0;
+        scheduleGap();
+      };
+    };
+    const observer = new ResizeObserver(update);
+    if (bandRef.current) observer.observe(bandRef.current);
+    window.addEventListener('resize', update);
+    const cancel = () => {
+      animation?.cancel();
+      heldHeight = 0;
+      scheduleGap();
+    };
+    reduced.addEventListener('change', cancel);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', update);
+      reduced.removeEventListener('change', cancel);
+      conversation?.style.removeProperty('--hin-offset');
+      cancel();
+      cancelAnimationFrame(frame);
+    };
+  }, [sessionId, shown, slot]);
+  if (!sessionId || !shown) return null;
   const merge = () => setStage((s) => (s.solo ? { solo: null, leaving: s.solo } : s));
   const merged = (id: string) => setStage((s) => (s.leaving === id ? { ...s, leaving: null } : s));
   // A card that merges from under a visible chip starts lower and travels up into it; in the bar it merges in place.
   const below = n > 0 && !slot;
   return (
-    <div className="hin" role="status" aria-label={tr("Notices")} data-hidden={hidden || undefined} data-bar={slot ? '' : undefined} style={slot ? { left: slot.left, right: slot.right, top: slot.top } : undefined}>
+    <div className="hin" ref={bandRef} role="status" aria-label={tr("Notices")} data-hidden={hidden || undefined} data-bar={slot ? '' : undefined} style={slot ? { left: slot.left, right: slot.right, top: slot.top } : undefined}>
       {chip && (
-        <div className="hin-stack" ref={stackRef}>
-          {/* Until the first card lands, the chip holds its spot unseen so the next card does not jump. */}
-          <Chip key={sessionId} n={Math.max(n, 1)} wait={n === 0} open={open} onClick={() => { if (!open) merge(); setOpen(!open); }} />
-          {open && (
-            <div className="hu-panel hin-panel" id="hin-panel" ref={panelRef}>
-              {info.map((h) => <Row key={h.id} sessionId={sessionId} e={infoEntry(h)} open={false} onToggle={noop} />)}
+        <div className="hin-stack" ref={stackRef} data-open={open || undefined} data-wait={!open && n === 0 || undefined}>
+          {open ? (
+            <div className="hin-panel">
+              {info.map((h) => <Row key={h.id} sessionId={sessionId} e={infoEntry(h)} open={false} onToggle={noop} info collapse={close} />)}
             </div>
+          ) : (
+            <Chip key={sessionId} n={Math.max(n, 1)} wait={n === 0} onClick={() => {
+              restoreFocus.current = true;
+              setStage({ solo: null, leaving: null });
+              setOpenSessionId(sessionId);
+            }} />
           )}
         </div>
       )}
@@ -680,7 +778,7 @@ function InfoHeadsUps() {
         const leaving = h.id === stage.leaving;
         return (
           <div key={h.id} className={`hin-card${leaving ? ` merge${below ? ' below' : ''}` : ''}`} onAnimationEnd={(e) => leaving && e.target === e.currentTarget && merged(h.id)}>
-            <Row sessionId={sessionId} e={infoEntry(h)} open={false} onToggle={noop} />
+            <Row sessionId={sessionId} e={infoEntry(h)} open={false} onToggle={noop} info />
             <i className="hin-bar" style={{ animationDuration: `${SOLO_MS}ms` }} onAnimationEnd={(e) => !leaving && e.target === e.currentTarget && merge()} />
           </div>
         );

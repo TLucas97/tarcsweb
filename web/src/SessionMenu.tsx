@@ -1,7 +1,7 @@
 import { tr } from './i18n.ts';
 import { useEffect, useLayoutEffect, useRef, type KeyboardEvent } from 'react';
 import { closeSession, deleteSession, deleteWithWorktree, resumeSession, setArchived, togglePin } from './actions.ts';
-import { ArchiveIcon, BranchIcon, Check, PencilIcon, TrashIcon, XIcon, useArm } from './bits.tsx';
+import { ArchiveIcon, BranchIcon, Check, PairIcon, PencilIcon, TrashIcon, XIcon, useArm } from './bits.tsx';
 import { usePins } from './prefs.ts';
 import { PhoneIcon, toggleRemote } from './Remote.tsx';
 import { LinkIcon, openLink } from './Link.tsx';
@@ -194,6 +194,11 @@ export function SessionMenu({ target, onClose, onRename }: { target: MenuTarget 
             <span className="nm2"><LinkIcon />{tr("Link with someone")}</span>
             <small>{tr("See each other's sessions live")}</small>
           </button>
+          {roster.some((x) => x.id === id) && (
+            <button className="mi" role="menuitem" onClick={act(() => useStore.setState({ pairing: id }))}>
+              <span className="nm2"><PairIcon />{tr("Pair sessions")}</span>
+            </button>
+          )}
           {moveFrom.map((m) => (
             <button key={m.from} className="mi" role="menuitem" onClick={act(() => send({ type: 'link-move', sessionId: id, from: m.from }))}>
               <span className="nm2"><LinkIcon />{tr("Move link here")}</span>

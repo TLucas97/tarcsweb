@@ -3,10 +3,14 @@ mod heads_up;
 #[allow(unused_imports)]
 pub(crate) use heads_up::VisiblePermission;
 pub(crate) mod part;
+pub(crate) mod platform;
+pub(crate) use platform::platform_status;
 mod prompt;
+mod shortcuts;
 mod sound;
 mod switch;
 mod terminal;
+mod tray;
 
 pub(crate) use sound::{SoundBus, WorkSound};
 
@@ -75,7 +79,9 @@ pub struct Desktop {
     pub(crate) plugin_notice_open: bool,
     pub(crate) plugin_attachment: Option<crate::conversation::PluginAttachment>,
     pub(crate) conversation_focus: FocusHandle,
-    pub(crate) panel_tabs_focus: [FocusHandle; 6],
+    pub(crate) panel_tabs_focus: [FocusHandle; 9],
+    pub(crate) pairing: crate::panels::pairing::PairingUi,
+    pub(crate) pair_drafts: crate::conversation::PairDraftEditors,
     pub(crate) panel_toggle_focus: FocusHandle,
     pub(crate) composer: Entity<TextareaState>,
     pub(crate) composer_ui: crate::composer::ComposerState,
@@ -124,10 +130,11 @@ pub struct Desktop {
     pub(crate) window_visible: bool,
     window_title: String,
     desktop_notices: attention::DesktopNotices,
+    shell_jobs: attention::Jobs,
+    shortcut_status: shortcuts::Status,
+    tray: tray::Approvals,
     heads_up: heads_up::HeadsUpState,
     bottom_row_height: std::rc::Rc<std::cell::Cell<Option<Pixels>>>,
-    // How far the transcript runs behind the heads-up row; the empty-session view sits above it instead.
-    pub(crate) transcript_lift: std::cell::Cell<Pixels>,
     focus_layer: Entity<FocusLayer>,
     focus_lite: bool,
     work_focus: Option<FocusHandle>,
@@ -155,6 +162,7 @@ impl Desktop {
     ) -> Self {
         Self::bind_panel_keys(cx);
         crate::dock::bind_subsession_keys(cx);
+        Self::bind_shortcut_actions(cx);
         cx.bind_keys([
             KeyBinding::new("ctrl-f", FindInConversation, Some("Tarcsweb")),
             KeyBinding::new("escape", CloseConversationFind, Some("ConversationFind")),
@@ -218,6 +226,7 @@ impl Desktop {
             {
                 window.zoom_window();
             }
+            crate::media::open_dev_hook(window, cx);
         });
         let composer = Self::init_composer(window, cx);
         let list = ListState::new(0, ListAlignment::Bottom, px(360.));
@@ -243,6 +252,12 @@ impl Desktop {
             Self::connect(runtime.clone(), window, cx)
         };
         let probe = config.map(|config| stress::start(config, window, cx));
+        let (shortcut_status, tray) = if probe.is_none() {
+            attention::init(window, cx);
+            (Self::start_global_shortcuts(window, cx), tray::Approvals::start(window, cx))
+        } else {
+            Default::default()
+        };
 
         Self {
             store,
@@ -258,6 +273,8 @@ impl Desktop {
             plugin_attachment: None,
             conversation_focus: cx.focus_handle(),
             panel_tabs_focus: std::array::from_fn(|_| cx.focus_handle()),
+            pairing: Default::default(),
+            pair_drafts: Default::default(),
             panel_toggle_focus: cx.focus_handle(),
             composer,
             composer_ui: Default::default(),
@@ -310,9 +327,11 @@ impl Desktop {
             window_visible: window.is_visible(),
             window_title: String::new(),
             desktop_notices: attention::DesktopNotices::default(),
+            shell_jobs: attention::Jobs::default(),
+            shortcut_status,
+            tray,
             heads_up: heads_up::HeadsUpState::default(),
             bottom_row_height: Default::default(),
-            transcript_lift: Default::default(),
             focus_layer: install_focus_layer(cx),
             focus_lite: false,
             work_focus: None,
@@ -400,9 +419,7 @@ impl Desktop {
             &message,
             ClientMessage::Open { .. }
                 | ClientMessage::Resume { .. }
-                | ClientMessage::Branch { .. }
                 | ClientMessage::ContinueInWorktree { .. }
-                | ClientMessage::CommanderOpen { .. }
         );
         if opening
             && self
@@ -471,6 +488,8 @@ impl Desktop {
         self.heads_up.reset_viewport();
         self.prompt_suggestion = None;
         self.store.select(id.clone());
+        self.sync_shell_peeks();
+        self.sync_pair_panel();
         self.show_all_toasts = false;
         self.toast_paused_since = None;
         self.toast_pause_ms = 0.;
@@ -505,6 +524,7 @@ impl Desktop {
         self.switch_reveal = None;
         self.stop_conversation_reading();
         self.store.leave_session();
+        self.sync_shell_peeks();
         self.start_visible = true;
         self.opening = None;
         self.first_paint = None;
@@ -693,6 +713,7 @@ impl Desktop {
                 self.call_disconnected(cx);
                 self.outbound.close();
                 self.heads_up.clear_answers();
+                self.pairing_disconnected(window, cx);
                 self.pending_switch = None;
                 self.pending_open = None;
                 self.panel_ui.runbar.disconnected();
@@ -703,6 +724,8 @@ impl Desktop {
                 self.audio.disconnected();
                 self.sync_audio(cx);
                 self.store.connection = ConnectionState::Disconnected;
+                self.reset_shell_connection();
+                self.sync_tray();
                 if self.store.active.history_loading {
                     self.conversation_scroll.history_error = Some(Instant::now());
                     self.store.active.history_loading = false;
@@ -748,7 +771,7 @@ impl Desktop {
             window.activate_window();
             match resume {
                 Some(id) => self.open_session(id, window, cx),
-                None => self.open_folder(cwd),
+                None => self.open_folder(cwd, window, cx),
             }
             cx.notify();
             return;
@@ -759,6 +782,7 @@ impl Desktop {
         self.panel_ui
             .observe(&message, self.store.current.as_deref());
         self.github_observe(&message, cx);
+        self.observe_pairing(&message, window, cx);
         self.observe_link(&message, window, cx);
         self.observe_practice(&message, window, cx);
         if self.observe_composer_message(&message, window, cx) {
@@ -769,6 +793,9 @@ impl Desktop {
             _ => None,
         };
         let pt_br = crate::i18n::pt_br();
+        let tray_updated = matches!(&message, ServerMessage::Events { .. } | ServerMessage::PeekEvents { .. } | ServerMessage::ContentJob { .. } | ServerMessage::Settings { .. });
+        self.observe_shell_message(&message, window, cx);
+        crate::content::observe(&message);
         let message = self.store.apply_message(message);
         if crate::i18n::pt_br() != pt_br {
             self.list.remeasure();
@@ -779,18 +806,22 @@ impl Desktop {
         if let Some(session_id) = panel_session {
             self.observe_agent_attention(&session_id, window, cx);
         }
+        if tray_updated || crate::i18n::pt_br() != pt_br {
+            self.sync_tray();
+        }
         let Some(message) = message else {
             return;
         };
         match message {
             ServerMessage::Event(event) if self.is_selected(&event.session_id) => {
                 let start = self.store.active.transcript.rows.len();
-                let changed = self.apply_event(event);
+                let changed = self.apply_shell_event(event, window, cx);
                 self.resize_rows(start, changed);
                 self.schedule_send_pin(window, cx);
                 self.observe_new_conversation_rows(start);
                 self.recount_conversation_find();
                 self.schedule_history_trim(cx);
+                self.reveal_shell_target(window, cx);
             }
             ServerMessage::Sessions { open, .. } => {
                 self.observe_session_attention(&open, window, cx);
@@ -806,6 +837,7 @@ impl Desktop {
                 }
                 let selected_roots: Vec<_> = self.store.view_roots.keys().cloned().collect();
                 self.store.replace_roster(open);
+                self.sync_pair_panel();
                 for id in selected_roots {
                     if self.store.view_root(&id).is_none() {
                         self.github_root_changed(&id, cx);
@@ -836,6 +868,8 @@ impl Desktop {
                         self.reset_composer(window, cx);
                     }
                 }
+                self.sync_shell_peeks();
+                self.sync_tray();
             }
             ServerMessage::Opened { session_id, widget } => {
                 self.pending_open = None;
@@ -896,6 +930,7 @@ impl Desktop {
                 self.observe_new_conversation_rows(start);
                 self.schedule_history_trim(cx);
                 self.snapshot_number += 1;
+                self.reveal_shell_target(window, cx);
                 if let Some(started) = self.opening.take()
                     && self.stress.is_none()
                 {
@@ -986,6 +1021,11 @@ impl Desktop {
             ServerMessage::Bye | ServerMessage::Quitting => {
                 self.reconnect_allowed = false;
                 self.reconnect_timer = None;
+                self.tray_quit_confirmed(cx);
+            }
+            ServerMessage::OpenSurfaceResult { id, error: Some(error) } if id.starts_with("gpui-tray-") => {
+                attention::raise(window, cx, None);
+                self.store.notice = Some(error.into());
             }
             // Another view engine opened after this client started; the server stays up for it.
             ServerMessage::EngineOpened { mode, r#gen } if mode != crate::protocol::OpenMode::Native
@@ -1105,7 +1145,7 @@ impl Desktop {
                 .aria_label(notice.clone()).h(px(CONNECTION_NOTICE_HEIGHT)).max_w((viewport * 0.60).min(px(560.)))
                 .min_w_0().px(px(8.)).rounded(px(6.)).bg(p.soft).flex().items_center().gap(px(6.))
                 .text_color(if info { p.muted } else { p.red }).text_size(self.text_scale.size(TypeRole::Meta))
-                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
+                .tooltip(move |window, cx| crate::theme::Tip::new(tooltip.clone()).build(window, cx))
                 .child(div().min_w_0().truncate().child(notice))
                 .children((!self.offline_replay && matches!(self.store.connection, ConnectionState::Disconnected)).then(|| {
                     Button::new("reconnect").cursor_pointer().ghost().h(px(22.)).px(px(6.))
@@ -1227,7 +1267,7 @@ impl Desktop {
                     .bg(palette.fill)
                     .text_color(palette.on_fill)
                     .shadow(vec![gpui::BoxShadow {
-                        color: if palette.appearance == Appearance::Light {
+                        color: if palette.appearance.is_light() {
                             gpui::Hsla::from(gpui::rgb(0x3c321e)).opacity(0.55)
                         } else {
                             gpui::black().opacity(0.88)
@@ -1247,7 +1287,7 @@ impl Desktop {
                     .max_w(px(560.))
                     .child(div().id("toast-text").min_w_0().font_weight(gpui::FontWeight::NORMAL)
                         .whitespace_normal().line_clamp(3).text_ellipsis()
-                        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
+                        .tooltip(move |window, cx| crate::theme::Tip::new(tooltip.clone()).build(window, cx))
                         .child(toast.text))
                     .child(
                         Button::new(SharedString::from(format!("dismiss-toast-{}", toast.id))).cursor_pointer()
@@ -1378,23 +1418,14 @@ impl ColumnInsets {
         } else {
             card.max(browser) + px(3. * GAP + 64.)
         };
-        let (left, right) = if layout == DockLayout::Sidebar && viewport >= px(1024.) && !wide {
-            let pill = px(crate::dock::runbar::PILL_WIDTH + GAP + 8.);
-            let right = right.min(viewport - left - px(MIN_COLUMN)).max(pill);
-            (left.min(viewport - right - px(MIN_COLUMN)), right)
+        // From 1024px the column (at most 1080) centres on the window, the title's axis, and narrows on both sides near the
+        // dock or the Work card instead of moving (web `--half`).
+        let (left, right) = if viewport >= px(1024.) {
+            let half = px(540.).min(viewport / 2. - left).min(viewport / 2. - right).max(px(0.));
+            (viewport / 2. - half, viewport / 2. - half)
         } else {
             (left, right)
         };
-        // Beside the sidebar the capped column centres on the window, so resizing the sidebar leaves it put until it would touch.
-        let cap = |left, right| {
-            let excess = (viewport - left - right - px(1080.)).max(px(0.));
-            if layout != DockLayout::Sidebar {
-                return (left, right + excess);
-            }
-            let column_left = ((viewport - px(1080.)) / 2.).clamp(left, left + excess);
-            (column_left, right + excess - (column_left - left))
-        };
-        let (left, right) = cap(left, right);
         let (composer_left, composer_right) = if narrow { (px(12.), px(12.)) } else { (left, right) };
         Self {
             left,
@@ -1546,7 +1577,7 @@ impl Desktop {
             } else {
                 px(0.)
             };
-            self.composer_triggers.composer_height() + self.heads_up.flow_height() + working + px(GAP + 3.)
+            self.composer_triggers.layout_height() + self.heads_up.flow_height() + working + px(GAP + 3.)
         })
     }
 
@@ -1558,7 +1589,7 @@ impl Desktop {
         } else {
             px(0.)
         };
-        (viewport.height - header - self.composer_triggers.composer_height()
+        (viewport.height - header - self.composer_triggers.layout_height()
             - strip - px(GAP + 3. + 30. + 48.)).max(px(40.))
     }
 
@@ -1588,20 +1619,11 @@ impl Desktop {
         self.sync_audio(cx);
         let palette = self.palette;
         let heads_ups = self.render_action_heads_ups(window, cx);
-        // The padded list tail runs behind the working slot (30) or the heads-up row (44, the web's 54 px tail).
-        // A footer card (handoff, group notes) sits below that padding, so it ends above the heads-up instead.
-        let transcript_overlap = if window.viewport_size().width < px(720.) || self.store.selected().is_none() {
-            px(0.)
-        } else if heads_ups.is_none() {
-            px(30.)
-        } else if self.has_footer_card() || self.heads_up_capture_open() || self.plugin_notice_open {
-            px(0.)
-        } else {
-            px(44.)
-        };
-        self.transcript_lift.set(transcript_overlap);
-        let show_grid = !self.panel_ui.preferences.plain_background;
-        let light_grid = show_grid
+        let backdrop = self.panel_ui.preferences.backdrop;
+        let carbon = palette.appearance == Appearance::Carbon;
+        let show_grid = backdrop != crate::theme::backdrop::Backdrop::Plain
+            && !carbon;
+        let light_grid = backdrop.animated()
             && window.is_window_active()
             && self.window_visible
             && self.stress.is_none()
@@ -1623,7 +1645,9 @@ impl Desktop {
         let viewport = window.viewport_size().width;
         let viewport_height = window.viewport_size().height;
         let content_width = viewport - layout_width;
-        let center_title = viewport >= px(1600.);
+        // From 1024px the title shares the chat column's axis, the window centre; the top dock keeps it on its own row
+        // under the tabs until 1600px, centred there too (web .title).
+        let center_title = viewport >= px(1600.) || (viewport >= px(1024.) && dock_layout != DockLayout::Top);
         let notice_top = self.connection_notice_top(viewport);
         let connection_notice = self.render_connection_notice(viewport, notice_top, cx);
         let toast_top = self.connection_notice_bottom(viewport).map_or(notice_top, |bottom| bottom + px(6.));
@@ -1633,12 +1657,7 @@ impl Desktop {
             DockLayout::Sidebar => layout_width + px(22.),
         };
         let title_max_width = (viewport * 0.36).min(px(560.));
-        let commander = self.store.selected().is_some_and(|session| {
-            session.kind == Some(crate::protocol::SessionKind::Commander)
-        });
-        let card_width = if commander {
-            (viewport * 0.22).clamp(px(380.), px(420.))
-        } else {
+        let card_width = {
             // Rail included: the width dragged on its edge, else the large sidebar's widest (dock/appearance.rs SIDEBAR_MAX).
             self.panel_ui.preferences.card_width.map_or_else(
                 || (viewport * 0.4).clamp(px(240.), px(480.)),
@@ -1733,7 +1752,7 @@ impl Desktop {
             self.panel_ui.card_drag = None;
         }
         let card_drag = self.panel_ui.card_drag;
-        let live_side_width = card_drag.filter(|drag| !commander && drag.edge.resizes_width())
+        let live_side_width = card_drag.filter(|drag| drag.edge.resizes_width())
             .map_or(side_width, |drag| drag.width(viewport));
         let panel_transition = self
             .panel_ui
@@ -1783,7 +1802,8 @@ impl Desktop {
         // Matches the pill's own placement below: `top(58)` and 40 px tall when the window is under 1024 px.
         self.work_pill_bottom = ((mini_panel || pill_leaving) && !browser_full && !wide && !browser_docked)
             .then(|| px(58. + 40.));
-        let composer_height = self.composer_triggers.composer_height();
+        // Focus mode floats over the panels, so they keep the resting composer's room and never move.
+        let composer_height = self.composer_triggers.layout_height();
         let project_commands = (!expanded && !browser_full)
             .then(|| self.render_project_commands(window, composer_height, cx))
             .flatten();
@@ -1821,7 +1841,8 @@ impl Desktop {
         let root = Self::window_key_context(cx)
             .when(self.composer_focus_open(), |root| root.key_context("ComposerFocus"))
             .capture_action(cx.listener(|app, _: &Interrupt, window, cx| {
-                if !modal_open(window, cx) && !app.call_full_open(cx) && app.dismiss_folder_color(cx) {
+                if app.pair_draft_focused(window, cx)
+                    || (!modal_open(window, cx) && !app.call_full_open(cx) && app.dismiss_folder_color(cx)) {
                     cx.stop_propagation();
                 }
             }))
@@ -1872,6 +1893,11 @@ impl Desktop {
                     cx.propagate();
                 }
             }))
+            .on_action(cx.listener(|app, _: &shortcuts::Dictate, window, cx| {
+                if !modal_open(window, cx) {
+                    app.dictation_shortcut(window, cx);
+                }
+            }))
             .on_action(cx.listener(|app, _: &FindInConversation, window, cx| {
                 if !modal_open(window, cx) {
                     app.open_conversation_find(window, cx);
@@ -1881,9 +1907,9 @@ impl Desktop {
             .relative()
             .flex()
             .flex_col()
-            .on_scroll(cx.listener(|app, event: &gpui::ScrollEvent, window, cx| {
-                if !modal_open(window, cx) && !app.composer_focus_open() && !app.over_chrome(event.position) {
-                    app.scroll_conversation_gutter(event, window, cx);
+            .on_drop(cx.listener(|app, image: &crate::conversation::images::ImageFileDrag, window, cx| {
+                if !modal_open(window, cx) && app.can_write() {
+                    image.attach(app, window, cx);
                 }
             }))
             .on_drop(cx.listener(|app, paths: &gpui::ExternalPaths, window, cx| {
@@ -1909,10 +1935,11 @@ impl Desktop {
             .font_family(self.panel_ui.preferences.app_font())
             .text_color(palette.ink)
             .children(first_mark)
-            .when(palette.appearance == crate::theme::Appearance::Carbon, |root| {
-                root.child(self.parts.carbon.layer())
+            .when(carbon, |root| {
+                root.child(self.parts.carbon.layer(backdrop))
             })
-            .when(show_grid, |root| root.child(self.parts.grid(palette, light_grid, cx)))
+            .children(crate::theme::backdrop::sheen(palette))
+            .when(show_grid, |root| root.child(self.parts.grid(palette, backdrop, light_grid, self.lite_mode(), cx)))
             .child(
                 div()
                     .size_full()
@@ -1978,7 +2005,9 @@ impl Desktop {
                                         root.child(self.place_dock_control(
                                             true,
                                             crate::dock::DockItem::Title,
-                                            row.relative().top(px(2.)).child(self.title_part(title_max_width, viewport, cx)),
+                                            row.relative().top(px(2.))
+                                                .when(viewport >= px(1024.), |row| row.flex().justify_center())
+                                                .child(self.title_part(title_max_width, viewport, cx)),
                                         ))
                                     }
                                 },
@@ -2024,7 +2053,11 @@ impl Desktop {
                                     .flex()
                                     .flex_1()
                                     .min_h_0()
-                                    .mb(-transcript_overlap)
+                                    .on_scroll(cx.listener(|app, event: &gpui::ScrollEvent, window, cx| {
+                                        if !app.composer_focus_open() && !app.over_chrome(event.position) {
+                                            app.scroll_conversation_gutter(event, window, cx);
+                                        }
+                                    }))
                                     .child(
                                         div()
                                             .relative()
@@ -2045,6 +2078,11 @@ impl Desktop {
                                                 })
                                                 .unwrap_or_else(|| self.render_conversation(conversation_width, offset, narrow, cx).into_any_element())
                                             })
+                                            .child(self.parts.edge_fades(
+                                                palette,
+                                                show_grid.then_some(backdrop),
+                                                self.conversation_scroll.edges.clone(),
+                                            ))
                                             .children(reveal.map(|elapsed| {
                                                 div()
                                                     .absolute()
@@ -2089,6 +2127,8 @@ impl Desktop {
                                     ).absolute().inset_0())
                                     .child(Gutter::measure(&self.gutter.bottom_row))
                                     .children(heads_ups)
+                                    // Above the working line, as on the web, so the line keeps its gap to the composer.
+                                    .children(self.render_pair_waiting(cx).map(|card| div().pb(px(6.)).child(card)))
                                     .children(self.render_prompt_suggestion(cx))
                                     .children(working)
                                     .child({
@@ -2125,15 +2165,13 @@ impl Desktop {
                                             let mut handle = |edge| {
                                                 self.render_card_edge(edge, viewport, live_side_width,
                                                     CardPlacement { top: work_top, height: work_height },
-                                                    work_limit, !commander, cx)
+                                                    work_limit, true, cx)
                                             };
                                             card.child(handle(CardEdge::Top))
                                                 .child(handle(CardEdge::Bottom))
-                                                .when(!commander, |card| {
-                                                    card.child(handle(CardEdge::Left))
-                                                        .child(handle(CardEdge::TopLeft))
-                                                        .child(handle(CardEdge::BottomLeft))
-                                                })
+                                                .child(handle(CardEdge::Left))
+                                                .child(handle(CardEdge::TopLeft))
+                                                .child(handle(CardEdge::BottomLeft))
                                         }),
                                 )
                             })

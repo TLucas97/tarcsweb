@@ -6,7 +6,7 @@ import { PRACTICE_MARKS, Source, openReplay, reopenPractice, sent, startPractice
 import { send } from './socket.ts';
 import { Pending, reduceMotion } from './bits.tsx';
 import { heavy, pauseOffscreen, useLite } from './perf.ts';
-import { FxBtn, useFull, type Stage } from './Focus.tsx';
+import { FxBtn, openElement, useFull, type Stage } from './Focus.tsx';
 import { pagePng, pageTabUrl, replayText, usePageDoc } from './replayDoc.ts';
 import { sign, ToolImage } from './LocalImage.tsx';
 import { fenced, SendImageBtn, SendTextBtn } from './SendToChat.tsx';
@@ -17,17 +17,29 @@ import { Round } from './Round.tsx';
 import { Prototype } from './Prototype.tsx';
 import { Checklist } from './Checklist.tsx';
 import { VisualMode } from './VisualMode.tsx';
-import { canvasPage, colOf, compose, followsTheme, pageTheme, useFit, useStartTheme } from './frameDoc.ts';
+import { canvasPage, colOf, compose, FIT_FLOOR, FIT_HEAD, followsTheme, LINK_HEAD, pageTheme, useFit, useFitHeight, useStartTheme } from './frameDoc.ts';
 import { OpenTabBtn } from './OpenInBrowser.tsx';
 import { useBuildNotice } from './announce.ts';
 import { ImageGen } from './ImageGen.tsx';
 import { UploadAsk } from './UploadAsk.tsx';
 import { TableFrame } from './TableFrame.tsx';
+import { ShownBelow } from './ShownBelow.tsx';
+import { shownName } from './shownMedia.ts';
+import { Gallery } from './Gallery.tsx';
+import { isVideo, VideoCard } from './browser/Video.tsx';
+import { lazy as lazyPdf, Suspense as PdfWait } from 'react';
+import { isPdf } from './pdf/kind.ts';
+import { CopyImageBtn } from './CopyImage.tsx';
+import { AudioMedia, audioName } from './AudioMedia.tsx';
+import { JobCard } from './content/JobCard.tsx';
+import { ReviewCard } from './content/ReviewCard.tsx';
+
+const PdfCard = lazyPdf(() => import('./pdf/PdfCard.tsx'));
 
 type Of<K extends RichDetail['kind']> = Extract<RichDetail, { kind: K }>;
 
 // The saved picture stands in for the live document: in Lite until asked for, and while a frame is unloaded or loading.
-function Still({ path, title, onPlay }: { path: string; title: string; onPlay?: () => void }) {
+function Still({ path, title, onPlay, onOpen }: { path: string; title: string; onPlay?: () => void; onOpen?: () => void }) {
   const [src, setSrc] = useState<string | null>(null);
   useEffect(() => {
     let on = true;
@@ -40,11 +52,14 @@ function Still({ path, title, onPlay }: { path: string; title: string; onPlay?: 
     <div className="vstill">
       {src && <img src={src} alt={title} decoding="async" />}
       {onPlay && <button type="button" className="go2 vplay" onClick={onPlay}>{tr('Play live')}</button>}
+      {onOpen && <button type="button" className="go2 vplay" onClick={onOpen}>{tr('Open full size')}</button>}
     </div>
   );
 }
 
 const VISUAL_STAGE: Stage = { kind: 'render_ui', fit: 'scale' };
+// A fit: "content" page reflows, so full screen gives it the whole stage, as ask_prototype does.
+const FLUID_STAGE: Stage = { kind: 'render_ui', fit: 'fill' };
 const REPLAY_ICON = (
   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="M2.8 8a5.2 5.2 0 1 0 1.6-3.8" /><path d="M2.6 2.4v2.9h2.9" />
@@ -63,9 +78,12 @@ function Visual({ item }: { item: RichItem }) {
   const full = useFull(item.id);
   const lite = useLite();
   const [live, setLive] = useState(false);
+  const fluid = d.fit === 'content';
+  const stage = fluid ? FLUID_STAGE : VISUAL_STAGE;
   const [ref, colK] = useFit(d.width);
+  const [fitRef, fitH] = useFitHeight(d.height);
   // Lifted full screen, the canvas renders at native size (same iframe, restyled) and the viewer scales it from there.
-  const k = full ? 1 : colK;
+  const k = full || fluid ? 1 : colK;
   const ready = !item.partial && !!d.html;
   useBuildNotice(item.id, item.partial);
   // Each iframe is a document of its own: load it near the viewport and drop it again once it is far away.
@@ -86,32 +104,44 @@ function Visual({ item }: { item: RichItem }) {
   }, [ready, near, ref]);
   const err = item.result?.error;
   const png = item.result?.png;
-  const still = lite && !live && !!png;
+  // Below the floor the canvas text is too small inline: the saved picture stands in, and full screen runs the page.
+  const small = !full && !fluid && colK < FIT_FLOOR && !!png;
+  const still = lite && !live && !!png && !small;
   const play = () => (setLive(true), setCover(true));
   const title = d.title || tr('Visual');
+  const openFull = () => {
+    setCover(true);
+    if (ref.current) openElement(ref.current, title, stage);
+  };
   const themed = followsTheme(item.result);
   const theme = useStartTheme(themed);
-  // The browser tab takes the theme in effect when it is clicked.
+  // The browser tab takes the theme in effect when it is clicked; a fit page fills the tab and scrolls.
   const tab = () => {
     const now = themed ? pageTheme() : null;
-    return { html: canvasPage(compose(d.html, d.title, d.interactive, '', now), title, d.width, d.height, now), title };
+    return { html: fluid ? compose(d.html, d.title, true, '', now) : canvasPage(compose(d.html, d.title, d.interactive, '', now), title, d.width, d.height, now), title };
   };
+  const box = fluid ? { width: '100%', height: fitH } : { width: d.width * k, height: d.height * k };
   // The same actions in the card header and, while full screen, in the viewer's bar.
   const acts = (cls: string) => (
     <>
       <button type="button" className={cls} aria-label={tr('Replay animation')} title={tr('Replay animation')} onClick={(e) => (e.stopPropagation(), setRun(run + 1), play())}>{REPLAY_ICON}</button>
       {png && <SendImageBtn icon src={() => sign(png)} name={d.title || 'Visual'} className={cls} />}
+      {png && <CopyImageBtn src={() => sign(png)} className={cls} />}
       <OpenTabBtn className={cls} page={tab} />
     </>
   );
   return (
-    <div className="frame vframe" data-id={item.id} ref={ref}>
+    <div
+      className={fluid ? 'frame vframe vfluid' : 'frame vframe'} data-id={item.id} ref={ref}
+      // The row skips its content while off screen, so max-content would collapse the card; reserve the box's width.
+      style={!item.partial && !fluid ? { minWidth: `min(${Math.ceil(d.width * k) + 2}px, 100%)` } : undefined}
+    >
       <div className="fh">
         <span className="tool mono">render_ui</span>
         <span className="n">{title}</span>
         {item.seen && <span className="seen">{tr('Picture checked')}</span>}
         {item.partial && !!d.wrote && <span className="end ig-t">{d.wrote} KB</span>}
-        {ready && <span className="fh-acts">{acts('fh-ic')}<FxBtn label={title} stage={VISUAL_STAGE} /></span>}
+        {ready && <span className="fh-acts">{acts('fh-ic')}<FxBtn label={title} stage={stage} /></span>}
       </div>
       {full && createPortal(acts('fv-ic'), full.acts)}
       {full && item.seen && createPortal(tr('Picture checked'), full.extra)}
@@ -121,16 +151,18 @@ function Visual({ item }: { item: RichItem }) {
         // The input is still streaming and its size is unknown, so a short card names the step instead of a canvas.
         <div className="vmsg"><Pending text={tr('Writing the page…')} /></div>
       ) : (
-        <div className="vbox" style={{ width: d.width * k, height: d.height * k }}>
+        <div className="vbox" style={box}>
           {ready ? (
             <>
-              {png && (still ? near : cover) && <Still path={png} title={d.title || tr('Visual')} onPlay={still ? play : undefined} />}
-              {near && !still && (
+              {png && (small || still ? near : cover) && <Still path={png} title={d.title || tr('Visual')} onPlay={still ? play : undefined} onOpen={small ? openFull : undefined} />}
+              {near && !still && !small && (
                 <iframe
-                  key={run} className="live-vis" sandbox="allow-scripts" title={d.title || tr('Visual')} srcDoc={compose(d.html, d.title, d.interactive, '', theme)}
-                  data-themed={theme ? '' : undefined} width={d.width} height={d.height} onLoad={() => setCover(false)}
+                  key={run} ref={fluid ? fitRef : undefined} className="live-vis" sandbox="allow-scripts" title={d.title || tr('Visual')}
+                  srcDoc={compose(d.html, d.title, d.interactive, (fluid ? FIT_HEAD : '') + (d.interactive ? LINK_HEAD : ''), theme)}
+                  data-themed={theme ? '' : undefined} data-fx-links={d.interactive ? '' : undefined}
+                  width={fluid ? undefined : d.width} height={fluid ? undefined : d.height} onLoad={() => setCover(false)}
                   // Opt-in: an interactive frame takes the pointer, so the chat does not scroll over it.
-                  style={{ ...(k < 1 ? { transform: `scale(${k})`, transformOrigin: '0 0' } : {}), ...(d.interactive ? { pointerEvents: 'auto' } : {}) }}
+                  style={{ ...(fluid ? box : k < 1 ? { transform: `scale(${k})`, transformOrigin: '0 0' } : {}), ...(d.interactive ? { pointerEvents: 'auto' } : {}) }}
                 />
               )}
             </>
@@ -429,11 +461,33 @@ function Picture({ item }: { item: RichItem }) {
   const r = item.result;
   const img = r?.images?.[0];
   const name = d.path.split('/').pop() || tr('Image');
+  if (!r?.error && r?.images && r.images.length > 1) {
+    const mixed = r.images.some((media) => media.kind);
+    return <Gallery id={item.id} images={r.images} tool="show_image" title={d.caption || tr(mixed ? '{n} files' : '{n} images', { n: r.images.length })} />;
+  }
+  if (!r?.error && img?.kind === 'audio') {
+    const title = d.caption || audioName(img.path);
+    return (
+      <div className="frame ig pic am-card" data-id={item.id}>
+        <div className="fh"><span className="tool mono">show_image</span><span className="n" title={title}>{title}</span></div>
+        <AudioMedia src={img.src} path={img.path} />
+      </div>
+    );
+  }
+  if (!r?.error && img && isPdf(img)) {
+    return (
+      <PdfWait fallback={<div className="frame ig pic pdfcard" data-id={item.id}><div className="vmsg"><Pending text={tr('Loading the PDF…')} /></div></div>}>
+        <PdfCard id={item.id} src={img.src} path={img.path} tool="show_image" title={d.caption || name} />
+      </PdfWait>
+    );
+  }
+  if (!r?.error && img && isVideo(img)) return <VideoCard id={item.id} v={img} tool="show_image" title={d.caption || name} />;
   return (
     <div className="frame ig pic" data-id={item.id}>
       <div className="fh">
         <span className="tool mono">show_image</span>
         <span className="n" title={d.caption || d.path}>{d.caption || name}</span>
+        {!r?.error && img && <span className="fh-acts"><CopyImageBtn src={img.src} className="fh-ic" /></span>}
       </div>
       {r?.error ? (
         <div className="vmsg bad">{r.error}</div>
@@ -513,6 +567,10 @@ function PracticeOffer({ item }: { item: RichItem }) {
 
 export function Rich({ item }: { item: RichItem }) {
   if (item.replaced) return null;
+  return item.dup ? <ShownBelow name={shownName(item)}>{card(item)}</ShownBelow> : card(item);
+}
+
+function card(item: RichItem) {
   switch (item.detail.kind) {
     case 'visual':
       return <Visual item={item} />;
@@ -545,5 +603,9 @@ export function Rich({ item }: { item: RichItem }) {
       return <PracticeRow item={item} />;
     case 'practice-offer':
       return <PracticeOffer item={item} />;
+    case 'content-job':
+      return <JobCard item={item} />;
+    case 'review':
+      return <ReviewCard item={item} />;
   }
 }

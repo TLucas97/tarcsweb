@@ -56,7 +56,7 @@ const forkNote = () => say('This is a throwaway copy of the conversation, made o
 
 type ToolEvent = Extract<ServerEvent, { type: 'tool' }>;
 type ResultEvent = Extract<ServerEvent, { type: 'tool-result' }>;
-type Msg = { id: string; input: UserInput[] };
+type Msg = { id: string; input: UserInput[]; pairNote: string };
 
 // What the driver needs from its Session; the shared machinery (log, panel, ChangeLog, chapters) stays there.
 export type MainHost = {
@@ -72,7 +72,7 @@ export type MainHost = {
   push: (e: ServerEvent) => void;
   text: (id: string, delta: string) => void;
   activity: (text: string) => void;
-  tool: (e: ToolEvent) => void;
+  tool: (e: ToolEvent, input?: { command: string }) => void;
   workCommand: (command: string, cwd: string) => void;
   // A queued message reached the model (steer accepted, or a new turn started with it).
   delivered: (id: string) => void;
@@ -83,6 +83,8 @@ export type MainHost = {
   turnEnded: (ok: boolean, subtype: string, text: { id: string; text: string } | null, ms: number | null, more: boolean) => void;
   edited: (path: string, before: string | null, after: string | null, note: string | null, add: number, rm: number) => void;
   plan: (task: string, steps: TurnPlanStep[]) => void;
+  completionCue: (edited: boolean, inject: (cue: string) => Promise<void>) => Promise<void>;
+  check: (id: string, command: string, exit: number | null) => void;
   usage: (u: ThreadTokenUsage) => void;
   compacting: (on: boolean) => void;
   ask: (a: CodexAsk) => Promise<ApprovalDecision>;
@@ -158,6 +160,7 @@ export class CodexMain {
   private queue: Msg[] = [];
   // One steer at a time; a turn end that lands meanwhile waits in ended, so the message in flight is neither lost nor sent twice.
   private steering = false;
+  private pendingEdits = 0;
   private ended: (() => void) | null = null;
   private unloading: Promise<void> | null = null;
   // Counts run() calls, so a late failure of an older run leaves the current one alone.
@@ -193,7 +196,7 @@ export class CodexMain {
   }
 
   // segs is a prompt with linked attachments; it keeps its order as mixed text and image items.
-  async send(id: string, text: string, files: Upload[], segs?: Seg[] | null) {
+  async send(id: string, text: string, files: Upload[], segs?: Seg[] | null, pairNote = '') {
     let input: UserInput[];
     try {
       input = segs ? (await Promise.all(segs.map(async (s) => ('file' in s ? this.fileInput(s.file) : [textInput(s.text)])))).flat() : await this.inputOf(text, files);
@@ -201,7 +204,7 @@ export class CodexMain {
       return this.host.notSent([id], tr('The attachment could not be saved ({error}).', { error: errText(e) }));
     }
     if (this.closed) return;
-    const msg = { id, input };
+    const msg = { id, input, pairNote };
     if (!this.active) return void this.run([msg]);
     // Behind anything already queued, so messages keep their order.
     if (this.enqueue(msg)) await this.flushSteer();
@@ -313,6 +316,10 @@ export class CodexMain {
   private async steer(msg: Msg) {
     if (this.compactingNow || !this.thread?.turnId) return false;
     try {
+      if (msg.pairNote) {
+        await this.thread.inject([devMessage(`<tarcsweb_turn>${msg.pairNote}</tarcsweb_turn>`)]);
+        msg.pairNote = '';
+      }
       if (!(await this.thread.steer(msg.input))) return false;
     } catch {
       return false;
@@ -334,16 +341,17 @@ export class CodexMain {
       }
     } finally {
       this.steering = false;
-      const end = this.ended;
-      this.ended = null;
-      end?.();
+      this.finishPending();
     }
   }
 
-  // A turn end runs once no steer is in flight, so it sees the queue as it really is.
-  private afterSteer(fn: () => void) {
-    if (this.steering) this.ended ??= fn;
-    else fn();
+  // The receipt and next turn must wait for both the queue and applied file versions.
+  private finishPending(fn?: () => void) {
+    this.ended ??= fn ?? null;
+    if (this.steering || this.pendingEdits) return;
+    const end = this.ended;
+    this.ended = null;
+    end?.();
   }
 
   private async run(msgs: Msg[]) {
@@ -355,13 +363,13 @@ export class CodexMain {
     try {
       const thread = await this.ensureThread();
       const { model, effort } = await this.modelAndEffort();
-      const ctx = await this.context(thread);
+      const ctx = await this.context(thread, msgs.map(m => m.pairNote).filter(Boolean).join('\n\n'));
       const speed = this.host.speed();
       const catalogModel = codexAccount.cachedModels?.find((m) => m.id === model || m.model === model);
       if (speed === 'fast' && catalogModel?.serviceTiers && !catalogModel.serviceTiers.some((t) => t.id === 'priority')) throw new Error(tr('Fast is unavailable for this Codex model. Choose Standard.'));
       await thread.startTurn(msgs.flatMap((m) => m.input), { model, effort, mode: this.host.mode(), additionalContext: ctx, serviceTierForTurn: speed === 'fast' ? 'priority' : 'default' });
     } catch (e) {
-      this.afterSteer(() => this.runFailed(e, gen));
+      this.finishPending(() => this.runFailed(e, gen));
     }
   }
 
@@ -438,11 +446,11 @@ export class CodexMain {
   }
 
   // Codex keeps only ~1k tokens (head and tail) of each additionalContext entry, so the full prompt goes in as an injected developer message.
-  private async context(thread: CodexThread): Promise<AdditionalContext> {
+  private async context(thread: CodexThread, pairNote: string): Promise<AdditionalContext> {
     const app = this.host.instructions();
     const user = this.userDoc ? `${userDocHead()}\n\n${this.userDoc}` : null;
     const full = user ? `${app}\n\n${user}` : app;
-    const note = this.host.note();
+    const note = [this.host.note(), pairNote].filter(Boolean).join('\n\n');
     const ctx: AdditionalContext = {};
     const turn = note ? `${this.host.reminder()}\n\n${note}` : this.host.reminder();
     const fresh = PROMPT_EVERY_TURN || full !== this.sentPrompt;
@@ -533,10 +541,22 @@ export class CodexMain {
       }
       case 'item-started':
         return this.itemStarted(e.item);
-      case 'item-completed':
-        return void this.itemCompleted(e.item).catch((err: unknown) => console.error('[codex] completed item not handled', err));
+      case 'item-completed': {
+        const edit = e.item.type === 'fileChange' && e.item.status === 'completed' && e.item.changes.length > 0;
+        if (edit) {
+          this.pendingEdits++;
+          this.completionCue();
+        }
+        const done = this.itemCompleted(e.item).catch((err: unknown) => console.error('[codex] completed item not handled', err));
+        if (edit) void done.finally(() => {
+          this.pendingEdits--;
+          this.finishPending();
+        });
+        return;
+      }
       case 'plan':
-        return this.host.plan(e.explanation ?? '', e.plan);
+        this.host.plan(e.explanation ?? '', e.plan);
+        return this.completionCue();
       case 'tokens':
         return this.host.usage(e.usage);
       case 'error':
@@ -549,10 +569,17 @@ export class CodexMain {
       case 'mcp-status':
         return this.mcpStatus(e.name, e);
       case 'turn-completed':
-        return this.afterSteer(() => this.turnDone(e.turn));
+        return this.finishPending(() => this.turnDone(e.turn));
       case 'closed':
         return this.lost(e.reason);
     }
+  }
+
+  private completionCue() {
+    const thread = this.thread;
+    if (!this.active || !thread?.turnId || this.ended || this.stopAsked) return;
+    void this.host.completionCue(this.pendingEdits > 0, cue => thread.inject([devMessage(`<tarcsweb_turn>${cue}</tarcsweb_turn>`)]))
+      .catch(err => console.warn('[codex] visual cue not injected', err));
   }
 
   // One of the app's MCP servers failed to start, so its tools are missing from this thread.
@@ -582,7 +609,7 @@ export class CodexMain {
   private lost(reason: string) {
     this.unsub();
     this.thread = null;
-    this.afterSteer(() => this.lostTurn(reason));
+    this.finishPending(() => this.lostTurn(reason));
   }
 
   private lostTurn(reason: string) {
@@ -605,7 +632,9 @@ export class CodexMain {
       this.compactingNow = true;
       return this.host.compacting(true);
     }
-    for (const e of startCards(cwd, item)) this.host.tool(e);
+    // The card can truncate a trailing background operator.
+    const input = item.type === 'commandExecution' ? { command: shell(item.command) } : undefined;
+    for (const e of startCards(cwd, item)) this.host.tool(e, input);
   }
 
   private async itemCompleted(item: ThreadItem) {
@@ -621,6 +650,7 @@ export class CodexMain {
         else if (item.text && !this.lastText) this.lastText = { id, text: item.text };
         return;
       case 'commandExecution': {
+        this.host.check(id, shell(item.command), item.exitCode);
         const [[, error]] = endStates(item);
         const out = item.aggregatedOutput ?? '';
         const kept = !!error && item.status !== 'declined' && !this.stopAsked;

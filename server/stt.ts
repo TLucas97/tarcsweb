@@ -24,7 +24,7 @@ type Listener = (m: SttMessage, to: SttClient | null) => void;
 type Take = { c: SttClient; id: number };
 type TakeMessage = Omit<SttMessage, 'type' | 'take'>;
 
-const sttLanguage = () => (config.language === 'pt-BR' ? 'pt' : 'en');
+const sttLanguage = () => (config.agentLanguage === 'pt-BR' ? 'pt' : 'en');
 
 // Without the Command Line Tools, macOS's /usr/bin/python3 is a stub that opens an install dialog and exits non-zero.
 const macDevTools = () => new Promise<boolean>((resolve) => execFile('xcode-select', ['-p'], (err) => resolve(!err)));

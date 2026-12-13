@@ -227,24 +227,50 @@ export async function accountForFolder(cwd: string) {
 
 export const nestedClaude = (command: unknown) => typeof command === 'string' && /(?:^|[;|&(\n]|-l?c\s+['"])\s*(?:(?:env|exec|command|nohup|sudo|npx)\s+|\w+=\S*\s+)*(?:[^\s;|&'"]*\/)?claude(?:\.exe)?(?=$|[\s;'")|&])/.test(command);
 
-export async function outsideAccountPath(id: string, sessionCwd: string, cwd: string, tool: string, input: Record<string, unknown>) {
-  if (!accounts.length || (id !== 'main' && !claudeAccount(id).stayInside)) return null;
+export async function outsideAccountPath(id: string, sessionCwd: string, cwd: string, tool: string, input: Record<string, unknown>, sessionId?: string, transcriptId?: string) {
+  // Main only asks before it reaches other accounts' folders (their sign-ins and transcripts).
+  const mainOnly = id === 'main';
+  if (!accounts.length || !mainOnly && !claudeAccount(id).stayInside) return null;
   const guardOwner = (folder: string) => accountForFolder(folder).catch(() => match(folder) ?? main);
-  if (id === 'main' && (await guardOwner(await realpath(sessionCwd))).id !== 'main') return null;
-  let paths: string[];
+
+  const paths: { raw: string; from: string }[] = [];
   if (tool === 'Bash' && typeof input.command === 'string') {
-    const words = input.command.match(/"[^"]*"|'[^']*'|[^\s;<>&|]+/g) ?? [];
-    const literal = words.map(w => w.replace(/^['"]|['"]$/g, '').replace(/^--[\w-]+=/, ''))
-      .filter(w => w === '..' || w.startsWith('~') || w.includes('/') && !w.includes('://'));
-    paths = [...new Set([...literal, ...(readOnlyPaths(input.command)?.paths ?? [])])];
+    const { command } = input;
+    const separator = /^(?:&&|[;&|\n])$/;
+    // Quoted and bare parts join into one word, as in ~/"My folder" or 'dir'/sub.
+    const tokens = command.match(/(?:"[^"]*"|'[^']*'|\\[^]|[^\s;<>&|\\"'])+|&&|[;<>&|\n]/g) ?? [];
+    const word = (token: string) => token.replace(/"([^"]*)"|'([^']*)'|\\\n|\\([^])/g, (_, dq?: string, sq?: string, esc?: string) => dq ?? sq ?? esc ?? '');
+    // A subshell or heredoc hides where a cd applies, so every path then resolves from the start folder.
+    const follow = !/<<|[(`][^)]*\bcd\b/.test(command);
+    let from = cwd;
+    // The folder of `git -C folder`, until that command ends.
+    let gitFrom: string | null = null;
+    let moves = false;
+    const enter = async (w: string, fallback: string) => {
+      const target = w.replace(/^~(?=\/|$)/, homedir());
+      return /^-|[$`*?"]/.test(target) ? fallback : physical((isAbsolute(target) ? target : from + sep + target) + sep + '.').catch(() => fallback);
+    };
+    for (const [i, token] of tokens.entries()) {
+      if (separator.test(token) || token === '<' || token === '>') gitFrom = null;
+      const w = word(token).replace(/^--[\w-]+=/, '');
+      if (w === '.' || w === '..' || /^(?:\$TMPDIR|\$\{TMPDIR\})$/.test(w) || w.startsWith('~') || w.includes('/') && !w.includes('://')) paths.push({ raw: w, from: gitFrom ?? from });
+      const starts = (at: number) => at === 0 || separator.test(tokens[at - 1]);
+      if (follow && i > 0 && tokens[i - 1] === 'cd' && starts(i - 1) && /^(?:&&|[;\n])$/.test(tokens[i + 1] ?? '')) {
+        moves = true;
+        from = await enter(w, cwd);
+      } else if (/^(?:pushd|popd)$/.test(token) && starts(i)) from = cwd;
+      else if (tokens[i - 1] === '-C' && tokens[i - 2] === 'git' && starts(i - 2) && !/[`(]/.test(command)) gitFrom = await enter(w, from);
+    }
+    // readOnlyPaths reads one simple command and cuts a word at an escaped space; the loop above already took the whole word.
+    if (!moves && !tokens.some(t => separator.test(t))) for (const raw of readOnlyPaths(command)?.paths ?? []) if (!raw.endsWith('\\')) paths.push({ raw, from: cwd });
   } else {
     const path = input.file_path ?? input.notebook_path ?? input.path;
-    paths = [typeof path === 'string' && path ? path : cwd];
+    const base = typeof path === 'string' && path ? path : cwd;
+    paths.push({ raw: base, from: cwd });
     if (tool === 'Glob' && typeof input.pattern === 'string') {
-      const base = paths[0];
       const pattern = input.pattern;
-      if (isAbsolute(pattern) || pattern.startsWith('~')) paths.push(pattern);
-      else if (pattern.includes('/')) paths.push(base + sep + pattern);
+      if (isAbsolute(pattern) || pattern.startsWith('~')) paths.push({ raw: pattern, from: cwd });
+      else if (pattern.includes('/')) paths.push({ raw: base + sep + pattern, from: cwd });
     }
   }
   const ownConfig = accountEnv(id).CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
@@ -252,10 +278,10 @@ export async function outsideAccountPath(id: string, sessionCwd: string, cwd: st
   const skills = [join(personal, 'skills'), join(homedir(), '.agents/skills')];
   const guarded = [homedir(), '/home', '/root', '/mnt', '/media', '/run/media'];
   const allowed = [ownConfig, tmpdir(), ...['.cargo', '.rustup', '.nvm', '.npm', '.local/share/pnpm', '.local/bin', '.cache', '.gradle', '.android', 'Android'].map(p => join(homedir(), p))];
-  const sharedSkills = id === 'main' || claudeAccount(id).sharing.skills;
-  for (const raw of paths) {
-    const expanded = raw.replace(/^(?:\w+=)?(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, homedir());
-    const absolute = isAbsolute(expanded) ? expanded : cwd + sep + expanded;
+  const sharedSkills = claudeAccount(id).sharing.skills;
+  next: for (const { raw, from } of paths) {
+    const expanded = raw.replace(/^(?:\w+=)?(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, homedir()).replace(/^\$(?:TMPDIR|\{TMPDIR\})(?=\/|$)/, tmpdir());
+    const absolute = isAbsolute(expanded) ? expanded : from + sep + expanded;
     let parent = absolute;
     let suffix = '';
     let actual: string;
@@ -265,38 +291,67 @@ export async function outsideAccountPath(id: string, sessionCwd: string, cwd: st
         break;
       } catch (err) {
         // Shell words that only look like paths also fail with ENOTDIR or ENAMETOOLONG.
-        if (!['ENOENT', 'ENOTDIR', 'ENAMETOOLONG'].includes((err as NodeJS.ErrnoException).code ?? '') || dirname(parent) === parent) return raw;
-        if ((await lstat(parent).catch(() => undefined))?.isSymbolicLink()) return raw;
-        suffix = join(parent.slice(dirname(parent).length).replace(/^[/\\]/, ''), suffix);
-        parent = dirname(parent);
+        const unsure = !['ENOENT', 'ENOTDIR', 'ENAMETOOLONG'].includes((err as NodeJS.ErrnoException).code ?? '') || dirname(parent) === parent
+          || (await lstat(parent).catch(() => undefined))?.isSymbolicLink();
+        if (!unsure) {
+          suffix = join(parent.slice(dirname(parent).length).replace(/^[/\\]/, ''), suffix);
+          parent = dirname(parent);
+        } else if (mainOnly && !(join(absolute) + sep).startsWith(root + sep)) continue next;
+        else return raw;
       }
     }
     const under = (dir: string) => actual === dir || actual.startsWith(dir + sep);
+    if (mainOnly) {
+      // A glob asks when the folder before its first wildcard holds the accounts folder.
+      const wild = actual.search(/[*?[{]/);
+      const base = wild < 0 ? null : dirname(actual.slice(0, wild) + 'x');
+      const holds = (dir: string | null) => !!dir && (root + sep).startsWith(dir === sep ? sep : dir + sep);
+      // So does a recursive search or copy started above it.
+      const deep = tool === 'Grep' || tool === 'Bash' && typeof input.command === 'string' && /(?:^|[\s;|&(])(?:rg|find|tar|zip|rsync|grep\s+-\w*[rR]|cp\s+-\w*[rRa])\b/.test(input.command);
+      if (under(root) || holds(base) || deep && holds(actual)) return raw;
+      continue;
+    }
+    const temp = tmpdir();
+    const projects = join(temp, 'claude-' + process.getuid?.());
+    const handoffs = join(temp, 'claude-handoffs');
+    // A glob in the temp folder asks only when it can match Claude's own folders there.
+    const first = relative(temp, actual).split(sep)[0];
+    const reaches = (name: string) => new RegExp('^' + first.replace(/[.+^$()|\\]/g, '\\$&').replace(/\[[^\]]*\]?|\?/g, '.').replace(/\*|\{[^}]*\}?|\]|\}/g, '.*') + '$').test(name);
+    if (actual === temp || actual.startsWith(temp + sep) && /[*?\[]/.test(first) && [projects, handoffs].some(p => reaches(relative(temp, p)))) return raw;
+    if (under(handoffs) && ![sessionId, transcriptId].some(s => s && relative(handoffs, actual).startsWith('handoff-' + s.slice(0, 8) + '-') && /^handoff-[\w-]+-[\dT-]+Z\.md$/.test(relative(handoffs, actual)))) return raw;
+    // Loose files at the top of Claude's temp folder, such as a commit message, belong to no project.
+    const loose = dirname(actual) === projects && !(await stat(actual).catch(() => undefined))?.isDirectory();
+    if (under(projects) && !loose) {
+      const project = (folder: string) => join(projects, folder.replace(/[^a-zA-Z0-9]/g, '-'));
+      // Any session in this account's folders works on its projects, a paired controller included.
+      if (![sessionId, transcriptId].some(s => s && under(join(project(sessionCwd), s))) && !claudeAccount(id).folders.some(f => under(project(f)))) return raw;
+    }
     if (!guarded.some(under)) continue;
     const directory = (await stat(parent)).isDirectory() ? await physical(parent) : dirname(await physical(parent));
     const owner = (await guardOwner(directory)).id;
-    if (id === 'main') {
-      if (owner !== 'main' || under(root)) return raw;
-      continue;
-    }
+
+    // The browser tools hand the session these file names.
+    if (dirname(actual) === join(CACHE_DIR, 'browser/playwright-output') && !/[*?\[{]/.test(actual)) continue;
     if (under(root) && !under(ownConfig) || under(CACHE_DIR)) return raw;
     if (owner !== id && owner !== 'main') return raw;
-    if (sharedSkills && skills.some(under)) continue;
-    if (id !== 'main' && (under(personal) || actual === join(homedir(), '.claude.json'))) return raw;
+    // A shared skill may be a link to its real folder elsewhere.
+    if (sharedSkills && (skills.some(under) || !raw.includes('..') && skills.some(s => join(absolute).startsWith(s + sep)))) continue;
+    if (actual === join(homedir(), '.codex/models_cache.json')) continue;
+    if (under(personal) || actual === join(homedir(), '.claude.json')) return raw;
     if (allowed.some(under)) continue;
     if (owner !== id) return raw;
   }
   return null;
 }
 
-export function accountToolHooks(id: string, cwd: string, ask: CanUseTool, arm = false): HookCallbackMatcher[] {
+export function accountToolHooks(id: string, cwd: string, ask: CanUseTool, arm = false, sessionId?: string): HookCallbackMatcher[] {
   if (!accounts.length && !arm) return [];
   return [{ matcher: '^(Read|Edit|MultiEdit|Write|NotebookEdit|Glob|Grep|Bash)$', onFailure: 'block', timeout: 600, hooks: [
     async (hook, toolUseID, { signal }) => {
       if (hook.hook_event_name !== 'PreToolUse') return {};
       if (id !== 'main' && hook.tool_name === 'Bash' && nestedClaude((hook.tool_input as Record<string, unknown>).command)) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: tr('Start Claude from this account’s session instead of the terminal.') } };
       const input = hook.tool_input as Record<string, unknown>;
-      const path = await outsideAccountPath(id, cwd, hook.cwd, hook.tool_name, input);
+      const path = await outsideAccountPath(id, cwd, hook.cwd, hook.tool_name, input, sessionId, hook.session_id);
       if (!path) return {};
       const title = tr('Outside account folders: {path}', { path });
       const reply = await ask(hook.tool_name, input, { signal, requestId: randomUUID(), toolUseID: toolUseID ?? randomUUID(), agentID: hook.agent_id, title });

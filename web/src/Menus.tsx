@@ -385,7 +385,7 @@ export function ModelMenu({ own }: { own?: { id: string; value: Settings; set: (
 
   // The menu stays open after a model pick so effort can be set right after.
   const pick = (m: ModelItem) => {
-    const useDefaults = !own && (!summary || (summary.fresh && summary.kind !== 'commander')) && m.provider !== provider;
+    const useDefaults = !own && (!summary || summary.fresh) && m.provider !== provider;
     const base = useDefaults ? useSetup.getState().settings?.providerDefaults?.[m.provider] ?? settings : settings;
     const effort = m.efforts.includes(base.effort) ? base.effort : m.provider === 'claude' && base.effort === 'ultra' && m.efforts.includes('max') ? 'max' : m.defaultEffort;
     const ok = blink(listRef.current!, () => {
@@ -698,7 +698,20 @@ function McpPop({ summary }: { summary: SessionSummary }) {
     send({ type: 'mcp-reconnect', sessionId: summary.id, server });
   };
   // claude.ai connectors finish on claude.ai; coming back to this tab checks them.
-  const manual = Object.entries(auth ?? {}).filter(([, a]) => a.step === 'waiting' && a.manual && !a.error).map(([k]) => k).join('\n');
+  // A check that found no sign-in yet keeps watching, so finishing later still lands.
+  const manual = Object.entries(auth ?? {}).filter(([, a]) => a.step === 'waiting' && a.manual).map(([k]) => k).join('\n');
+  // Opening or Checking that gets no answer turns into an error instead of spinning.
+  const busy = Object.entries(auth ?? {}).filter(([, a]) => a.step === 'opening' || a.step === 'checking').map(([k]) => k).join('\n');
+  useEffect(() => {
+    if (!busy) return;
+    const t = setTimeout(() => {
+      for (const k of busy.split('\n')) {
+        const a = useStore.getState().mcpLists[summary.id]?.auth?.[k];
+        if (a?.step === 'opening' || a?.step === 'checking') setMcpAuth(summary.id, k, { ...a, step: 'waiting', error: tr('No answer from the server. Try again.') });
+      }
+    }, 15_000);
+    return () => clearTimeout(t);
+  }, [busy, summary.id]);
   useEffect(() => {
     if (!manual) return;
     const onFocus = () => {
@@ -798,7 +811,7 @@ function McpPop({ summary }: { summary: SessionSummary }) {
         </div>
         <div className="mcp-apply">
           <span role="status">{pending.length ? tr(pending.length === 1 ? '{n} change ready to apply' : '{n} changes ready to apply', { n: pending.length })
-            : rows.some((r) => r.pending) ? tr('Applied changes are pending') : tr('No unapplied changes')}</span>
+            : rows.some((r) => r.pending) ? tr('Applied changes are pending') : null}</span>
           {/* The footer below says when a pending change lands; this line says what Apply does. */}
           <small>{tr(pending.some(restarts) && live ? 'Claude Code restarts; your chat is kept.' : 'A default applies to new sessions; open sessions keep their choices.')}</small>
           <div><button type="button" disabled={!!phase || !pending.length} onClick={() => apply(false)}>{tr("Apply to this session")}</button>
@@ -856,7 +869,8 @@ function McpItem({ row, view, auth, selected, disabled, onToggle, onSignIn, onCh
   // A row staged off offers no sign-in.
   const needsAuth = row.on && selected && row.state === 'needs-auth' && !row.pending;
   let action: ReactNode = null;
-  if (needsAuth && (!auth || auth.error)) action = <button type="button" className="mcp-act" onClick={(e) => { stop(e); onSignIn(row); }}>{tr(auth ? 'Try again' : 'Sign in')}</button>;
+  // A claude.ai connector that is not signed in yet keeps Check; a fresh sign-in would open another tab.
+  if (needsAuth && (!auth || (auth.error && !auth.manual))) action = <button type="button" className="mcp-act" onClick={(e) => { stop(e); onSignIn(row); }}>{tr(auth ? 'Try again' : 'Sign in')}</button>;
   else if (needsAuth && auth?.step === 'waiting' && auth.manual) action = <button type="button" className="mcp-act" onClick={(e) => { stop(e); onCheck(row.key); }}>{tr("Check")}</button>;
   // The tab may have been blocked, and claude.ai keeps its own connector settings.
   // Stopped here, so the app's shared link listener never sees it; the desktop app opens it in the system browser itself.

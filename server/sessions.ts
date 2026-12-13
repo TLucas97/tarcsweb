@@ -3,7 +3,9 @@ import { tr } from './i18n.ts';
 import { accountForFolder, claudeAccount, hasClaudeAccounts, listClaudeAccounts, requireAccountRegistry } from './claudeAccounts.ts';
 import { pinThread, threadAccount } from './threadAccounts.ts';
 import { claudeHistory } from './claudeHistory.ts';
+import { claudeModels } from './claudeModels.ts';
 import { say } from './modelText.ts';
+import { sessionWrap } from './untrusted.ts';
 import { appendFile, mkdir } from 'node:fs/promises';
 import { basename, sep } from 'node:path';
 import { deleteSession, listSessions, tagSession } from '@anthropic-ai/claude-agent-sdk';
@@ -18,10 +20,11 @@ import { CommandCache } from './commands.ts';
 import { Dismissals } from './dismissals.ts';
 import { expand, gitBranch, hasSubdirs, isDir } from './dirs.ts';
 import { config } from './config.ts';
+import { removeSessionFiles } from './files.ts';
 import { forgetMcp } from './mcp.ts';
 import { tuning } from './profile.ts';
 import { search } from './search/index.ts';
-import { ARCHIVED_TAG, CODEX_EFFORTS, EFFORTS, MODEL_IDS, MODES, PROVIDER_CAPS, PROVIDER_LABEL, codexDefault, providerOf, type CodexModel, type Provider, type Effort, type Folder, type LimitKey, type Limits, type PastSession, type SessionSummary, type Settings } from './protocol.ts';
+import { ARCHIVED_TAG, CODEX_EFFORTS, EFFORTS, MODEL_IDS, MODES, PROVIDER_CAPS, codexDefault, providerOf, type CodexModel, type Provider, type Effort, type Folder, type LimitKey, type Limits, type PastSession, type SessionSummary, type Settings } from './protocol.ts';
 import { Workspace, interruptNote, tabSavedId, validEffort, type Tab } from './workspace.ts';
 import { CodexError, codex } from './codex/client.ts';
 import { codexAccount } from './codex/account.ts';
@@ -31,23 +34,23 @@ import { codexHistory } from './codex/history.ts';
 import { archiveThread, deleteThread, forkThread, readThread, setThreadName, unarchiveThread } from './codex/threads.ts';
 import type { Thread } from './codex/types.ts';
 import { LineageStore, type Worktree } from './lineage.ts';
-import { forkPoint, moveTranscript } from './branch.ts';
+import { moveTranscript } from './branch.ts';
 import { transcriptCwd, transcriptPath } from './watch.ts';
 import { addBranchWorktree, addWorktree, blockedRemove, dropFreshWorktree, removeWorktree, repoKey, sourceFolder, worktreeSource } from './worktree.ts';
 import { saveHandoff, visualContext, type HandoffDoc } from './session/handoff.ts';
 import type { ManageArgs, SessionTransfer } from './appTools.ts';
 import { GroupStore } from './groups.ts';
-import { COMMANDER_DIR, COMMANDER_NAME, consultText, digestText, overviewText, pageText, parkedText, readRecord, writeRecord, type CommanderRecord } from './commander.ts';
+import { digestText, overviewText, pageText, parkedText } from './sessionText.ts';
 import { CommanderWatch } from './commanderWatch.ts';
+import { Pairs } from './pairs.ts';
 import { awayOf, markSwitches, mergeTimed, switchLinks, type SidesRecord } from './providerSwitch.ts';
-import { CommanderLog } from './commanderLog.ts';
 import { ColdLog } from './coldLog.ts';
 import { readRollout } from './codex/rollout.ts';
 import { OpencodeError, opencode } from './opencode/client.ts';
 import { opencodeHistory } from './opencode/history.ts';
 import { OpencodePast } from './opencode/past.ts';
 import { opencodeAccount } from './opencode/account.ts';
-import type { GroupState, ServerMessage, SessionOrigin, TimedEvent, Upload } from './protocol.ts';
+import type { GroupState, PairBrief, ServerMessage, SessionOrigin, TimedEvent, Upload } from './protocol.ts';
 
 type UnsentNotice = Extract<ServerMessage, { type: 'notice' }>;
 
@@ -85,6 +88,9 @@ const titleOf = (s: SDKSessionInfo) => oneLine(s.customTitle || s.summary || s.f
 // The id a closed session is listed under: its transcript, its Codex thread or its OpenCode session.
 export const savedIdOf = (s: Session) => tabSavedId(s);
 
+// Claude's first turn can show a file before the session marks its transcript as saved.
+const fileSessionIdOf = (s: Session) => s.provider === 'claude' ? s['resumeId'] : savedIdOf(s);
+
 // A tab's place in its group, as the agent tools word it.
 const groupMain = () => say('main of a group', 'principal de um grupo');
 const subOf = (main: { id: string; name: string }) => say(`sub-session of "${main.name}" (${main.id})`, `subsessão de "${main.name}" (${main.id})`);
@@ -110,19 +116,20 @@ const parkedSummary = (t: Tab): SessionSummary => ({
   id: t.id, name: t.name, cwd: t.cwd, branch: t.branch, state: 'idle', needsYou: false, background: false, lastActive: t.lastActive, doneAt: 0,
   mode: t.mode, model: t.model, effort: t.effort, speed: t.speed ?? 'standard', mcp: [], browserChoice: choiceOf(t), provider: t.provider, caps: PROVIDER_CAPS[t.provider], fresh: !t.transcriptId && !t.codexThreadId && !t.opencodeSessionId,
   codexAgentSpeed: t.codexAgentSpeed,
-  ...(t.interrupted ? { interrupted: true as const } : {}), ...(t.kind ? { kind: t.kind } : {}),
+  ...(t.interrupted ? { interrupted: true as const } : {}),
 });
 
 function tabOfSession(s: Session): Tab {
   const sum = s.summary();
+  const workRoots = s.workRoots.saved();
   return {
+    ...(workRoots.length ? { workRoots } : {}),
     ...(s.accountId !== 'main' ? { accountId: s.accountId } : {}),
     id: s.id, cwd: s.cwd, name: s.name, ...(s.spoken ? { spoken: s.spoken } : {}), branch: s.branch, provider: s.provider, transcriptId: s.transcriptId, codexThreadId: s.codexThreadId,
     ...(s.opencodeSessionId ? { opencodeSessionId: s.opencodeSessionId } : {}), mode: s.mode, model: s.model, effort: s.effort, speed: s.speed, lastActive: s.lastActive,
     codexAgentSpeed: s.codexAgentSpeed,
     interrupted: interruptNote(sum.state === 'working', sum.needsYou, sum.background) ?? s.interruptedNote, browserChoice: sum.browserChoice ?? null,
     ...(s.cutTurnNote ? { cutTurn: s.cutTurnNote } : {}),
-    ...(s.kind ? { kind: s.kind } : {}),
   };
 }
 
@@ -170,7 +177,30 @@ export class SessionManager {
   private workspace = new Workspace(() => this.tabs());
   private lineage = new LineageStore();
   readonly groups = new GroupStore();
-  private commanderLog = new CommanderLog();
+  readonly pairs = new Pairs({
+    tab: id => this.sessions.get(id) ?? this.parked.get(id), get: id => this.sessions.get(id),
+    wake: id => this.wake(id), changed: () => this.changed(),
+    read: (id, target, before) => this.sessionDigest(id, target, before),
+    validateOpen: async ({ folder, model, effort, worktree, account }) => {
+      const cwd = expand(folder);
+      if (!folder.trim() || !(await isDir(cwd))) throw new Error(tr('Not a folder: {input}', { input: folder }));
+      const owner = account ? claudeAccount(account) : await accountForFolder(cwd);
+      const provider = providerOf(model);
+      const known = validEffort(provider, effort as Effort) && (provider === 'claude'
+        ? MODEL_IDS.includes(model) || (await claudeModels(owner.id)).some(m => m.id === model || m.alias === model)
+        : provider === 'codex' ? (await codexAccount.models()).some(m => m.id === model)
+        : (await opencodeAccount.models()).some(m => m.id === model));
+      if (!known) throw new Error(tr('Choose a valid model and effort.'));
+      return { folder: cwd, model, effort, worktree, account: owner.id };
+    },
+    open: (controller, open, handoff, card) => this.openSeeded(controller, { folder: open.folder, instruction: open.instruction, handoff, pair: true, account: open.account,
+      worktree: open.worktree, model: open.model, effort: open.effort as Effort, card }, undefined, card.auto ? 'agent' : 'user'),
+    roots: (s) => {
+      const wt = this.madeWorktree(s.id).wt;
+      return wt ? [s.cwd, wt.path] : [s.cwd];
+    },
+    overview: (id, repo, page) => this.overview(id, repo, page),
+  });
   // Source tabs with a branch being made, so a double click cannot fork twice.
   private branching = new Set<string>();
   private limits: Limits | null = null;
@@ -194,22 +224,45 @@ export class SessionManager {
     limits: id => id === 'main' ? this.limits : this.extraLimits.get(id) ?? null,
     peers: (id) => this.peers(id),
     peerAsk: (id) => this.sessions.get(id)?.plainAsk() ?? null,
+    paired: (target, key) => this.pairs.paired(target, key),
+    pairFailed: (id, key, why) => this.pairs.failed(id, key, why),
+    pairDelivered: (id, key) => this.pairs.delivered(id, key),
+    pairStopped: target => this.pairs.stopped(target),
+    pairClosed: target => this.pairs.closed(target),
+    pairRequeue: (id, key) => this.pairs.requeue(id, key),
+    pairPrompt: (id, key) => this.pairs.prompt(id, key),
+    pairNews: id => this.pairs.wakeNews(id),
+    pairRows: id => this.pairs.targets(id).map(target => {
+      const row = this.sessions.get(target)?.pairRow() ?? { id: target, queued: 0, agents: [], asks: [], more: 0 };
+      return {
+        ...row, asks: this.pairs.approve.flag(row.asks), result: this.pairs.result(id, target),
+        ...(this.pairs.isDirect(target) && { direct: true }),
+        ...(this.pairs.approve.isOn(target) && { auto: true }),
+      };
+    }),
     sessions: (id) => ({
+      fileSessionId: () => {
+        const session = this.sessions.get(id);
+        return session ? fileSessionIdOf(session) : null;
+      },
+      pair: this.pairs.broker(id),
       ...(hasClaudeAccounts() ? {
         search: async (query: string) => {
           const owner = this.tabAccount(id);
           if (!owner) throw new Error(tr('That session is not open.'));
+
           const { hits } = await search.query(query, null, owner);
           return JSON.stringify(hits.map(({ id, name, snippet }) => ({ id, name, snippet })));
         },
         read: (target: string) => this.readSession(id, target),
       } : {}),
       open: async (args, signal) => {
+        const caller = this.sessions.get(id);
+        if (args.pair && caller && this.pairs.pinned(caller)) return this.draftPaired(id, args);
         // "codex" or a Codex id resolves against the account's catalog; a Claude id keeps this tab's effort when it fits.
         if (args.model) {
-          if (args.parent) this.requireSameAccount(id, args.parent);
-          const source = args.parent && this.sessions.get(id)?.kind === 'commander' ? await this.wake(args.parent) : this.sessions.get(id);
-          if (!source) throw new Error(say('That parent session is not open or parked.', 'Essa sessão mãe não está aberta nem estacionada.'));
+          const source = this.sessions.get(id);
+          if (!source) throw new Error(tr('That session is not open.'));
           const base = { ...source.settings(), ...(args.effort && { effort: args.effort }) };
           // An OpenCode model is checked against its catalog at the new tab's first turn, which falls back to a variant it has.
           if (providerOf(args.model) === 'opencode') args = { ...args, effort: base.effort };
@@ -222,6 +275,7 @@ export class SessionManager {
             args = { ...args, model: pick.model, effort: pick.effort };
           }
         }
+        if (args.pair) return this.draftPaired(id, args);
         const s = await this.openSeeded(id, args, signal);
         return say(`Opened session ${s.id} in ${s.cwd}. Its first turn has the handoff and user instruction. Use session_message with this id for follow-ups.`,
           `Sessão ${s.id} aberta em ${s.cwd}. O primeiro turno dela tem o handoff e a instrução do usuário. Use session_message com este id para continuações.`);
@@ -231,8 +285,15 @@ export class SessionManager {
       },
       summary: async (text, report) => {
         const group = this.groups.of(id);
+        // A pair keeps its own notebook; a target's report reaches the controller when its turn ends.
+        if (!group && this.pairs.noteScope(id)) {
+          if (!text) return this.pairs.readNotes(id) || say('The shared summary is empty.', 'O resumo compartilhado está vazio.');
+          this.pairs.addNote(id, text);
+          return say('Shared summary updated.', 'Resumo compartilhado atualizado.');
+        }
         if (group && (group.accountId ?? 'main') !== this.tabAccount(id)) throw new Error(tr('The target session is unavailable in this Claude account.'));
         if (!text) return this.readGroup(id) || say('The shared summary is empty.', 'O resumo compartilhado está vazio.');
+        if (report && group) this.pairs.checkMessage(id, group.main.id);
         const g = this.groups.append(id, text);
         if (report && g.main.id !== id && (this.sessions.has(g.main.id) || this.parked.has(g.main.id))) {
           await this.groupMessage(id, g.main.id, text, 'agent');
@@ -241,22 +302,6 @@ export class SessionManager {
         return say('Shared summary updated.', 'Resumo compartilhado atualizado.');
       },
       manage: (args, signal) => this.manage(id, args, signal),
-      ...(this.sessions.get(id)?.kind === 'commander' ? {
-        commander: {
-          log: async (args) => {
-            if (args.session_id) this.requireSameAccount(id, args.session_id);
-            const session = args.action === 'append' && args.session_id ? this.openFor(args.session_id) ?? this.parkedFor(args.session_id) : undefined;
-            if (args.action === 'append' && args.session_id && !session) throw new Error(say('No open or parked session with that id. Use session_overview for ids.', 'Nenhuma sessão aberta ou estacionada com esse id. Use session_overview para ver os ids.'));
-            return this.commanderLog.run(args, session);
-          },
-          overview: (repo, page) => this.overview(id, repo, page), read: (target, before) => this.readSession(id, target, before),
-          answer: async (target, askId, decision, reason, callId) => {
-            this.requireSameAccount(id, target);
-            if (!this.sessions.get(id)?.mainAnswer(callId)) throw new Error(say('permission_answer works only in the commander\'s own conversation, not in a subagent.', 'permission_answer só funciona na conversa do próprio comandante, não em um subagente.'));
-            return this.watch.answer(this.openFor(target), askId, decision, reason);
-          },
-        },
-      } : {}),
     }),
     rateLimit: (id, info) => {
       if (id !== 'main') {
@@ -279,31 +324,29 @@ export class SessionManager {
         this.capIdle();
       });
     },
-    commanderRows: () => this.watch.rows(),
     groupPins: (id) => this.watch.groupPins(id),
     askSettled: (sessionId, askId, allow, how) => this.watch.settled(sessionId, askId, allow, how),
-    relay: (s, e) => this.watch.relay(s, e),
-    // Streamed text changes the panel too; the commander's map moves only when a row it shows did.
+    relay: (s, e) => { this.watch.relay(s, e); this.pairs.event(s, e); },
     panelChanged: (id) => {
-      const s = this.commander?.mapListening && id !== this.commander.id ? this.sessions.get(id) : undefined;
-      if (s && s.accountId === this.commander?.accountId && this.watch.agentsMoved(s)) this.commander!.mapChanged();
+      const owner = this.pairs.owner(id);
+      if (owner) this.sessions.get(owner)?.mapChanged();
     },
-    commanderOverview: (id) => this.overview(id),
   };
-  // The open commander, kept so per-change paths need no scan for it.
-  private commander: Session | undefined;
+  // Relays the cards of group children and paired targets to their main or controller.
   private watch = new CommanderWatch({
     groups: this.groups, session: (id) => this.sessions.get(id), parkedSession: (id) => this.parked.get(id),
-    log: (s, text) => { this.commanderLog.append('app', text, s); },
-    live: () => this.commander,
-    exists: () => config.commander && (!!this.commander || [...this.parked.values()].some((t) => t.kind === 'commander')),
-    on: () => config.commander,
-    sessions: () => [...this.sessions.values()].filter((s) => s !== this.commander && s.accountId === 'main'),
-    parked: () => [...this.parked.values()].filter((t) => t.kind !== 'commander' && (t.accountId ?? 'main') === 'main'),
+    log: () => {},
+    live: () => undefined,
+    exists: () => false,
+    on: () => false,
+    sessions: () => [...this.sessions.values()].filter((s) => s.accountId === 'main'),
+    parked: () => [...this.parked.values()].filter((t) => (t.accountId ?? 'main') === 'main'),
     roots: (s) => {
       const wt = this.madeWorktree(s.id).wt;
       return wt ? [s.cwd, wt.path] : [s.cwd];
     },
+    pairScopes: () => this.pairs.scopes(),
+    pairScope: (id) => this.pairs.scopeOf(id),
   });
 
   constructor() {
@@ -311,6 +354,7 @@ export class SessionManager {
       this.parked.set(t.id, t);
       this.rank.set(t.id, this.ranks++);
     }
+    this.pairs.restoreAutopilot();
   }
 
   private byRank = (a: { id: string }, b: { id: string }) => (this.rank.get(a.id) ?? Infinity) - (this.rank.get(b.id) ?? Infinity);
@@ -413,6 +457,7 @@ export class SessionManager {
       return undefined;
     }
     s.lastActive = t.lastActive;
+    if (t.workRoots?.length) void s.workRoots.restore(t.workRoots);
     if (t.interrupted) s.markInterrupted(t.interrupted);
     if (t.cutTurn && !t.interrupted?.startsWith('The turn was cut off')) s.markCutTurn(t.cutTurn);
     return this.add(s);
@@ -432,10 +477,9 @@ export class SessionManager {
     }
     if (!(await isDir(t.cwd))) throw new Error(`Its folder no longer exists: ${t.cwd}`);
     const settings = settingsOf(t) ?? { ...tabDefaults(defaults()), codexAgentSpeed: t.codexAgentSpeed };
-    const s = new Session({ id: t.id, accountId: t.accountId, cwd: t.cwd, name: t.name, branch: await gitBranch(t.cwd), resumeId: null, browserChoice: choiceOf(t), ...(t.kind ? { kind: t.kind } : {}), ...settings }, this.changed, this.hub);
-    // A tab with no conversation on this provider still has its other provider's turns (and the commander its notes).
-    if (t.kind === 'commander') await this.seedCommander(s, []);
-    else await this.seedSides(s, [], switchLinks.find(t.transcriptId ?? t.codexThreadId ?? t.opencodeSessionId ?? t.id), (list) => this.watch.withGroupRelays(list, s, t.id));
+    const s = new Session({ id: t.id, accountId: t.accountId, cwd: t.cwd, name: t.name, branch: await gitBranch(t.cwd), resumeId: null, browserChoice: choiceOf(t), ...settings }, this.changed, this.hub);
+    // A tab with no conversation on this provider still has its other provider's turns.
+    await this.seedSides(s, [], switchLinks.find(t.transcriptId ?? t.codexThreadId ?? t.opencodeSessionId ?? t.id), (list) => this.watch.withGroupRelays(list, s, t.id));
     return s;
   }
 
@@ -458,7 +502,7 @@ export class SessionManager {
   }
 
   roster(): SessionSummary[] {
-    for (const s of this.sessions.values()) this.groups.bind(s.id, savedIdOf(s), s);
+    for (const s of this.sessions.values()) { this.groups.bind(s.id, savedIdOf(s), s); this.pairs.bind(s.id, savedIdOf(s)); }
     const rows: [SessionSummary, string | null][] = [
       ...[...this.sessions.values()].map((s): [SessionSummary, string | null] => [s.summary(), s.transcriptId]),
       ...[...this.parked.values()].filter(t => !t.accountId || listClaudeAccounts().some(a => a.id === t.accountId)).map((t): [SessionSummary, string | null] => [parkedSummary(t), t.transcriptId]),
@@ -468,7 +512,7 @@ export class SessionManager {
     return rows.map(([r, tid]) => {
       const account = claudeAccount(this.sessions.get(r.id)?.accountId ?? this.parked.get(r.id)?.accountId ?? 'main');
       const g = this.groups.of(r.id);
-      const row = this.withLineage(r, tid, names, worktrees);
+      const row = { ...this.withLineage(r, tid, names, worktrees), pair: this.pairs.summary(r.id) };
       // A sub-session's or opened branch's own worktree, so its menu offers "Delete with its worktree" as a branch's does.
       const wt = row.worktree ? null : (g && [g.main, ...g.children].find((m) => m.id === r.id)?.worktree) || this.lineage.openedWorktree(r.id) || this.lineage.openedWorktree(tid);
       return { ...row, ...(hasClaudeAccounts() ? { accountId: account.id, accountName: account.name } : {}), ...(wt ? { worktree: wt.path, worktreeRepo: worktreeSource(wt, row.cwd, worktrees) } : {}), ...(g ? { group: { id: g.id, mainId: g.main.id } } : {}) };
@@ -496,24 +540,20 @@ export class SessionManager {
   async groupMessage(id: string, target: string, text: string, actor: SessionOrigin['actor'], signal?: AbortSignal, files: Upload[] = []) {
     if (target === id) throw new Error(tr('Choose another session.'));
     this.requireSameAccount(id, target);
+    if (actor === 'agent') this.pairs.checkMessage(id, target);
     const parked = this.parked.has(target);
     const s = await this.wake(target);
     if (!s) throw new Error(tr('That session is not open.'));
     // Waking can take a while; a sender that gave up meanwhile (a voice call that ended) sends nothing.
     if (signal?.aborted) throw new Error(say('Not sent: the call ended.', 'Não enviada: a chamada terminou.'));
+    if (actor === 'agent') this.pairs.checkMessage(id, s.id);
     const g = this.groups.of(id);
-    const commander = this.sessions.get(id)?.kind === 'commander';
-    const role = commander ? 'commander' : g && this.groups.of(target) === g ? (g.main.id === id ? 'main' : 'child') : 'peer';
-    if (commander) this.watch.delegate(s);
-    if (commander || role === 'main') this.watch.delegateGroup(s);
+    const role = g && this.groups.of(target) === g ? (g.main.id === id ? 'main' : 'child') : 'peer';
+    if (role === 'main') this.watch.delegateGroup(s);
     const receipt = parked ? say('The parked session was loaded; the message is accepted to start a turn.', 'A sessão estacionada foi carregada; a mensagem foi aceita para começar um turno.')
       : s.provider === 'codex' && s.status === 'working' ? say('Accepted for Codex delivery; it may enter the running turn or wait for a new turn.', 'Aceita para entrega ao Codex; pode entrar no turno em execução ou esperar um novo.')
       : s.status === 'working' ? say('Accepted into the queue while the session is working.', 'Aceita na fila enquanto a sessão trabalha.') : say('Accepted to start a turn.', 'Aceita para começar um turno.');
     s.send(text, [], files, [], false, undefined, undefined, [], { sessionId: id, role, actor });
-    if (commander) this.commanderLog.append('app', `${say('Delegated task', 'Tarefa delegada')}: ${oneLine(text, 160)}`, s);
-    // A sub-session's main reads the shared summary, so it learns the commander stepped in.
-    const theirs = commander ? this.groups.of(s.id) : undefined;
-    if (theirs && theirs.main.id !== s.id) this.groups.append(s.id, `${say(`The commander sent "${s.name}" a message`, `O comandante mandou uma mensagem a "${s.name}"`)}: ${oneLine(text, 200)}`, 'commander');
     if (g) this.groups.touch(g);
     this.changed();
     const n = files.length;
@@ -526,7 +566,7 @@ export class SessionManager {
   deleteGroup(id: string) { this.groups.delete(id); this.changed(); }
   // Runs after the tab closed and its roster update went out, so it announces the group change itself.
   // Without a saved id, close() already removed the opened record with its worktree, or kept both on purpose.
-  private forgetMember(id: string, saved?: string | null) { this.groups.forget(id); if (saved) this.lineage.forgetOpened(id, saved); this.changed(); }
+  private forgetMember(id: string, saved?: string | null) { this.pairs.forget(id); this.groups.forget(id); if (saved) this.lineage.forgetOpened(id, saved); this.changed(); }
 
   // Every session's map reads its peers on each rebuild, so a live peer's summary is rebuilt only when its peerKey changes.
   // Rows skip lineage; one entry per open session.
@@ -548,14 +588,13 @@ export class SessionManager {
     const out: SessionSummary[] = [];
     const accountId = this.tabAccount(id);
     for (const s of this.sessions.values()) {
-      // The commander is not a peer: other sessions' heads-ups leave it out, while it still sees them.
-      if (s.id === id || s.kind === 'commander' || s.accountId !== accountId) continue;
+      if (s.id === id || s.accountId !== accountId) continue;
       const key = s.peerKey();
       let c = this.peerRows.get(s.id);
       if (c?.key !== key) this.peerRows.set(s.id, (c = { key, row: s.summary() }));
       out.push(c.row);
     }
-    for (const t of this.parked.values()) if (t.id !== id && t.kind !== 'commander' && (t.accountId ?? 'main') === accountId) out.push(parkedSummary(t));
+    for (const t of this.parked.values()) if (t.id !== id && (t.accountId ?? 'main') === accountId) out.push(parkedSummary(t));
     return out.sort(this.byRank);
   }
 
@@ -592,10 +631,11 @@ export class SessionManager {
     this.notifyQueued = true;
     queueMicrotask(() => {
       this.notifyQueued = false;
+      this.pairs.settled();
       this.watch.tick();
+      this.pairs.approve.tick();
       this.workspace.changed();
-      if (this.commander) this.rememberCommander(this.commander);
-      for (const s of this.sessions.values()) if (!s.kind) this.rememberSides(s);
+      for (const s of this.sessions.values()) this.rememberSides(s);
       // An opened tab's worktree record learns its transcript or thread id once it has one.
       for (const s of this.sessions.values()) this.lineage.bindOpened(s.id, savedIdOf(s));
       for (const fn of this.listeners) fn();
@@ -611,16 +651,17 @@ export class SessionManager {
     }
     this.groups.bind(s.id, savedIdOf(s), s);
     this.sessions.set(s.id, s);
-    if (s.kind === 'commander') this.commander = s;
+    this.pairs.bind(s.id, savedIdOf(s));
     if (!this.rank.has(s.id)) this.rank.set(s.id, this.ranks++);
     this.changed();
     return s;
   }
 
-  async openNew(path: string, asked: Settings) {
+  async openNew(path: string, asked: Settings, accountOverride?: string) {
     const cwd = expand(path);
     if (!(await isDir(cwd))) throw new Error(tr('Not a folder: {input}', { input: path }));
-    const account = await accountForFolder(cwd);
+    requireAccountRegistry();
+    const account = accountOverride ? claudeAccount(accountOverride) : await accountForFolder(cwd);
     if (account.id !== 'main' && providerOf(asked.model) === 'claude') {
       const status = await connectFor(account.id).check();
       if (!status.loggedIn) throw new Error(tr('Sign in to the Claude account “{name}” to use this folder.', { name: account.name }));
@@ -629,37 +670,6 @@ export class SessionManager {
     const branch = await gitBranch(cwd);
     const s = new Session({ id: randomUUID(), accountId: claudeAccount(account.id).id, cwd, name: basename(cwd) || cwd, branch, resumeId: null, newSession: true, ...settings }, this.changed, this.hub);
     return this.add(s);
-  }
-
-  // Two clicks on the commander entry must not make two commanders.
-  private commanderOpening: Promise<Session> | null = null;
-
-  // The one commander: the open one, the parked one woken, its saved conversation resumed, or a new one. asked applies to a new one only.
-  openCommander(asked: Settings) {
-    return (this.commanderOpening ??= this.findCommander(asked).finally(() => (this.commanderOpening = null)));
-  }
-
-  // The closed commander's conversation and settings; resume, search and reopening all go by it.
-  private commanderSaved = readRecord();
-
-  // One write at a time, so an older record never lands on a newer one.
-  private recordWrite: Promise<void> = Promise.resolve();
-
-  private saveCommander(next: CommanderRecord | null) {
-    if (JSON.stringify(next) === JSON.stringify(this.commanderSaved)) return;
-    this.commanderSaved = next;
-    this.recordWrite = this.recordWrite.then(() => writeRecord(next)).catch((err) => console.log(`commander: saving its record failed (${(err as Error).message})`));
-  }
-
-  // Kept current while it is open, so a restart finds both providers' conversations and which one is active.
-  private rememberCommander(s: Session) {
-    const { away, awayProvider, owed, key } = s.sides();
-    const id = savedIdOf(s);
-    if (!id && !away?.id) return;
-    this.saveCommander({
-      active: s.provider, [s.provider]: { id, model: s.model, effort: s.effort, speed: s.speed, seenAt: null }, ...(away && awayProvider ? { [awayProvider]: away } : {}), ...(owed ? { owed } : {}), ...(key ? { key } : {}),
-      codexAgentSpeed: s.codexAgentSpeed,
-    } as CommanderRecord);
   }
 
   // A tab that changed provider: both conversations stay linked, so reopening shows both and it can switch back.
@@ -682,50 +692,24 @@ export class SessionManager {
     return readThread(id).then(() => false, (err) => err instanceof CodexError && err.code !== null);
   }
 
-  // The other provider's conversation of the commander behind id (null when it has none); undefined for any other tab.
-  private commanderOther(id: string): { provider: Provider | null; id: string | null } | undefined {
-    const live = this.openFor(id);
-    const t = live ?? this.parkedFor(id);
-    if (t?.kind !== 'commander') return undefined;
-    if (live) {
-      const { away, awayProvider } = live.sides();
-      return { provider: awayProvider, id: away?.id ?? null };
-    }
-    const saved = this.commanderSaved?.active === t.provider ? this.commanderSaved : null;
-    const provider = saved && awayOf(saved);
-    return { provider, id: (provider && saved?.[provider]?.id) || null };
-  }
-
-  // Archives, restores or deletes the commander's other conversation.
-  private async commanderSide(c: { provider: Provider | null; id: string | null }, action: 'archive' | 'unarchive' | 'delete') {
-    if (!c.id || !c.provider) return;
-    if (c.provider === 'opencode') return action === 'delete' ? opencode.deleteSession(c.id) : opencode.updateSession(c.id, { archived: action === 'archive' });
-    if (action === 'delete') return c.provider === 'codex' ? deleteThread(c.id) : deleteSession(c.id);
-    const archived = action === 'archive';
-    return c.provider === 'codex' ? (archived ? archiveThread(c.id) : unarchiveThread(c.id)) : tagSession(c.id, archived ? ARCHIVED_TAG : null);
-  }
-
   // A model pick on an open tab. A model of the other provider takes the tab over in place, keeping its conversation.
   async setModel(s: Session, model: string, effort: Effort, speed?: Settings['speed']) {
     if (providerOf(model) === s.provider) return s.setModel(model, effort, speed);
-    const error = await s.switchTo(model, effort, (from, to) => (s.kind === 'commander' ? this.watch.handoff(from, to) : s.switchDivider(from, to)));
-    if (!error && !s.kind) this.rememberSides(s);
+    const error = await s.switchTo(model, effort, (from, to) => s.switchDivider(from, to));
+    if (!error) this.rememberSides(s);
     return error || (speed && s.provider === 'codex' ? s.setSpeed(speed) : null);
-  }
-
-  // A commander's seeded history: its other provider's conversation merged in by time, then the stored notes.
-  private seedCommander(s: Session, events: TimedEvent[]) {
-    return this.seedSides(s, events, this.commanderSaved, (list) => this.watch.withNotes(list, s));
   }
 
   // A tab that changed provider: its other provider's conversation merged in by time. A tab carries only the active
   // provider, so the other side comes from the record when that names this conversation. wrap adds the tab's own rows.
   private async seedSides(s: Session, events: TimedEvent[], saved: SidesRecord | null, wrap: (list: TimedEvent[]) => TimedEvent[]) {
     if (saved && (saved.accountId ?? 'main') !== s.accountId) throw new Error(tr('The target session is unavailable in this Claude account.'));
+    this.pairs.bind(s.id, savedIdOf(s));
+    const seed = (list: TimedEvent[]) => s.seed(this.pairs.withCards(s, wrap(list)));
     const other = saved && awayOf(saved);
     const own = saved?.[s.provider]?.id;
     const away = other && saved?.active === s.provider && (!own || own === savedIdOf(s)) ? saved[other] : undefined;
-    if (!other || !away) return s.seed(wrap(events));
+    if (!other || !away) return seed(events);
     const { id } = away;
     if (id && threadAccount(id) !== s.accountId) throw new Error(tr('The target session is unavailable in this Claude account.'));
     const theirs = id ? await (async () => {
@@ -743,7 +727,7 @@ export class SessionManager {
         },
       };
     })().catch((err) => {
-      console.log(`${s.kind === 'commander' ? 'commander' : `session ${s.id}`}: its ${other} conversation did not load, so its turns are not shown (${(err as Error).message})`);
+      console.log(`session ${s.id}: its ${other} conversation did not load, so its turns are not shown (${(err as Error).message})`);
       return null;
     }) : null;
     // Nothing came back: a conversation confirmed missing starts new on that provider, owed the whole history.
@@ -757,111 +741,19 @@ export class SessionManager {
       return i < 0 ? list.length : i;
     };
     const [a, b] = [split(events), split(theirs?.events ?? [])];
-    // The commander draws its own divider notes; other tabs get one where the turns pass to the other provider.
+    // A divider where the turns pass to the other provider.
     const sides = { mine: { provider: s.provider, model: s.model }, theirs: { provider: other, model: away.model } };
     const merge = (mineList: TimedEvent[], theirList: TimedEvent[]) =>
-      s.kind === 'commander' ? mergeTimed(mineList, theirList) : markSwitches(mergeTimed(mineList, theirList), new Set(theirList), sides.mine, sides.theirs);
+      markSwitches(mergeTimed(mineList, theirList), new Set(theirList), sides.mine, sides.theirs);
     if (theirs && (mine.earlier || theirs.earlier || a || b)) {
       s.earlier = async () => merge([...(mine.earlier ? await mine.earlier() : []), ...events.slice(0, a)], [...(theirs.earlier ? await theirs.earlier() : []), ...theirs.events.slice(0, b)]);
     }
-    s.seed(wrap(theirs ? merge(events.slice(a), theirs.events.slice(b)) : events));
+    seed(theirs ? merge(events.slice(a), theirs.events.slice(b)) : events);
     await s.restoreSides(gone ? { ...away, id: null, seenAt: null } : away, other, saved?.owed ?? null, saved?.key);
-  }
-
-  private async findCommander(asked: Settings): Promise<Session> {
-    // Read again after every await: a wake started elsewhere may have finished meanwhile.
-    const live = () => [...this.sessions.values()].find((s) => s.kind === 'commander');
-    if (live()) return live()!;
-    if (!config.commander) throw new Error(tr('The Commander is turned off.'));
-    await mkdir(COMMANDER_DIR, { recursive: true });
-    const parked = [...this.parked.values()].find((t) => t.kind === 'commander');
-    if (parked) {
-      // wake shares one load with every other caller; undefined means the tab was closed meanwhile, so nothing reopens.
-      const woken = await this.wake(parked.id);
-      if (!woken) throw new Error(tr('The commander was closed while it was opening.'));
-      return woken;
-    }
-    if (live()) return live()!;
-    // It never starts in Bypass, whatever the new-session default is.
-    const mode = asked.mode === 'bypassPermissions' ? 'default' as const : asked.mode;
-    const base = { cwd: COMMANDER_DIR, name: COMMANDER_NAME, spoken: COMMANDER_NAME, branch: null, kind: 'commander' as const, mode };
-    const saved = this.commanderSaved;
-    const own = saved?.[saved.active];
-    if (saved && own) {
-      const other = awayOf(saved);
-      // It comes back on the provider it was on, with the model and effort it had, not the new-session defaults. A
-      // provider it moved to and never messaged has no conversation yet, so the tab takes the other one's id.
-      const open = (r: CommanderRecord) => {
-        const o = r[r.active]!;
-        const away = awayOf(r);
-        return this.restoreTab({
-          ...base, model: o.model, effort: o.effort, speed: o.speed ?? 'standard', id: o.id ?? (away && r[away]?.id) ?? randomUUID(), provider: r.active,
-          codexAgentSpeed: r.codexAgentSpeed,
-          transcriptId: r.active === 'claude' ? o.id : null, codexThreadId: r.active === 'codex' ? o.id : null, opencodeSessionId: r.active === 'opencode' ? o.id : null,
-          lastActive: Date.now(), interrupted: null,
-        }).catch((err) => {
-          console.log(`commander: its ${r.active} conversation did not load (${(err as Error).message})`);
-          return null;
-        });
-      };
-      let back = await open(saved);
-      const theirs = other ? saved[other] : undefined;
-      let moved = false;
-      if (!back && other && own.id && theirs?.id && !live()) {
-        // The other provider's conversation is still there: the commander comes back on it, with its record and notes.
-        // A conversation confirmed missing is dropped; one that only failed to load keeps its place for a later return.
-        const gone = await this.sideMissing(saved.active, own.id);
-        this.saveCommander({ ...saved, active: other, [saved.active]: gone ? { ...own, id: null, seenAt: null } : { ...own, seenAt: Date.now() }, owed: { since: theirs.seenAt } } as CommanderRecord);
-        back = await open(this.commanderSaved!);
-        moved = !!back;
-      }
-      if (live()) {
-        void back?.close();
-        return live()!;
-      }
-      if (back) {
-        const s = this.add(back);
-        if (moved && other) this.watch.handoff({ provider: saved.active, model: own.model }, { provider: other, model: theirs!.model });
-        return s;
-      }
-      console.log('commander: no saved conversation loaded, starting a new one');
-      this.commanderSaved = null;
-    }
-    const settings = codexOnly(asked) || !asked.model ? tabDefaults(asked, await codexAccount.models()) : asked;
-    if (live()) return live()!;
-    this.watch.resetNotes();
-    requireAccountRegistry();
-    return this.add(new Session({ ...settings, ...base, id: randomUUID(), resumeId: null, newSession: true }, this.changed, this.hub));
-  }
-
-  // "Ask commander" on a pinned ask: a commander turn about it, labelled as the user's question.
-  consultCommander(sessionId: string, askId: string) {
-    const pin = this.watch.pin(sessionId, askId);
-    if (!pin) throw new Error(tr('That ask is no longer waiting.'));
-    if (!this.commander) throw new Error(tr('The commander is not open.'));
-    this.commander.send(consultText(pin), [], [], [], false, undefined, undefined, [], { sessionId, role: 'consult', actor: 'user' });
-  }
-
-  readCommanderLog() { return this.commanderLog.list(); }
-
-  // The commander's auto-approve switch; the next tick hands it the pins that pass the destructive list.
-  setAutoApprove(on: boolean) {
-    if (!this.commander) throw new Error(tr('The commander is not open.'));
-    this.watch.setAutoApprove(on);
-    this.changed();
   }
 
   // A setting that changes what the roster message carries was saved.
   rosterChanged() {
-    this.changed();
-  }
-
-  // The Commander's power. Off closes it (its conversation stays saved for the next on) and the watch's next tick
-  // drops whatever is pending, so nothing piles up while it is off.
-  setCommanderPower(on: boolean) {
-    config.commander = on;
-    const id = on ? undefined : this.commander?.id ?? [...this.parked.values()].find((t) => t.kind === 'commander')?.id;
-    if (id) void this.close(id).catch((err) => console.log(`commander: closing it on power off failed (${(err as Error).message})`));
     this.changed();
   }
 
@@ -873,7 +765,7 @@ export class SessionManager {
   // session_overview: every other open and parked tab; saved sessions stay in manage_session list.
   private async overview(caller: string, repo?: string, page?: number) {
     const accountId = this.tabAccount(caller);
-    const rows = this.roster().filter((r) => r.id !== caller && r.kind !== 'commander' && (r.accountId ?? 'main') === accountId);
+    const rows = this.roster().filter((r) => r.id !== caller && (r.accountId ?? 'main') === accountId);
     const repos = await Promise.all(rows.map((r) => repoKey(r.cwd)));
     return overviewText(rows.map((row, i) => ({
       row, live: this.sessions.get(row.id), parked: this.parked.get(row.id), repo: repos[i]?.replace(/\/\.git$/, '') ?? null, role: this.groupRole(row.id), worktree: row.worktree ?? null,
@@ -883,6 +775,16 @@ export class SessionManager {
   // Parked transcripts load only on a read request, without waking a session.
   private async readSession(caller: string, target: string, before?: number) {
     this.requireSameAccount(caller, target);
+    return this.sessionDigest(caller, target, before);
+  }
+
+  // Another session's transcript may carry text from files or pages it read.
+  private async sessionDigest(caller: string, target: string, before?: number) {
+    const text = await this.digestOf(caller, target, before);
+    return sessionWrap((this.openFor(target) ?? this.parkedFor(target))?.name ?? '', text);
+  }
+
+  private async digestOf(caller: string, target: string, before?: number) {
     const s = this.openFor(target);
     const t = s ? undefined : this.parkedFor(target);
     const id = (s ?? t)?.id;
@@ -934,30 +836,49 @@ export class SessionManager {
         }
       }
     }
-    const log = new ColdLog(`commander-read-${randomUUID()}`);
+    const log = new ColdLog(`session-read-${randomUUID()}`);
     if (!(await log.append(events.map((e, i) => ({ ...e, seq: i + 1, sessionId: t.id }))))) throw new Error('Could not index the parked transcript.');
     return { log, limited };
+  }
+
+  // An agent's open_session with pair: checks what it can now and drafts the card; the user's send opens the session.
+  private async draftPaired(id: string, args: SessionTransfer & Partial<PairBrief>) {
+    const caller = this.sessions.get(id);
+    if (!caller) throw new Error(tr('That session is not open.'));
+    if (args.subsession || caller.accountId !== 'main' || this.pairs.owner(id)) throw new Error(tr('Only a personal session can control paired sessions.'));
+    const pinned = this.pairs.pinned(caller)?.[1].open;
+    const cwd = pinned?.folder ?? expand(args.folder);
+    if (!(await isDir(cwd))) throw new Error(tr('Not a folder: {input}', { input: args.folder }));
+    let account = pinned?.account;
+    const requested = args.account;
+    if (!pinned && requested) {
+      const accounts = listClaudeAccounts();
+      const names = accounts.filter(a => a.name.toLowerCase() === requested.toLowerCase());
+      account = accounts.find(a => a.id === requested)?.id ?? (names.length === 1 ? names[0].id : undefined);
+      if (!account) throw new Error(say('Use a Claude account id or a unique account name.', 'Use o id de uma conta do Claude ou um nome de conta único.'));
+    }
+    account ??= (await accountForFolder(cwd)).id;
+    const { model, effort } = { ...caller.settings(), ...(args.model && { model: args.model }), ...(args.effort && { effort: args.effort }) };
+    const { points, skills, search, added } = args;
+    const brief = points && skills && search && added ? { points, skills, search, added, ...(args.eval && { eval: true }) } : undefined;
+    const open = { folder: cwd, model, effort, worktree: !!args.worktree, instruction: args.instruction, account };
+    return this.pairs.draftOpen(id, open, args.handoff ?? '', brief);
   }
 
   async openSeeded(id: string, args: SessionTransfer, signal?: AbortSignal, actor: SessionOrigin['actor'] = 'agent') {
     const caller = this.sessions.get(id);
     if (!caller) throw new Error(tr('That session is not open.'));
-    const commander = caller.kind === 'commander';
-    if (args.parent && !commander) throw new Error(say('Only the commander can choose a parent session.', 'Só o comandante pode escolher uma sessão mãe.'));
-    if (args.parent) this.requireSameAccount(id, args.parent);
-    const source = args.parent ? await this.wake(args.parent) : caller;
-    if (!source) throw new Error(say('That parent session is not open or parked.', 'Essa sessão mãe não está aberta nem estacionada.'));
-    if (args.parent) { id = source.id; args = { ...args, subsession: true }; }
-    if (args.subsession && source.kind === 'commander') throw new Error(say('The commander cannot be a group main. Choose a parent session.', 'O comandante não pode ser a principal de um grupo. Escolha uma sessão mãe.'));
-    if (args.parent && !args.handoff) throw new Error(say('The commander must supply the child handoff.', 'O comandante precisa fornecer o handoff da filha.'));
+    const source = caller;
     if (args.subsession) this.groups.canAdd(id);
-    if ((!args.handoff || args.parent) && source.handoffBusy) throw new Error(tr('Session is busy, try again when it finishes'));
+    if (args.pair && (args.subsession || caller.accountId !== 'main' || this.pairs.owner(id))) throw new Error(tr('Only a personal session can control paired sessions.'));
+    if (!args.handoff && source.handoffBusy) throw new Error(tr('Session is busy, try again when it finishes'));
     let cwd = expand(args.folder);
     if (!(await isDir(cwd))) throw new Error(tr('Not a folder: {input}', { input: args.folder }));
-    if ((await accountForFolder(cwd)).id !== caller.accountId) throw new Error(tr('The target session is unavailable in this Claude account.'));
-    const repo = await repoKey(cwd);
-    const overlaps = repo && (await Promise.all(this.tabs().filter((t) => t.kind !== 'commander').map((t) => repoKey(t.cwd)))).includes(repo);
-    const own = args.subsession ? !!overlaps || !!args.worktree : overlaps ? await source.askWorktree(cwd, signal) : false;
+    const account = args.pair && args.account ? claudeAccount(args.account) : await accountForFolder(cwd);
+    if (!args.pair && account.id !== caller.accountId) throw new Error(tr('The target session is unavailable in this Claude account.'));
+    const repo = args.pair ? null : await repoKey(cwd);
+    const overlaps = repo && (await Promise.all(this.tabs().map((t) => repoKey(t.cwd)))).includes(repo);
+    const own = args.pair ? !!args.worktree : args.subsession ? !!overlaps || !!args.worktree : overlaps ? await source.askWorktree(cwd, signal) : false;
     signal?.throwIfAborted();
     let worktree: Worktree | null = null;
     let tab: Session | null = null;
@@ -974,29 +895,29 @@ export class SessionManager {
       if (worktree) await dropFreshWorktree(worktree);
     };
     try {
-      if (own) ({ cwd, worktree } = await addWorktree(cwd, randomUUID().slice(0, 8), sourceFolder(cwd, this.worktrees())));
+      if (own) ({ cwd, worktree } = await addWorktree(cwd, randomUUID().slice(0, 8), sourceFolder(cwd, this.worktrees()), args.pair ? args.instruction : undefined));
       signal?.throwIfAborted();
-      tab = await this.openNew(cwd, { ...source.settings(), ...(args.model && { model: args.model, ...(providerOf(args.model) !== source.provider ? { speed: 'standard' as const } : {}) }), ...(args.effort && { effort: args.effort }) });
-      if (tab.accountId !== source.accountId) throw new Error(tr('The target session is unavailable in this Claude account.'));
+      tab = await this.openNew(cwd, { ...source.settings(), ...(args.model && { model: args.model, ...(providerOf(args.model) !== source.provider ? { speed: 'standard' as const } : {}) }), ...(args.effort && { effort: args.effort }) }, args.pair ? account.id : undefined);
+      if (tab.accountId !== account.id) throw new Error(tr('The target session is unavailable in this Claude account.'));
       // The tab is listed before the handoff is written, so the user can keep working meanwhile.
       tab.prepare(args.handoff ? 'Starting…' : 'Writing handoff…', args.instruction);
-      if (args.subsession && !args.parent) this.groups.add({ id, savedId: savedIdOf(source), name: source.name, cwd: source.cwd, provider: source.provider, worktree: null }, { id: tab.id, savedId: savedIdOf(tab), name: tab.name, cwd, provider: tab.provider, worktree }, source.accountId);
+      if (args.subsession) this.groups.add({ id, savedId: savedIdOf(source), name: source.name, cwd: source.cwd, provider: source.provider, worktree: null }, { id: tab.id, savedId: savedIdOf(tab), name: tab.name, cwd, provider: tab.provider, worktree }, source.accountId);
+      if (args.pair) {
+        if (worktree) this.lineage.addOpened(tab.id, worktree);
+        await this.pairs.set(id, [...this.pairs.targets(id), tab.id]);
+      }
       this.changed();
       // Closing the new tab, or the agent call that asked for it, stops the writer.
       const stop = signal ? AbortSignal.any([tab.prepAbort.signal, signal]) : tab.prepAbort.signal;
       stop.throwIfAborted();
-      doc = args.handoff ? await saveHandoff(randomUUID(), args.handoff) : await source.writeHandoff(stop);
-      // A commander-created child receives only the context explicitly chosen for it, not the parent's visuals.
-      const visuals = doc && !args.parent ? await visualContext(source.eventsAfter(0)) : '';
+      doc = args.handoff ? await saveHandoff(tab.id, args.handoff) : await source.writeHandoff(stop);
+      const visuals = doc ? await visualContext(source.eventsAfter(0)) : '';
       if (doc && visuals) {
         await appendFile(doc.path, visuals);
         doc = { ...doc, text: doc.text + visuals };
       }
       if (this.sessions.get(tab.id) !== tab) throw new Error(tr('It was closed before its handoff was ready.'));
       stop.throwIfAborted();
-      if (args.parent && this.sessions.get(id) !== source) throw new Error(say('The parent session was closed or replaced before its handoff was ready.', 'A sessão mãe foi fechada ou substituída antes de o handoff dela ficar pronto.'));
-      if (args.parent && source.handoffBusy) throw new Error(tr('Session is busy, try again when it finishes'));
-      if (args.parent) this.groups.add({ id, savedId: savedIdOf(source), name: source.name, cwd: source.cwd, provider: source.provider, worktree: null }, { id: tab.id, savedId: savedIdOf(tab), name: tab.name, cwd, provider: tab.provider, worktree }, source.accountId);
       // Read after the awaits: of two opens racing for a new group, only the first handoff seeds its summary.
       // A group deleted meanwhile is skipped; inside the try, any failure here still rolls the tab back.
       const group = args.subsession ? this.groups.of(id) : undefined;
@@ -1026,15 +947,14 @@ export class SessionManager {
         stopStartup = stopWatch;
         seeded.prepAbort.signal.addEventListener('abort', stopWatch, { once: true });
       }
-      if (commander) this.watch.delegate(tab);
       if (args.subsession) this.watch.delegateGroup(tab);
       // The client's note card cuts the message at "This message was sent automatically.", so the user sees the handoff and their instruction.
       const rest = say(
-        `Work in ${cwd}. Paths in the handoff may belong to the source checkout. Source session: ${caller.id}. ${commander ? 'Opened by the commander. ' : ''}${args.subsession ? `You are a sub-session of "${source.name}" (${id}). Do not create sub-sessions. Read and append decisions with group_summary; send a short report with report=true to the parent when done. Shared summary:\n${summary}\n` : ''}Start working on the user instruction now.`,
-        `Trabalhe em ${cwd}. Caminhos no handoff podem ser do checkout de origem. Sessão de origem: ${caller.id}. ${commander ? 'Aberta pelo comandante. ' : ''}${args.subsession ? `Você é uma subsessão de "${source.name}" (${id}). Não crie subsessões. Leia e acrescente decisões com group_summary; ao terminar, mande um relato curto à sessão mãe com report=true. Resumo compartilhado:\n${summary}\n` : ''}Comece agora a trabalhar na instrução do usuário.`,
+        `Work in ${cwd}. Paths in the handoff may belong to the source checkout. Source session: ${caller.id}. ${args.pair ? `You are paired with "${source.name}" (${id}): your final reply goes back to it when you finish, so end with a short report. Read and append decisions with group_summary. ` : ''}${args.subsession ? `You are a sub-session of "${source.name}" (${id}). Do not create sub-sessions. Read and append decisions with group_summary; send a short report with report=true to the parent when done. Shared summary:\n${summary}\n` : ''}Start working on the user instruction now.`,
+        `Trabalhe em ${cwd}. Caminhos no handoff podem ser do checkout de origem. Sessão de origem: ${caller.id}. ${args.pair ? `Você está pareada com "${source.name}" (${id}): sua resposta final volta para ela quando você terminar, então termine com um relato curto. Leia e acrescente decisões com group_summary. ` : ''}${args.subsession ? `Você é uma subsessão de "${source.name}" (${id}). Não crie subsessões. Leia e acrescente decisões com group_summary; ao terminar, mande um relato curto à sessão mãe com report=true. Resumo compartilhado:\n${summary}\n` : ''}Comece agora a trabalhar na instrução do usuário.`,
       );
-      tab.seedSwitch(doc, caller.provider, caller.name, [], `User instruction:\n${args.instruction}\n\n---\nThis message was sent automatically. ${rest}`, { sessionId: caller.id, role: commander ? 'commander' : args.subsession ? 'main' : 'peer', actor }, args.files);
-      if (commander) this.commanderLog.append('app', `${args.subsession ? say(`Opened sub-session of ${id}`, `Abriu subsessão de ${id}`) : say('Opened independent session', 'Abriu sessão independente')}: ${oneLine(args.instruction, 160)}`, tab);
+      if (args.pair) this.pairs.expect(id, tab.id, args.instruction, args.card);
+      tab.seedSwitch(doc, caller.provider, caller.name, [], `User instruction:\n${args.instruction}\n\n---\nThis message was sent automatically. ${rest}`, { sessionId: caller.id, role: args.subsession ? 'main' : 'peer', actor }, args.files);
     } catch (err) {
       await rollback();
       throw err;
@@ -1049,7 +969,8 @@ export class SessionManager {
     if (!src) throw new Error(tr('That session is not open.'));
     const { worktree, cwd } = await addBranchWorktree(src.cwd, branch, randomUUID().slice(0, 8), sourceFolder(src.cwd, this.worktrees()));
     try {
-      const tab = await this.openNew(cwd, src.settings());
+      if (src.accountId !== 'main' && (await accountForFolder(cwd)).id !== src.accountId) throw new Error(tr('The target session is unavailable in this Claude account.'));
+      const tab = await this.openNew(cwd, src.settings(), src.accountId === 'main' ? 'main' : undefined);
       this.lineage.addOpened(tab.id, worktree);
       this.changed();
       return tab;
@@ -1068,35 +989,20 @@ export class SessionManager {
     return s;
   }
 
-  // A new tab whose transcript is a saved fork of this one through item, with the same settings; the source stays as it is.
-  // In a worktree, the fork moves to a new git worktree at the source's HEAD (uncommitted changes are not copied).
-  async branch(id: string, item: string, inWorktree: boolean) {
-    return this.forkConversation(id, { item, inWorktree });
-  }
-
+  // A new tab whose transcript is a saved fork of this one, moved to one of its work roots; the source stays as it is.
   async continueInWorktree(id: string, path: string) {
-    return this.forkConversation(id, { path });
-  }
-
-  private async forkConversation(id: string, target: { item: string; inWorktree: boolean } | { path: string }) {
     const src = this.sessions.get(id);
     if (!src) throw new Error(tr('That session is not open.'));
-    if (src.kind) throw new Error(tr('The commander cannot be branched.'));
     if (this.branching.has(id)) throw new Error(tr('A branch of this session is already being made.'));
     this.branching.add(id);
     try {
-      let cwd = src.cwd;
-      if ('path' in target) {
-        const root = await src.workRoots.authorize(target.path);
-        if (!root || root === src.cwd) throw new Error(tr('That worktree is not available for this session.'));
-        if (this.sessions.get(id) !== src || !src.canContinueInWorktree(root)) throw new Error(tr('This session cannot continue in that worktree right now.'));
-        cwd = root;
-      } else if (src.provider !== 'claude') {
-        throw new Error(tr('{provider} conversations cannot be branched yet.', { provider: PROVIDER_LABEL[src.provider] }));
-      }
+      const root = await src.workRoots.authorize(path);
+      if (!root || root === src.cwd) throw new Error(tr('That worktree is not available for this session.'));
+      if (this.sessions.get(id) !== src || !src.canContinueInWorktree(root)) throw new Error(tr('This session cannot continue in that worktree right now.'));
+      const cwd = root;
       const title = `${src.name} (branch)`;
       requireAccountRegistry();
-      if (cwd !== src.cwd && (await accountForFolder(cwd)).id !== src.accountId) throw new Error(tr('The target session is unavailable in this Claude account.'));
+      if (src.accountId !== 'main' && cwd !== src.cwd && (await accountForFolder(cwd)).id !== src.accountId) throw new Error(tr('The target session is unavailable in this Claude account.'));
       const settings = src.settings();
       if (src.provider === 'codex' && src.codexThreadId) {
         const { thread } = await forkThread(src.codexThreadId, { ...settings, accountId: src.accountId, cwd, ephemeral: false });
@@ -1112,26 +1018,19 @@ export class SessionManager {
       }
       const tid = src.transcriptId;
       if (!tid) throw new Error(tr('Nothing is saved yet. Send a message first.'));
-      const at = 'item' in target ? forkPoint(await claudeHistory(src.accountId, 'getSessionMessages', tid, { dir: src.cwd }), target.item, src.turnRunning) : undefined;
-      const { sessionId: fork } = await claudeHistory(src.accountId, 'forkSession', tid, { dir: src.cwd, upToMessageId: at, title });
-      let worktree: Worktree | null = null;
+      const { sessionId: fork } = await claudeHistory(src.accountId, 'forkSession', tid, { dir: src.cwd, title });
       try {
-        if ('inWorktree' in target && target.inWorktree) {
-          ({ worktree, cwd } = await addWorktree(src.cwd, fork.slice(0, 8), sourceFolder(src.cwd, this.worktrees())));
-        }
-        if (cwd !== src.cwd) await moveTranscript(fork, src.cwd, cwd, src.accountId);
+        await moveTranscript(fork, src.cwd, cwd, src.accountId);
       } catch (e) {
-        if (worktree) await dropFreshWorktree(worktree).catch((err) => console.log(`branch: could not undo worktree ${worktree?.path}: ${String(err)}`));
         await claudeHistory(src.accountId, 'deleteSession', fork).catch(() => {});
         throw e;
       }
-      if (at) this.lineage.add({ child: fork, parent: tid, parentName: src.name, name: title, at, worktree, createdAt: Date.now() });
       const info = await claudeHistory(src.accountId, 'getSessionInfo', fork, { dir: cwd });
       if (!info) throw new Error(tr('The branch was saved but could not be read back. Open it from the session list.'));
       pinThread(fork, src.accountId);
       const tab = this.add(await this.claudeTab(fork, info, undefined, settings, true, src.sides().key));
       // Earlier messages still name the source checkout; edits there would land outside this branch.
-      if (cwd !== src.cwd) tab.noteOnce(say(`This conversation was branched into a git worktree. Work in ${cwd} from now on; paths under ${src.cwd} in earlier messages belong to the original checkout, so do not edit files there.`,
+      tab.noteOnce(say(`This conversation was branched into a git worktree. Work in ${cwd} from now on; paths under ${src.cwd} in earlier messages belong to the original checkout, so do not edit files there.`,
         `Esta conversa foi ramificada para uma worktree do git. Trabalhe em ${cwd} daqui em diante; os caminhos em ${src.cwd} das mensagens anteriores são do checkout original, então não edite arquivos lá.`));
       return tab;
     } finally {
@@ -1144,9 +1043,6 @@ export class SessionManager {
     if (open) return Promise.resolve(open);
     const t = this.parkedFor(id);
     if (t) return this.wake(t.id).then((s) => s ?? Promise.reject(new Error(tr('That session was closed.'))));
-    // The commander's saved conversation only ever reopens as the commander, through its single-instance path.
-    const c = this.commanderSaved;
-    if (c && (id === c.claude?.id || id === c.codex?.id || id === c.opencode?.id)) return this.openCommander(tabDefaults(defaults()));
     // The away side of a tab that changed provider reopens through the side it moved to.
     // Before its first message there, the side it moved to has no id yet, but its tab may still be open.
     const link = switchLinks.find(id);
@@ -1179,8 +1075,6 @@ export class SessionManager {
     // Not a transcript: maybe a Codex thread the cached list has not seen yet.
     if (!info && (await codex.checkBinary()).path) return this.loadCodex(id);
     if (!info) throw new Error('That session was not found.');
-    // A commander transcript the record no longer names still never opens as a normal tab.
-    if (info.cwd === COMMANDER_DIR) return this.openCommander(tabDefaults(defaults()));
     return this.add(await this.claudeTab(id, info));
   }
 
@@ -1204,20 +1098,19 @@ export class SessionManager {
     if (accountId !== 'main' && !connectFor(accountId).status) await connectFor(accountId).check();
     const cwd = info.cwd || (await transcriptCwd(id, accountId));
     if (!cwd || !(await isDir(cwd))) throw new Error(`Its folder no longer exists: ${cwd ?? 'unknown'}`);
-    const link = tab?.kind ? null : switchLinks.find(id);
-    const { events, chapters, tools, firstUuid, stopped } = await this.claudeHistory(id, cwd, tab?.kind === 'commander' ? this.commanderSaved?.key : replayKey ?? link?.key, accountId);
+    const link = switchLinks.find(id);
+    const { events, chapters, tools, firstUuid, stopped } = await this.claudeHistory(id, cwd, replayKey ?? link?.key, accountId);
     // The transcript's branch is stale (and "HEAD" outside a repo), so read it live.
     const branch = await gitBranch(cwd);
     const settings = (tab && settingsOf(tab)) || from || this.closedSettings(id) || { ...claudeDefaults(), codexAgentSpeed: link?.codexAgentSpeed };
     const s = new Session(
       {
         id: tab?.id ?? id, accountId, cwd, name: tab?.name ?? shortTitle(titleOf(info)), ...(tab?.spoken ? { spoken: tab.spoken } : {}), branch, resumeId: id, newSession, chapters, tools, firstUuid,
-        ...(tab ? { browserChoice: choiceOf(tab) } : {}), ...(tab?.kind ? { kind: tab.kind } : {}), ...settings,
+        ...(tab ? { browserChoice: choiceOf(tab) } : {}), ...settings,
       },
       this.changed, this.hub,
     );
-    if (s.kind === 'commander') await this.seedCommander(s, events);
-    else await this.seedSides(s, events, link, (list) => this.watch.withGroupRelays(list, s, id));
+    await this.seedSides(s, events, link, (list) => this.watch.withGroupRelays(list, s, id));
     if (stopped && !newSession) s.markCutTurn('You stopped the turn.');
     return s;
   }
@@ -1252,12 +1145,11 @@ export class SessionManager {
     const s = new Session(
       {
         id: tab?.id ?? id, accountId, cwd: t.cwd, name, ...(tab?.spoken ? { spoken: tab.spoken } : {}), branch, resumeId: null, codexThreadId: id, chapters, tools, ...(earlier ? { earlier } : {}),
-        ...(tab ? { browserChoice: choiceOf(tab) } : {}), ...(tab?.kind ? { kind: tab.kind } : {}), ...settings,
+        ...(tab ? { browserChoice: choiceOf(tab) } : {}), ...settings,
       },
       this.changed, this.hub,
     );
-    if (s.kind === 'commander') await this.seedCommander(s, events);
-    else await this.seedSides(s, events, link, (list) => this.watch.withGroupRelays(list, s, id));
+    await this.seedSides(s, events, link, (list) => this.watch.withGroupRelays(list, s, id));
     return s;
   }
 
@@ -1284,13 +1176,12 @@ export class SessionManager {
       {
         id: tab?.id ?? id, accountId, cwd, name: tab?.name ?? shortTitle(oneLine(info?.title || row?.name || 'Untitled', 80)), ...(tab?.spoken ? { spoken: tab.spoken } : {}), branch, resumeId: null, opencodeSessionId: id,
         ...(history ? { chapters: history.chapters, tools: history.tools, ...(history.earlier ? { earlier: history.earlier } : {}) } : {}),
-        ...(tab ? { browserChoice: choiceOf(tab) } : {}), ...(tab?.kind ? { kind: tab.kind } : {}), ...settings,
+        ...(tab ? { browserChoice: choiceOf(tab) } : {}), ...settings,
       },
       this.changed, this.hub,
     );
     const events = history?.events ?? [];
-    if (s.kind === 'commander') await this.seedCommander(s, events);
-    else await this.seedSides(s, events, switchLinks.find(id), (list) => this.watch.withGroupRelays(list, s, id));
+    await this.seedSides(s, events, switchLinks.find(id), (list) => this.watch.withGroupRelays(list, s, id));
     return s;
   }
 
@@ -1307,7 +1198,7 @@ export class SessionManager {
   }
 
   async pastSessions(accountId = 'main'): Promise<{ sessions: PastSession[]; folders: Folder[] }> {
-    if (!this.past || Date.now() - this.past.at > PAST_TTL_MS) {
+    if (accountId === 'main' && (!this.past || Date.now() - this.past.at > PAST_TTL_MS)) {
       this.pastLoad ??= (async () => {
         const list = await listSessions({ limit: 500 });
         this.past = { at: Date.now(), list, folders: await recentFolders(list) };
@@ -1317,19 +1208,18 @@ export class SessionManager {
     const parked = [...this.parked.values()];
     // A tab that changed provider lists once, under the side it is on now.
     const listed = new Set([...this.sessions.keys(), ...parked.flatMap((t) => [t.id, t.transcriptId ?? t.id, t.codexThreadId ?? t.id, t.opencodeSessionId ?? t.id]), ...switchLinks.awayIds()]);
-    // The commander's conversations come back through its own entry, never as a folder of saved sessions.
     const source = accountId === 'main' ? this.past!.list : await claudeHistory(accountId, 'listSessions', { limit: 500 });
     if (accountId !== 'main') for (const row of source) pinThread(row.sessionId, accountId);
     const sessions: PastSession[] = source
-      .filter((s) => !listed.has(s.sessionId) && s.cwd !== COMMANDER_DIR)
+      .filter((s) => !listed.has(s.sessionId))
       .map((s) => ({
         id: s.sessionId, name: titleOf(s), cwd: s.cwd ?? '', branch: s.gitBranch && s.gitBranch !== 'HEAD' ? s.gitBranch : null,
         lastModified: s.lastModified, archived: s.tag === ARCHIVED_TAG, provider: 'claude',
         ...(accountId !== 'main' && { accountId }),
       }));
-    if (accountId === 'main' && !this.codexPast.rows.length && !this.opencodePast.rows.length) return { sessions, folders: this.past!.folders.filter((f) => f.path !== COMMANDER_DIR) };
+    if (accountId === 'main' && !this.codexPast.rows.length && !this.opencodePast.rows.length) return { sessions, folders: this.past!.folders };
     const open = new Set([...listed, ...[...this.sessions.values()].flatMap((s) => [s.codexThreadId ?? [], s.opencodeSessionId ?? []].flat())]);
-    const providerRows = [...this.codexPast.rows, ...this.opencodePast.rows].filter(r => !open.has(r.id) && r.cwd !== COMMANDER_DIR && threadAccount(r.id) === accountId);
+    const providerRows = [...this.codexPast.rows, ...this.opencodePast.rows].filter(r => !open.has(r.id) && threadAccount(r.id) === accountId);
     const all = [...sessions, ...providerRows.map(r => accountId === 'main' ? r : { ...r, accountId })].sort((a, b) => b.lastModified - a.lastModified);
     if (accountId !== 'main') return { sessions: all, folders: await recentFolders(all.filter(s => !s.archived)) };
     // Folders from both lists, most recent first; open tabs count too, since the lists leave them out.
@@ -1337,7 +1227,7 @@ export class SessionManager {
     for (const s of all) if (!s.archived) at.set(s.cwd, Math.max(at.get(s.cwd) ?? 0, s.lastModified));
     for (const s of [...this.sessions.values(), ...parked]) at.set(s.cwd, Math.max(at.get(s.cwd) ?? 0, s.lastActive));
     const claude = new Set(this.past!.folders.map((f) => f.path));
-    const folders = [...this.past!.folders, ...this.codexFolders.filter((f) => !claude.has(f.path))].filter((f) => f.path !== COMMANDER_DIR).sort((a, b) => (at.get(b.path) ?? 0) - (at.get(a.path) ?? 0));
+    const folders = [...this.past!.folders, ...this.codexFolders.filter((f) => !claude.has(f.path))].sort((a, b) => (at.get(b.path) ?? 0) - (at.get(a.path) ?? 0));
     return { sessions: all, folders };
   }
 
@@ -1393,6 +1283,11 @@ export class SessionManager {
   }
 
   // Frees the CLI process and drops the session from the dock; the transcript stays.
+  async unpairTarget(id: string) {
+    const owner = this.pairs.owner(id);
+    if (owner) await this.pairs.set(owner, this.pairs.targets(owner).filter(t => t !== id));
+  }
+
   async close(id: string) {
     const live = this.sessions.get(id);
     const p = this.parked.get(id);
@@ -1421,27 +1316,23 @@ export class SessionManager {
 
   private async closeTab(id: string, live: Session | undefined, p: Tab | undefined) {
     this.dropParkedRead(id);
-    if (live) this.groups.bind(id, savedIdOf(live), live);
+    if (live) { this.groups.bind(id, savedIdOf(live), live); this.pairs.bind(id, savedIdOf(live)); }
+    // With no conversation it can never reopen, so its pair would be stuck.
+    const tab = live ?? p;
+    if (tab && !tab.transcriptId && !tab.codexThreadId && !tab.opencodeSessionId) this.pairs.forget(id);
     if (p) {
       this.parked.delete(id);
       this.rank.delete(id);
       this.keepSettings(p);
-      // A parked commander changed nothing since the restart, so its record stands unless it names another provider.
-      const cid = tabSavedId(p);
-      if (p.kind === 'commander' && cid && this.commanderSaved?.active !== p.provider) {
-        this.saveCommander({ active: p.provider, [p.provider]: { id: cid, model: p.model, effort: p.effort, speed: p.speed, seenAt: null }, codexAgentSpeed: p.codexAgentSpeed } as CommanderRecord);
-      }
       this.changed();
       return;
     }
     const s = this.sessions.get(id);
     if (!s) return;
     this.keepSettings(s);
-    if (s.kind === 'commander') this.rememberCommander(s);
     // Its asks abort only after the next tick has dropped their pins, so they are recorded here.
     this.watch.closing(id);
     this.sessions.delete(id);
-    if (this.commander === s) this.commander = undefined;
     this.rank.delete(id);
     this.changed();
     this.voice.clear(id);
@@ -1489,10 +1380,7 @@ export class SessionManager {
   async setArchived(id: string, archived: boolean) {
     const codexTab = this.isCodex(id);
     const ocTab = !codexTab && this.isOpencode(id);
-    const cmdr = this.commanderOther(id);
     const tid = archived ? await this.detach(id) : ((codexTab ? this.openFor(id)?.codexThreadId : ocTab ? this.openFor(id)?.opencodeSessionId : this.sessions.get(id)?.transcriptId) ?? id);
-    // The commander's other provider's conversation is archived, or brought back, with it.
-    if (cmdr) await this.commanderSide(cmdr, archived ? 'archive' : 'unarchive');
     if (!tid) return;
     if (ocTab) {
       await opencode.updateSession(tid, { archived });
@@ -1546,20 +1434,16 @@ export class SessionManager {
     const codexTab = this.isCodex(id);
     const ocTab = !codexTab && this.isOpencode(id);
     // MCP choices are saved under the tab id, which can differ from the transcript or thread id.
-    const tabId = (this.openFor(id) ?? this.parkedFor(id))?.id ?? id;
-    const cmdr = this.commanderOther(id);
+    const live = this.openFor(id);
+    const tabId = (live ?? this.parkedFor(id))?.id ?? id;
+    const fileSession = live ? fileSessionIdOf(live) : null;
     const tid = await this.detach(id);
-    // A deleted commander leaves nothing behind: its other provider's conversation, its record and its notes go too.
-    if (cmdr) {
-      await this.commanderSide(cmdr, 'delete');
-      this.saveCommander(null);
-      this.watch.resetNotes();
-    }
     // Its switch record goes too, so the other provider's side lists on its own again.
     switchLinks.forget([id, tabId, tid]);
     // A tab that never sent a message has no transcript but may still have its own worktree.
     if (!tid) {
       if (wt) await removeWorktree(wt);
+      if (fileSession) await removeSessionFiles(fileSession);
       this.forgetMember(tabId);
       return forgetMcp([id, tabId]);
     }
@@ -1567,6 +1451,7 @@ export class SessionManager {
       // Before the thread, as on the Claude path: a worktree git refuses to remove leaves the conversation in place.
       if (wt) await removeWorktree(wt);
       await deleteThread(tid);
+      await removeSessionFiles(tid);
       this.forgetMember(tabId, tid);
       this.codexPast.drop(tid);
       return forgetMcp([id, tabId, tid]);
@@ -1576,12 +1461,14 @@ export class SessionManager {
       await opencode.deleteSession(tid).catch((err: unknown) => {
         if (!(err instanceof OpencodeError && err.status === 404)) throw err;
       });
+      await removeSessionFiles(tid);
       this.forgetMember(tabId, tid);
       this.opencodePast.drop(tid);
       return forgetMcp([id, tabId, tid]);
     }
     if (wt) await removeWorktree(wt);
     await claudeHistory(threadAccount(tid), 'deleteSession', tid);
+    await removeSessionFiles(tid);
     this.forgetMember(tabId, tid);
     forgetMcp([id, tabId, tid]);
     this.lineage.forget(tid);
@@ -1603,6 +1490,7 @@ export class SessionManager {
 
   // manage_session: the dock's actions for an agent in tab caller. Busy tabs are refused rather than stopped mid-turn.
   private async manage(caller: string, args: ManageArgs, signal?: AbortSignal): Promise<string> {
+
     if (args.action === 'list') return this.listForAgent(caller, args.limit ?? 30);
     const target = args.session_id;
     if (!target) throw new Error(say('Give session_id, from list.', 'Informe session_id, vindo de list.'));
@@ -1618,7 +1506,6 @@ export class SessionManager {
     const cwd = tab?.cwd ?? saved!.cwd;
     // The saved id outlives the tab, so one closed or reopened while the delete card is up still resolves.
     const key = (tab && tabSavedId(tab)) || target;
-    if (tab?.kind === 'commander' && tab.id !== caller) throw new Error(say('The commander session is the user\'s to manage; another session cannot close, archive or delete it.', 'A sessão do comandante é do usuário; outra sessão não pode fechá-la, arquivá-la nem excluí-la.'));
     if (args.action === 'unarchive') {
       await this.setArchived(target, false);
       return say(`Unarchived "${name}"; it shows in the session list again.`, `"${name}" desarquivada; ela voltou à lista de sessões.`);
@@ -1649,7 +1536,8 @@ export class SessionManager {
     const gone = wt
       ? tr('Removes its conversation and the worktree folder {path} (its git branch stays). This cannot be undone.', { path: wt.path })
       : tr('Removes its conversation. This cannot be undone.');
-    const yes = await asker.confirmDelete(tr(kept ? 'Delete the session "{name}" in {cwd}? Only the conversation goes: {kept}' : 'Delete the session "{name}" in {cwd}?', { name, cwd, kept: kept ?? '' }), gone, signal);
+    // Autopilot means the user already trusts this session's agent with deletes they asked for.
+    const yes = this.pairs.isAutopilot(caller) || await asker.confirmDelete(tr(kept ? 'Delete the session "{name}" in {cwd}? Only the conversation goes: {kept}' : 'Delete the session "{name}" in {cwd}?', { name, cwd, kept: kept ?? '' }), gone, signal);
     if (!yes) throw new Error(say(`The user kept "${name}"; nothing was deleted.`, `O usuário manteve "${name}"; nada foi excluído.`));
     // The card can stay up a while: the tab may have started a turn, or the worktree may have changed.
     if (wt) kept = await this.worktreeBlocked(key);
@@ -1669,7 +1557,7 @@ export class SessionManager {
       return w ? ` · worktree ${w.path}` : '';
     };
     const accountId = this.tabAccount(caller);
-    const tabs = this.tabs().filter((t) => (t.kind !== 'commander' || t.id === caller) && (t.accountId ?? 'main') === accountId).map((t) => {
+    const tabs = this.tabs().filter((t) => (t.accountId ?? 'main') === accountId).map((t) => {
       const s = this.sessions.get(t.id);
       const saved = tabSavedId(t);
       const state = s ? s.summary().state : 'idle';
@@ -1707,7 +1595,7 @@ export class SessionManager {
     this.workspace.final();
     this.lineage.final();
     void this.groups.final();
-    void this.commanderLog.final();
+    void this.pairs.final();
     this.titles.close();
     this.voice.close();
     this.phone.close();
@@ -1715,5 +1603,6 @@ export class SessionManager {
     await Promise.all([...this.sessions.values()].map((s) => s.close()));
     for (const id of this.parkedReads.keys()) this.dropParkedRead(id);
     await this.watch.finish();
+    await this.pairs.final();
   }
 }

@@ -10,10 +10,10 @@ export type AnyPattern = LedPattern | 'eyes' | 'dark' | 'listen';
 // The working line's text decides the pattern: "Reading x" reads, "Running x" runs.
 export function activityOf(step: string | undefined): LedPattern {
   if (!step) return 'think';
-  if (/^(Reading|Fetching)\b/.test(step)) return 'read';
-  if (/^Searching\b/.test(step)) return 'search';
-  if (/^(Editing|Writing)\b/.test(step)) return 'edit';
-  if (/^(Running|Stopping|Starting)\b/.test(step)) return 'run';
+  if (/^(Reading|Fetching|Lendo|Buscando)\b/.test(step)) return 'read';
+  if (/^(Searching|Pesquisando)\b/.test(step)) return 'search';
+  if (/^(Editing|Writing|Editando|Escrevendo)\b/.test(step)) return 'edit';
+  if (/^(Running|Stopping|Starting|Executando|Parando|Iniciando)\b/.test(step)) return 'run';
   return 'think';
 }
 

@@ -44,7 +44,13 @@ pub(super) struct HeadsUpState {
     expanded: Option<String>,
     pin_diffs: HashSet<String>,
     flow_height: std::rc::Rc<std::cell::Cell<gpui::Pixels>>,
+    thin_line: ThinLine,
 }
+
+/// Robot off: whether the turn line shows, and since when. Written by the line, read here to drop the heads-ups.
+pub(crate) type ThinLine = std::rc::Rc<std::cell::Cell<(bool, Option<Instant>)>>;
+// From 4px above the empty 40px slot down to 10px above the composer (web: .hus translateY(--rsh - 6px)).
+const THIN_DROP: f32 = 34.;
 
 impl HeadsUpState {
     pub(super) fn reset_viewport(&mut self) {
@@ -144,6 +150,10 @@ impl Entry {
 }
 
 impl Desktop {
+    pub(crate) fn thin_line(&self) -> ThinLine {
+        self.heads_up.thin_line.clone()
+    }
+
     pub(crate) fn capture_heads_up_stack(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_chrome_menu(window, cx);
         self.close_project_commands();
@@ -249,11 +259,9 @@ impl Desktop {
             )
             .bg(background)
             .text_color(foreground)
-            .small()
             .flex_none()
-            .h_auto()
-            .px(px(7.))
-            .py(px(1.))
+            .h(px(32.))
+            .px(px(10.))
             .text_size(px(13.))
             .line_height(px(18.))
             .rounded(px(6.))
@@ -470,13 +478,8 @@ impl Desktop {
         let notices = session
             .as_ref()
             .and_then(|id| self.store.notifications.get(id));
-        let commander = self.store.selected().is_some_and(|session| {
-            session.kind == Some(crate::protocol::SessionKind::Commander)
-        });
-        let pins = notices.map_or(&[][..], |notices| {
-            if commander { &notices.commander_asks } else { &notices.group_asks }
-        });
-        let pin_scope = tr(if commander { "other sessions" } else { "sub-sessions" });
+        let pins = notices.map_or(&[][..], |notices| &notices.group_asks[..]);
+        let pin_scope = tr("sub-sessions");
         let mut terminal: Vec<_> = self
             .store
             .terminal
@@ -600,13 +603,30 @@ impl Desktop {
                         .children(pins.iter().map(|pin| self.render_pinned_ask(pin, cx))),
                 )
         });
-        let strip_growth = if viewport.width >= px(720.) && session.is_some() {
-            self.working_strip_height() - px(34.)
-        } else {
-            px(0.)
-        };
+        let strip = viewport.width >= px(720.) && session.is_some();
         let flow_height = self.heads_up.flow_height.clone();
-        let flow_margin = if compact_open { px(0.) } else { px(30.) - strip_growth };
+        // Heads-ups sit right on the robot strip, 4px above the robot-off line (web: .hus), and 30px up with no strip.
+        let flow_margin = if compact_open {
+            px(0.)
+        } else if strip && self.panel_ui.preferences.hide_robot {
+            px(4.)
+        } else if strip {
+            px(30.) - (self.working_strip_height() - px(34.)).min(px(30.))
+        } else {
+            px(30.)
+        };
+        // Robot off and no line: a paint-only offset into the empty slot, so the chat's edge stays put.
+        let drop = if strip && !compact_open && self.panel_ui.preferences.hide_robot {
+            let (shown, since) = self.heads_up.thin_line.get();
+            let t = since.filter(|_| motion).map_or(1., |since| (since.elapsed().as_secs_f32() / 0.2).min(1.));
+            if t < 1. {
+                window.request_animation_frame();
+            }
+            let eased = crate::theme::bezier(crate::theme::OUT, t);
+            THIN_DROP * if shown { 1. - eased } else { eased }
+        } else {
+            0.
+        };
         let mut column = div()
             .id("action-heads-ups")
             .role(Role::Group)
@@ -617,6 +637,7 @@ impl Desktop {
             .mb(flow_margin)
             .w_full()
             .relative()
+            .top(px(drop))
             .max_w(width)
             .text_size(self.text_scale.size(TypeRole::Ui))
             .child(gpui::canvas(

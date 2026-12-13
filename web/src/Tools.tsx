@@ -13,6 +13,8 @@ import { Led } from './led.tsx';
 import { MidCut } from './bits.tsx';
 import { release } from './convWindow.ts';
 import { heavy } from './perf.ts';
+import { ShownBelow } from './ShownBelow.tsx';
+import { shownName } from './shownMedia.ts';
 
 export const ChevSmall = () => (
   <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2 6.5 5l-3 3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
@@ -327,7 +329,11 @@ export function ToolGroup({ id, thought }: { id: string; thought: (item: Thinkin
         </Fragment>)}</ul>
       </details>
       {!open && tools.map((t) => t.note && <div key={`n:${t.id}`} className="tnote out"><span className="mono" title={t.summary}>{t.summary}</span>{t.note}</div>)}
-      {tools.map((t) => t.result?.img && <div key={t.id} className="timg"><ToolImage src={t.result.img} alt={t.summary} /></div>)}
+      {tools.map((t) => {
+        if (!t.result?.img) return null;
+        const img = <div className="timg"><ToolImage src={t.result.img} alt={t.summary} /></div>;
+        return t.dup ? <ShownBelow key={t.id} name={shownName(t)}>{img}</ShownBelow> : <Fragment key={t.id}>{img}</Fragment>;
+      })}
       {tools.map((t) => t.result?.video && <div key={`v:${t.id}`} className="timg"><RecVideo v={t.result.video} /></div>)}
     </>
   );

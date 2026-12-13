@@ -10,14 +10,13 @@ use gpui::{
     WeakFocusHandle, Window, canvas, div, px, size,
 };
 use gpui_base::{Dialog, TextSelection};
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::{ActiveTheme as _, button::{Button, ButtonVariants as _}};
 use gpui_kit_assets::IconName;
 
-use super::{Appearance, CODE_FONT, Palette, bezier};
+use super::{Appearance, CODE_FONT, Palette};
 
 const READER_WIDTH: Pixels = px(720.);
 const READER_SIZE: Pixels = px(27.);
-const FOCUS_EASE: [f32; 4] = [0.4, 0., 0.2, 1.];
 pub(crate) const WORK_RESTORE_FADE_MS: f32 = 160.;
 
 #[derive(Clone, Copy)]
@@ -248,33 +247,34 @@ impl Render for FocusLayer {
                 if active.overlay.reveal.as_ref().is_some_and(|ready| ready(cx)) {
                     active.overlay.reveal = None;
                 }
+                if active.overlay.reveal.is_some() {
+                    active.started = Instant::now();
+                }
                 let overlay = &active.overlay;
                 let visible = overlay.reveal.is_none();
                 let p = overlay.palette;
                 let inset = px(if overlay.replay { 8. } else { 12. });
                 let radius = px(if overlay.replay { 10. } else { 16. });
-                let (scrim_opacity, body_opacity) = if topmost
-                    && overlay.work
-                    && !self.lite
-                    && !cx.reduce_motion()
-                    && window.is_visible()
-                {
+                // Scrim, frame and body share one clock and curve with the kit dialogs, so they arrive together.
+                let enter = if topmost && !self.lite && !cx.reduce_motion() && window.is_visible() {
+                    let motion = cx.theme().motion_tokens();
+                    let duration = motion.duration_normal.as_secs_f32() * 1000.;
                     let elapsed = active.started.elapsed().as_secs_f32() * 1000.;
-                    if elapsed < 310. {
+                    if elapsed < duration {
                         window.request_animation_frame();
                     }
-                    (
-                        bezier(FOCUS_EASE, (elapsed / 200.).clamp(0., 1.)),
-                        bezier(FOCUS_EASE, ((elapsed - 90.) / 220.).clamp(0., 1.)),
-                    )
+                    motion.easing_enter.sample((elapsed / duration).clamp(0., 1.)).clamp(0., 1.)
                 } else {
-                    (1., 1.)
+                    1.
                 };
+                let (scrim_opacity, body_opacity) = (enter, 1.);
                 let scrim = match (overlay.mode, p.appearance) {
                     (FocusMode::Image { .. }, _) => Hsla::from(gpui::rgb(0x1e1d1b)).opacity(0.72),
                     (_, Appearance::Light) => Hsla::from(gpui::rgb(0x2b2a27)).opacity(0.22),
                     (_, Appearance::Dark) => gpui::black().opacity(0.35),
                     (_, Appearance::Carbon) => gpui::black().opacity(0.55),
+                    (_, Appearance::Mist) => Hsla::from(gpui::rgb(0x1e2830)).opacity(0.16),
+                    _ => gpui::black().opacity(0.5),
                 };
                 let cancel = overlay.on_cancel.clone();
                 div().id(ElementId::from(&active.focus)).child(
@@ -311,7 +311,7 @@ impl Render for FocusLayer {
                             div()
                                 .id("focus-overlay")
                                 .occlude()
-                                .opacity(if visible { 1. } else { 0. })
+                                .opacity(if visible { enter } else { 0. })
                                 .w((viewport.width - inset * 2.).max(px(0.)))
                                 .h((viewport.height - inset * 2.).max(px(0.)))
                                 .rounded(radius)
@@ -346,7 +346,9 @@ impl Render for FocusLayer {
                                             overlay.actions.as_ref().map(|build| build(window, cx)),
                                         )
                                         .child(
-                                            div().flex_none().child(
+                                            div().flex_none().child(super::tooltip::Tip::new(
+                                                "focus-close-tip",
+                                                crate::i18n::tr("Close"),
                                                 Button::new("focus-close")
                                                     .cursor_pointer()
                                                     .ghost()
@@ -362,7 +364,7 @@ impl Render for FocusLayer {
                                                             }
                                                         },
                                                     )),
-                                            ),
+                                            )),
                                         )
                                 }))
                                 .child(StageElement {

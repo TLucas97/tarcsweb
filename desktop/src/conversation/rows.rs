@@ -1,9 +1,10 @@
 use crate::i18n::{pt_br, tr, trf};
 use crate::protocol::{
-    Attachment, ChangeFile, CmdrNote, RelayFrom, RelayedEvent, ServerEvent, SessionOrigin, Status, TextLink,
+    Attachment, ChangeFile, RelayFrom, RelayedEvent, ServerEvent, SessionOrigin, Status, TextLink,
     ToolDetail, WakeVia,
 };
 use gpui::SharedString;
+use crate::protocol::pairing::{PairDraft, PairResult};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -15,6 +16,8 @@ pub enum Kind {
     Error,
     Change,
     Notice,
+    PairDraft,
+    PairResult,
 }
 
 pub struct Permission {
@@ -33,6 +36,7 @@ pub(super) struct UserDetails {
     pub(super) links: Vec<TextLink>,
     pub(super) origin: Option<SessionOrigin>,
     pub(super) phone: bool,
+    pub(super) paired: bool,
     pub(super) state: Option<&'static str>,
     pub(super) retryable: bool,
 }
@@ -76,6 +80,8 @@ pub(super) struct Tool {
     pub(super) note: Option<SharedString>,
     pub(super) parent: Option<SharedString>,
     pub(super) replaced: bool,
+    // A later call or reply of the same turn shows this file again, so this one folds to a line (fold_shown).
+    pub(super) dup: bool,
 }
 
 impl Activity {
@@ -96,12 +102,14 @@ pub struct Row {
     pub permission: Option<Permission>,
     pub(crate) first_seq: Option<i64>,
     pub(super) user: Option<Box<UserDetails>>,
+    pub(super) pair_draft: Option<Box<PairDraft>>,
+    pub(super) pair_result: Option<Box<PairResult>>,
     pub(super) activities: Vec<Activity>,
     pub(super) changes: Vec<Change>,
     pub(super) advisor: Option<Box<ServerEvent>>,
-    commander: Option<Box<CmdrNote>>,
     pub(super) relay: Option<Relay>,
     pub(super) tldr: Option<(SharedString, f64)>,
+    pub(super) receipt: Option<std::rc::Rc<crate::protocol::TurnReceipt>>,
     pub(super) at: Option<f64>,
     pub(super) wake: bool,
     pub(super) wake_subject: Option<std::ops::Range<usize>>,
@@ -109,6 +117,8 @@ pub struct Row {
     pub(super) activity_changed_at: Option<std::time::Instant>,
     pub(super) delivered_at: Option<std::time::Instant>,
     pub(super) stretch_opened: Option<(usize, std::time::Instant)>,
+    // A proc-exit row's background task, whose log "View log" opens.
+    pub(super) proc_task: Option<String>,
 }
 
 #[derive(Default)]
@@ -121,6 +131,10 @@ pub struct Transcript {
     pub status: Status,
     pub live: Option<usize>,
     pub announcement: Option<SharedString>,
+    // The session's folders, for matching the relative paths of tool rows to absolute ones.
+    pub(crate) root: super::shown::PathRoot,
+    // Calls fold_shown folded since the last frame; the view remeasures their rows.
+    pub(crate) refolded: std::cell::Cell<Vec<SharedString>>,
 }
 
 impl Row {
@@ -137,18 +151,6 @@ impl Row {
         }
         if self.summary == "quiet" {
             return (tr("Agent reports arrived, but Main did not reply").into(), None);
-        }
-        if let Some(note) = self.commander.as_deref() {
-            let text = match note {
-                CmdrNote::Ask { refs } => trf("{n} waiting for input", &[("n", &refs.len())]),
-                CmdrNote::Failed { refs } => trf("{n} failed", &[("n", &refs.len())]),
-                CmdrNote::Done { refs } => trf("{n} finished", &[("n", &refs.len())]),
-                CmdrNote::Answered { tool, command, .. } => {
-                    trf("Answered {tool} · {command}", &[("tool", tool), ("command", command)])
-                }
-                _ => self.text.clone(),
-            };
-            return (text, None);
         }
         if self.wake && self.wake_subject.is_none() {
             return (tr("Update · continued on its own").into(), None);
@@ -205,12 +207,14 @@ impl Row {
             permission: None,
             first_seq: None,
             user: None,
+            pair_draft: None,
+            pair_result: None,
             activities: Vec::new(),
             changes: Vec::new(),
             advisor: None,
-            commander: None,
             relay: None,
             tldr: None,
+            receipt: None,
             at: None,
             wake: false,
             wake_subject: None,
@@ -218,6 +222,7 @@ impl Row {
             activity_changed_at: None,
             delivered_at: None,
             stretch_opened: None,
+            proc_task: None,
         }
     }
 
@@ -249,6 +254,7 @@ impl Transcript {
                 pastes,
                 links,
                 phone,
+                paired,
                 origin,
                 queued,
                 stopped,
@@ -268,6 +274,7 @@ impl Transcript {
                     pastes: pastes.clone().unwrap_or_default(),
                     links: links.clone().unwrap_or_default(),
                     phone: phone.unwrap_or_default(),
+                    paired: paired.is_some(),
                     origin: origin.clone(),
                     state: if queued {
                         Some("Queued")
@@ -280,12 +287,32 @@ impl Transcript {
                 }));
                 Some(index)
             }
+            ServerEvent::PairDraft(draft) => {
+                let (index, row) = self.put(Kind::PairDraft, draft.id.clone().into());
+                row.at = row.at.or(at);
+                row.text.clone_from(&draft.text);
+                row.pair_draft = Some(Box::new(draft.clone()));
+                Some(index)
+            }
+            ServerEvent::PairResult(result) => {
+                let (index, row) = self.put(Kind::PairResult, format!("pair:{}", result.id).into());
+                row.at = row.at.or(at);
+                row.text.clone_from(&result.text);
+                row.pair_result = Some(Box::new(result.clone()));
+                Some(index)
+            }
             ServerEvent::Text { id, delta } => {
                 self.group = None;
                 let (index, row) = self.put(Kind::Assistant, id.clone().into());
+                // Only the line the chunk lands on and the chunk itself are checked for an image line.
+                let line = row.text.rfind('\n').map_or(0, |at| at + 1);
                 row.text.push_str(delta);
                 row.at = row.at.or(at);
+                let shows = super::shown::has_image_line(&row.text[line..]);
                 self.live = Some(index);
+                if shows {
+                    self.fold_shown(index);
+                }
                 Some(index)
             }
             ServerEvent::Thinking { id, .. } | ServerEvent::ThinkingDelta { id, .. } => {
@@ -384,6 +411,7 @@ impl Transcript {
                     note: None,
                     parent: parent.clone().map(Into::into),
                     replaced: false,
+                    dup: false,
                 };
                 let row = &mut self.rows[index];
                 row.at = row.at.or(at);
@@ -394,6 +422,7 @@ impl Transcript {
                     *old = Tool {
                         result,
                         note,
+                        dup: old.dup,
                         ..tool
                     };
                 } else {
@@ -401,17 +430,29 @@ impl Transcript {
                         .activities
                         .push(Activity::Tool(Box::new(tool)));
                 }
+                if matches!(detail, Some(ToolDetail::Review { .. })) && !partial.unwrap_or_default() {
+                    self.fold_shown(index);
+                }
                 Some(old_index.unwrap_or(index))
             }
             ServerEvent::ToolResult { .. }
             | ServerEvent::ToolNote { .. }
             | ServerEvent::Tldr { .. }
+            | ServerEvent::Receipt { .. }
             | ServerEvent::Delivered { .. }
             | ServerEvent::Unqueued { .. }
             | ServerEvent::PermissionResolved { .. } => {
                 let changed = self.update_row(event);
                 if changed.is_none() {
                     self.defer_update(event);
+                }
+                if let (Some(index), ServerEvent::ToolResult { id, error: None, images: Some(images), .. }) = (changed, event)
+                    && !images.is_empty()
+                    && self.rows[index].activities.iter().any(|item| {
+                        matches!(item, Activity::Tool(tool) if tool.id == id.as_str() && matches!(tool.detail, Some(ToolDetail::Picture { .. })))
+                    })
+                {
+                    self.fold_shown(index);
                 }
                 changed
             }
@@ -537,6 +578,18 @@ impl Transcript {
                 self.rows[index].summary = "link-mark".into();
                 Some(index)
             }
+            ServerEvent::ProcExit { id, name, code, ms, task_id } => {
+                // A fixed duration, so no ticking run_for here.
+                let seconds = (ms / 1000.).floor() as i64;
+                let time = if seconds < 60 { crate::i18n::trf("{n} s", &[("n", &seconds)]) } else { crate::i18n::trf("{n} min", &[("n", &(seconds / 60))]) };
+                let text = crate::i18n::trf("{name} exited with code {code} after {time}", &[
+                    ("name", name), ("code", &(*code as i64)), ("time", &time),
+                ]);
+                let index = self.notice(id, text, at)?;
+                self.rows[index].summary = "proc-exit".into();
+                self.rows[index].proc_task = task_id.clone();
+                Some(index)
+            }
             ServerEvent::Advisor {
                 id, state, error, ..
             } => {
@@ -551,21 +604,8 @@ impl Transcript {
                 self.rows[index].advisor = Some(Box::new(event.clone()));
                 Some(index)
             }
-            ServerEvent::CmdrNote { id, note } => {
-                let text = match note {
-                    CmdrNote::Ask { refs } => format!("{} waiting for input", refs.len()),
-                    CmdrNote::Failed { refs } => format!("{} failed", refs.len()),
-                    CmdrNote::Done { refs } => format!("{} finished", refs.len()),
-                    CmdrNote::Handoff { from, to } => format!("{} → {}", from.model, to.model),
-                    CmdrNote::Answered { tool, command, .. } => {
-                        format!("Answered {tool} · {command}")
-                    }
-                    CmdrNote::Unknown(_) => return None,
-                };
-                let index = self.notice(id, text, at)?;
-                self.rows[index].commander = Some(Box::new(note.clone()));
-                Some(index)
-            }
+            // Rows of the retired overseer session; nothing sends them now.
+            ServerEvent::CmdrNote { .. } => None,
             ServerEvent::CmdrRelay { id, from, event } => {
                 let original = match event {
                     RelayedEvent::Text {
@@ -705,6 +745,11 @@ impl Transcript {
             ServerEvent::ToolNote { id, text } => {
                 let index = self.lookup(Kind::Tool, id)?;
                 self.tool_mut(index, id)?.note = Some(text.clone().into());
+                Some(index)
+            }
+            ServerEvent::Receipt { id, receipt } => {
+                let index = self.lookup(Kind::Assistant, id)?;
+                self.rows[index].receipt = Some(std::rc::Rc::new(receipt.clone()));
                 Some(index)
             }
             ServerEvent::Tldr { id, text, words } => {
@@ -851,6 +896,37 @@ impl Transcript {
         Some(index)
     }
 
+    // Walks the turn that holds row `end` backwards and folds every render of a file the turn shows again later.
+    // Runs only when a delivery arrives, so its cost is one turn per show_image, review or image line.
+    pub(super) fn fold_shown(&mut self, end: usize) {
+        use super::shown::{delivered_by, media_of, reply_keys, shown_later};
+        let Self { rows, root, refolded, .. } = self;
+        let refolded = refolded.get_mut();
+        let mut later = HashSet::new();
+        for row in rows.iter_mut().take(end + 1).rev() {
+            if row.kind == Kind::User || row.wake {
+                break;
+            }
+            if row.relay.is_some() {
+                continue;
+            }
+            if row.kind == Kind::Assistant {
+                later.extend(reply_keys(&row.text, root));
+                continue;
+            }
+            for item in row.activities.iter_mut().rev() {
+                let Activity::Tool(tool) = item else {
+                    continue;
+                };
+                if !tool.dup && shown_later(media_of(tool, root), &later) {
+                    tool.dup = true;
+                    refolded.push(tool.id.clone());
+                }
+                later.extend(delivered_by(tool, root));
+            }
+        }
+    }
+
     pub fn set_snapshot_status(&mut self, status: Status) {
         if status == Status::Idle {
             self.break_group();
@@ -907,6 +983,9 @@ impl Transcript {
                         })
                         .collect();
                     current.text.insert_str(0, &row.text);
+                    if current.receipt.is_none() {
+                        current.receipt = row.receipt.take();
+                    }
                     if current.tldr.is_none() {
                         current.tldr = row.tldr.take();
                     }
@@ -947,6 +1026,11 @@ impl Transcript {
             } else if self.deferred.len() < 512 {
                 self.deferred.push_back(event);
             }
+        }
+        // A turn the page cut in two: its delivery may sit below while the earlier renders of that file arrive on this page.
+        let opens = self.rows[count..].iter().position(|row| row.kind == Kind::User || row.wake);
+        if count > 0 && opens != Some(0) {
+            self.fold_shown(count + opens.unwrap_or(self.rows.len() - count) - 1);
         }
         (count, changed)
     }

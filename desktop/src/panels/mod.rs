@@ -9,7 +9,10 @@ mod files_view;
 pub(crate) mod github;
 mod github_changes;
 mod integrations;
+mod linked_row;
+pub(crate) mod metrics;
 mod menus;
+pub(crate) mod pairing;
 mod palette;
 mod plugin;
 mod processes;
@@ -48,22 +51,6 @@ struct WorkSplit {
     border: Hsla,
 }
 
-#[derive(gpui::IntoElement)]
-struct CommanderTiles {
-    full: bool,
-    tiles: Vec<AnyElement>,
-}
-
-impl gpui::RenderOnce for CommanderTiles {
-    fn render(self, window: &mut gpui::Window, _: &mut gpui::App) -> impl IntoElement {
-        let width = window.viewport_size().width - RAIL_WIDTH - px(48.);
-        let columns = ((width + px(12.)) / px(352.)).floor().max(1.) as u16;
-        div().gap(px(12.))
-            .map(|list| if self.full { list.grid().grid_cols(columns) } else { list.flex().flex_col() })
-            .children(self.tiles)
-    }
-}
-
 impl WorkSplit {
     fn list_width(files: bool, viewport: gpui::Pixels) -> gpui::Pixels {
         let width = work_content_width(viewport);
@@ -100,7 +87,7 @@ impl gpui::RenderOnce for WorkSplit {
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) use menus::PanelState;
-pub(crate) use settings::{NativePreferences, background_grid};
+pub(crate) use settings::NativePreferences;
 pub(crate) use switcher::relative_session_time;
 pub(crate) const RAIL_WIDTH: gpui::Pixels = px(64.);
 const WORK_NARROW: gpui::Pixels = px(1024.);
@@ -476,6 +463,9 @@ pub(crate) enum PanelId {
     Files,
     Github,
     Call,
+    Pair,
+    Metrics,
+    Assets,
 }
 
 type PanelRenderer = fn(&Desktop, &Context<Desktop>) -> AnyElement;
@@ -489,6 +479,9 @@ const PANELS: &[(PanelId, &str, PanelRenderer)] = &[
     (PanelId::Processes, "Processes", Desktop::render_process_panel),
     (PanelId::Files, "Files", Desktop::render_files),
     (PanelId::Github, "GitHub", Desktop::render_github),
+    (PanelId::Metrics, "Metrics", Desktop::render_metrics),
+    (PanelId::Assets, "Assets", Desktop::render_assets),
+    (PanelId::Pair, "Linked##tab", Desktop::render_pairs),
 ];
 
 #[derive(Default)]
@@ -611,6 +604,8 @@ impl Desktop {
             Appearance::Light => Hsla::from(gpui::rgb(0x2b2a27)).opacity(light_opacity),
             Appearance::Dark => gpui::black().opacity(0.35),
             Appearance::Carbon => gpui::black().opacity(0.55),
+            Appearance::Mist => Hsla::from(gpui::rgb(0x1e2830)).opacity(0.16),
+            _ => gpui::black().opacity(0.5),
         }
     }
 
@@ -689,6 +684,9 @@ impl Desktop {
             PanelId::Files => 3,
             PanelId::Github => 4,
             PanelId::Call => 5,
+            PanelId::Pair => 6,
+            PanelId::Metrics => 7,
+            PanelId::Assets => 8,
         }]
     }
 
@@ -698,12 +696,17 @@ impl Desktop {
             self.panel_ui.agent_search = None;
         }
         self.panel = id;
-        self.panel_ui.preferences.side_tab = Some(id);
-        self.save_native_preferences();
+        if id != PanelId::Pair {
+            self.panel_ui.preferences.side_tab = Some(id);
+            self.save_native_preferences();
+        }
         self.panel_ui.agent = None;
         self.panel_ui.agent_hovered = None;
         self.panel_tab_focus(id).focus(window, cx);
         self.github_sync(cx);
+        if id == PanelId::Metrics {
+            self.load_metrics();
+        }
         cx.notify();
     }
 
@@ -781,7 +784,9 @@ impl Desktop {
         let active = if self.panel == PanelId::Call && self.call.is_some() {
             &CALL_PANEL
         } else {
-            PANELS.iter().find(|(id, _, _)| *id == self.panel).unwrap_or(&PANELS[0])
+            self.available_panels().find(|(id, _, _)| *id == self.panel)
+                .or_else(|| self.panel_ui.preferences.side_tab.and_then(|id| self.available_panels().find(|(tab, _, _)| *tab == id)))
+                .unwrap_or(&PANELS[0])
         };
         let shown = active.0;
         let expanded = self.panel_ui.expanded;
@@ -837,7 +842,7 @@ impl Desktop {
                     .items_center()
                     .gap(px(2.))
                     .border_color(palette.line)
-                    .children(PANELS.iter().flat_map(|(id, title, _)| {
+                    .children(self.available_panels().flat_map(|(id, title, _)| {
                         let id = *id;
                         let selected = shown == id;
                         // The web swaps the icon for a light while work runs, and badges what is left.
@@ -938,6 +943,15 @@ impl Desktop {
                                 trf("{files} changed this session", &[("files", &files)]),
                                 (files > 0).then(|| badge(palette.ink).child(files.to_string())),
                             ),
+                            // SideCard.tsx: a stuck call in any session puts an amber dot on the item.
+                            PanelId::Metrics => {
+                                let stuck = self.store.roster.iter().any(|row| row.stuck.is_some());
+                                (
+                                    crate::dock::path_icon(14, "M2 2.4v9.2h10M4.4 9.4V7.2M6.8 9.4V4.6M9.2 9.4V6.2M11.4 9.4V3.4").size(px(16.)).into_any_element(),
+                                    if stuck { tr("a call is stuck").to_owned() } else { String::new() },
+                                    stuck.then(|| div().absolute().top(px(-2.)).right(px(-3.)).size(px(7.)).rounded_full().bg(palette.amber)),
+                                )
+                            }
                             // SideCard.tsx: always offered; the badge counts the branch PR's failing checks.
                             PanelId::Github => {
                                 let failing = self.gh_failing();
@@ -948,6 +962,19 @@ impl Desktop {
                                 )
                             }
                             PanelId::Call => (gpui::Empty.into_any_element(), String::new(), None),
+                            PanelId::Assets => (crate::content::assets_icon().size(px(16.)).into_any_element(), String::new(), None),
+                            PanelId::Pair => {
+                                let (waiting, working) = self.pair_badge();
+                                (
+                                    if working && waiting == 0 {
+                                        self.rail_led("rail-pair-led", LedPattern::Calm).into_any_element()
+                                    } else {
+                                        pairing::pair_icon().size(px(16.)).into_any_element()
+                                    },
+                                    if waiting > 0 { tr("Needs you") } else if working { tr("Working") } else { "" }.to_owned(),
+                                    (waiting > 0).then(|| badge(palette.accent_text).child(waiting.to_string())),
+                                )
+                            }
                         };
                         let label = tr(title);
                         let tooltip = if id == PanelId::Files {
@@ -963,7 +990,7 @@ impl Desktop {
                             .aria_label(tr(title))
                             .aria_description(status)
                             .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+                                crate::theme::Tip::new(tooltip.clone()).build(window, cx)
                             })
                             .aria_selected(selected)
                             .track_focus(self.panel_tab_focus(id))
@@ -973,15 +1000,16 @@ impl Desktop {
                                 if stroke.modifiers.control || stroke.modifiers.alt || stroke.modifiers.platform {
                                     return;
                                 }
-                                let index = PANELS.iter().position(|(tab, _, _)| *tab == id).unwrap_or(0);
+                                let panels = app.available_panels().collect::<Vec<_>>();
+                                let index = panels.iter().position(|(tab, _, _)| *tab == id).unwrap_or(0);
                                 let next = match stroke.key.as_str() {
-                                    "down" | "right" => (index + 1) % PANELS.len(),
-                                    "up" | "left" => (index + PANELS.len() - 1) % PANELS.len(),
+                                    "down" | "right" => (index + 1) % panels.len(),
+                                    "up" | "left" => (index + panels.len() - 1) % panels.len(),
                                     "home" => 0,
-                                    "end" => PANELS.len() - 1,
+                                    "end" => panels.len() - 1,
                                     _ => return,
                                 };
-                                app.select_work_tab(PANELS[next].0, window, cx);
+                                app.select_work_tab(panels[next].0, window, cx);
                                 cx.stop_propagation();
                             }))
                             .flex_none()
@@ -1027,7 +1055,7 @@ impl Desktop {
                                 .focus_visible(|tab| tab.border_1().border_color(palette.accent))
                                 .tooltip({
                                     let tip = if self.call_active { tr("Call · Active") } else { tr("Call") };
-                                    move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                                    move |window, cx| crate::theme::Tip::new(tip).build(window, cx)
                                 })
                                 .child(div().relative().size(px(18.)).flex().items_center().justify_center()
                                     .child(crate::dock::path_icon(14, "M4.6 1.8H3.1a1.3 1.3 0 0 0-1.3 1.4c.5 4.8 4.2 8.5 9 9a1.3 1.3 0 0 0 1.4-1.3V9.4l-2.5-1-1.3 1.3a7.2 7.2 0 0 1-3.1-3.1l1.3-1.3z").size(px(16.)))
@@ -1092,7 +1120,6 @@ impl Desktop {
                         .min_w_0()
                         .child(
                             Input::new(input)
-                                .small()
                                 .when(expanded, |input| input.max_w(px(320.))),
                         )
                         .capture_key_down(cx.listener(|app, event: &gpui::KeyDownEvent, _, cx| {
@@ -1109,12 +1136,18 @@ impl Desktop {
                         .min_w_0()
                         .truncate()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(tr(active.1)),
+                        .child(tr(active.1))
+                        .when(shown == PanelId::Pair, |title| {
+                            let count = self.store.selected().map_or(0, |s| if pairing::controller(s).is_some() { 1 } else { pairing::controls(s).len() });
+                            title.flex().items_center().gap(px(6.)).child(div().font_weight(gpui::FontWeight::NORMAL)
+                                .text_color(self.palette.muted).child(count.to_string()))
+                        }),
                 ),
             })
             .when(matches!(shown, PanelId::Agents | PanelId::Processes), |head| {
                 head.child(self.render_work_tools(shown, cx))
             })
+            .when(shown == PanelId::Pair, |head| head.children(self.pair_panel_action(cx)))
             .child(
                 Button::new("expand-panel").cursor_pointer()
                     .ghost()
@@ -1163,6 +1196,9 @@ impl Desktop {
         if active.0 == PanelId::Github {
             return self.render_github(cx);
         }
+        if active.0 == PanelId::Pair {
+            return self.render_pairs(cx);
+        }
         // The full-screen agents view scrolls its own columns, edge to edge like the web's `.afull`.
         let own_scroll = match active.0 {
             PanelId::Agents => self.panel_ui.expanded && self.agents_started(),
@@ -1170,7 +1206,6 @@ impl Desktop {
             PanelId::Processes => true,
             _ => false,
         };
-        let commander = self.is_commander() && matches!(active.0, PanelId::Tasks | PanelId::Agents);
         let p = self.palette;
         let content = (active.2)(self, cx);
         let tasks = active.0 == PanelId::Tasks;
@@ -1188,8 +1223,7 @@ impl Desktop {
                     .when(tasks, |body| body.track_scroll(&self.panel_ui.task_scroll))
                     .overflow_y_scroll()
             })
-            .child(content)
-            .when(commander && !own_scroll, |body| body.child(self.render_commander_work(active.0, cx)));
+            .child(content);
         let body = if !own_scroll && active.0 == PanelId::Agents {
             AgentListFades { body, surface: p.surface }.into_any_element()
         } else {
@@ -1200,170 +1234,22 @@ impl Desktop {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .when(commander, |panel| {
-                let (all, local) = if active.0 == PanelId::Tasks {
-                    let ((done, total), _, _) = self.work_task_status();
-                    let ((own_done, own_total), _, _) = self.task_status();
-                    let summary = if total > 0. { trf("{current} of {total} steps", &[("current", &done), ("total", &total)]) } else { tr("no tasks yet").into() };
-                    (summary, trf("{current} of {total}", &[("current", &own_done), ("total", &own_total)]))
-                } else {
-                    let (_, all) = self.work_agent_status();
-                    let (_, local) = self.agent_state();
-                    (trf("{n} active", &[("n", &all)]), trf("{n} active", &[("n", &local)]))
-                };
-                panel.child(div().flex_none().px(px(12.)).py(px(7.)).border_b_1().border_color(p.soft)
-                    .text_color(p.muted).child(trf("All sessions · {status}", &[("status", &all)])))
-                    .child(div().flex_none().flex().justify_between().px(px(12.)).py(px(5.))
-                        .text_color(p.muted).child(tr("This session")).child(local))
-            })
             .child(
                 div().relative().flex().flex_col().flex_1().min_h_0().child(body)
                     .when(tasks, |body| body.child(crate::dock::menu_bottom_fade(
                         self.panel_ui.task_scroll.clone(), p.surface, 28.,
                     ))),
             )
-            .when(commander && own_scroll, |panel| panel.child(
-                div().id("commander-work-full").min_h_0().max_h(gpui::relative(0.32)).px(px(12.))
-                    .overflow_y_scroll().child(self.render_commander_work(active.0, cx)),
-            ))
             .children(self.render_work_footer(active.0, cx))
             .into_any_element()
     }
 
-    fn is_commander(&self) -> bool {
-        self.store.selected().is_some_and(|row| row.kind == Some(crate::protocol::SessionKind::Commander))
-    }
-
-    fn commander_work(&self) -> impl Iterator<Item = (&crate::protocol::SessionSummary, &crate::protocol::CmdrAgents)> {
-        self.panel_ui.commander_work.as_ref()
-            .filter(|(session, _)| self.is_commander() && self.is_selected(session))
-            .into_iter().flat_map(|(_, rows)| rows)
-            .filter_map(|work| {
-                let session = self.store.roster.iter().find(|row| row.id == work.id
-                    && row.kind != Some(crate::protocol::SessionKind::Commander))?;
-                let working = work.tasks.as_ref().is_some_and(|tasks| {
-                    tasks.done < tasks.total || session.state == crate::protocol::DockState::Working || session.needs_you
-                });
-                (work.live > 0. || working).then_some((session, work))
-            })
-    }
-
     fn work_task_status(&self) -> ((f64, f64), bool, bool) {
-        let ((mut done, mut total), mut working, delegating) = self.task_status();
-        for (session, work) in self.commander_work() {
-            if let Some(tasks) = &work.tasks {
-                done += tasks.done;
-                total += tasks.total;
-                working |= session.state == crate::protocol::DockState::Working;
-            }
-        }
-        ((done, total), working, delegating)
+        self.task_status()
     }
 
     fn work_agent_status(&self) -> (WorkState, usize) {
-        let (mut state, mut active) = self.agent_state();
-        for (_, work) in self.commander_work().filter(|(_, work)| work.live > 0.) {
-            active += work.live as usize;
-            if work.agents.iter().any(|agent| agent.state == AgentState::Running) {
-                state = WorkState::Running;
-            } else if state != WorkState::Running {
-                state = WorkState::Waiting;
-            }
-        }
-        (state, active)
-    }
-
-    fn render_commander_work(&self, tab: PanelId, cx: &Context<Self>) -> impl IntoElement {
-        let p = self.palette;
-        let agents = tab == PanelId::Agents;
-        let full = self.panel_ui.expanded;
-        let mut totals = (0., 0.);
-        let mut active = 0.;
-        let tiles: Vec<_> = self.commander_work()
-            .filter(|(_, work)| if agents { work.live > 0. } else { work.tasks.is_some() })
-            .map(|(session, work)| {
-                let id = session.id.clone();
-                let provider = crate::composer::PROVIDERS.iter().find(|(provider, _)| *provider == session.provider)
-                    .map(|(_, name)| *name);
-                let tasks = work.tasks.as_ref().filter(|_| !agents);
-                let status = if let Some(tasks) = tasks {
-                    totals.0 += tasks.done;
-                    totals.1 += tasks.total;
-                    trf("{current} of {total}", &[("current", &tasks.done), ("total", &tasks.total)])
-                } else {
-                    active += work.live;
-                    trf("{n} active", &[("n", &work.live)])
-                };
-                let represented = work.agents.iter().filter(|agent| matches!(agent.state, AgentState::Running | AgentState::Waiting));
-                let more = (work.live - represented.clone().count() as f64).max(0.);
-                div().flex().flex_col().min_w_0().gap(px(4.)).rounded(px(12.)).p(px(8.))
-                    .border_1().border_color(p.line).bg(p.surface)
-                    .child(Button::new(id.clone()).ghost().small().w_full().min_w_0()
-                        .accessibility_label(trf("Go to {name}", &[("name", &session.name)]))
-                        .child(div().flex().items_center().gap(px(6.)).w_full().min_w_0()
-                            .child(div().min_w_0().flex_1().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(session.name.clone()))
-                            .children(provider.map(|name| div().flex_none().text_color(p.faint).child(name)))
-                            .child(div().flex_none().text_color(p.muted).child(status)))
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.open_session(id.clone(), window, cx);
-                            if app.is_selected(&id) {
-                                app.set_side_panel_hidden(false, window, cx);
-                                app.select_work_tab(tab, window, cx);
-                            }
-                        })))
-                    .when_some(tasks, |tile, tasks| {
-                        let extra = tasks.total - tasks.steps.len() as f64;
-                        tile.children(tasks.steps.iter().map(|step| {
-                            let (icon, color) = match step.status {
-                                StepStatus::Done => (IconName::Check, p.appearance.color("--green").unwrap_or(p.muted)),
-                                StepStatus::Doing => (IconName::Circle, p.accent_text),
-                                _ => (IconName::Circle, p.faint),
-                            };
-                            div().flex().items_start().gap(px(8.)).px(px(7.))
-                                .child(crate::dock::chrome_icon(icon).size(px(13.)).text_color(color))
-                                .child(div().min_w_0().whitespace_normal()
-                                    .text_color(if step.status == StepStatus::Done { p.muted } else { p.ink })
-                                    .child(step.text.clone()))
-                        }))
-                        .when(extra > 0., |tile| tile.child(div().px(px(7.)).text_color(p.muted)
-                            .child(if tasks.steps.is_empty() { tr("All tasks done").into() } else { trf("+{n} more", &[("n", &extra)]) })))
-                    })
-                    .when(agents, |tile| tile.children(represented.map(|agent| {
-                        let id = session.id.clone();
-                        let agent_id = agent.id.clone();
-                        Button::new(format!("commander-agent-{id}-{agent_id}"))
-                            .ghost().small().w_full().min_w_0().justify_start()
-                            .child(div().truncate().child(agent.name.clone()))
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.open_session(id.clone(), window, cx);
-                                if app.is_selected(&id) {
-                                    app.select_work_tab(PanelId::Agents, window, cx);
-                                    app.panel_ui.expanded = true;
-                                    app.open_agent_inline(agent_id.clone(), window, cx);
-                                }
-                            }))
-                    })).when(more > 0., |tile| {
-                        let id = session.id.clone();
-                        tile.child(Button::new(format!("commander-more-{id}")).ghost().small().justify_start()
-                            .label(trf("+{n} more", &[("n", &more)]))
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.open_session(id.clone(), window, cx);
-                                if app.is_selected(&id) {
-                                    app.select_work_tab(PanelId::Agents, window, cx);
-                                    app.panel_ui.expanded = true;
-                                }
-                            })))
-                    }))
-                    .into_any_element()
-            }).collect();
-        let empty = tiles.is_empty();
-        div().flex().flex_col().gap(px(8.)).mt(px(8.)).pt(px(8.)).border_t_1().border_color(p.soft)
-            .child(div().flex().justify_between().gap(px(8.)).text_color(p.muted)
-                .child(tr("Other sessions"))
-                .when(!empty, |head| head.child(if agents { trf("{n} active", &[("n", &active)]) } else { trf("{current} of {total}", &[("current", &totals.0), ("total", &totals.1)]) })))
-            .when(empty, |section| section.child(div().text_color(p.muted)
-                .child(if agents { tr("No active agents") } else { tr("No task lists") })))
-            .child(CommanderTiles { full, tiles })
+        self.agent_state()
     }
 
     fn agents_started(&self) -> bool {
@@ -1892,6 +1778,7 @@ impl Desktop {
                                                 .mt(px(2.))
                                                 .child(
                                                     div().relative().size(px(16.)).flex_none()
+                                                    .flex().items_center().justify_center()
                                                     .child(if done {
                                                         div()
                                                         .flex_none()
@@ -2260,7 +2147,7 @@ impl Desktop {
                                         } else { "No new activity for {duration}" }, &[("duration", &quiet)]);
                                         div().id("agent-quiet").flex_none().text_color(p.amber)
                                             .tooltip(move |window, cx| {
-                                                gpui_component::tooltip::Tooltip::new(title.clone()).build(window, cx)
+                                                crate::theme::Tip::new(title.clone()).build(window, cx)
                                             })
                                             .child(trf("· quiet {duration}", &[("duration", &quiet)]))
                                     }))
@@ -2271,7 +2158,7 @@ impl Desktop {
                                             .flex()
                                             .gap(px(4.))
                                             .items_center()
-                                            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(tr("Context in use")).build(window, cx))
+                                            .tooltip(|window, cx| crate::theme::Tip::new(tr("Context in use")).build(window, cx))
                                             .child("·")
                                             .children(agent.window.filter(|max| *max > 0.).map(
                                                 |max| {
@@ -2316,7 +2203,7 @@ impl Desktop {
                                                     if count > 1. { "· {n} follow-ups" } else { "· {n} follow-up" }, &[("n", &count)],
                                                 ))
                                                 .when_some(note, |chip, note| chip.tooltip(move |window, cx| {
-                                                    gpui_component::tooltip::Tooltip::new(note.clone()).build(window, cx)
+                                                    crate::theme::Tip::new(note.clone()).build(window, cx)
                                                 })),
                                         )
                                     }),
@@ -2919,7 +2806,7 @@ impl Desktop {
                                 div()
                                     .id("owner")
                                     .when_some(owner_names, |chip, names| chip.tooltip(move |window, cx| {
-                                        gpui_component::tooltip::Tooltip::new(names.clone()).build(window, cx)
+                                        crate::theme::Tip::new(names.clone()).build(window, cx)
                                     }))
                                     .px(px(8.))
                                     .max_w_full()
@@ -2957,7 +2844,7 @@ impl Desktop {
             view.clone().into_any_element()
         } else if let Some(path) = picked {
             let path = path.to_owned();
-            div().p(px(12.)).child(Button::new("open-work-file").ghost().small().label(tr("Open file"))
+            div().p(px(12.)).child(Button::new("open-work-file").ghost().label(tr("Open file"))
                 .on_click(cx.listener(move |app, _, window, cx| app.open_file_diff(&path, window, cx))))
                 .into_any_element()
         } else {

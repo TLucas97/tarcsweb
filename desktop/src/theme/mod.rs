@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
+pub(crate) mod backdrop;
 pub(crate) mod carbon;
+pub(crate) mod fades;
 
 use gpui::{App, AssetSource, Hsla, IntoElement, Pixels, RenderOnce, Styled, Window, px, rgb, rgba};
 use gpui_component::{
@@ -15,6 +17,23 @@ use std::{
 
 pub const UI_FONT: &str = "Lexend";
 pub const CODE_FONT: &str = "CaskaydiaCove Nerd Font Mono";
+
+/// Drop-in for gpui_component's `Tooltip::new(..).build(..)` whose text wraps at about 320px and grows in height
+/// (web: [data-tip]::after). Theirs keeps the text on one line, past any width set on the box.
+pub(crate) struct Tip(gpui::SharedString);
+
+impl Tip {
+    pub(crate) fn new(text: impl Into<gpui::SharedString>) -> Self {
+        Self(text.into())
+    }
+
+    pub(crate) fn build(self, window: &mut Window, cx: &mut App) -> gpui::AnyView {
+        use gpui::ParentElement as _;
+        let text = self.0;
+        gpui_component::tooltip::Tooltip::element(move |_, _| gpui::div().max_w(px(296.)).child(text.clone()))
+            .build(window, cx)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct FontChoice {
@@ -42,7 +61,7 @@ impl FontChoice {
 /// Older desktop pickers offered the code font for App and Messages; a saved one keeps working, off the web list.
 const LEGACY_CODE_CHOICE: FontChoice = FontChoice::new("caskaydia", CODE_FONT, CODE_FONT);
 
-pub(crate) const FONT_CHOICES: [FontChoice; 11] = [
+pub(crate) const FONT_CHOICES: [FontChoice; 17] = [
     FontChoice::new("lexend", "Lexend", UI_FONT),
     FontChoice::new("noto-serif", "Noto Serif", "Noto Serif App"),
     FontChoice::new("dyslexic", "OpenDyslexic", "Dyslexic Tight"),
@@ -54,6 +73,12 @@ pub(crate) const FONT_CHOICES: [FontChoice; 11] = [
     FontChoice::new("bricolage", "Bricolage Grotesque", "Bricolage Grotesque"),
     FontChoice::new("maven", "Maven Pro", "Maven Pro"),
     FontChoice::new("shantell", "Shantell Sans", "Shantell Sans"),
+    FontChoice::new("geist", "Geist", "Geist"),
+    FontChoice::new("figtree", "Figtree", "Figtree"),
+    FontChoice::new("plex-sans", "IBM Plex Sans", "IBM Plex Sans"),
+    FontChoice::new("atkinson-next", "Atkinson Hyperlegible Next", "Atkinson Hyperlegible Next"),
+    FontChoice::new("literata", "Literata", "Literata"),
+    FontChoice::new("newsreader", "Newsreader", "Newsreader"),
 ];
 pub const OUT: [f32; 4] = [0.23, 1.0, 0.32, 1.0];
 pub const EASE: [f32; 4] = [0.25, 0.1, 0.25, 1.0];
@@ -141,13 +166,29 @@ pub enum Appearance {
     Dark,
     #[default]
     Carbon,
+    Forest,
+    Kanagawa,
+    Flexoki,
+    Gruvbox,
+    Nord,
+    Mist,
 }
 
 impl Appearance {
+    pub fn is_light(self) -> bool {
+        matches!(self, Self::Light | Self::Mist)
+    }
+
     pub fn from_env() -> Self {
         match std::env::var("TARCSWEB_GPUI_THEME").as_deref() {
             Ok("light") => Self::Light,
             Ok("dark") => Self::Dark,
+            Ok("forest") => Self::Forest,
+            Ok("kanagawa") => Self::Kanagawa,
+            Ok("flexoki") => Self::Flexoki,
+            Ok("gruvbox") => Self::Gruvbox,
+            Ok("nord") => Self::Nord,
+            Ok("mist") => Self::Mist,
             _ => Self::Carbon,
         }
     }
@@ -156,7 +197,13 @@ impl Appearance {
         match self {
             Self::Light => Self::Dark,
             Self::Dark => Self::Carbon,
-            Self::Carbon => Self::Light,
+            Self::Carbon => Self::Forest,
+            Self::Forest => Self::Kanagawa,
+            Self::Kanagawa => Self::Flexoki,
+            Self::Flexoki => Self::Gruvbox,
+            Self::Gruvbox => Self::Nord,
+            Self::Nord => Self::Mist,
+            Self::Mist => Self::Light,
         }
     }
 
@@ -165,20 +212,21 @@ impl Appearance {
             Self::Light => crate::i18n::tr("Light"),
             Self::Dark => crate::i18n::tr("Dark"),
             Self::Carbon => crate::i18n::tr("Carbon"),
+            Self::Forest => crate::i18n::tr("Forest"),
+            Self::Kanagawa => crate::i18n::tr("Kanagawa"),
+            Self::Flexoki => crate::i18n::tr("Flexoki"),
+            Self::Gruvbox => crate::i18n::tr("Gruvbox"),
+            Self::Nord => crate::i18n::tr("Nord"),
+            Self::Mist => crate::i18n::tr("Mist"),
         }
     }
 
     pub fn token(self, name: &str) -> Option<&'static str> {
-        let [base, dark, carbon] = TOKENS.get_or_init(load_tokens);
-        match self {
-            Self::Light => base.get(name),
-            Self::Dark => dark.get(name).or_else(|| base.get(name)),
-            Self::Carbon => carbon
-                .get(name)
-                .or_else(|| dark.get(name))
-                .or_else(|| base.get(name)),
-        }
-        .copied()
+        let tokens = TOKENS.get_or_init(load_tokens);
+        tokens[self as usize].get(name)
+            .or_else(|| if self.is_light() { None } else { tokens[Self::Dark as usize].get(name) })
+            .or_else(|| tokens[Self::Light as usize].get(name))
+            .copied()
     }
 
     pub fn color(self, name: &str) -> Option<Hsla> {
@@ -195,10 +243,13 @@ impl Appearance {
     }
 
     pub fn syntax_theme(self) -> Arc<HighlightTheme> {
-        static THEMES: OnceLock<[Arc<HighlightTheme>; 3]> = OnceLock::new();
+        static THEMES: OnceLock<[Arc<HighlightTheme>; 9]> = OnceLock::new();
         let themes = THEMES.get_or_init(|| {
-            [Self::Light, Self::Dark, Self::Carbon].map(|appearance| {
-                let mut theme = if appearance == Self::Light {
+            [
+                Self::Light, Self::Dark, Self::Carbon, Self::Forest, Self::Kanagawa, Self::Flexoki, Self::Gruvbox, Self::Nord,
+                Self::Mist,
+            ].map(|appearance| {
+                let mut theme = if appearance.is_light() {
                     HighlightTheme::default_light()
                 } else {
                     HighlightTheme::default_dark()
@@ -245,9 +296,9 @@ impl Appearance {
 }
 
 type CssTokens = HashMap<&'static str, &'static str>;
-static TOKENS: OnceLock<[CssTokens; 3]> = OnceLock::new();
+static TOKENS: OnceLock<[CssTokens; 9]> = OnceLock::new();
 
-fn load_tokens() -> [CssTokens; 3] {
+fn load_tokens() -> [CssTokens; 9] {
     let css = include_str!("../../../web/src/styles.css");
     let root = |selector: &str| {
         let mut tokens = CssTokens::new();
@@ -271,6 +322,12 @@ fn load_tokens() -> [CssTokens; 3] {
         base,
         root(":root[data-theme=dark]{"),
         root(":root[data-theme=dark][data-skin=carbon]{"),
+        root(":root[data-theme=dark][data-skin=forest]{"),
+        root(":root[data-theme=dark][data-skin=kanagawa]{"),
+        root(":root[data-theme=dark][data-skin=flexoki]{"),
+        root(":root[data-theme=dark][data-skin=gruvbox]{"),
+        root(":root[data-theme=dark][data-skin=nord]{"),
+        root(":root[data-theme=light][data-skin=mist]{"),
     ]
 }
 
@@ -418,6 +475,50 @@ fn family_faces(family: &str) -> &'static [&'static [u8]] {
             "shantell-sans-latin.ttf",
             "shantell-sans-latin-italic.ttf",
         ],
+        "Geist" => faces![
+            "instances/geist-400.ttf",
+            "instances/geist-500.ttf",
+            "instances/geist-600.ttf",
+            "instances/geist-700.ttf",
+        ],
+        "Figtree" => faces![
+            "instances/figtree-400.ttf",
+            "instances/figtree-500.ttf",
+            "instances/figtree-600.ttf",
+            "instances/figtree-700.ttf",
+        ],
+        "IBM Plex Sans" => faces![
+            "instances/plex-sans-400.ttf",
+            "instances/plex-sans-500.ttf",
+            "instances/plex-sans-600.ttf",
+            "instances/plex-sans-700.ttf",
+        ],
+        "Atkinson Hyperlegible Next" => faces![
+            "instances/atkinson-next-400.ttf",
+            "instances/atkinson-next-500.ttf",
+            "instances/atkinson-next-600.ttf",
+            "instances/atkinson-next-700.ttf",
+        ],
+        "Literata" => faces![
+            "instances/literata-400.ttf",
+            "instances/literata-500.ttf",
+            "instances/literata-600.ttf",
+            "instances/literata-700.ttf",
+            "instances/literata-italic-400.ttf",
+            "instances/literata-italic-500.ttf",
+            "instances/literata-italic-600.ttf",
+            "instances/literata-italic-700.ttf",
+        ],
+        "Newsreader" => faces![
+            "instances/newsreader-400.ttf",
+            "instances/newsreader-500.ttf",
+            "instances/newsreader-600.ttf",
+            "instances/newsreader-700.ttf",
+            "instances/newsreader-italic-400.ttf",
+            "instances/newsreader-italic-500.ttf",
+            "instances/newsreader-italic-600.ttf",
+            "instances/newsreader-italic-700.ttf",
+        ],
         _ => &[],
     }
 }
@@ -427,6 +528,7 @@ pub(crate) mod block_motion;
 pub(crate) mod dialog;
 #[allow(dead_code)] // Wave 2 mounts the layer and migrates its callers.
 pub(crate) mod focus_overlay;
+pub(crate) mod tooltip;
 
 static LOADED_FAMILIES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -536,12 +638,11 @@ impl Palette {
             on_fill,
             accent,
             accent_text,
-            selection: rgba(match appearance {
-                Appearance::Light => 0xb7841f38,
-                Appearance::Dark => 0xe8b64c4d,
-                Appearance::Carbon => 0x9cc0d647,
-            })
-            .into(),
+            selection: match appearance {
+                Appearance::Light => rgba(0xb7841f38).into(),
+                Appearance::Dark => rgba(0xe8b64c4d).into(),
+                _ => accent.opacity(0.28),
+            },
             amber,
             amber_bg,
             amber_line,
@@ -551,7 +652,7 @@ impl Palette {
 
     pub fn install(self, window: &mut Window, cx: &mut App) {
         Theme::change(
-            if self.appearance != Appearance::Light {
+            if !self.appearance.is_light() {
                 ThemeMode::Dark
             } else {
                 ThemeMode::Light
@@ -575,7 +676,8 @@ impl Palette {
             theme.primary = self.fill;
             theme.primary_foreground = self.on_fill;
             theme.secondary_hover = self.hover;
-            theme.ring = self.accent;
+            // A quiet focus edge, like the web's `box-shadow: 0 0 0 1px var(--muted)`; the caret still carries the accent.
+            theme.ring = self.muted.opacity(0.7);
             // The kit's 3px outer band gets clipped by dialog bodies; a tinted 1px edge matches the web.
             theme.focus_ring = false;
             theme.link = self.accent_text;
@@ -589,6 +691,8 @@ impl Palette {
                 Appearance::Light => Hsla::from(gpui::rgb(0x2b2a27)).opacity(0.10),
                 Appearance::Dark => gpui::black().opacity(0.35),
                 Appearance::Carbon => gpui::black().opacity(0.55),
+                Appearance::Mist => Hsla::from(rgb(0x1e2830)).opacity(0.16),
+                _ => gpui::black().opacity(0.5),
             };
         });
     }

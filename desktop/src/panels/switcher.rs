@@ -1,3 +1,4 @@
+use super::settings::panes::Field;
 use crate::i18n::{tr, trf};
 use super::menus::AiSearch;
 use crate::{
@@ -32,6 +33,14 @@ use std::{
 };
 
 const GROUP_MAX: usize = 3;
+// Web `.pal:has(>.pal-top)`: 720 wide and min(680px, 100vh - 96px) tall, centred.
+const SWITCHER_WIDTH: f32 = 720.;
+
+fn switcher_list_height(viewport: gpui::Pixels, transfer: bool) -> gpui::Pixels {
+    // The search bar and footer take 103px; the transfer form another 154px.
+    let chrome = px(if transfer { 257. } else { 103. });
+    (px(680.).min(viewport - px(96.)) - chrome).max(px(120.))
+}
 
 #[derive(Clone)]
 struct SessionRow {
@@ -70,6 +79,7 @@ enum Row {
     },
     BackToStart,
     New,
+    Setting(Field),
     Ai(String),
     AiHeading,
 }
@@ -285,22 +295,13 @@ impl Desktop {
             view
         });
         let initial = Cell::new(true);
-        let opened = self.begin_dialog_scrim(0.10, cx);
+        self.begin_dialog_scrim(0.10, cx);
         window.open_dialog(cx, move |dialog, window, cx| {
             if initial.replace(false) {
-                super::settings::start_dialog_clock(opened.clone(), window);
                 input.focus_handle(cx).focus(window, cx);
             }
-            let elapsed = opened.get().map_or(0., |start| start.elapsed().as_secs_f32() * 1000.);
-            let reduced = cx.reduce_motion();
-            if !reduced && elapsed < 160. {
-                window.on_next_frame(|window, _| window.refresh());
-            }
-            let opacity = if reduced { 1. } else { crate::dock::css_ease((elapsed / 140.).min(1.)) };
-            let shift = if reduced { 0. } else { 4. * (1. - crate::dock::css_out((elapsed / 160.).min(1.))) };
             let cancel_view = view.clone();
-            dialog
-                .entrance(gpui_component::dialog::DialogEntrance::None)
+            kit::present(dialog, window, cx)
                 .close_button(false)
                 .on_cancel(move |_, window, cx| {
                     cancel_view.update(cx, |view, cx| {
@@ -311,13 +312,12 @@ impl Desktop {
                         false
                     })
                 })
-                .margin_top(window.viewport_size().height * 0.12 - px(shift))
                 .bg(gpui::black().opacity(0.))
-                .border_color(ring.opacity(opacity))
+                .border_color(ring)
                 .p(px(0.))
                 .rounded(px(14.))
-                .width(px(600.).min(window.viewport_size().width - px(32.)))
-                .child(div().opacity(opacity).child(view.clone()))
+                .width(px(SWITCHER_WIDTH).min(window.viewport_size().width - px(32.)))
+                .child(view.clone())
         });
     }
 }
@@ -438,8 +438,7 @@ impl SessionSwitcher {
         let open: HashSet<&str> = app.store.roster.iter().map(|s| s.id.as_str()).collect();
         let live = || {
             app.store
-                .past
-                .iter()
+                .past_for_active_account()
                 .filter(|s| !s.archived && !open.contains(s.id.as_str()))
         };
         let count = |path: &str| {
@@ -535,10 +534,16 @@ impl SessionSwitcher {
         let query = fold(&self.query);
         let tokens: Vec<_> = query.split_whitespace().collect();
         let matches = |name: &str, branch: Option<&str>, folder: &str| {
+            if tokens.is_empty() {
+                return true;
+            }
             let text = fold(&format!("{name} {} {folder}", branch.unwrap_or("")));
             tokens.iter().all(|word| text.contains(word))
         };
         let tier = |name: &str| {
+            if tokens.is_empty() {
+                return 0;
+            }
             let name = fold(name);
             if tokens.iter().all(|token| {
                 name.match_indices(token).any(|(offset, _)| {
@@ -561,7 +566,7 @@ impl SessionSwitcher {
         if self.folder_picker {
             return app.store.roster.iter().map(|session| session.cwd.as_str())
                 .chain(app.store.folders.iter().map(|folder| folder.path.as_str()))
-                .chain(app.store.past.iter().filter(|session| !session.archived).map(|session| session.cwd.as_str()))
+                .chain(app.store.past_for_active_account().filter(|session| !session.archived).map(|session| session.cwd.as_str()))
                 .filter(|path| seen.insert(*path) && matches(basename(path), None, path))
                 .take(120).map(|path| Row::Start(path.to_owned())).collect();
         }
@@ -574,6 +579,7 @@ impl SessionSwitcher {
             .and_then(|ai| ai.result.as_ref()?.as_ref().ok())
             .into_iter()
             .flatten()
+            .filter(|hit| hit.account_id.as_deref().unwrap_or("main") == app.store.active_account_id())
             .filter(|hit| seen.insert(hit.id.as_str()))
             .map(|hit| {
                 let live = app.store.roster.iter().find(|session| session.id == hit.id);
@@ -635,8 +641,7 @@ impl SessionSwitcher {
         let past_start = entries.len();
         for session in app
             .store
-            .past
-            .iter()
+            .past_for_active_account()
             .filter(|s| s.archived == self.archived)
             .filter(|s| matches(&s.name, s.branch.as_deref(), &s.cwd))
             .filter(|s| seen.insert(s.id.as_str()))
@@ -655,7 +660,9 @@ impl SessionSwitcher {
                 snippet: None,
             });
         }
-        entries[past_start..].sort_by_cached_key(|entry| tier(&entry.name));
+        if !tokens.is_empty() {
+            entries[past_start..].sort_by_cached_key(|entry| tier(&entry.name));
+        }
         let mut hits = Vec::new();
         if self.offers_ai()
             && let Some(search) = &app.panel_ui.search
@@ -666,6 +673,7 @@ impl SessionSwitcher {
                 search
                     .hits
                     .iter()
+                    .filter(|hit| hit.account_id.as_deref().unwrap_or("main") == app.store.active_account_id())
                     .filter(|s| !s.archived && seen.insert(s.id.as_str()))
                     .take(20)
                     .map(|s| SessionRow {
@@ -714,6 +722,18 @@ impl SessionSwitcher {
             }));
             add_ai(&mut rows);
             return rows;
+        }
+        if !self.archived && !tokens.is_empty() {
+            let mut settings = Field::ALL.iter().copied().filter(|field| {
+                let words = format!("{} {} {}", field.words(), field.pane.tab_title(),
+                    if matches!(*field, Field::FONT | Field::MESSAGES) { "font" } else { "" });
+                matches(field.label, Some(&words), tr(field.label)) && field.available(app)
+            }).collect::<Vec<_>>();
+            settings.sort_by_key(|field| {
+                let exact = fold(field.label) == query || fold(tr(field.label)) == query;
+                (!exact, tier(field.label).min(tier(tr(field.label))))
+            });
+            rows.extend(settings.into_iter().map(Row::Setting));
         }
         if !self.grouped || self.archived {
             rows.extend(entries.into_iter().take(120).map(|entry| Row::Session {
@@ -900,6 +920,10 @@ impl SessionSwitcher {
                 }
             }
             Row::Folder { path, .. } => self.open_folder(path, window, cx),
+            Row::Setting(field) => {
+                window.close_dialog(cx);
+                self.desktop.update(cx, |app, cx| app.open_settings_at(Some(field), window, cx));
+            }
             Row::BackToStart => {
                 window.close_dialog(cx);
                 self.desktop
@@ -912,7 +936,7 @@ impl SessionSwitcher {
                 }
                 window.close_dialog(cx);
                 self.desktop.update(cx, |app, cx| {
-                    app.open_folder(path);
+                    app.open_folder(path, window, cx);
                     cx.notify();
                 });
             }
@@ -1004,6 +1028,9 @@ impl SessionSwitcher {
             cx.stop_propagation();
             return;
         }
+        if !modifiers.alt && !matches!(key, "up" | "down" | "home" | "end" | "enter" | "right") {
+            return;
+        }
         let rows = self.rows(self.desktop.read(cx));
         if rows.is_empty() {
             return;
@@ -1085,7 +1112,7 @@ impl SessionSwitcher {
                 && search.indexing
                 && search.hits.is_empty()
         });
-        let archived_count = app.store.past.iter().filter(|s| s.archived).count();
+        let archived_count = app.store.past_for_active_account().filter(|s| s.archived).count();
         let writable = app.stress.is_none() && app.store.connected();
         let font = app.panel_ui.preferences.app_font();
         let home = app.store.home.clone();
@@ -1326,8 +1353,8 @@ impl SessionSwitcher {
                             .child(
                                 kit::primary_button("handoff-open", tr("Write handoff and open session"), p, cx)
                                     .flex_none()
-                                    .h(px(30.))
-                                    .px(px(12.))
+                                    .h(px(34.))
+                                    .px(px(14.))
                                     .kit_disabled(!transfer_ready)
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.send_transfer(window, cx)
@@ -1361,16 +1388,16 @@ impl SessionSwitcher {
                             .child(path_label(page, &home)),
                     )
             }))
-            .child(
-                div().relative().child(div()
+            .child({
+                let list = div()
                     .id("switcher-rows")
                     .role(Role::ListBox)
                     .aria_label(self.page.as_ref().map_or_else(
                         || tr("Sessions").to_owned(),
                         |folder| trf("Sessions in {folder}", &[("folder", &basename(folder))]),
                     ))
-                    // Web `.pal` caps at 560px, so the transfer form takes its height from the list.
-                    .max_h(px(if self.transfer.is_some() { 303. } else { 457. }))
+                    // A fixed height keeps the centred dialog still while results filter; the transfer form takes its room.
+                    .h(switcher_list_height(window.viewport_size().height, self.transfer.is_some()))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .px(px(8.))
@@ -1386,8 +1413,11 @@ impl SessionSwitcher {
                                     tr("Nothing matches")
                                 }),
                         )
-                    })
-                    .children(rows.into_iter().enumerate().map(|(i, row)| {
+                    });
+                div().relative().child({
+                    let render = move |view: &Self, i: usize, row: Row, cx: &Context<Self>| {
+                        let app = view.desktop.read(cx);
+                        let home = &app.store.home;
                         if matches!(row, Row::AiHeading) {
                             return div()
                                 .id(("switcher-heading", i))
@@ -1419,6 +1449,7 @@ impl SessionSwitcher {
                                 trf("{name}, {path}, {count} sessions", &[("name", &name), ("path", &path_label(path, &home)), ("count", &count)])
                             }
                             Row::BackToStart => tr("Back to Start").to_owned(),
+                            Row::Setting(field) => format!("{} · {} › {}", tr(field.label), field.pane.title(), field.pane.tab_title()),
                             Row::New => tr("New session").to_owned(),
                             Row::Ai(label) => label.clone(),
                             Row::AiHeading => unreachable!(),
@@ -1442,7 +1473,7 @@ impl SessionSwitcher {
                             .text_size(ui_size)
                             .cursor_pointer()
                             .when(selected, |line| line.bg(p.soft))
-                            .when(selected && self.keyboard_navigation, |line| {
+                            .when(selected && view.keyboard_navigation, |line| {
                                 line.border_color(p.accent)
                             })
                             .on_mouse_move(cx.listener(move |view, _, _, cx| {
@@ -1482,7 +1513,7 @@ impl SessionSwitcher {
                                         } else {
                                             tr("Expand folder")
                                         })
-                                        .disabled(!self.query.is_empty())
+                                        .disabled(!view.query.is_empty())
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             cx.stop_propagation();
                                             if !view.collapsed.remove(&path) {
@@ -1587,7 +1618,7 @@ impl SessionSwitcher {
                                     relative_session_time(entry.updated_at, now)
                                 };
                                 let meta = entry.branch.clone().unwrap_or_else(|| {
-                                    if nested || self.page.is_some() {
+                                    if nested || view.page.is_some() {
                                         String::new()
                                     } else {
                                         path_label(&entry.folder, &home)
@@ -1607,10 +1638,10 @@ impl SessionSwitcher {
                                     ),
                                     (tr("Delete (alt Backspace)"), IconName::Trash, RowAction::Delete),
                                 ];
-                                let renaming = self.editing.as_ref().filter(|(id, _, _)| *id == entry.id);
+                                let renaming = view.editing.as_ref().filter(|(id, _, _)| *id == entry.id);
                                 let spacer = renaming.is_none();
                                 line.when(nested, |line| line.pl(px(40.)).min_h(px(36.)))
-                                    .when((self.grouped || self.page.is_some()) && !self.archived, |line| {
+                                    .when((view.grouped || view.page.is_some()) && !view.archived, |line| {
                                         // Keep the same 20px arrow slot and 8px gap as the folder row.
                                         line.pr(px(40.))
                                     })
@@ -1735,7 +1766,7 @@ impl SessionSwitcher {
                                             .child(snippet(text, p))
                                     }))
                             }
-                            Row::Start(path) if self.folder_picker => line
+                            Row::Start(path) if view.folder_picker => line
                                 .child(chrome_icon(IconName::Folder))
                                 .child(div().flex_none().child(basename(&path).to_owned()))
                                 .child(div().flex_1().truncate().font_family(CODE_FONT).text_size(meta_size)
@@ -1804,14 +1835,19 @@ impl SessionSwitcher {
                             Row::BackToStart => line
                                 .child(chrome_icon(IconName::ChevronLeft))
                                 .child(tr("Back to Start")),
+                            Row::Setting(field) => line
+                                .child(chrome_icon(IconName::Settings).text_color(p.muted))
+                                .child(div().flex_1().min_w_0().truncate()
+                                    .child(format!("{} · {} › {}", tr(field.label), field.pane.title(), field.pane.tab_title())))
+                                .when(selected, |line| line.child(kbd("↵"))),
                             Row::New => line
                                 .child(chrome_icon(IconName::Plus).text_color(p.muted))
                                 .child(
                                     div().flex_1().min_w_0().truncate().text_color(p.muted).child(
-                                        if self.query.is_empty() {
+                                        if view.query.is_empty() {
                                             tr("New session").to_owned()
                                         } else {
-                                            trf("New session “{query}”", &[("query", &self.query)])
+                                            trf("New session “{query}”", &[("query", &view.query)])
                                         },
                                     ),
                                 )
@@ -1827,7 +1863,7 @@ impl SessionSwitcher {
                         let line = if let Some(path) = color_path {
                             line.context_menu(Desktop::folder_color_menu(
                                 path,
-                                self.desktop.downgrade(),
+                                view.desktop.downgrade(),
                             ))
                             .into_any_element()
                         } else {
@@ -1847,9 +1883,44 @@ impl SessionSwitcher {
                         } else {
                             line
                         }
-                    }))
-                ).child(Desktop::overlay_list_fade(self.scroll.clone(), p.surface, 28.)),
-            )
+                    };
+                    // Keep one scroll target per row, but only build visible controls. Headings,
+                    // wrapped results and the accessibility tree need the original layout.
+                    let lazy = rows.len() > 14 && !window.is_a11y_active();
+                    list.children(
+                        rows.into_iter().enumerate().map(|(i, row)| {
+                            let height = match &row {
+                                Row::Session { entry, nested } if lazy && earlier != Some(i)
+                                    && entry.snippet.is_none() && self.editing.is_none() => {
+                                    if *nested { 36. } else { 40. }
+                                }
+                                Row::Folder { path, .. } if lazy && basename(path).len() <= 20
+                                    && !basename(path).contains(['\n', '\r'])
+                                    && window.viewport_size().width >= px(632.) => 40.,
+                                _ => return render(self, i, row, cx),
+                            };
+                            let view = cx.entity();
+                            gpui::canvas(
+                                move |bounds, window, cx| {
+                                    if !bounds.intersects(&window.content_mask().bounds) {
+                                        return None;
+                                    }
+                                    let mut line = view.update(cx, |view, cx| {
+                                        crate::display_time::render(window, cx, |_, cx| render(view, i, row, cx))
+                                    });
+                                    line.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                                    Some(line)
+                                },
+                                |_, line, window, cx| {
+                                    if let Some(mut line) = line {
+                                        line.paint(window, cx);
+                                    }
+                                },
+                            ).w_full().h(px(height)).into_any_element()
+                        }),
+                    )
+                }).child(Desktop::overlay_list_fade(self.scroll.clone(), p.surface, 28.))
+            })
             .children(ai_note.map(|note| {
                 div()
                     .id("ai-search-note")
@@ -1922,6 +1993,9 @@ impl SessionSwitcher {
 }
 
 pub(super) fn fold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     let categories = CodePointMapData::<GeneralCategory>::new();
     DecomposingNormalizerBorrowed::new_nfd()
         .normalize(text)

@@ -10,7 +10,7 @@ import { CHECKLIST_MAX, PROTO_VARIANTS_MAX } from './protocol.ts';
 import { displayPath, failBrief, oneLine } from './text.ts';
 import { tr } from './i18n.ts';
 import { say } from './modelText.ts';
-import { imageUrl, localImageUrl, localUrl, localUrls } from './files.ts';
+import { imageUrl, isSessionMedia, localImageUrl, localUrl, localUrls } from './files.ts';
 
 export const PROGRESS_TOOL = 'mcp__agents-panel__progress';
 export const VISUAL_TOOL = 'mcp__visual__render_ui';
@@ -76,7 +76,7 @@ export const THEME_LINE = 'theme: auto';
 const VISUAL_THEMED = /^[^\n]*\n(?:(?:check_)?id: \S+\n)?cells: \S+\npx: \S+\nduration_ms: \d+\ntheme: auto\b/;
 const PROTO_THEMED = /\ntheme: auto$/;
 // show_image's and ask_upload's result lines the cards read back.
-const IMAGE_SHOWN = /^Shown image: (\/.+?)(?: \((\d+)x(\d+)\))?$/m;
+const IMAGE_SHOWN = /^Shown (image|video|pdf|audio): ((?:\/|[a-z]:[\\/]|\\\\).+?)(?: \((\d+)x(\d+)\))?(?: \| stored: ("(?:[^"\\]|\\.)*"))?$/gim;
 const FILE_SAVED = /^File \d+: (\/\S+) \((.*), (\d+) bytes\)$/gm;
 const RASTER_PATH = /\.(png|jpe?g|gif|webp)$/i;
 // Inputs worth streaming: these build up on screen while the model writes them; visuals and prototypes show a building card.
@@ -276,7 +276,7 @@ export function summarizeFor(cwd: string, name: string, input: unknown): string 
   if (name === 'Bash') return oneLine(relText(cwd, str(o.command)).replace(/^cd \.\s*&&\s*/, ''));
   if (name === VISUAL_TOOL) return oneLine(str(o.title) || 'Visual');
   if (name === LEGACY_CHOICE) return oneLine(str(o.question));
-  if (name === APP_TOOLS.image) return oneLine(str(o.caption) || displayPath(cwd, str(o.path)));
+  if (name === APP_TOOLS.image) return oneLine(str(o.caption) || displayPath(cwd, str(o.path) || str(arr(o.paths)[0])));
   if (name === APP_TOOLS.round) return oneLine(str(o.title) || arr(o.questions).map((q) => str(obj(q).title)).join(' · '));
   if (name === APP_TOOLS.prototype) return oneLine(str(o.title) || str(o.question) || 'Prototype');
   if (name === APP_TOOLS.predict) return oneLine(str(o.title) || str(o.question));
@@ -322,26 +322,24 @@ const NAMED: Record<string, string> = {
   mcp__app__remote_send: 'Writing a note',
 };
 
-// "Reading src/App.tsx", "Running pnpm test": a call as one present-tense line. It stays English: the clients pick the
-// LED pattern by its first word (web/src/led.tsx, desktop dock/led.rs).
+// Keep activityOf and activity_of in sync with localized step verbs.
 export function describeTool(cwd: string, name: string, input: unknown): string {
-  if (BUILDERS.has(name) && obj(input).check === true) return name === VISUAL_TOOL ? 'Checking the visual' : 'Checking the prototype';
-  if (NAMED[name]) return NAMED[name];
+  if (BUILDERS.has(name) && obj(input).check === true) return tr(name === VISUAL_TOOL ? 'Checking the visual' : 'Checking the prototype');
+  if (NAMED[name]) return tr(NAMED[name]);
   const o = obj(input);
-  if (name === CODE_TOOL) return `Running code: ${oneLine(str(o.description) || 'program', 70)}`;
+  if (name === CODE_TOOL) return tr('Running code: {description}', { description: oneLine(str(o.description) || tr('program'), 70) });
   const path = str(o.file_path) || str(o.notebook_path);
-  if (name === 'Read' && path) return `Reading ${displayPath(cwd, path)}`;
-  if (name === 'Write' && path) return `Writing ${displayPath(cwd, path)}`;
-  if (EDIT_TOOLS.test(name) && path) return `Editing ${displayPath(cwd, path)}`;
-  if (name === 'Bash') return `Running ${oneLine(summarizeFor(cwd, name, o), 80)}`;
-  if (name === 'Grep' || name === 'Glob') return `Searching for ${oneLine(str(o.pattern), 60)}`;
-  if (name === 'WebSearch') return `Searching the web for ${oneLine(str(o.query), 60)}`;
-  if (name === 'WebFetch') return `Fetching ${oneLine(str(o.url).replace(/^https?:\/\//, ''), 60)}`;
-  if (name === 'Agent' || name === 'Task') return `Starting an agent: ${oneLine(str(o.description) || str(o.subagent_type) || 'agent', 60)}`;
-  if (name === CODEX_TOOLS.agent) return `Starting a Codex agent: ${oneLine(str(o.description) || 'agent', 60)}`;
-  if (name === CLAUDE_TOOLS.agent) return `Starting a Claude agent: ${oneLine(str(o.description) || 'agent', 60)}`;
-  if (name === OPENCODE_TOOLS.agent) return `Starting an OpenCode agent: ${oneLine(str(o.description) || 'agent', 60)}`;
-  if (name === 'Skill') return `Using the ${oneLine(str(o.skill), 40)} skill`;
+  if (name === 'Read' && path) return tr('Reading {path}', { path: displayPath(cwd, path) });
+  if (name === 'Write' && path) return tr('Writing {path}', { path: displayPath(cwd, path) });
+  if (EDIT_TOOLS.test(name) && path) return tr('Editing {path}', { path: displayPath(cwd, path) });
+  if (name === 'Bash') return tr('Running {name}', { name: oneLine(summarizeFor(cwd, name, o), 80) });
+  if (name === 'Grep' || name === 'Glob') return tr('Searching for {pattern}', { pattern: oneLine(str(o.pattern), 60) });
+  if (name === 'WebSearch') return tr('Searching the web for {query}', { query: oneLine(str(o.query), 60) });
+  if (name === 'WebFetch') return tr('Fetching {url}', { url: oneLine(str(o.url).replace(/^https?:\/\//, ''), 60) });
+  if (name === 'Agent' || name === 'Task') return tr('Starting an agent: {task}', { task: oneLine(str(o.description) || str(o.subagent_type) || tr('agent'), 60) });
+  const provider = name === CODEX_TOOLS.agent ? 'Codex' : name === CLAUDE_TOOLS.agent ? 'Claude' : name === OPENCODE_TOOLS.agent ? 'OpenCode' : null;
+  if (provider) return tr('Starting a {provider} agent: {task}', { provider, task: oneLine(str(o.description) || tr('agent'), 60) });
+  if (name === 'Skill') return tr('Using the {skill} skill', { skill: oneLine(str(o.skill), 40) });
   const label = name.startsWith('mcp__') ? cap(words(name.split('__').slice(2).join(' ')) || toolName(name)) : name;
   return oneLine(`${label} ${summarizeFor(cwd, name, o)}`.trim(), 90);
 }
@@ -492,7 +490,7 @@ function choiceSpec(o: Obj): ChoiceSpec {
   };
 }
 
-function roundSpec(o: Obj): RoundSpec {
+export function roundSpec(o: Obj): RoundSpec {
   const questions = arr(o.questions).slice(0, 5).map((x) => {
     const q = obj(x);
     const kind = roundKindOf(q.kind);
@@ -509,7 +507,7 @@ function roundSpec(o: Obj): RoundSpec {
   return { title: oneLine(str(o.title), 120), questions };
 }
 
-function checklistSpec(o: Obj): ChecklistSpec {
+export function checklistSpec(o: Obj): ChecklistSpec {
   const items = arr(o.items).slice(0, CHECKLIST_MAX).map((x) => {
     const it = obj(x);
     return { label: oneLine(str(it.label), 200), note: oneLine(str(it.note), 400), recommended: it.recommended === true };
@@ -548,13 +546,14 @@ export function withStyles(html: string, styles: string[]) {
 function visualDetail(o: Obj, partial: boolean): Extract<RichDetail, { kind: 'visual' }> {
   return {
     kind: 'visual', html: partial ? '' : localUrls(str(o.html)), ...canvasOf(o), durationMs: clamp(o.duration_ms, 0, 20000, 0), title: oneLine(str(o.title), 80),
-    interactive: o.interactive === true,
+    interactive: o.interactive === true, ...(o.fit === 'content' ? { fit: 'content' as const } : {}),
   };
 }
 
 function protoDetail(o: Obj, partial: boolean): Extract<RichDetail, { kind: 'prototype' }> {
   const styles = stylesOf(o);
-  const page = (html: string) => (partial ? '' : localUrls(withStyles(html, styles)));
+  // An empty page (its file is gone) stays empty, so the card shows its error instead of a bare stylesheet.
+  const page = (html: string) => (partial || !html ? '' : localUrls(withStyles(html, styles)));
   // Labels key each variant's values and comments, so ones that match after the cut get a number.
   const seen = new Set<string>();
   const variants = arr(o.variants).slice(0, PROTO_VARIANTS_MAX).map((v, i) => {
@@ -637,8 +636,10 @@ function richDetail(name: string, o: Obj, partial: boolean, id = ''): RichDetail
     }
     case APP_TOOLS.checklist:
       return { kind: 'checklist', checklist: checklistSpec(o) };
-    case APP_TOOLS.image:
-      return { kind: 'picture', path: str(o.path).slice(0, 4096), caption: oneLine(str(o.caption), 200) };
+    case APP_TOOLS.image: {
+      const paths = [...new Set([str(o.path), ...arr(o.paths).map(str)].filter(Boolean).map((p) => p.slice(0, 4096)))].slice(0, 12);
+      return { kind: 'picture', path: paths[0] ?? '', caption: oneLine(str(o.caption), 200), ...(paths.length > 1 ? { paths } : {}) };
+    }
     case APP_TOOLS.upload:
       return { kind: 'upload', prompt: oneLine(str(o.prompt), 400), accept: acceptOf(o.accept) };
     case CODEX_TOOLS.image:
@@ -681,8 +682,10 @@ export class ToolLog {
   private failed = new Map<string, string>();
   // A visual or prototype check's input by call id until its result names the check; capped at CHECKS_MAX.
   private checking = new Map<string, Obj>();
-  // Those inputs by check_id, so a later call with from_check draws the checked page; capped at CHECKS_MAX.
-  private checks = new Map<string, Obj>();
+  // Inputs and prototype pictures by check_id; capped at CHECKS_MAX.
+  private checks = new Map<string, { input: Obj; pictures?: (string | undefined)[] }>();
+  // Checked pictures by shown prototype call id; capped at TOOL_LOG_MAX.
+  private prototypePictures = new Map<string, NonNullable<Extract<ServerEvent, { type: 'tool-result' }>['pagePngs']>>();
   // Subagents' code call ids; capped at TOOL_LOG_MAX.
   private subCode = new Map<string, true>();
   // practice_wait calls (hidden) by id, with their block id: an ended result fills practice_open's row; capped at TOOL_LOG_MAX.
@@ -697,7 +700,7 @@ export class ToolLog {
     const o = obj(input);
     const fromId = BUILDERS.has(name) ? str(o.from_check) : '';
     const from = fromId ? this.checks.get(fromId) : undefined;
-    return { o: from ? { ...from, ...o, check: o.check } : o, fromId, from };
+    return { o: from ? { ...from.input, ...o, check: o.check } : o, fromId, from };
   }
 
   // A check's result names its check_id; the input waiting under the call id moves there.
@@ -706,7 +709,13 @@ export class ToolLog {
     if (!asked) return;
     this.checking.delete(id);
     const check = checkIdOf(text);
-    if (check) capSet(this.checks, check, asked, CHECKS_MAX);
+    if (!check) return;
+    const pictures = check.startsWith('proto-')
+      ? (arr(asked.variants).length
+        ? text.split(/^(?:Variant|Variante) .*:$/m).slice(1, PROTO_VARIANTS_MAX + 1)
+        : [text]).map((page) => /^png: (\/[^\r\n]+\.png)\r?\nhtml: /m.exec(page)?.[1])
+      : undefined;
+    capSet(this.checks, check, { input: asked, pictures }, CHECKS_MAX);
   }
 
   // A subagent's render_ui or ask_prototype check: no row, but kept so the main's later from_check call draws its page.
@@ -765,6 +774,20 @@ export class ToolLog {
     }
     if (RICH.has(name)) {
       const detail = richDetail(name, o, partial, id);
+      if (detail?.kind === 'prototype' && from?.pictures) {
+        const checked = arr(from.input.variants);
+        const shown = arr(o.variants);
+        const pages = detail.variants ? shown : [o];
+        const pictures = pages.flatMap((page, i) => {
+          const src = obj(page);
+          const index = detail.variants
+            ? checked.findIndex((entry) => str(obj(entry).label) === str(src.label) && protoSource(obj(entry)) === protoSource(src))
+            : !checked.length && protoSource(from.input) === protoSource(src) ? 0 : -1;
+          const png = from.pictures?.[index];
+          return png ? [{ id: detail.variants?.[i]?.label ?? '', png }] : [];
+        });
+        if (pictures.length) capSet(this.prototypePictures, id, pictures);
+      }
       const replaces = name === VISUAL_TOOL && !partial ? this.renders.get(str(o.replace)) : undefined;
       return { type: 'tool', id, name, verb, summary, ...(detail ? { detail } : {}), ...(partial ? { partial: true } : {}), ...(replaces ? { replaces } : {}) };
     }
@@ -843,10 +866,30 @@ export class ToolLog {
       ev.round = isError ? null : roundPicks(text);
       if (!isError && roundExtra(text)) ev.roundExtra = roundExtra(text);
     }
-    if (name === APP_TOOLS.prototype) ev.proto = isError ? null : protoAnswer(text);
+    if (name === APP_TOOLS.prototype) {
+      ev.proto = isError ? null : protoAnswer(text);
+      const pictures = this.prototypePictures.get(id);
+      this.prototypePictures.delete(id);
+      if (pictures) {
+        ev.pagePngs = pictures;
+        ev.png = pictures.find(({ id }) => id === (ev.proto?.variant ?? ''))?.png ?? pictures[0].png;
+      }
+    }
     if (name === APP_TOOLS.checklist) ev.checklist = isError ? null : checklistAnswer(text);
-    const shown = name === APP_TOOLS.image && !isError ? IMAGE_SHOWN.exec(text) : null;
-    if (shown) ev.images = [{ path: shown[1], src: localImageUrl(shown[1], Number(shown[2] ?? 0), Number(shown[3] ?? 0)) }];
+    if (name === APP_TOOLS.image && !isError) {
+      const shown: NonNullable<typeof ev.images> = [];
+      for (const [, kind, path, w, h, stored] of text.matchAll(IMAGE_SHOWN)) {
+        let copy = path;
+        if (stored) {
+          try { copy = JSON.parse(stored); } catch { continue; }
+          if (!isSessionMedia(copy)) continue;
+        } else if (kind !== 'image') continue;
+        if (kind === 'video' || kind === 'audio') shown.push({ path, src: localUrl(copy), kind, localPath: copy });
+        else if (kind === 'pdf') shown.push({ path, src: localUrl(copy), kind, localPath: copy });
+        else shown.push({ path, src: localImageUrl(copy, Number(w ?? 0), Number(h ?? 0)) });
+      }
+      if (shown.length) ev.images = shown;
+    }
     if (name === APP_TOOLS.upload && !isError) {
       ev.uploads = [...text.matchAll(FILE_SAVED)].map((m) => ({ path: m[1], name: m[2], bytes: Number(m[3]), ...(RASTER_PATH.test(m[1]) ? { src: localUrl(m[1]) } : {}) }));
     }

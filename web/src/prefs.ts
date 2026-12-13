@@ -2,7 +2,8 @@ import { useSyncExternalStore } from 'react';
 import { pref } from './bits.tsx';
 import { isLite, subscribe as onPerf } from './perf.ts';
 
-const FONT_IDS = ['lexend', 'noto-serif', 'dyslexic', 'roboto-mono', 'roboto-slab', 'bebas', 'jetbrains-mono', 'fira-code', 'bricolage', 'maven', 'shantell'] as const;
+const FONT_IDS = ['lexend', 'noto-serif', 'dyslexic', 'roboto-mono', 'roboto-slab', 'bebas', 'jetbrains-mono', 'fira-code', 'bricolage', 'maven', 'shantell',
+  'geist', 'figtree', 'plex-sans', 'atkinson-next', 'literata', 'newsreader'] as const;
 // The working soundscapes; each id is a loop in public/sounds/focus (notes/promo/tools/focussounds.py --loop).
 export const FOCUS_IDS = ['pad-drift', 'lofi-keys', 'robot-plinks', 'rain-tones', 'hum-evolved', 'beta-pulse-120', 'airport-loops', 'robot-workshop'] as const;
 const PERCENTS: readonly number[] = Array.from({ length: 101 }, (_, i) => i);
@@ -18,10 +19,13 @@ export const PREFS = {
   // Replies, sent messages and the composer text; 'app' follows the app font.
   msgFont: { def: 'app', values: ['app', ...FONT_IDS] },
   textScale: { def: 'm', values: ['s', 'm', 'l', 'xl'] },
-  backdrop: { def: true, values: [true, false] },
+  // A saved value that left the list (dots, aurora, contour) loads as the default.
+  backdrop: { def: 'grid', values: ['grid', 'plain', 'grain', 'linen', 'steel', 'stone'] },
   clickRipple: { def: true, values: [true, false] },
   // The app's own cursor set (arrow, hand, I-beam, grab, resize...) instead of the system one.
   cursor: { def: true, values: [true, false] },
+  // The robot above the composer; off shows a trail of the last steps there. Its sounds keep their own switches.
+  robot: { def: true, values: [true, false] },
   // Also sent to the server, which writes the prompt and the TL;DR by it.
   replyStyle: { def: 'stretch', values: ['stretch', 'summary'] },
   // Hold Space in the composer to dictate; off means Space only types and the engine never starts.
@@ -62,6 +66,7 @@ function read(): Prefs {
   const saved = pref.get<Record<string, unknown> | null>(KEY, null) ?? {};
   if (saved.textScale === undefined && typeof saved.textSize === 'string') saved.textScale = OLD_TEXT_SIZE[saved.textSize];
   if (saved.sounds === false) for (const k of OLD_SOUNDS) saved[k] ??= false;
+  if (typeof saved.backdrop === 'boolean') saved.backdrop = saved.backdrop ? 'grid' : 'plain';
   // The hum switch became a choice of working sound; on was the classic hum.
   if (saved.soundWork === undefined && typeof saved.soundHum === 'boolean') saved.soundWork = saved.soundHum ? 'classic' : 'off';
   // "Font in messages only" became its own messages font; index.html maps it the same way before first paint.
@@ -79,12 +84,8 @@ function read(): Prefs {
 let prefs = read();
 
 // Lite reads these as off without touching the saved choice, so leaving Lite restores it.
-const LITE_OFF: Partial<Prefs> = { backdrop: false, clickRipple: false, soundWork: 'off', soundVoice: false, soundFx: false };
-// The commander's tab has no dock (styles.css hides it under :root[data-cmdr]); reading it as on top keeps every
-// sidebar layout rule off while the saved choice stays.
-let cmdrTab = false;
-const effective = <K extends PrefKey>(key: K): PrefValue<K> =>
-  (cmdrTab && key === 'dockMode' ? 'top' as PrefValue<K> : isLite() && key in LITE_OFF ? LITE_OFF[key]! : prefs[key]);
+const LITE_OFF: Partial<Prefs> = { clickRipple: false, soundWork: 'off', soundVoice: false, soundFx: false };
+const effective = <K extends PrefKey>(key: K): PrefValue<K> => (isLite() && key in LITE_OFF ? LITE_OFF[key]! : prefs[key]);
 
 function apply() {
   const root = document.documentElement;
@@ -95,13 +96,6 @@ function apply() {
   for (const fn of subs) fn();
 }
 
-// Dock.tsx reports the commander's tab; its own layout rules key on :root[data-cmdr].
-export function setCommanderTab(on: boolean) {
-  if (cmdrTab === on) return;
-  cmdrTab = on;
-  document.documentElement.toggleAttribute('data-cmdr', on);
-  apply();
-}
 
 // The value in effect; Settings shows the saved one with getSavedPref/useSavedPref.
 export const getPref = <K extends PrefKey>(key: K): PrefValue<K> => effective(key);

@@ -51,7 +51,7 @@ const handoffPrompt = () => say(HANDOFF_EN, HANDOFF_PT);
 const compactInstructions = () => say(
   'A detailed handoff document was written just before this compaction and will be handed to you. Keep this summary short: the task in progress, the files open and any request from the user still pending.',
   'Um documento de handoff detalhado foi escrito logo antes desta compactação e será entregue a você. Mantenha este resumo curto e em português do Brasil: a tarefa em andamento, os arquivos abertos e qualquer pedido do usuário ainda pendente.');
-const HANDOFF_DIR = process.platform === 'win32' ? join(tmpdir(), 'claude-handoffs') : '/tmp/claude-handoffs';
+const HANDOFF_DIR = join(tmpdir(), 'claude-handoffs');
 // The clients cut the note card at this English sentence (web/src/handoff.ts, desktop conversation/notes.rs), so it stays in both languages.
 export const AUTO_SENT = 'This message was sent automatically.';
 const TAIL_EN = `${AUTO_SENT} Reply only with "Handoff loaded." and wait for the next message.`;

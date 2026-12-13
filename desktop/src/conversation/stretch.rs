@@ -262,7 +262,7 @@ pub(super) fn compose_with_tints(
 }
 
 /// Splits a short form at spaces outside code spans and `*` emphasis, so the markup stays whole.
-fn words(short: &str) -> impl Iterator<Item = &str> {
+pub(super) fn words(short: &str) -> impl Iterator<Item = &str> {
     let (mut ticks, mut stars, mut start) = (0, 0, 0);
     let mut cuts = Vec::new();
     for (at, ch) in short.char_indices() {

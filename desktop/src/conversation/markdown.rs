@@ -38,6 +38,9 @@ use std::{
     sync::Arc,
 };
 
+#[path = "figures.rs"]
+mod figures;
+
 const MARKDOWN_PARAGRAPH_GAP: f32 = 0.75;
 const CODE_GUTTER: Pixels = px(46.);
 
@@ -183,6 +186,25 @@ enum UiFence {
     Topic(String),
     Ready(Value),
     Invalid(String),
+}
+
+// The words a card shows, one value per line in spec order; style keys such as `type` or `tone` are left out.
+fn ui_plain_text(data: &Value) -> String {
+    fn walk(value: &Value, key: Option<&str>, lines: &mut Vec<String>) {
+        const STYLE: &[&str] = &["type", "tone", "state", "status", "kind", "direction", "accent", "lang", "unit", "color"];
+        match value {
+            Value::String(text) if !key.is_some_and(|key| STYLE.contains(&key)) && !text.trim().is_empty() => {
+                lines.push(text.trim().to_owned());
+            }
+            Value::Number(number) => lines.push(number.to_string()),
+            Value::Array(items) => items.iter().for_each(|item| walk(item, key, lines)),
+            Value::Object(map) => map.iter().for_each(|(key, value)| walk(value, Some(key), lines)),
+            _ => {}
+        }
+    }
+    let mut lines = Vec::new();
+    walk(data, None, &mut lines);
+    lines.join("\n")
 }
 
 thread_local! {
@@ -660,7 +682,9 @@ impl Desktop {
             extensions
         };
         if !needs_stretch && !features.cards && !features.images && !features.code {
-            return view.markdown_extensions(extensions);
+            return view.markdown_extensions(figures::extensions(
+                extensions, weak, (index, row_id), palette, multiplier, live,
+            ));
         }
         let extensions = if needs_stretch {
             extensions.block_parser(|node, context| {
@@ -706,7 +730,9 @@ impl Desktop {
         let plain_desktop = render_weak.clone();
         let plain_session = render_session.clone();
         let view = view
-            .markdown_extensions(extensions)
+            .markdown_extensions(figures::extensions(
+                extensions, render_weak.clone(), (index, row_id.clone()), palette, multiplier, live,
+            ))
             .markdown_block_parser(move |node, context| {
                 let markdown_ast::Node::Code(code) = node else {
                     return None;
@@ -761,9 +787,14 @@ impl Desktop {
                         Err(error) => UiFence::Invalid(error.to_string()),
                     }
                 };
+                // A selection that crosses the card takes it whole; it copies as the card's words, not its JSON.
+                let text = match &fence {
+                    UiFence::Ready(data) => ui_plain_text(data),
+                    _ => code.value.clone(),
+                };
                 Some(
                     MarkdownNode::new("tarcsweb-ui", fence)
-                        .text(code.value.clone())
+                        .text(text)
                         .markdown(raw.to_owned())
                         .accessibility_label(tr("Inline card")),
                 )
@@ -1807,7 +1838,8 @@ thread_local! {
     // Block parsers run before their children, so the inline link can retain its outer block.
     static STRETCH_BLOCK: Cell<Option<(usize, usize, usize)>> = const { Cell::new(None) };
     // The hovered stretch, shared by its word parts, and the last part painted (key, part, right, y).
-    static STRETCH_HOVER: RefCell<Option<(SharedString, usize)>> = const { RefCell::new(None) };
+    // Hovered parts are counted so leaving one word after entering the next never clears the stretch.
+    static STRETCH_HOVER: RefCell<Option<(SharedString, usize, std::collections::HashSet<usize>)>> = const { RefCell::new(None) };
     static STRETCH_LAST_PART: std::cell::Cell<Option<(usize, usize, gpui::Pixels, gpui::Pixels)>> =
         const { std::cell::Cell::new(None) };
     // The stretch toggled by keyboard keeps its focus handle, since « and the short form are different elements.
@@ -1878,7 +1910,7 @@ impl MarkdownPlugin for StretchLink {
         let line_height = context.line_height();
         let palette = self.palette;
         let hovered = STRETCH_HOVER.with_borrow(|hover| {
-            hover.as_ref().is_some_and(|(row, hovered)| row == &row_id && *hovered == key)
+            hover.as_ref().is_some_and(|(row, hovered, parts)| row == &row_id && *hovered == key && !parts.is_empty())
         });
         // The web `.st-link:hover` turns the text and the dots coral for the whole short form.
         let underline = palette
@@ -1886,16 +1918,36 @@ impl MarkdownPlugin for StretchLink {
             .color(if hovered { "--coral" } else { "--coral-soft" })
             .unwrap_or(palette.accent);
         let hover_row = row_id.clone();
-        let on_hover = move |hover: &bool, window: &mut Window, _: &mut App| {
-            STRETCH_HOVER.with_borrow_mut(|current| {
-                if *hover {
-                    *current = Some((hover_row.clone(), key));
-                } else if current.as_ref().is_some_and(|(row, at)| row == &hover_row && *at == key) {
-                    *current = None;
-                }
-            });
-            window.refresh();
+        // `slot` names the hit area: the word itself (2 * part) or the space after it (2 * part + 1).
+        let on_hover_at = move |slot: usize| {
+            let hover_row = hover_row.clone();
+            move |hover: &bool, window: &mut Window, _: &mut App| {
+                STRETCH_HOVER.with_borrow_mut(|current| {
+                    let same = current.as_ref().is_some_and(|(row, at, _)| row == &hover_row && *at == key);
+                    if *hover {
+                        if !same {
+                            *current = Some((hover_row.clone(), key, Default::default()));
+                        }
+                        if let Some((_, _, parts)) = current {
+                            parts.insert(slot);
+                        }
+                    } else if same && let Some((_, _, parts)) = current {
+                        parts.remove(&slot);
+                        if parts.is_empty() {
+                            *current = None;
+                        }
+                    }
+                });
+                window.refresh();
+            }
         };
+        let on_hover = on_hover_at(part * 2);
+        // The space after a word belongs to the stretch too, so the pointer and colour hold across it.
+        let words = self.shorts.get(&key).map_or(1, |short| stretch::words(short).count());
+        let gap = (!open && part + 1 < words).then(|| {
+            let run = context.text_style().to_run(1);
+            window.text_system().shape_line(" ".into(), font, &[run], None).width
+        });
         // Web: the « mark fades in over 200 ms, 120 ms after the stretch opens.
         let close_opacity = open
             .then(|| self.desktop.upgrade())
@@ -1950,6 +2002,19 @@ impl MarkdownPlugin for StretchLink {
         let toggle = move |cx: &mut App| {
             toggle_stretch(&desktop, &session, &row_id, index, &key.to_string(), cx);
         };
+        let gap = gap.map(|width| {
+            let toggle = toggle.clone();
+            div()
+                .id(("stretch-gap", part))
+                .absolute()
+                .top_0()
+                .left(gpui::relative(1.))
+                .w(width)
+                .h(line_height)
+                .cursor_pointer()
+                .on_hover(on_hover_at(part * 2 + 1))
+                .on_click(move |_, _, cx| toggle(cx))
+        });
         // Only the first word is the focusable button; later words are plain click targets.
         let link = if part == 0 {
             let kept = STRETCH_FOCUS.with_borrow(|kept| {
@@ -1997,7 +2062,7 @@ impl MarkdownPlugin for StretchLink {
                 .into_any_element()
         };
         Some(InlineElement::new(
-            div().relative().child(link).when(!open, |link| {
+            div().relative().child(link).children(gap).when(!open, |link| {
                 link.child(
                     gpui::canvas(
                         |_, _, _| (),

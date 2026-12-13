@@ -2,6 +2,7 @@ import { tr } from '../i18n.ts';
 import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent } from 'react';
 import type { SessionSummary } from '../../../server/protocol.ts';
 import { ExpandIcon, Glyph, XIcon, baseName, reduceMotion, springEasing } from '../bits.tsx';
+import { atBackground, backgroundTitle } from '../bgWork.ts';
 import { ambient, isLite } from '../perf.ts';
 import { Led } from '../led.tsx';
 import { useAutosize } from '../autosize.ts';
@@ -23,7 +24,7 @@ const EASE = 'cubic-bezier(.23,1,.32,1)';
 const SETTLE = springEasing(600);
 const BUBBLE: Size = { w: 44, h: 44 };
 const robotState = (s: SessionSummary): RobotState =>
-  s.state === 'waiting' ? 'needs' : s.state === 'working' ? 'think' : s.background ? 'delegating' : s.state === 'done' ? 'done' : 'idle';
+  s.state === 'waiting' ? 'needs' : s.state === 'working' ? 'think' : atBackground(s) ? 'delegating' : s.state === 'done' ? 'done' : 'idle';
 const OPEN_MS = 340;
 const CLOSE_MS = 240;
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
@@ -541,7 +542,7 @@ const WidgetView = memo(function WidgetView({ w, b, z, s, onMenu }: { w: Widget;
             <div className="wg-shade" ref={shade} style={{ width: pb.w, height: pb.h }} />
             <div className="wg-panel" ref={panel} style={{ width: pb.w, height: pb.h }}>
               <header className="wg-hd wg-fade" {...grab} onDoubleClick={(e) => !(e.target as Element).closest('button') && collapse()}>
-                <Glyph state={s.state} background={s.background} />
+                <Glyph state={s.state} background={atBackground(s)} bgTitle={backgroundTitle(s)} />
                 <b className="wg-nm" title={s.name}>{s.name}</b>
                 <span className="wg-dir">{baseName(s.cwd)}</span>
                 <span className="wg-hb">

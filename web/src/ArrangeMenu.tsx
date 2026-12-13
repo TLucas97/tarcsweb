@@ -8,6 +8,7 @@ import { baseName } from './bits.tsx';
 import { PinIcon } from './SessionMenu.tsx';
 import { useRowDrag } from './DockFolders.tsx';
 import { SessionTile } from './sessionColor.tsx';
+import { atBackground, backgroundTitle } from './bgWork.ts';
 
 const ArrangeIcon = () => (
   <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 2.5v9M1.8 4.7 4 2.5l2.2 2.2M10 11.5v-9M7.8 9.3l2.2 2.2 2.2-2.2" /></svg>
@@ -92,7 +93,7 @@ export function ArrangeMenu() {
                 title={pin ? tr('{name} · Pinned, stays on top', { name: r.name }) : r.name} onClick={() => pick(id)}
               >
                 <span className="ar-n">{i < 9 ? i + 1 : ''}</span>
-                <SessionTile id={id} state={r.state} needsYou={r.needsYou} background={r.background} />
+                <SessionTile id={id} state={r.state} needsYou={r.needsYou} background={atBackground(r)} bgTitle={backgroundTitle(r)} />
                 <span className="ar-nm" dir="auto">{r.name}</span>
                 <span className="ar-f">{baseName(r.cwd)}</span>
                 {pin && <span className="ar-pin" aria-hidden="true"><PinIcon /></span>}

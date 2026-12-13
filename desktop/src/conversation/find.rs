@@ -53,12 +53,22 @@ pub(crate) struct ConversationFind {
 #[derive(Default)]
 struct TranscriptSelection {
     start: Option<Point<Pixels>>,
+    // Click count of the last release: a double or triple click selects without a drag.
+    clicks: usize,
+    // The card or block frame the press landed in, set by `note_card_press`.
+    card: Option<std::rc::Weak<std::cell::Cell<Bounds<Pixels>>>>,
     reading: Option<ReadingDrag>,
     code: Option<CodeSelection>,
     spot: Option<SelectionSpot>,
     note: Option<Entity<TextareaState>>,
     status: Option<&'static str>,
     timer: Option<Task<()>>,
+}
+
+// What the selection bar follows: the reply's text view or a card frame, with its origin when the bar was placed.
+enum SpotAnchor {
+    Text(gpui::WeakEntity<TextViewState>, Point<Pixels>),
+    Card(std::rc::Weak<std::cell::Cell<Bounds<Pixels>>>, Point<Pixels>),
 }
 
 struct ReadingDrag {
@@ -74,7 +84,7 @@ pub(super) struct SelectionSpot {
     pub(super) quote: String,
     start_top: Pixels,
     end: Point<Pixels>,
-    source: Option<(gpui::WeakEntity<TextViewState>, Point<Pixels>)>,
+    anchor: Option<SpotAnchor>,
 }
 
 impl SelectionSpot {
@@ -89,8 +99,18 @@ impl SelectionSpot {
             ),
             start_top: first.top(),
             end: last.bottom_right(),
-            source: None,
+            anchor: None,
         }
+    }
+
+    fn text(raw: &str, start: Point<Pixels>, end: Point<Pixels>, anchor: Option<SpotAnchor>) -> Self {
+        let quote = raw
+            .trim()
+            .lines()
+            .map(|line| if line.trim().is_empty() { ">".to_owned() } else { format!("> {}", line.trim_end()) })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Self { text: raw.trim().to_owned(), quote, start_top: start.y, end, anchor }
     }
 }
 
@@ -244,6 +264,28 @@ impl Desktop {
         self.conversation_find.source_selection = None;
     }
 
+    // A press in a card or block frame starts a transcript selection; a reply's text surface, an outer element, claims it after.
+    pub(crate) fn note_card_press(
+        position: Point<Pixels>,
+        card: std::rc::Weak<std::cell::Cell<Bounds<Pixels>>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(desktop) = window
+            .root::<gpui_component::Root>()
+            .flatten()
+            .and_then(|root| root.read(cx).view().clone().downcast::<Desktop>().ok())
+        else {
+            return;
+        };
+        desktop.update(cx, |app, _| {
+            app.conversation_find.source_selection = None;
+            app.conversation_find.selection.start = Some(position);
+            // Nested frames bubble outward; the innermost one, reached first, is the card that holds the text.
+            app.conversation_find.selection.card.get_or_insert(card);
+        });
+    }
+
     fn ask_explain(&mut self, question: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = self.conversation_find.explain.as_ref() else {
             return;
@@ -389,7 +431,7 @@ impl Desktop {
         let side = (viewport.width * 0.24).clamp(px(320.), px(460.));
         let available = (viewport.width - side - px(48.)).max(px(0.));
         let width = available.min((available - px(920.)).clamp(px(380.), px(480.)));
-        let composer = self.composer_triggers.composer_height();
+        let composer = self.composer_triggers.layout_height();
         let height = (viewport.height - composer - px(100.)).max(px(104.));
         let deep_ok = self
             .store
@@ -659,61 +701,66 @@ impl Desktop {
                 .timer(Duration::from_millis(delay))
                 .await;
             let _ = app.update_in(cx, |app, window, cx| {
+                let line = px(12. * app.text_scale.multiplier());
                 let selection = &mut app.conversation_find.selection;
+                let pressed = selection.start.take();
+                let ends = pressed.zip(release).map(|(a, b)| {
+                    let (first, last) = if a.y + line < b.y || (b.y + line >= a.y && a.x <= b.x) {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
+                    (first - point(px(0.), line), last + point(px(0.), line))
+                });
                 selection.spot = selection.code.as_ref().and_then(|pick| pick(window));
+                // Text in blocks and cards lives in views of its own, which only the window's selection spans.
+                // A plain click on a card control is no gesture, so it cannot bring the bar back.
+                let dragged = pressed
+                    .zip(release)
+                    .is_some_and(|(a, b)| f32::from((a.x - b.x).abs() + (a.y - b.y).abs()) > 4.);
+                let window_text = (ends.is_some() && (dragged || selection.clicks > 1))
+                    .then(|| gpui_base::TextSelection::selected_text(window, cx))
+                    .filter(|text| !text.trim().is_empty());
+                let source = app.conversation_find.source_selection.clone();
                 if selection.spot.is_none()
-                    && let Some(source) = app.conversation_find.source_selection.clone()
+                    && let Some(source) = source.clone()
                     && let Some(entity) = source.upgrade()
                 {
                     let view = entity.read(cx);
                     if (release.is_some() || view.focus_handle().is_focused(window))
                         && !view.is_selecting()
                     {
-                        // Kit treats custom blocks as atomic when serializing a selection.
+                        // The view alone serializes a block it crosses as its whole source, so a pointer
+                        // selection reads the window's text, which walks into the block's own views.
                         let raw = selection
                             .reading
                             .as_ref()
                             .and_then(|reading| reading.range.clone())
                             .and_then(|range| view.rendered_text().as_str().get(range).map(str::to_owned))
+                            .or_else(|| window_text.clone())
                             .unwrap_or_else(|| view.selected_text());
                         if !raw.trim().is_empty() {
                             let bounds = view.bounds();
-                            let line = px(12. * app.text_scale.multiplier());
-                            let (start, end) = selection.start.zip(release).map_or(
-                                (bounds.origin, bounds.bottom_right()),
-                                |(a, b)| {
-                                    let (first, last) =
-                                        if a.y + line < b.y || (b.y + line >= a.y && a.x <= b.x) {
-                                            (a, b)
-                                        } else {
-                                            (b, a)
-                                        };
-                                    (first - point(px(0.), line), last + point(px(0.), line))
-                                },
-                            );
-                            let quote = raw
-                                .trim()
-                                .lines()
-                                .map(|line| {
-                                    if line.trim().is_empty() {
-                                        ">".to_owned()
-                                    } else {
-                                        format!("> {}", line.trim_end())
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            selection.spot = Some(SelectionSpot {
-                                text: raw.trim().to_owned(),
-                                quote,
-                                start_top: start.y,
-                                end,
-                                source: Some((source, bounds.origin)),
-                            });
+                            let (start, end) = ends.unwrap_or((bounds.origin, bounds.bottom_right()));
+                            let anchor = SpotAnchor::Text(source, bounds.origin);
+                            selection.spot = Some(SelectionSpot::text(&raw, start, end, Some(anchor)));
                         }
                     }
                 }
-                selection.start = None;
+                if selection.spot.is_none()
+                    && let Some((start, end)) = ends
+                    && let Some(raw) = window_text
+                {
+                    // The bar follows the card the press landed in, else the reply around it, and never stays put.
+                    let card = selection.card.as_ref().and_then(|card| Some(SpotAnchor::Card(card.clone(), card.upgrade()?.get().origin)));
+                    let anchor = card.or_else(|| {
+                        let origin = source.as_ref()?.upgrade()?.read(cx).bounds().origin;
+                        Some(SpotAnchor::Text(source?, origin))
+                    });
+                    if anchor.is_some() {
+                        selection.spot = Some(SelectionSpot::text(&raw, start, end, anchor));
+                    }
+                }
                 cx.notify();
             });
         }));
@@ -878,6 +925,7 @@ impl Desktop {
                         {
                             let _ = weak.update(cx, |app, cx| {
                                 let selection = &mut app.conversation_find.selection;
+                                selection.card = None;
                                 if selection.spot.is_some()
                                     || selection.start.is_some()
                                     || selection.timer.is_some()
@@ -897,6 +945,7 @@ impl Desktop {
                             .is_some_and(|bounds| bounds.contains(&event.position))
                     {
                         let _ = weak.update(cx, |app, cx| {
+                            app.conversation_find.selection.clicks = event.click_count;
                             app.refresh_transcript_selection(Some(event.position), window, cx)
                         });
                     }
@@ -914,11 +963,17 @@ impl Desktop {
         };
         let live_code = selection.code.as_ref().and_then(|pick| pick(window));
         let spot = live_code.as_ref().unwrap_or(saved);
-        let delta = if let Some((source, origin)) = &spot.source {
-            let Some(source) = source.upgrade() else { return overlays };
-            source.read(cx).bounds().origin - *origin
-        } else {
-            Point::default()
+        // The bar moves with what it was placed on and hides once that leaves the window.
+        let delta = match &spot.anchor {
+            Some(SpotAnchor::Text(source, origin)) => {
+                let Some(source) = source.upgrade() else { return overlays };
+                source.read(cx).bounds().origin - *origin
+            }
+            Some(SpotAnchor::Card(card, origin)) => {
+                let Some(card) = card.upgrade() else { return overlays };
+                card.get().origin - *origin
+            }
+            None => Point::default(),
         };
         let view = self.list.viewport_bounds();
         let end = spot.end + delta;

@@ -11,6 +11,7 @@ import { Led, activityOf as patternOf } from './led.tsx';
 import { openFile } from './FileTree.tsx';
 import { Check, tickText, tilde } from './bits.tsx';
 import { activityOf, askActivity, cleanLog, dur, toolLabel, useActivity } from './agentActivity.ts';
+import { loadedText, useAgentTexts } from './panel.ts';
 import { inTauri } from './tauri.ts';
 
 // One agent run read as a chat: the prompt it got, what it said, its tool calls, the report, and a follow-up box.
@@ -42,7 +43,7 @@ type Msg = { k: 'say'; key: string; text: string; faint: boolean; capped: boolea
 type Item = Msg | { k: 'steps'; key: string; list: WatchEntry[] } | { k: 'follow'; key: string; f: Follow; note?: string };
 
 // Loads when the view opens, refreshes once a second while the agent runs, and stops when it closes.
-function useRunActivity(sessionId: string, a: AgentRow, on: boolean) {
+function useRunActivity(sessionId: string, a: Pick<AgentRow, 'id' | 'state'>, on: boolean) {
   const running = live(a.state);
   const act = useActivity((s) => (on ? activityOf(s, sessionId, a.id) : undefined));
   useEffect(() => {
@@ -115,14 +116,23 @@ const Say = memo(function Say({ text, faint, capped, streaming, report, name, an
   );
 });
 
-function Prompt({ text, who, name }: { text: string; who: string; name: string }) {
+// A long text starts folded; plain: shown as typed.
+export function Folded({ text, plain = false }: { text: string; plain?: boolean }) {
   const long = text.length > PROMPT_FOLD || text.split('\n', PROMPT_LINES + 1).length > PROMPT_LINES;
   const [all, setAll] = useState(false);
   return (
+    <>
+      <div className={`ac-mb${plain ? ' plain' : ''}${long && !all ? ' clamp' : ''}`}>{plain ? text : <Markdown text={text} />}</div>
+      {long && <button type="button" className="btnx ac-all" aria-expanded={all} onClick={() => setAll(!all)}>{tr(all ? "Show less" : "Show all")}</button>}
+    </>
+  );
+}
+
+function Prompt({ text, who, name }: { text: string; who: string; name: string }) {
+  return (
     <div className="ac-me">
       <div className="ac-who">{who}<SendTextBtn text={() => `Task given to the agent "${name}":\n\n${text}`} what={tr("the agent's prompt")} /></div>
-      <div className={`ac-mb${long && !all ? ' clamp' : ''}`}><Markdown text={text} /></div>
-      {long && <button type="button" className="btnx ac-all" aria-expanded={all} onClick={() => setAll(!all)}>{tr(all ? "Show less" : "Show all")}</button>}
+      <Folded text={text} />
     </div>
   );
 }
@@ -137,14 +147,15 @@ function FollowUp({ f, note }: { f: Follow; note?: string }) {
 }
 
 // One tool call on one line; the ones with more to say open in place.
-const Step = memo(function Step({ e, running }: { e: WatchEntry; running: boolean }) {
+// away: the run is in another session, whose files this one's tree does not show.
+const Step = memo(function Step({ e, running, away }: { e: WatchEntry; running: boolean; away?: boolean }) {
   const [open, setOpen] = useState(false);
   if (e.k === 'note') {
     return <li className="ac-step note"><div className="ac-row"><span className="ac-v">{tr("step")}</span><span className="ac-s">{e.n ? `${e.d ?? 0}/${e.n} · ` : ''}{e.s}</span></div></li>;
   }
   const s = e.s ?? '';
   // Paths outside the session folder (~/…) are not in the file tree.
-  const file = e.k === 'tool' && FILE_VERBS.has(e.verb ?? '') && !!s && !s.startsWith('~');
+  const file = !away && e.k === 'tool' && FILE_VERBS.has(e.verb ?? '') && !!s && !s.startsWith('~');
   const busy = running && e.end === undefined && (e.k === 'tool' || e.k === 'agent');
   const exit = e.exit !== undefined && e.exit !== 0 ? e.exit : null;
   const bad = !!e.err || exit !== null || e.k === 'error';
@@ -181,13 +192,13 @@ const Step = memo(function Step({ e, running }: { e: WatchEntry; running: boolea
   );
 });
 
-function Steps({ list, running, fold }: { list: WatchEntry[]; running: boolean; fold: boolean }) {
+function Steps({ list, running, fold, away }: { list: WatchEntry[]; running: boolean; fold: boolean; away?: boolean }) {
   const [all, setAll] = useState(false);
   const hide = fold && !all && list.length > FOLD ? list.length - SHOW : 0;
   return (
     <ul className="ac-steps" aria-label={tr(list.length > 1 ? "{n} tool calls" : "{n} tool call", { n: list.length })}>
       {hide > 0 && <li><button type="button" className="btnx ac-more" onClick={() => setAll(true)}>{tr("{n} earlier tool calls", { n: hide })}</button></li>}
-      {(hide ? list.slice(hide) : list).map((e) => <Step key={e.id} e={e} running={running} />)}
+      {(hide ? list.slice(hide) : list).map((e) => <Step key={e.id} e={e} running={running} away={away} />)}
     </ul>
   );
 }
@@ -329,6 +340,48 @@ function Composer({ a, sessionId, onSent }: { a: AgentRow; sessionId: string; on
       <button type="submit" className="btnx" disabled={!text.trim()}>{tr("Send")}</button>
       <small id="ac-route" className={err ? 'ac-err' : undefined}>{err || routeNote(a, live(a.state))}</small>
     </form>
+  );
+}
+
+// A paired session's agent read in place: what it said and did, newest at the bottom.
+export function AgentLog({ a, sessionId }: { a: Pick<AgentRow, 'id' | 'name' | 'state'>; sessionId: string }) {
+  const running = live(a.state);
+  const act = useRunActivity(sessionId, a, true);
+  const t = useAgentTexts((s) => loadedText(s, sessionId, a.id));
+  useEffect(() => void send({ type: 'agent-load', sessionId, id: a.id }), [sessionId, a.id, a.state]);
+  const scroller = useRef<HTMLDivElement>(null);
+  const col = useRef<HTMLDivElement>(null);
+  const stick = useRef(true);
+  useEffect(() => {
+    const ro = new ResizeObserver(() => {
+      const el = scroller.current;
+      if (el && stick.current) el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(col.current!);
+    return () => ro.disconnect();
+  }, []);
+  const items = itemsOf((act?.entries ?? []).filter((e) => e.k !== 'user' && e.k !== 'turn-end' && e.k !== 'plan'), []);
+  const report = running ? '' : t?.result?.trim() ?? '';
+  const text = report || (items.length ? '' : t?.text.trim() ?? '');
+  // The last message often is the report already.
+  if (text && !reportSpan(items, text)) items.push({ k: 'say', key: 'out', text, faint: false, capped: false });
+  return (
+    <div
+      className="pair-log" ref={scroller} role="region" aria-label={a.name} tabIndex={0}
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        stick.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 8;
+      }}
+    >
+      <div ref={col}>
+        {items.map((x) =>
+          x.k === 'say' ? <Say key={x.key} text={x.text} faint={x.faint} capped={x.capped} name={a.name} />
+            : x.k === 'steps' ? <Steps key={x.key} list={x.list} running={running} fold={!running} away /> : null,
+        )}
+        {!items.length && (act?.loaded && !running ? <p className="ac-empty">{tr("Nothing recorded for this run.")}</p>
+          : <p className="ac-empty pair-wait" role="status">{tr(act?.loaded ? "Waiting for the agent's first step." : "Loading…")}</p>)}
+      </div>
+    </div>
   );
 }
 

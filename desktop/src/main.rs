@@ -1,17 +1,20 @@
 mod blocks;
 mod call;
 mod composer;
+mod content;
 mod conversation;
 mod dock;
 mod display_time;
 mod engine;
 mod i18n;
 mod live_frame;
+mod media;
 mod panels;
 mod protocol;
 mod server;
 mod shell;
 mod single;
+mod smoke;
 mod state;
 mod theme;
 
@@ -25,14 +28,57 @@ use std::sync::{
     atomic::{AtomicI32, Ordering},
 };
 
+// Match the Tauri Start Menu shortcut on Windows.
+#[cfg(windows)]
+pub(crate) const APP_ID: &str = "dev.tarcsweb.app";
+#[cfg(not(windows))]
 pub(crate) const APP_ID: &str = "dev.tarcsweb.gpui";
 
-// Exit status the launcher reads: 0 handled, 3 chooser cancelled, 4 no window could open.
+// Exit status the launcher reads: 0 handled, 3 chooser cancelled, 4 no window could open,
+// 5 the tray's Quit (the desktop app quits with it).
 pub(crate) static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 pub(crate) const EXIT_CANCELLED: i32 = 3;
 pub(crate) const EXIT_NO_WINDOW: i32 = 4;
+pub(crate) const EXIT_QUIT_ALL: i32 = 5;
 
 fn main() {
+    #[cfg(windows)]
+    {
+        use windows::{Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID, core::HSTRING};
+        if std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "--register-notifications")
+        {
+            if let Err(error) = shell::platform::register_notifications() {
+                eprintln!("Could not register Windows notifications: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        // SAFETY: The string lives through the call, before GPUI creates any windows.
+        if let Err(error) =
+            unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP_ID)) }
+        {
+            eprintln!("Could not set the Windows app identity: {error}");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // AppKit exits from terminate: after GPUI drains quit observers, bypassing main's return.
+        extern "C" fn preserve_exit_code() {
+            let code = EXIT_CODE.load(Ordering::Acquire);
+            if code != 0 {
+                // SAFETY: exit is already in progress. Avoid recursively invoking exit handlers.
+                unsafe { libc::_exit(code) }
+            }
+        }
+        // SAFETY: the callback uses only process-lifetime state.
+        if unsafe { libc::atexit(preserve_exit_code) } != 0 {
+            eprintln!("Could not register the desktop exit status handler");
+        }
+    }
+    #[cfg(all(feature = "cef", target_os = "linux"))]
+    live_frame::osr::entry();
     let stress = match shell::stress::Config::from_env() {
         Ok(config) => config,
         Err(error) => {
@@ -48,6 +94,14 @@ fn main() {
         }
     };
     let choose = std::env::args().any(|arg| arg == "--choose-engine");
+    if let Some(dir) = std::env::var_os("TARCSWEB_SMOKE_DIR") {
+        smoke::run(dir.into());
+    }
+    // Stress and behave runs install their own panic hooks and read stderr themselves.
+    #[cfg(unix)]
+    if stress.is_none() && behave.is_none() {
+        log_stderr();
+    }
     // Behave and stress runs look texts up in English.
     if stress.is_none() && behave.is_none() {
         i18n::load();
@@ -70,6 +124,15 @@ fn main() {
             gpui_component::init(cx);
             // The live cards' headless Chrome must not outlive the app.
             cx.on_app_quit(|_| async { live_frame::stop() }).detach();
+            #[cfg(target_os = "macos")]
+            {
+                let runtime = app_runtime.clone();
+                cx.on_app_quit(move |_| {
+                    runtime.shutdown();
+                    std::future::ready(())
+                })
+                .detach();
+            }
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             MotionPreference::watch(cx);
             cx.set_quit_mode(QuitMode::LastWindowClosed);
@@ -95,6 +158,73 @@ fn main() {
     let code = EXIT_CODE.load(Ordering::Acquire);
     if code != 0 {
         std::process::exit(code);
+    }
+}
+
+/// Copies stderr to `$XDG_STATE_HOME/tarcsweb/desktop-stderr.log`: a GPUI panic only prints there, and the tray
+/// and launchers discard it. The terminal still gets every byte; a panic is also written synchronously before it unwinds.
+#[cfg(unix)]
+fn log_stderr() {
+    use std::{
+        fs::{File, OpenOptions},
+        io::{Read as _, Write as _},
+        os::fd::FromRawFd as _,
+        path::PathBuf,
+    };
+    let Some(dir) = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .map(|state| state.join("tarcsweb"))
+    else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("desktop-stderr.log");
+    // One old file is kept, so the log never grows past about 8 MB.
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 4 << 20) {
+        let _ = std::fs::rename(&path, dir.join("desktop-stderr.1.log"));
+    }
+    let open = |path: &PathBuf| OpenOptions::new().create(true).append(true).open(path);
+    let Ok(mut log) = open(&path) else { return };
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs());
+    let _ = writeln!(log, "--- started {started} (unix s), pid {}, {}", std::process::id(), env!("CARGO_PKG_VERSION"));
+    let panic_path = path.clone();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut log) = open(&panic_path) {
+            let _ = writeln!(log, "panic: {info}\n{}", std::backtrace::Backtrace::force_capture());
+        }
+        default_hook(info);
+    }));
+    // SAFETY: plain fd calls on fds this function owns; fd 2 is swapped for the pipe only after both ends exist.
+    unsafe {
+        let mut fds = [0; 2];
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            return;
+        }
+        let terminal = libc::dup(2);
+        if terminal < 0 || libc::dup2(fds[1], 2) < 0 {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+            return;
+        }
+        libc::close(fds[1]);
+        let mut pipe = File::from_raw_fd(fds[0]);
+        let mut terminal = File::from_raw_fd(terminal);
+        let _ = std::thread::Builder::new().name("stderr-log".into()).spawn(move || {
+            let mut buffer = [0_u8; 8192];
+            while let Ok(read) = pipe.read(&mut buffer) {
+                if read == 0 {
+                    break;
+                }
+                let _ = terminal.write_all(&buffer[..read]);
+                let _ = log.write_all(&buffer[..read]);
+            }
+        });
     }
 }
 
@@ -137,6 +267,8 @@ pub(crate) fn open_main(
                     .spawn(cx, async move |cx| {
                         while let Ok(generation) = focus.recv().await {
                             let _ = cx.update(|window, cx| {
+                                #[cfg(target_os = "macos")]
+                                cx.activate(true);
                                 window.activate_window();
                                 let _ = desktop.update(cx, |app, _| app.engine_ready(generation));
                             });

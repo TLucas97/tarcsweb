@@ -1,0 +1,97 @@
+name: Capture the browser panel
+description: Open a local page through the panel and archive the frames from each engine
+inputs:
+  app:
+    description: Directory containing server and desktop/browser-host
+    required: true
+  artifact:
+    description: Artifact name
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      working-directory: ${{ inputs.app }}
+      run: |
+        set -euo pipefail
+        runtime=desktop/browser-host/runtime
+        engines=(chrome)
+        if [[ "$RUNNER_OS" != macOS ]]; then
+          engines=(cef failed-start chrome)
+          test -d "$runtime"
+          trap 'if [[ -d "$runtime.hidden" ]]; then mv "$runtime.hidden" "$runtime"; fi' EXIT
+        fi
+        for engine in "${engines[@]}"; do
+          if [[ "$engine" == chrome && -d "$runtime" ]]; then mv "$runtime" "$runtime.hidden"; fi
+          ENGINE="$engine" node --input-type=module <<'NODE'
+        import { once } from 'node:events';
+        import { mkdir, writeFile } from 'node:fs/promises';
+        import { createServer } from 'node:http';
+        import { join } from 'node:path';
+        import WebSocket from 'ws';
+
+        const { ENGINE, RUNNER_TEMP } = process.env;
+        const output = join(RUNNER_TEMP, 'panel-frames');
+        await mkdir(output, { recursive: true });
+        process.env.CW_CACHE = join(RUNNER_TEMP, 'panel-' + ENGINE);
+        process.env.CW_CONFIG = join(process.env.CW_CACHE, 'config.json');
+        process.env.CW_BROWSER_PORT = '9285';
+        if (ENGINE === 'failed-start') {
+          // Block only CEF's profile creation while keeping the bundled runtime intact.
+          const dir = join(process.env.CW_CACHE, 'browser');
+          await mkdir(dir, { recursive: true });
+          await writeFile(join(dir, 'cef-profile'), '');
+        }
+        const { browser } = await import('./server/browser.ts');
+        const server = createServer((req, res) => {
+          res.setHeader('Content-Type', 'text/html');
+          res.end('<title>Panel ready</title><body style="background:#124a45;color:white;font:48px sans-serif;padding:10%">Browser panel<br>Local page loaded</body>');
+        });
+        server.on('upgrade', (req, socket, head) => browser.upgrade(req, socket, head));
+        server.listen(0, '127.0.0.1');
+        await once(server, 'listening');
+        const address = '127.0.0.1:' + server.address().port;
+        const ws = new WebSocket('ws://' + address + '/ws/browser?key=' + browser.key);
+        try {
+          await once(ws, 'open');
+          let requested = false;
+          let loaded = false;
+          const frame = new Promise((resolve, reject) => {
+            ws.on('error', reject);
+            ws.on('message', (data, binary) => {
+              if (binary) {
+                if (loaded && data.length > 5000) resolve(data);
+                return;
+              }
+              const { state } = JSON.parse(data);
+              if (state?.status === 'error') return reject(new Error(state.error));
+              if (state?.status !== 'live') return;
+              if (!requested) {
+                console.log('Panel engine:', state.engine);
+                if (state.engine.startsWith('CEF ') !== (ENGINE === 'cef')) return reject(new Error('Unexpected engine'));
+                requested = true;
+                ws.send(JSON.stringify({ type: 'navigate', url: 'http://' + address }));
+              }
+              if (!loaded && state.tabs.some(tab => tab.id === state.active && tab.title === 'Panel ready')) {
+                loaded = true;
+                ws.send(JSON.stringify({ type: 'view', open: true, visible: true, w: 960, h: 640, dpr: 1 }));
+              }
+            });
+            AbortSignal.timeout(60000).onabort = () => reject(new Error('No panel frame'));
+          });
+          ws.send(JSON.stringify({ type: 'view', open: true, visible: true, w: 1024, h: 720, dpr: 1 }));
+          const image = await frame;
+          await writeFile(join(output, ENGINE + (image[0] === 137 ? '.png' : '.jpg')), image);
+        } finally {
+          ws.terminate();
+          await browser.close();
+          server.close();
+        }
+        NODE
+        done
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: ${{ inputs.artifact }}
+        path: ${{ runner.temp }}/panel-frames
+        if-no-files-found: error

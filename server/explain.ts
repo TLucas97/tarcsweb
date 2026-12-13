@@ -71,7 +71,7 @@ const RULES_PT = [
 ];
 
 function promptFor(excerpt: string, turns: readonly ExplainTurn[], question: string) {
-  return config.language === 'pt-BR' ? promptPt(excerpt, turns, question) : promptEn(excerpt, turns, question);
+  return config.agentLanguage === 'pt-BR' ? promptPt(excerpt, turns, question) : promptEn(excerpt, turns, question);
 }
 
 function promptPt(excerpt: string, turns: readonly ExplainTurn[], question: string) {

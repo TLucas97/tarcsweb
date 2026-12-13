@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": { "resources/pdfium/": "pdfium/" },
+    "macOS": {
+      "frameworks": ["./resources/pdfium-macos/libpdfium.dylib", "./resources/video/libtarcsweb_media.dylib"]
+    }
+  }
+}

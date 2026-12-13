@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { CanUseTool, PermissionResult } from '@anthropic-ai/claude-agent-sdk';
 import {
   ASK_UPLOAD_MAX, BROWSER_CHOICES, ROUND_CANCELLED, VISUAL_WHERE, type AskReply, type BrowserChoice, type Mode, type PeerAsk, type Question, type RoundPick, type ServerEvent, type UiPromptAnswer,
-  type UiPromptOp, type Upload, type VisualModeAnswer, type VisualModeSpec,
+  type PairQuestion, type UiPromptOp, type Upload, type VisualModeAnswer, type VisualModeSpec,
 } from '../protocol.ts';
 import type { UiAsk } from '../surface.ts';
 import type { CodexAsk } from '../codex/agents.ts';
@@ -11,7 +11,7 @@ import type { ChecklistBroker, ChecklistSent, ProtoBroker, ProtoSent, RoundBroke
 import type { Phone } from '../phone.ts';
 import type { AskFacts } from '../destructive.ts';
 import type { BrowserCard } from './browserGate.ts';
-import { APP_TOOLS, VISUAL_MODE, cardCommand, checklistKey, diffDetail, protoKey, roundKey, summarizeFor, toolName, toolName as displayTool } from '../tools.ts';
+import { APP_TOOLS, VISUAL_MODE, cardCommand, checklistKey, checklistSpec, diffDetail, protoKey, roundKey, roundSpec, summarizeFor, toolName, toolName as displayTool } from '../tools.ts';
 import { t } from '../config.ts';
 import { tr } from '../i18n.ts';
 import { say } from '../modelText.ts';
@@ -43,7 +43,7 @@ function uiFailNote(fails: { type: string; why: string }[]) {
 
 // card is set on plain permissions (no questions or plan), which other sessions can answer from their heads-up;
 // facts go with it, uncut, for the commander's destructive list.
-export type Ask = { tool: string; summary: string; card?: Omit<PeerAsk, 'sessionId' | 'id'>; facts?: AskFacts };
+export type Ask = { tool: string; summary: string; at: number; detail?: PairQuestion['detail']; card?: Omit<PeerAsk, 'sessionId' | 'id'>; facts?: AskFacts };
 
 // An AskUserQuestion input in the card's shape; a malformed one falls back to the plain permission card.
 function questionsOf(input: Record<string, unknown>): Question[] | undefined {
@@ -64,7 +64,7 @@ export type UiPromptAsk = { type: 'ui-prompt'; sessionId: string; id: string; op
 export type AskPick = RoundSent | { files: Upload[] } | ProtoSent | ChecklistSent | VisualModeAnswer;
 // An ask_round, ask_upload, ask_prototype or ask_checklist handler waiting for the user; id stays null until its tool_use is seen.
 // question is what matches it to that tool_use; fits rejects a pick out of range.
-type ChoiceWait = { id: string | null; tool: string; question: string; summary: string; fits: (pick: AskPick) => boolean; resolve: (pick: AskPick | null) => void };
+type ChoiceWait = { id: string | null; tool: string; question: string; summary: string; detail?: PairQuestion['detail']; fits: (pick: AskPick) => boolean; resolve: (pick: AskPick | null) => void };
 
 // "Waiting for you to run pnpm test": the live line for a pending permission.
 export function waitingText(a: Ask) {
@@ -192,7 +192,7 @@ export class Asks {
       // Command and file approvals are plain cards like Claude's, so other tabs and the commander can answer them; access grants are not.
       const card = a.tool === 'Permissions' ? undefined
         : { tool: a.tool, summary: a.summary, ...(a.command && a.command !== a.summary ? { command: a.command } : {}), ...(a.title ? { title: a.title } : {}), ...(a.detail ? { detail: a.detail } : {}) };
-      this.cards.set(id, { tool: a.tool, summary: a.summary, ...(card ? { card, facts: a.facts } : {}) });
+      this.cards.set(id, { tool: a.tool, summary: a.summary, at: Date.now(), ...(card ? { card, facts: a.facts } : {}) });
       this.host.mapChanged();
       this.host.push({ type: 'permission', id, tool: a.tool, summary: a.summary, ...(a.command ? { command: a.command } : {}), title: a.title, always: true, ...(a.detail ? { detail: a.detail } : {}) });
       this.host.onChange();
@@ -229,7 +229,8 @@ export class Asks {
     const counts = round.questions.map((q) => q.options.length);
     const fits = (p: AskPick) => 'picks' in p && p.picks.length === counts.length && p.picks.every((a, i) => a.option === null || a.option < counts[i]);
     const summary = oneLine(round.title || round.questions.map((q) => q.title).join(' · '), 120);
-    return this.waitFor(tool, roundKey(round), summary, fits, signal, toolUseId) as Promise<RoundSent | null>;
+    const detail = tool === APP_TOOLS.round ? { kind: 'round' as const, round: roundSpec(round) } : undefined;
+    return this.waitFor(tool, roundKey(round), summary, fits, signal, toolUseId, detail) as Promise<RoundSent | null>;
   };
 
   // ask_upload handler: same wait, settled by the card's send or cancel.
@@ -252,7 +253,7 @@ export class Asks {
     const count = ask.items.length;
     const fits = (p: AskPick) => 'ticked' in p && p.ticked.every((i) => i < count);
     const summary = oneLine(ask.title || ask.items.map((it) => it.label).join(' · '), 120);
-    const pick = await this.waitFor(APP_TOOLS.checklist, checklistKey(ask), summary, fits, signal, toolUseId);
+    const pick = await this.waitFor(APP_TOOLS.checklist, checklistKey(ask), summary, fits, signal, toolUseId, { kind: 'checklist', checklist: checklistSpec(ask) });
     return pick && 'ticked' in pick ? pick : null;
   };
 
@@ -274,7 +275,7 @@ export class Asks {
     return answer;
   }
 
-  private waitFor = (tool: string, question: string, summary: string, fits: (p: AskPick) => boolean, signal: AbortSignal | undefined, toolUseId: string | undefined) =>
+  private waitFor = (tool: string, question: string, summary: string, fits: (p: AskPick) => boolean, signal: AbortSignal | undefined, toolUseId: string | undefined, detail?: PairQuestion['detail']) =>
     new Promise<AskPick | null>((resolve) => {
       let id = toolUseId ?? null;
       if (id) this.unclaimed = this.unclaimed.filter((u) => u.id !== id);
@@ -283,7 +284,7 @@ export class Asks {
         if (k >= 0) id = this.unclaimed.splice(k, 1)[0].id;
       }
       const w: ChoiceWait = {
-        id, tool, question, summary, fits,
+        id, tool, question, summary, fits, detail,
         resolve: (pick) => {
           signal?.removeEventListener('abort', onAbort);
           this.choices = this.choices.filter((c) => c !== w);
@@ -307,7 +308,7 @@ export class Asks {
 
   private claim(w: ChoiceWait, id: string) {
     w.id = id;
-    this.cards.set(id, { tool: w.tool, summary: w.summary });
+    this.cards.set(id, { tool: w.tool, summary: w.summary, at: Date.now(), detail: w.detail });
     this.host.mapChanged();
     const early = this.early.get(id);
     if (early !== undefined) {
@@ -420,7 +421,7 @@ export class Asks {
       const plain = toolName !== 'AskUserQuestion' && toolName !== 'ExitPlanMode';
       const card = plain ? { tool: displayTool(toolName), summary, ...(command && command !== summary ? { command } : {}), ...(title ? { title } : {}), ...(detail ? { detail } : {}) } : undefined;
       const facts = { tool: toolName, ...(typeof input.command === 'string' ? { command: input.command } : {}), paths: [input.file_path, input.notebook_path, input.path].filter((v) => typeof v === 'string') };
-      this.cards.set(id, { tool: toolName, summary, ...(card ? { card, facts } : {}) });
+      this.cards.set(id, { tool: toolName, summary, at: Date.now(), detail: questions ? { kind: 'question', questions } : undefined, ...(card ? { card, facts } : {}) });
       this.host.mapChanged();
       this.host.permission(id, agentID, true, sub?.row);
       this.host.push({

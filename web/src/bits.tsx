@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEffect, useEffectEvent, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import type { DockState, Provider } from '../../server/protocol.ts';
 import { Led, type LedPattern } from './led.tsx';
 import { Robot } from './robot.tsx';
@@ -7,9 +7,11 @@ import { pushEscape } from './escape.ts';
 import { useStore } from './store.ts';
 import { reduceMotion } from './perf.ts';
 import { locale, tr } from './i18n.ts';
+import { tip } from './Tip.ts';
 
 // A radio group drawn as segments; it applies on click, arrows move and apply too. small: the compact size for menus.
-export function Seg<T extends string>({ labelledBy, label, value, options, onPick, small, disabledOption }: { labelledBy?: string; label?: string; value: T; options: [T, string][]; onPick: (v: T) => void; small?: boolean; disabledOption?: T }) {
+// tips: what each option does, shown as its tooltip on hover or focus. icons: each option drawn as an icon, its name in the shared tooltip.
+export function Seg<T extends string>({ labelledBy, label, value, options, onPick, small, disabledOption, tips, icons }: { labelledBy?: string; label?: string; value: T; options: [T, string][]; onPick: (v: T) => void; small?: boolean; disabledOption?: T; tips?: Partial<Record<T, string>>; icons?: Record<T, ReactNode> }) {
   const enabled = disabledOption === undefined ? options : options.filter(([v]) => v !== disabledOption);
   const focusValue = value === disabledOption ? enabled[0]?.[0] : value;
   const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -25,9 +27,10 @@ export function Seg<T extends string>({ labelledBy, label, value, options, onPic
       {options.map(([v, n]) => (
         <button
           key={v} type="button" role="radio" data-v={v} aria-checked={v === value} tabIndex={v === focusValue ? 0 : -1} disabled={v === disabledOption}
+          data-tip={tips?.[v] && tr(tips[v]!)} aria-description={tips?.[v] && tr(tips[v]!)} {...(icons ? tip(tr(n)) : {})}
           onClick={() => v !== value && onPick(v)}
         >
-          {tr(n)}
+          {icons ? icons[v] : tr(n)}
         </button>
       ))}
     </div>
@@ -271,12 +274,12 @@ export const HERO = 112;
 
 // The small robot of a session. `pattern` is the current session's activity; other sessions do not send theirs, so they think.
 // tile={false} drops the robot's own dark tile; `color` (hex) paints the robot's slabs, for a SessionTile.
-export function Glyph({ state, pattern, background, tile, color }: { state: DockState; pattern?: LedPattern; background?: boolean; tile?: boolean; color?: string }) {
+export function Glyph({ state, pattern, background, bgTitle, tile, color }: { state: DockState; pattern?: LedPattern; background?: boolean; bgTitle?: string; tile?: boolean; color?: string }) {
   if (state === 'working' || state === 'waiting') {
     return <span className="g gled"><Robot size={GLYPH} tile={tile} tint={color} state={state === 'waiting' ? 'needs' : pattern ?? 'think'} /></span>;
   }
-  // The main thread is idle but subagents still run (the roster's flag ignores processes).
-  if (background) return <span className="g gled" title={tr('Agents running in the background')}><Robot size={GLYPH} tile={tile} tint={color} state="delegating" /></span>;
+  // The main thread is idle but subagents or background commands still run.
+  if (background) return <span className="g gled" title={bgTitle ?? tr('Agents running in the background')}><Robot size={GLYPH} tile={tile} tint={color} state="delegating" /></span>;
   return <span className={`g dot${state === 'done' ? ' d' : ''}`}></span>;
 }
 
@@ -346,6 +349,7 @@ const icon = (d: string, size = 14) => () => (
   <svg width={size} height={size} viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>
 );
 export const XIcon = icon('M4 4l6 6M10 4l-6 6');
+export const StuckIcon = icon('M7 1.8 12.6 11.6H1.4zM7 5.4v2.8M7 9.9v.1');
 export const AgentsIcon = icon('M5 6.2a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM1.8 11.5c.4-1.9 1.6-3 3.2-3s2.8 1.1 3.2 3M9.4 6.2a1.7 1.7 0 1 0 0-3.4M10.4 8.7c1 .4 1.6 1.3 1.8 2.8');
 export const WorkIcon = icon('M2 3.6l1 1 1.7-1.9M6.6 4h5.4M2 8.6l1 1 1.7-1.9M6.6 9h5.4');
 export const PencilIcon = icon('M9.2 2.8l2 2L5 11H3v-2zM8 4l2 2');
@@ -355,6 +359,7 @@ export const TrashIcon = icon('M2.5 4h9M5.5 4V2.6h3V4M3.8 4l.6 7.4h5.2l.6-7.4');
 export const HomeIcon = icon('M2 6.4 7 2.2l5 4.2M3.4 5.3v6.2h7.2V5.3M5.8 11.5V8.4h2.4v3.1');
 export const LogIcon = icon('M3.2 1.8h7.6v10.4H3.2zM5.3 4.8h3.4M5.3 7h3.4M5.3 9.2h2');
 export const CallIcon = icon('M4.6 1.8H3.1a1.3 1.3 0 0 0-1.3 1.4c.5 4.8 4.2 8.5 9 9a1.3 1.3 0 0 0 1.4-1.3V9.4l-2.5-1-1.3 1.3a7.2 7.2 0 0 1-3.1-3.1l1.3-1.3z');
+export const PairIcon = icon('M5.4 4.3H4.2a2.7 2.7 0 0 0 0 5.4h1.2M8.6 4.3h1.2a2.7 2.7 0 0 1 0 5.4H8.6M4.9 7h4.2');
 export const ChevRight = icon('M5.5 3l4 4-4 4');
 export const ChevLeft = icon('M8.5 3l-4 4 4 4');
 export const PowerIcon = icon('M7 1.8v4.7M4.3 3.4a4.4 4.4 0 1 0 5.4 0');
@@ -368,6 +373,7 @@ export const GaugeIcon = icon('M2.3 10.2a4.9 4.9 0 1 1 9.4 0M7 8.6l2.3-2.6');
 // The side card's rail and the GitHub pane.
 export const ProcsIcon = icon('M2.2 2.8h9.6v8.4H2.2zM4.4 5.6 6 7 4.4 8.4M7.4 8.6h2.2');
 export const FilesIcon = icon('M3.4 1.8h4.8l2.4 2.4v8H3.4zM8 1.8v2.6h2.6');
+export const MetricsIcon = icon('M2 2.4v9.2h10M4.4 9.4V7.2M6.8 9.4V4.6M9.2 9.4V6.2M11.4 9.4V3.4');
 export const PrIcon = icon('M4.8 2.9a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM4.8 11.1a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM11.8 11.1a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM3.5 4.2v5.6M10.5 9.8V5.6a1.4 1.4 0 0 0-1.4-1.4H7M8.3 2.9 7 4.2l1.3 1.3');
 export const IssueIcon = icon('M12 7A5 5 0 1 1 2 7a5 5 0 0 1 10 0zM7.6 7a.6.6 0 1 1-1.2 0 .6.6 0 0 1 1.2 0z');
 export const GitBranchIcon = icon('M5.3 2.9a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM5.3 11.1a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM11.3 4.4a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0zM4 4.2v5.6M10 5.7c0 2.5-6 1.8-6 4.1');

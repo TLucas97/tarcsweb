@@ -13,6 +13,7 @@ static PT_BR: AtomicBool = AtomicBool::new(false);
 // The same files the web client and the server read.
 static CATALOG: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
     let files = [
+        include_str!("../../server/locales/pt-BR/server-core.json"),
         include_str!("../../server/locales/pt-BR/shell.json"),
         include_str!("../../server/locales/pt-BR/settings.json"),
         include_str!("../../server/locales/pt-BR/conversation.json"),
@@ -21,6 +22,9 @@ static CATALOG: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
         include_str!("../../server/locales/pt-BR/desktop.json"),
         include_str!("../../server/locales/pt-BR/desktop-conversation.json"),
         include_str!("../../server/locales/pt-BR/desktop-panels.json"),
+        include_str!("../../server/locales/pt-BR/metrics.json"),
+        include_str!("../../server/locales/pt-BR/media.json"),
+        include_str!("../../server/locales/pt-BR/content.json"),
     ];
     let mut all = HashMap::new();
     for file in files {

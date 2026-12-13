@@ -11,7 +11,7 @@ mod structure;
 #[allow(unused_imports)]
 pub(crate) use cards::{
     CloseReplay, ReplayInfo, observe_upload_notice, open_replay, permission_feedback_open, remember_replay, replay_open, forget_closed_replays,
-    render_permission_card, render_plan_card, render_show_plan, render_table_card, render_tool_card,
+    bind_card_ctrl_enter, render_pair_question, render_peer_permission, render_permission_card, render_plan_card, render_show_plan, render_table_card, render_tool_card,
 };
 pub(crate) use local_request::local_request;
 
@@ -25,7 +25,7 @@ use crate::{
     },
 };
 use gpui::{
-    AnyElement, App, Div, ElementId, Global, Hsla, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, Div, ElementId, Entity, Global, Hsla, InteractiveElement, IntoElement,
     ParentElement, Pixels, RenderOnce, Role, SharedString, Size, StatefulInteractiveElement,
     Styled, WeakEntity, Window, canvas, div, prelude::FluentBuilder, px, relative, size,
 };
@@ -36,10 +36,101 @@ use gpui_component::{
 use serde_json::Value;
 use std::{
     cell::Cell,
+    collections::{HashMap, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     ops::Deref,
     rc::Rc,
+    sync::OnceLock,
 };
+
+type OccurrenceKey = (&'static str, ElementId);
+
+struct OccurrenceState<T> {
+    values: HashMap<OccurrenceKey, Entity<T>>,
+    order: VecDeque<OccurrenceKey>,
+}
+impl<T: 'static> Global for OccurrenceState<T> {}
+
+fn trace_blocks() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("TARCSWEB_GPUI_TRACE_BLOCKS").is_some())
+}
+
+fn occurrence_state<T: 'static>(
+    window: &mut Window,
+    cx: &mut App,
+    slot: &'static str,
+    occurrence: Option<ElementId>,
+    initial: impl FnOnce() -> T,
+) -> Entity<T> {
+    let Some(key) = occurrence.map(|key| (slot, key)) else {
+        return window.use_keyed_state(slot, cx, |_, _| initial());
+    };
+    if trace_blocks() {
+        window.use_keyed_state(slot, cx, |_, _| eprintln!("block-mount key={key:?}"));
+    }
+    if !cx.has_global::<OccurrenceState<T>>() {
+        cx.set_global(OccurrenceState::<T> { values: HashMap::new(), order: VecDeque::new() });
+    }
+    if let Some(state) = cx.global::<OccurrenceState<T>>().values.get(&key) {
+        return state.clone();
+    }
+    let state = cx.new(|_| initial());
+    if trace_blocks() {
+        eprintln!("block-state key={key:?} entity={:?}", state.entity_id());
+    }
+    let cache = cx.global_mut::<OccurrenceState<T>>();
+    cache.order.push_back(key.clone());
+    cache.values.insert(key, state.clone());
+    if cache.values.len() > 500 && let Some(oldest) = cache.order.pop_front() {
+        cache.values.remove(&oldest);
+    }
+    state
+}
+
+fn update_measurement<T: Copy + PartialEq + std::fmt::Debug + 'static>(
+    state: &Entity<T>,
+    next: T,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let id = state.entity_id();
+    state.update(cx, |current, _| {
+        if *current != next {
+            if trace_blocks() {
+                eprintln!("block-layout entity={id:?} old={current:?} new={next:?}");
+            }
+            *current = next;
+            window.refresh();
+        }
+    });
+}
+
+// Width for a tool card frame that takes the column's width, as the web's `.conv` card rules.
+const FILL: f32 = f32::INFINITY;
+
+// Full screen zooms a card at its own width, not the column's; the height grows as the text rewraps narrower.
+fn natural_size(inline: Size<Pixels>, width: f32) -> Size<Pixels> {
+    let natural = inline.width.min(px(width)).max(px(1.));
+    size(natural, inline.height * (inline.width / natural))
+}
+
+// A card frame's bounds as of its last paint. The frame's element state holds the only strong reference,
+// so a selection bar tied to it follows the card while it scrolls and drops once the card unmounts.
+pub(crate) type CardAnchor = Rc<Cell<gpui::Bounds<Pixels>>>;
+
+// Cells in reading order, split into two halves that sit side by side once the width reaches `split_at`
+// and wrap back into one column below it: no measurement, and the element order never changes.
+fn two_columns(mut cells: Vec<AnyElement>, split_at: Option<Pixels>, gap: Pixels) -> Div {
+    let Some(split_at) = split_at.filter(|_| cells.len() > 1) else {
+        return div().flex().flex_col().children(cells);
+    };
+    let right = cells.split_off(cells.len().div_ceil(2));
+    let column = |cells: Vec<AnyElement>| {
+        div().flex().flex_col().flex_grow(1.).flex_shrink(1.).flex_basis((split_at - gap) / 2.).min_w_0().children(cells)
+    };
+    div().flex().flex_wrap().gap_x(gap).child(column(cells)).child(column(right))
+}
 
 pub(crate) struct BlockContext<'a> {
     pub session_id: &'a str,
@@ -177,14 +268,35 @@ const BLOCK_RENDERERS: &[(&str, BlockRenderer)] = &[
     ("beforeafter", structure::beforeafter),
     ("tree", structure::tree),
     ("topic", structure::topic),
+    ("layout", layout),
 ];
+
+fn layout(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &VisualDiagnostic) -> Option<AnyElement> {
+    let takeaway = diagnostic.checked(
+        data.get("takeaway").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()),
+        format_args!("takeaway: Expected nonempty text"),
+    )?;
+    let block = &data["block"];
+    let kind = block.get("type").and_then(Value::as_str);
+    if kind == Some("layout") {
+        return diagnostic.checked(None, format_args!("block: Expected one non-layout block"));
+    }
+    let visual = render_visual(kind, block, ctx).map_err(|why| diagnostic.0.set(Some(format!("block: {why}")))).ok()?;
+    // The two bases plus the gap and padding wrap at 560px of available width.
+    let body = div().flex().flex_wrap().items_center().gap(px(16.)).p(px(14.))
+        .child(div().min_w_0().flex_grow(1.).flex_basis(px(172.))
+            .child(inline_text(ctx.palette, "takeaway", takeaway.to_owned())))
+        .child(div().min_w_0().flex_grow(2.).flex_basis(px(344.)).child(visual));
+    Some(card(data, ctx, tr("Takeaway"), 960., body))
+}
 
 pub(crate) fn render_block(
     kind: &str,
     data: &Value,
+    id: &str,
     context: &BlockContext<'_>,
 ) -> Option<AnyElement> {
-    let key = ("tool-visual-motion", block_key(kind, data, context)).into();
+    let key = ElementId::Name(format!("tool-visual-motion:{}:{id}", context.session_id).into());
     render_visual(Some(kind), data, &VisualContext {
         block: context,
         stage: None,
@@ -200,7 +312,8 @@ pub(crate) fn render_occurrence(
     lite: bool,
 ) -> Result<AnyElement, String> {
     let kind = data.get("type").and_then(Value::as_str);
-    let motion = VisualMotion::new(kind.unwrap_or_default(), data, key, false, live, lite);
+    // A ready fence in an already closed reply has no live provenance here.
+    let motion = VisualMotion::new(kind.unwrap_or_default(), data, key, !live, live, lite);
     render_visual(kind, data, &VisualContext {
         block: context,
         stage: None,
@@ -267,8 +380,8 @@ fn card_with_header(
             .border_color(p.line)
             .bg(p.surface)
             .text_color(p.ink)
-            .text_size(TypeRole::Ui.scaled(scale))
-            .line_height(px(20. * scale))
+            .text_size(px(18. * scale))
+            .line_height(px(24. * scale))
             .children(metadata)
             .child(body)
             .into_any_element();
@@ -290,9 +403,11 @@ fn card_with_header(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let kind_is_callout = kind == "callout";
-    let floating = !has_title && matches!(kind.as_str(), "callout" | "stats");
+    let floating = kind == "callout" || (!has_title && kind == "stats");
     let inline_metadata = matches!(kind.as_str(), "chart" | "donut");
+    // List blocks hug their text between 360px and the column, as the web's `.conv .ub-cl`; the rest take the column.
+    // `width` only seeds the full-screen size.
+    let hug = matches!(kind.as_str(), "checklist" | "callout" | "tree" | "steps" | "kv" | "files");
     let key = block_key(&kind, data, ctx);
     let session = ctx.session_id.to_owned();
     let desktop = ctx.desktop.clone();
@@ -369,18 +484,16 @@ fn card_with_header(
         .role(Role::Group)
         .aria_label(title.clone())
         .relative()
-        .w(px(width))
-        .max_w_full()
-        .min_w_0()
+        .map(|frame| if hug { frame.self_start().max_w_full().min_w(px(360.)) } else { frame.w_full().min_w_0() })
         .overflow_hidden()
         .rounded(px(10.))
         .border_1()
         .border_color(p.line)
         .bg(p.surface)
         .text_color(p.ink)
-        .text_size(scale.reading_size(crate::theme::TypeRole::Ui))
-        .line_height(px(20. * scale.multiplier()));
-    let frame = frame.child(canvas(move |rect, _, _| bounds.set(rect.size), |_, _, _, _| {})
+        .text_size(px(18. * scale.multiplier()))
+        .line_height(px(24. * scale.multiplier()));
+    let frame = frame.child(canvas(move |rect, _, _| bounds.set(natural_size(rect.size, width)), |_, _, _, _| {})
         .absolute().inset_0().size_full());
     HoverFrame {
         key: ("visual-frame-hover", key).into(),
@@ -403,11 +516,7 @@ fn card_with_header(
                     div()
                         .min_w_0()
                         .when(!inline_metadata, |title| title.flex_1())
-                        .child(if kind_is_callout && has_title {
-                            gpui_base::SelectableText::new("callout-title", title).into_any_element()
-                        } else {
-                            title.into_any_element()
-                        }),
+                        .child(title),
                 )
                 .children(metadata)
                 .when(inline_metadata, |header| header.child(div().flex_1()))
@@ -465,8 +574,7 @@ fn frame_with_heading(
         .relative()
         .role(Role::Group)
         .aria_label(title.clone())
-        .w(px(width))
-        .max_w_full()
+        .map(|frame| if width.is_finite() { frame.w(px(width)).max_w_full() } else { frame.w_full() })
         .min_w_0()
         .overflow_hidden()
         .rounded(px(10.))
@@ -557,11 +665,23 @@ impl VisualMotion {
 }
 
 #[derive(Clone, Default)]
-struct MotionProgress(Rc<Cell<Option<Sample>>>);
+struct MotionProgress(Rc<Cell<MotionSample>>);
+
+#[derive(Clone, Copy, Default)]
+enum MotionSample {
+    #[default]
+    Settled,
+    Pending,
+    Sample(Sample),
+}
 
 impl MotionProgress {
     fn at(&self, cue: Cue) -> f32 {
-        self.0.get().map_or(1., |sample| sample.progress(cue))
+        match self.0.get() {
+            MotionSample::Settled => 1.,
+            MotionSample::Pending => 0.,
+            MotionSample::Sample(sample) => sample.progress(cue),
+        }
     }
 }
 
@@ -615,26 +735,44 @@ impl RenderOnce for HoverFrame {
             (
                 crate::theme::HoverFade::default(),
                 cx.focus_handle(),
-                Entrance::default(),
                 Rc::new(Cell::new(false)),
+                CardAnchor::default(),
             )
         });
-        let visible = fade.read(cx).3.clone();
+        let visible = fade.read(cx).2.clone();
+        let anchor = fade.read(cx).3.clone();
         let focus = fade.read(cx).1.clone();
         let held = focus.contains_focused(window, cx) || window.last_input_was_touch();
-        let (opacity, progress, replay) = fade.update(cx, |(hover, _, entrance, _), cx| {
-            let opacity = hover.opacity(held || hover.hovered, window, cx);
-            let Some(motion) = self.motion.as_ref() else { return (opacity, 1., 0.) };
-            let visible = visible.get();
-            cx.default_global::<TranscriptMotion>().0.begin(
-                motion.key.clone(), entrance, visible, motion.historical,
-            );
-            let sample = entrance.sample(motion.end_ms, visible, motion.lite, motion.streaming, window, cx);
-            motion.progress.0.set(Some(sample));
-            let progress = if motion.staged_cues { 1. } else { sample.progress(motion.cue) };
-            (opacity, progress, sample.replay_degrees())
+        let opacity = fade.update(cx, |(hover, ..), cx| hover.opacity(held || hover.hovered, window, cx));
+        let entrance = self.motion.as_ref().map(|motion| {
+            occurrence_state(window, cx, "visual-entrance", Some(motion.key.clone()), || (Entrance::default(), false))
         });
-        let body = if progress < 1. {
+        let (progress, replay) = self.motion.as_ref().zip(entrance.as_ref()).map_or((1., 0.), |(motion, state)| {
+            state.update(cx, |(entrance, presented), cx| {
+                let visible = visible.get();
+                let skip = motion.lite || cx.reduce_motion();
+                if !*presented && !visible && !motion.historical && !skip {
+                    motion.progress.0.set(MotionSample::Pending);
+                    return (0., 0.);
+                }
+                cx.default_global::<TranscriptMotion>().0.begin(
+                    motion.key.clone(), entrance, visible, *presented || motion.historical || skip,
+                );
+                *presented = true;
+                let sample = entrance.sample(motion.end_ms, visible, motion.lite, motion.streaming, window, cx);
+                motion.progress.0.set(MotionSample::Sample(sample));
+                let progress = if motion.staged_cues { 1. } else { sample.progress(motion.cue) };
+                (progress, sample.replay_degrees())
+            })
+        });
+        let trace_key = self.motion.as_ref().filter(|_| trace_blocks()).map(|motion| {
+            (
+                motion.key.clone(),
+                matches!(motion.progress.0.get(), MotionSample::Pending),
+                motion.progress.at(motion.cue),
+            )
+        });
+        let body = if self.motion.is_some() {
             div().opacity(progress).child(self.body).into_any_element()
         } else {
             self.body
@@ -643,8 +781,7 @@ impl RenderOnce for HoverFrame {
             self.actions
                 .track_focus(&focus)
                 .opacity(opacity)
-                .when_some(self.motion.filter(|_| self.replay), |actions, motion| {
-                    let state = fade.clone();
+                .when_some(self.motion.zip(entrance).filter(|_| self.replay), |actions, (motion, state)| {
                     actions.child(
                         Button::new("replay-block").cursor_pointer()
                             .size(px(22.))
@@ -656,7 +793,8 @@ impl RenderOnce for HoverFrame {
                             .accessibility_label(tr("Replay visual"))
                             .tooltip(tr("Replay"))
                             .on_click(move |_, window, cx| {
-                                state.update(cx, |(_, _, entrance, _), cx| {
+                                state.update(cx, |(entrance, presented), cx| {
+                                    *presented = true;
                                     cx.default_global::<TranscriptMotion>().0.restart(motion.key.clone(), entrance);
                                 });
                                 window.refresh();
@@ -665,10 +803,19 @@ impl RenderOnce for HoverFrame {
                 })
                 .children(self.trailing_action);
         let frame = self.frame.on_hover(move |hovered, window, cx| {
-            fade.update(cx, |(motion, _, _, _), _| motion.hovered = *hovered);
+            fade.update(cx, |(motion, ..), _| motion.hovered = *hovered);
             window.refresh();
-        }).child(canvas(move |bounds, window, _| {
+        })
+        .on_mouse_down(gpui::MouseButton::Left, {
+            let anchor = Rc::downgrade(&anchor);
+            move |event, window, cx| Desktop::note_card_press(event.position, anchor.clone(), window, cx)
+        })
+        .child(canvas(move |bounds, window, _| {
+            anchor.set(bounds);
             let shown = block_motion::visible(bounds, window.content_mask().bounds);
+            if let Some((key, pending, cue)) = &trace_key {
+                eprintln!("block-frame key={key:?} shown={shown} pending={pending} opacity={progress} cue={cue} bounds={bounds:?}");
+            }
             if visible.replace(shown) != shown {
                 window.request_animation_frame();
             }
@@ -762,7 +909,6 @@ fn tone(p: Palette, name: &str) -> (Hsla, Hsla) {
 
 fn muted(p: Palette, value: impl Into<gpui::SharedString>) -> Div {
     div()
-        .text_size(px(13.))
         .text_color(p.muted)
         .child(value.into())
 }
@@ -770,9 +916,28 @@ fn muted(p: Palette, value: impl Into<gpui::SharedString>) -> Div {
 // Muted text the reader can select and copy, as any text in a web block.
 fn muted_copy(p: Palette, id: impl Into<ElementId>, value: impl Into<gpui::SharedString>) -> Div {
     div()
-        .text_size(px(13.))
         .text_color(p.muted)
         .child(gpui_base::SelectableText::new(id, value))
+}
+
+fn inline_text(p: Palette, id: impl Into<ElementId>, value: String) -> impl IntoElement {
+    crate::conversation::markdown_view(id, value, p, 1.)
+        .image_source(|_| gpui::ImageSource::Custom(std::sync::Arc::new(|_, _| None)))
+        .on_link_click(|url, _, window, cx| {
+            if let Some(root) = window.root::<gpui_component::Root>().flatten()
+                && let Ok(desktop) = root.read(cx).view().clone().downcast::<Desktop>()
+                && crate::conversation::open_app_link(url, &desktop.downgrade(), window, cx)
+            {
+                return;
+            }
+            if ["http://", "https://", "mailto:"].iter().any(|scheme| url.starts_with(scheme)) {
+                cx.open_url(url);
+            }
+        })
+}
+
+fn muted_inline(p: Palette, id: impl Into<ElementId>, value: String) -> Div {
+    div().text_color(p.muted).child(inline_text(p, id, value))
 }
 
 fn tag(p: Palette, value: impl Into<gpui::SharedString>, kind: &str) -> Div {

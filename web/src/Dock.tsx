@@ -1,18 +1,20 @@
 import { tr } from './i18n.ts';
 import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { commanderRow, folderTabs, setPalette, useStore } from './store.ts';
+import { folderTabs, setPalette, useStore } from './store.ts';
+import { useAccountPast } from './historyAccount.ts';
 import { openSession, showStart } from './socket.ts';
-import { COMMANDER_KEY, closeSession, isBusy, newKey, openCommander, openNew, renameSession, resumeKey, resumeSession } from './actions.ts';
-import { getPref, setCommanderTab, setPref, usePins, usePref } from './prefs.ts';
+import { closeSession, isBusy, newKey, openNew, renameSession, resumeKey, resumeSession } from './actions.ts';
+import { getPref, setPref, usePins, usePref } from './prefs.ts';
 import { Chev, ChevLeft, ProviderTag, RenameInput, XIcon, ago, baseName, useArm, useEscape } from './bits.tsx';
 import { HistIcon, SessionMenu, type MenuTarget } from './SessionMenu.tsx';
-import { FolderChip, FolderIcon, TermIcon, needsYou, subLabel, termState, termTone } from './DockFolders.tsx';
+import { FolderChip, FolderIcon, TermIcon, needsYou, sidebarOwner, subLabel, termState, termTone } from './DockFolders.tsx';
 import { activityOf } from './led.tsx';
 import { useNarrow } from './narrow.ts';
 import { heavy } from './perf.ts';
 import { useLayoutVars } from './layoutVars.ts';
 import { ColorDot, SessionTile } from './sessionColor.tsx';
+import { atBackground, backgroundTitle } from './bgWork.ts';
 import { TabPhone } from './Remote.tsx';
 import { terminalName, useTerminal } from './terminal.ts';
 import { ChunkGuard } from './Stale.tsx';
@@ -63,7 +65,7 @@ const TERM_MAX = 3;
 
 // A top tab shows its state only by the robot, so screen readers get it as text.
 function TabState({ x }: { x: SessionSummary }) {
-  const st = needsYou(x) ? tr('needs you') : x.state === 'working' ? tr('working') : x.state === 'done' ? tr('finished##session') : null;
+  const st = needsYou(x) ? tr('needs you') : x.state === 'working' ? tr('working') : x.state === 'done' ? tr('finished##session') : atBackground(x) ? backgroundTitle(x) : null;
   const notes = x.linkUnread ? tr(x.linkUnread > 1 ? '{n} new link notes' : '{n} new link note', { n: x.linkUnread }) : null;
   const all = [st, notes].filter(Boolean).join(', ');
   return all && <span className="sr">, {all}</span>;
@@ -312,12 +314,6 @@ function useDwellDim(ref: React.RefObject<HTMLElement | null>, dimRef: React.Ref
 const ListIcon = () => (
   <svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"><path d="M2 3.5h9M2 6.5h9M2 9.5h6" /></svg>
 );
-// A hub with three spokes: one session watching the others.
-const CommanderIcon = () => (
-  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" aria-hidden="true">
-    <circle cx="7" cy="7" r="2" /><path d="M7 5V1.8M8.7 8l2.8 1.6M5.3 8 2.5 9.6" /><circle cx="7" cy="1.6" r=".6" /><circle cx="11.9" cy="9.9" r=".6" /><circle cx="2.1" cy="9.9" r=".6" />
-  </svg>
-);
 const PlusIcon = () => (
   <svg width="12" height="12" viewBox="0 0 12 12"><path d="M6 1.5v9M1.5 6h9" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
 );
@@ -364,7 +360,7 @@ function SessionsSheet({ open, past, current, onPick, onNew, onAll, onMenu }: Sh
               key={r.id} type="button" className="ss-row" aria-current={r.id === current ? 'page' : undefined} title={r.name}
               onClick={() => onPick(r.id, false)} onContextMenu={(e) => onMenu(e, r.id, false)}
             >
-              <SessionTile id={r.id} state={r.state} needsYou={r.needsYou} background={r.background} />
+              <SessionTile id={r.id} state={r.state} needsYou={r.needsYou} background={atBackground(r)} bgTitle={backgroundTitle(r)} />
               <span className="ss-n">{r.name}</span>
               <ProviderTag p={r.provider} />
               <span className={`ss-st${need ? ' need' : ''}`}>{tr(need ? 'needs you' : r.state === 'working' ? 'working' : ago(r.lastActive))}</span>
@@ -426,13 +422,9 @@ function useHoverIntent(ref: React.RefObject<HTMLElement | null>, off: boolean) 
 
 export function Dock() {
   const roster = useStore(folderTabs);
-  const commander = useStore(commanderRow);
-  // While the Commander is off its entry is hidden; Settings turns it on.
-  const commanderOff = !useStore((s) => s.commanderOn);
   const dockOrder = useStore((s) => s.dockOrder);
   const recent = useStore((s) => s.recent);
   const current = useStore((s) => s.current);
-  const past = useStore((s) => s.past);
   const picked = useStore((s) => s.folder);
   const pending = useStore((s) => s.pendingOpen);
   const groups = useStore((s) => s.groups);
@@ -451,16 +443,7 @@ export function Dock() {
   const narrow = useNarrow();
   const [sheetWanted, setSheet] = useState(false);
   const sheet = narrow && sheetWanted;
-  // The commander's tab hides the dock (styles.css, :root[data-cmdr]); Back to sessions is its one way out on the left.
-  const onCmdr = !!commander && commander.id === current;
-  const leaveCommander = () => {
-    // recent holds only this window's picks, so after a reload any open tab stands in.
-    const to = recent.find((id) => id !== current && roster.some((r) => r.id === id)) ?? roster[0]?.id;
-    if (to) openSession(to);
-    else showStart();
-  };
-  useLayoutEffect(() => setCommanderTab(onCmdr), [onCmdr]);
-  const canSide = !narrow && !onCmdr;
+  const canSide = !narrow;
   const mode = usePref('dockMode');
   const side = canSide && mode === 'side';
   // The large sidebar replaces the rail and pushes the chat; while its edge moves (live) both are shown.
@@ -487,7 +470,11 @@ export function Dock() {
   useDwellDim(ref, dimRef, side, !large);
 
   // The dock lists one folder: open sessions there first, then its most recent past ones.
-  const folder = picked ?? roster.find((r) => r.id === current)?.cwd ?? null;
+  const selected = roster.find((r) => r.id === current);
+  const anchor = (large || live ? sidebarOwner(roster, selected) : undefined) ?? selected;
+  const folder = picked ?? anchor?.cwd ?? null;
+  const folderAccount = anchor?.accountId ?? 'main';
+  const past = useAccountPast(folderAccount);
   const panelFolder = useMemo(() => {
     if (!folder) return folder;
     const repos = new Map<string, string>();
@@ -528,7 +515,7 @@ export function Dock() {
     ? roster.some((r) => r.cwd === folder && !shown.includes(r)) || folderPast.length > pastShown.length
     : roster.length > shown.length;
 
-  // Opening a session hands the dock back to that session's folder.
+  // Opening a session clears the manually picked folder.
   useEffect(() => {
     if (useStore.getState().folder) useStore.setState({ folder: null });
   }, [current]);
@@ -645,12 +632,9 @@ export function Dock() {
   const tipFixed: Record<string, [string, string?]> = {
     fchip: [folder ? baseName(folder) : 'Folders', 'Switch folder or session'], all: ['All sessions', inFolder], new: ['New session', inFolder],
     xp: ['Expand', 'Tab details and sub-sessions'], mode: ['Tabs on top'],
-    cmdr: ['Commander', commander ? subLabel(commander) : 'Oversees your other sessions'],
   };
-  const commanderBusy = !!commander && (commander.state === 'working' || commander.background);
-  const commanderLabel = commander ? tr('Commander, {state}', { state: tr(subLabel(commander)) }) : tr('Open the commander session');
   const tipText = tip ? tipFixed[tip] : undefined;
-  const tone = (r: SessionSummary) => (needsYou(r) ? ' needs' : r.state === 'done' ? ' done' : '');
+  const tone = (r: SessionSummary) => (needsYou(r) ? ' needs' : r.stuck ? ' stuck' : r.state === 'done' ? ' done' : '');
   // A main session's sub-sessions, open or closed; the rail shows only their count.
   const kidsOf = new Map(groups.map((g) => [g.main.id, g.children.length]));
   const kids = (r: SessionSummary) => kidsOf.get(r.id) ?? 0;
@@ -666,12 +650,11 @@ export function Dock() {
   return (
     <>
       <i className={`dock-room${side ? ' rail' : ''}`} ref={roomEl} aria-hidden="true"></i>
-      {onCmdr && <button type="button" className="cmd-back" aria-label={tr("Back to sessions")} title={tr("Back to sessions")} onClick={leaveCommander}><ChevLeft /></button>}
       {side && (large || live) && (
         <nav className="dpanel" ref={panelEl} aria-label={tr("Sessions")}>
           <i className="dock-shell s3" aria-hidden="true"><b className="m"></b><b className="l"></b><b className="r"></b></i>
           <div className="dp-head">
-            {folder && panelChip && <FolderChip folder={folder} displayFolder={panelFolder ?? folder} />}
+            {folder && panelChip && <FolderChip folder={folder} displayFolder={panelFolder ?? folder} account={folderAccount} />}
             {folder && !panelChip && (
               <span className="tab fchip-tab" aria-hidden="true">
                 <FolderIcon /><span className="fnm">{baseName(panelFolder ?? folder)}</span>
@@ -680,15 +663,6 @@ export function Dock() {
             )}
             {!folder && <b className="dp-title">{tr("Sessions")}</b>}
             <span className="dp-hacts">
-              {!commanderOff && (
-                <button
-                  type="button" className="dp-ib cmdr" data-k="cmdr" aria-label={commanderLabel} title={tr("Commander")} aria-current={commander?.id === current ? 'page' : undefined}
-                  data-busy={commanderBusy ? '' : undefined} aria-busy={pending === COMMANDER_KEY || undefined} onClick={openCommander}
-                >
-                  {pending === COMMANDER_KEY ? <span className="g spin"></span> : <CommanderIcon />}
-                  {commander && needsYou(commander) && <i className="flag"></i>}
-                </button>
-              )}
               <button
                 type="button" className="dp-ib" data-k="new" aria-label={folder ? tr('New session in {folder}', { folder: baseName(folder) }) : tr('New session')} title={tr("New session")}
                 aria-busy={newPending || undefined} onClick={newSession}
@@ -701,7 +675,7 @@ export function Dock() {
           <ChunkGuard>
             <Suspense fallback={<div className="dp-list"></div>}>
               <DockPanel
-                folder={panelFolder} past={folderPast} term={termShown} current={current} pending={pending} menuId={menu?.id ?? null} editing={editing} armed={armed}
+                folder={panelFolder} account={folderAccount} past={folderPast} term={termShown} current={current} pending={pending} menuId={menu?.id ?? null} editing={editing} armed={armed}
                 curPattern={curPattern} onPick={pick} onMenu={onMenu} onClose={tryClose} onAux={onAux} onRenamed={renamed}
               />
             </Suspense>
@@ -729,26 +703,10 @@ export function Dock() {
         {folder && !panelChip && (
           <FolderChip folder={folder} side={side} />
         )}
-        {!commanderOff && <button
-          className="tab cmdr" data-k="cmdr" aria-label={commanderLabel} title={side ? undefined : tr('Commander')} aria-current={commander?.id === current ? 'page' : undefined}
-          data-busy={commanderBusy ? '' : undefined} data-arm={commander && armed === commander.id ? '' : undefined} aria-busy={pending === COMMANDER_KEY || undefined}
-          onClick={openCommander} onAuxClick={commander ? (e) => onAux(e, commander.id) : undefined} onMouseDown={(e) => e.button === 1 && e.preventDefault()}
-        >
-          {pending === COMMANDER_KEY ? <span className="g spin"></span> : <CommanderIcon />}
-          <span className="nm">{tr("Commander")}</span>
-          {commander && needsYou(commander) && <i className="flag"></i>}
-          {commander && armed === commander.id && <span className="arm-tip" role="status">{tr("Stop and close? Click again")}</span>}
-          {commander && (
-            <span
-              className="tx" aria-hidden="true" title={tr(armed === commander.id ? 'Click again to stop it and close' : 'Close')}
-              onClick={(e) => { e.stopPropagation(); tryClose(commander.id); }}
-            ><XIcon /></span>
-          )}
-        </button>}
         {shown.map((x) =>
           x.id === editing && !railGone ? (
             <div key={x.id} className="tab editing" data-id={x.id} data-k={x.id} aria-current={x.id === current ? 'page' : undefined}>
-              <SessionTile id={x.id} state={x.state} needsYou={x.needsYou} background={x.background} pattern={x.id === current ? curPattern : undefined} />
+              <SessionTile id={x.id} state={x.state} needsYou={x.needsYou} background={atBackground(x)} pattern={x.id === current ? curPattern : undefined} />
               <RenameInput className="nm" value={x.name} onDone={(name) => renamed(x.id, name)} />
             </div>
           ) : (
@@ -759,7 +717,7 @@ export function Dock() {
               onClick={() => (narrow && x.id === current ? setSheet(!sheet) : pick(x.id))}
               onContextMenu={(e) => onMenu(e, x.id)} onAuxClick={(e) => onAux(e, x.id)} onMouseDown={(e) => e.button === 1 && e.preventDefault()}
             >
-              <SessionTile id={x.id} state={x.state} needsYou={x.needsYou} background={x.background} pattern={x.id === current ? curPattern : undefined} notes={x.linkUnread} />
+              <SessionTile id={x.id} state={x.state} needsYou={x.needsYou} background={atBackground(x)} bgTitle={backgroundTitle(x)} pattern={x.id === current ? curPattern : undefined} notes={x.linkUnread} />
               <span className="nm" dir="auto">{x.name}</span>
               <TabState x={x} />
               {side && kids(x) > 0 && (

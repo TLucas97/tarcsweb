@@ -3,7 +3,8 @@ import { config, type Language } from './config.ts';
 let scoped: Language | null = null;
 
 // The language of text written for a model: the one in Settings, or a live CLI's while inLanguage runs.
-export const modelLanguage = () => scoped ?? config.language;
+export const modelLanguage = () => scoped ?? config.agentLanguage;
+export const forModel = <T>(by: Record<Language, T>): T => by[modelLanguage()];
 
 // Text for a model in both languages. Call it when the text is sent or a tool server is built, never into a constant.
 export const say = (en: string, pt: string) => (modelLanguage() === 'pt-BR' ? pt : en);

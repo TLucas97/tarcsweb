@@ -105,6 +105,8 @@ type ProcessOptions = {
   cap?: number;
   preserveHead?: boolean;
   onStdout?: (chunk: string) => Promise<void>;
+  // Sees every stdout and stderr chunk as it arrives, for a live log.
+  tee?: (chunk: string) => void;
 };
 
 class Capture {
@@ -145,7 +147,7 @@ class Capture {
 }
 
 export async function runProcess(file: string, args: string[], options: ProcessOptions) {
-  const { cwd, signal, timeout, stdin, env, cap = OUTPUT_CAP, onStdout } = options;
+  const { cwd, signal, timeout, stdin, env, cap = OUTPUT_CAP, onStdout, tee } = options;
   const stdout = new Capture(cap, options.preserveHead);
   const stderr = new Capture(cap);
   let interrupted = signal.aborted;
@@ -206,6 +208,7 @@ export async function runProcess(file: string, args: string[], options: ProcessO
         }, timeout);
         signal.addEventListener('abort', stop, { once: true });
         child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+          tee?.(chunk);
           if (onStdout) {
             child.stdout?.pause();
             // Chained so a chunk Node emits while paused never runs beside the previous one.
@@ -215,7 +218,10 @@ export async function runProcess(file: string, args: string[], options: ProcessO
             }).finally(() => { child.stdout?.resume(); });
           } else stdout.append(chunk);
         });
-        child.stderr?.setEncoding('utf8').on('data', (chunk: string) => stderr.append(chunk));
+        child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+          tee?.(chunk);
+          stderr.append(chunk);
+        });
         child.stdin?.on('error', () => {});
         child.stdin?.end(stdin);
         child.on('error', (cause) => { error = cause.message; });
@@ -470,7 +476,7 @@ async function grepFiles(input: Record<string, unknown>, cwd: string, signal: Ab
   return { isError: false, data: { output, truncated } };
 }
 
-export async function execute(call: InnerCall, cwd: string, signal: AbortSignal, pathAllowed?: SearchPathFilter, env?: NodeJS.ProcessEnv): Promise<ToolOutput> {
+export async function execute(call: InnerCall, cwd: string, signal: AbortSignal, pathAllowed?: SearchPathFilter, env?: NodeJS.ProcessEnv, tee?: (chunk: string) => void): Promise<ToolOutput> {
   const { input, tool } = normalize(call, cwd);
   try {
     if (signal.aborted && tool !== 'Bash') return failure(tool, interruptedText());
@@ -483,7 +489,7 @@ export async function execute(call: InnerCall, cwd: string, signal: AbortSignal,
         if (typeof input.command !== 'string' || !input.command.trim()) return failure(tool, say('A Bash command is required.', 'Falta o comando Bash.'));
         const timeout = (input.timeout as number | undefined) ?? 120_000;
         if (!SHELL) return failure(tool, say('No POSIX shell found. Install Git for Windows, or set CLAUDE_CODE_GIT_BASH_PATH to its bash.exe.', 'Nenhum shell POSIX encontrado. Instale o Git for Windows ou defina CLAUDE_CODE_GIT_BASH_PATH com o bash.exe dele.'));
-        const result = await runProcess(SHELL, ['-c', input.command], { cwd, signal, timeout, env });
+        const result = await runProcess(SHELL, ['-c', input.command], { cwd, signal, timeout, env, tee });
         const message = result.error ?? (result.timedOut ? say('Command timed out.', 'O comando passou do tempo.') : result.interrupted ? say('Command interrupted.', 'Comando interrompido.') : '');
         return {
           isError: result.exitCode !== 0 || result.interrupted,

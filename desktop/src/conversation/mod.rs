@@ -3,17 +3,21 @@ mod activity;
 mod advisor;
 mod find;
 mod handoff;
-mod images;
+pub(crate) mod images;
 pub(crate) mod local_time;
-mod markdown;
+pub(crate) mod markdown;
+mod pairing;
+pub(crate) use pairing::PairDraftEditors;
 mod memory;
 mod notes;
 mod notices;
 mod practice;
 mod reading;
+mod receipt;
 mod recovery;
 mod rows;
 mod scroll;
+mod shown;
 mod stretch;
 mod robot_director;
 mod working;
@@ -50,7 +54,6 @@ use gpui::{
 use gpui_component::{
     ActiveTheme as _, Disableable as _, IconName, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    menu::{DropdownMenu as _, PopupMenuItem},
 };
 use markdown::browser_url;
 use rows::{Activity, Tool};
@@ -61,6 +64,11 @@ use std::{
 };
 
 type PermissionVisibility = Rc<RefCell<Vec<(i64, crate::shell::VisiblePermission)>>>;
+
+// The cards under the transcript (group note, narrow working, handoff): 8px between them. The last reply's action row
+// leaves about 50px above; FOOTER_BELOW plus the 30px working slot leaves 40px below (measured, round 4).
+const FOOTER_GAP: f32 = 8.;
+const FOOTER_BELOW: f32 = 10.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplyListen {
@@ -266,6 +274,8 @@ impl Desktop {
     ) -> AnyElement {
         let row_entity = cx.entity();
         let palette = self.palette;
+        // No list this frame (start page, practice, loading) means no fades; the list's layout sets them again.
+        self.conversation_scroll.edges.set([None, None]);
         if self.can_write() && !self.conversation_scroll.queued_visual_reports.is_empty() {
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
@@ -296,6 +306,11 @@ impl Desktop {
         if total != measured {
             self.list.splice(row_count.min(measured)..measured, total - row_count);
         }
+        for id in transcript.refolded.take() {
+            if let Some(index) = transcript.lookup(Kind::Tool, &id) {
+                self.list.remeasure_items(index..index + 1);
+            }
+        }
         let pt_br = crate::i18n::pt_br();
         if self.conversation_scroll.pt_br.replace(pt_br) != pt_br {
             self.list.remeasure_items(0..total);
@@ -311,8 +326,23 @@ impl Desktop {
             return practice;
         }
         let show_latest = self.conversation_scroll.updates_held || self.latest_is_far();
-        let show_footer = !self.latest_is_far();
-        let compact_tail = self.heads_up_capture_open();
+        let show_footer = self.show_footer();
+        let footer_cards: Vec<AnyElement> = if show_footer {
+            [
+                self.render_group_notes(cx).map(IntoElement::into_any_element),
+                narrow.then(|| self.render_working(true, cx)).flatten().map(IntoElement::into_any_element),
+                self.render_handoff(cx).map(IntoElement::into_any_element),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        } else {
+            Vec::new()
+        };
+        // Footer cards sit between the list and the working strip, so the list's tail room for that strip goes unused.
+        let compact_tail = self.heads_up_capture_open() || !footer_cards.is_empty();
+        let bottom_padding = self.conversation_scroll.room.max(if compact_tail { px(12.) } else { scroll::BOTTOM_INSET });
+        self.conversation_scroll.bottom_padding.set(bottom_padding);
         let card_width = width;
         let announcement = transcript.announcement.clone();
         let session = self.store.selected();
@@ -358,7 +388,6 @@ impl Desktop {
                     }
                 }),
             )
-            .on_scroll(cx.listener(Self::scroll_conversation_gutter))
             .capture_action(cx.listener(|app, _: &gpui_component::input::SelectAll, window, cx| {
                 app.refresh_transcript_selection(None, window, cx);
                 cx.propagate();
@@ -401,6 +430,7 @@ impl Desktop {
                     )
                 },
             )
+            .children(self.render_conversation_notices(narrow, cx))
             .when(total == 0, |element| {
                 if self.opening.is_none() && self.store.connected() {
                     return element.child(if let Some(session) = session {
@@ -510,45 +540,35 @@ impl Desktop {
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .pb(self.conversation_scroll.room.max(if compact_tail { px(12.) } else { scroll::BOTTOM_INSET })),
+                            .pb(bottom_padding),
                         )
                         .child({
-                            // Carbon's backdrop is not one colour, so its fades reuse the backdrop's pixels.
-                            let carbon = (palette.appearance == crate::theme::Appearance::Carbon)
-                                .then(|| self.parts.carbon.clone());
-                            gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+                            // The shell paints these bands from the backdrop (Parts::edge_fades), after this part.
+                            let edges = self.conversation_scroll.edges.clone();
+                            gpui::canvas(move |bounds, _, _| {
                                 let top = px(72.).min(bounds.size.height / 3.);
-                                let bottom = if compact_tail { px(20.) } else { scroll::BOTTOM_INSET + px(8.) };
-                                for (size, y, angle) in [
-                                    (top, bounds.top(), 180.),
-                                    (bottom, bounds.bottom() - bottom, 0.),
-                                ] {
-                                    let band = gpui::Bounds {
-                                        origin: gpui::point(bounds.left(), y),
-                                        size: gpui::size(bounds.size.width, size),
-                                    };
-                                    if carbon.as_ref().is_some_and(|carbon| carbon.paint_fade(band, angle == 180., window)) {
-                                        continue;
-                                    }
-                                    let fade = gpui::linear_gradient(
-                                        angle,
-                                        gpui::linear_color_stop(palette.bg, 0.),
-                                        gpui::linear_color_stop(palette.bg.opacity(0.), 1.),
-                                    );
-                                    window.paint_quad(gpui::fill(band, fade));
-                                }
-                            })
+                                let bottom = if compact_tail { px(20.) } else { scroll::BOTTOM_FADE };
+                                let band = |y, height| gpui::Bounds::new(gpui::point(bounds.left(), y), gpui::size(bounds.size.width, height));
+                                edges.set([
+                                    Some(crate::theme::fades::Edge { band: band(bounds.top(), top), opaque_top: true }),
+                                    Some(crate::theme::fades::Edge { band: band(bounds.bottom() - bottom, bottom), opaque_top: false }),
+                                ]);
+                            }, |_, _, _, _| {})
                             .absolute()
                             .inset_0()
                         })
                 )
             })
-            .when(show_footer, |el| {
-                el.children(self.render_group_notes(cx))
-                    .children(narrow.then(|| self.render_working(true, cx)).flatten())
-                    .children(self.render_handoff(cx))
+            .when(!footer_cards.is_empty(), |el| {
+                let footer = self.conversation_scroll.footer.clone();
+                el.child(
+                    div().relative().flex_none().flex().flex_col().gap(px(FOOTER_GAP)).pb(px(FOOTER_BELOW))
+                        .children(footer_cards)
+                        .child(gpui::canvas(move |bounds, _, _| {
+                            footer.set((footer.get().0, bounds.size.height));
+                        }, |_, _, _, _| {}).absolute().inset_0()),
+                )
             })
-            .children(self.render_conversation_notices(narrow, cx))
             .children((total > 0).then(|| self.conversation_navigation(show_latest, cx)).flatten())
             .children(self.reading_chip(cx).map(|chip| {
                 gpui::deferred(div()
@@ -577,6 +597,9 @@ impl Desktop {
                         }
                     }),
             )
+            // In the chat, so a linked session's new ask is heard even with the Linked tab closed.
+            .children(session.filter(|session| !crate::panels::pairing::controls(session).is_empty())
+                .map(|session| self.linked_announcement(session)))
             .into_any_element()
     }
 
@@ -655,8 +678,7 @@ impl Desktop {
 
     fn render_fresh_conversation(&self, session: &crate::protocol::SessionSummary) -> AnyElement {
         let p = self.palette;
-        // Web `.conv` bottom adds --hh: the greeting ends above the heads-ups, not behind them.
-        div().id("fresh-conversation").flex_1().flex().items_end().px(px(16.)).pb(px(8.) + self.transcript_lift.get())
+        div().id("fresh-conversation").flex_1().flex().items_end().px(px(16.)).pb(px(8.))
             .child(div().w_full().max_w(px(640.)).flex().items_center().gap(px(14.))
                 .child(div().flex_none().child(self.start_mascot()))
                 .child(div().min_w_0().flex().flex_wrap().items_baseline().gap(px(5.))
@@ -679,17 +701,18 @@ impl Desktop {
             if session.needs_you || session.state == DockState::Waiting { 0 }
             else if session.state == DockState::Done { 1 }
             else if session.state == DockState::Working { 2 }
-            else if session.background { 3 }
+            else if session.at_background() { 3 }
             else { 4 }
         };
         let mut open: Vec<_> = self.store.roster.iter()
             .filter(|session| self.store.tab_order.contains(&session.id)).collect();
         open.sort_by_key(|session| (status(session), std::cmp::Reverse(session.last_active)));
-        let mut recent: Vec<_> = self.store.past.iter().filter(|session| !session.archived && !open.iter().any(|open| open.id == session.id)).collect();
+        let mut recent: Vec<_> = self.store.past_for_active_account()
+            .filter(|session| !session.archived && !open.iter().any(|open| open.id == session.id)).collect();
         recent.sort_by(|a, b| b.last_modified.total_cmp(&a.last_modified));
         let mut by_folder = std::collections::BTreeMap::new();
         for (cwd, at) in open.iter().map(|s| (&s.cwd, s.last_active as f64))
-            .chain(self.store.past.iter().filter(|s| !s.archived).map(|s| (&s.cwd, s.last_modified)))
+            .chain(self.store.past_for_active_account().filter(|s| !s.archived).map(|s| (&s.cwd, s.last_modified)))
         {
             by_folder.entry(cwd).and_modify(|time: &mut f64| *time = time.max(at)).or_insert(at);
         }
@@ -760,7 +783,8 @@ impl Desktop {
                                 0 => tr("Needs you"),
                                 1 => tr("Finished"),
                                 2 => tr("Working"),
-                                3 => tr("Agents running"),
+                                3 if session.background => tr("Agents running"),
+                                3 => tr("In the background"),
                                 _ => tr("Idle"),
                             };
                             row(session.id.clone(), &session.name, &session.cwd, state.into(),
@@ -774,8 +798,8 @@ impl Desktop {
                             let cwd = cwd.clone();
                             chip((ElementId::from("start-folder"), SharedString::from(cwd.clone())).into())
                                 .icon(IconName::Folder).label(name)
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.open_folder(cwd.clone());
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.open_folder(cwd.clone(), window, cx);
                                     cx.notify();
                                 }))
                         }))
@@ -826,8 +850,8 @@ impl Desktop {
             _ => tr("Jump to latest").into(),
         };
         let shadow_color = match p.appearance {
-            crate::theme::Appearance::Light => gpui::Hsla::from(gpui::rgb(0x3c321e)).opacity(0.55),
-            crate::theme::Appearance::Dark => gpui::black().opacity(0.88),
+            crate::theme::Appearance::Light | crate::theme::Appearance::Mist => gpui::Hsla::from(gpui::rgb(0x3c321e)).opacity(0.55),
+            crate::theme::Appearance::Dark | crate::theme::Appearance::Forest | crate::theme::Appearance::Kanagawa | crate::theme::Appearance::Flexoki | crate::theme::Appearance::Gruvbox | crate::theme::Appearance::Nord => gpui::black().opacity(0.88),
             crate::theme::Appearance::Carbon => gpui::black(),
         };
         let shadow = gpui::BoxShadow::new(px(0.), px(10.), shadow_color)
@@ -910,13 +934,19 @@ impl Desktop {
         {
             return;
         }
-        let delta = -event.delta.pixel_delta(px(16.)).y;
+        let mut delta = -event.delta.pixel_delta(px(20.)).y;
         if delta == px(0.) {
             return;
         }
         self.conversation_scroll.manual_scroll();
+        self.list.pause_following_tail();
+        // At the end, scroll_by starts after the last item instead of at the visible top.
+        if delta < px(0.) && self.list.logical_scroll_top().item_ix == self.list.item_count() {
+            delta -= viewport.size.height - self.conversation_scroll.bottom_padding.get();
+        }
         self.scroll_list_by(delta);
         self.conversation_scrolled(window, cx);
+        self.schedule_history_trim(cx);
         cx.stop_propagation();
         cx.notify();
     }
@@ -1045,6 +1075,7 @@ impl Desktop {
                 Activity::Thought { text, .. } => text.trim().is_empty(),
             });
         let content = match row.kind {
+            Kind::PairDraft | Kind::PairResult => self.render_pair_card(row, index, card_width, entity),
             Kind::User => self.render_user(row, index, card_width, entity, None, cx),
             Kind::Assistant => self.render_reply(row, index, entity, viewport_top, narrow, cx),
             Kind::Tool => match row.activities.as_slice() {
@@ -1089,6 +1120,39 @@ impl Desktop {
                 .children(self.row_time(row))
                 .child(div().flex_1().h(px(1.)).bg(palette.line))
                 .into_any_element(),
+            // Web `.pexit`: a background command that died right after starting, with its log one click away.
+            Kind::Notice if row.summary.as_ref() == "proc-exit" => {
+                let task = row.proc_task.clone();
+                let label = row.text.clone();
+                div()
+                    .id("proc-exit")
+                    .role(Role::Status)
+                    .aria_label(label.clone())
+                    .flex()
+                    .max_w(px(1000.))
+                    .min_h(px(26.))
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(self.text_scale.reading_size(TypeRole::Ui))
+                    .text_color(palette.muted)
+                    .child(gpui_component::Icon::new(gpui_kit_assets::IconName::CircleX).size(px(14.)).text_color(palette.red))
+                    .child(div().min_w_0().truncate().child(label))
+                    .children(self.row_time(row))
+                    .children(task.zip(self.store.current.clone()).map(|(task, session)| {
+                        let title = row.text.clone();
+                        let entity = entity.clone();
+                        action("proc-exit-log", "View log")
+                            .h(px(22.)).px(px(7.)).rounded(px(6.))
+                            .text_size(self.text_scale.reading_size(TypeRole::Meta))
+                            .child(tr("View log"))
+                            .on_click(move |_, window, cx| {
+                                let _ = entity.update(cx, |app, cx| {
+                                    app.open_process_log(session.clone(), task.clone(), title.clone(), window, cx);
+                                });
+                            })
+                    }))
+                    .into_any_element()
+            }
             // Web `.prov-switch.lk-mark`: "Ana unlinked · 17:52", the time in the label's own size and color.
             Kind::Notice if row.summary.as_ref() == "link-mark" => {
                 let label = match row.at.and_then(local_time::clock) {
@@ -1537,6 +1601,8 @@ impl Desktop {
                             .child(self.protect_lens_click()))
                         .child(self.markdown(row, index, entity, text, live))),
             )
+            // Room so the receipt doesn't touch the action row under it.
+            .children(row.receipt.clone().map(|data| div().pb(px(8.)).child(receipt::Receipt { data, palette, size: action_size })))
             .when(
                 capture_hover && self.conversation_scroll.capture_pointer_pending,
                 |reply| {
@@ -1623,7 +1689,6 @@ impl Desktop {
                 let listen = (row.relay.is_none() && self.store.voice_on && !self.lite_mode())
                     .then(|| self.listen_button(current, row, listen_state, entity, cx));
                 let listening = listen.is_some() && matches!(listen_state, ReplyListen::Preparing | ReplyListen::Stop);
-                let branch = self.conversation_branch(row, current, entity, cx);
                 ReplyActions {
                     reply,
                     measure: (raw.clone(), scale),
@@ -1668,7 +1733,6 @@ impl Desktop {
                         .into_any_element(),
                     send,
                     listen,
-                    branch,
                     check,
                 }
                 .into_any_element()
@@ -1829,22 +1893,16 @@ impl Desktop {
                 UserMessageActions {
                     width: column_width.min(px(800.)),
                     via,
+                    paired: details.is_some_and(|user| user.paired),
                     queued,
                     animate,
                     copy: (outgoing.is_none() && !row.text.trim().is_empty())
                         .then(|| row.text.clone().into()),
-                    branch: (outgoing.is_none()
-                        && details.is_some_and(|user| {
-                            !matches!(user.state, Some("Queued" | "Not sent" | "Removed from queue"))
-                        })
-                        && is_prompt_id(&item))
-                        .then(|| self.conversation_branch(row, current, entity, cx))
-                        .flatten(),
                     palette: p,
                     bubble: {
                         let shadow = match p.appearance {
-                            crate::theme::Appearance::Light => gpui::Hsla::from(gpui::rgb(0x3c321e)).opacity(0.06),
-                            crate::theme::Appearance::Dark => gpui::black().opacity(0.096),
+                            crate::theme::Appearance::Light | crate::theme::Appearance::Mist => gpui::Hsla::from(gpui::rgb(0x3c321e)).opacity(0.06),
+                            crate::theme::Appearance::Dark | crate::theme::Appearance::Forest | crate::theme::Appearance::Kanagawa | crate::theme::Appearance::Flexoki | crate::theme::Appearance::Gruvbox | crate::theme::Appearance::Nord => gpui::black().opacity(0.096),
                             crate::theme::Appearance::Carbon => gpui::black().opacity(0.12),
                         };
                         div()
@@ -1912,7 +1970,7 @@ impl Desktop {
                                 let closed = name.unwrap_or(tr("a closed session"));
                                 let label = match origin.role {
                                     SessionOriginRole::Call => tr("From voice call").to_owned(),
-                                    SessionOriginRole::Commander => tr("From commander").to_owned(),
+                                    SessionOriginRole::Commander => tr("From another session").to_owned(),
                                     SessionOriginRole::Approval => {
                                         tr("Asks for auto-approve").to_owned()
                                     }
@@ -2236,7 +2294,7 @@ impl Desktop {
                                                     )
                                                     .child(name.to_owned())
                                                     .tooltip(move |window, cx| {
-                                                        gpui_component::tooltip::Tooltip::new(
+                                                        crate::theme::Tip::new(
                                                             path.clone(),
                                                         )
                                                         .build(window, cx)
@@ -2284,6 +2342,66 @@ impl Desktop {
         if tool.replaced {
             return div().into_any_element();
         }
+        if tool.dup {
+            return self.shown_below(tool, row, index, entity, || self.rich_card(tool, row, index, entity));
+        }
+        self.rich_card(tool, row, index, entity)
+    }
+
+    // An earlier render of a file its turn shows again further down: one muted line; the card mounts only when opened.
+    fn shown_below(
+        &self,
+        tool: &Tool,
+        row: &Row,
+        index: usize,
+        entity: &Entity<Self>,
+        body: impl FnOnce() -> AnyElement,
+    ) -> AnyElement {
+        let key = SharedString::from(format!("shown:{}", tool.id));
+        let open = row.open.contains(&key);
+        let name = shown::shown_name(tool);
+        let label = tr("Shown below");
+        let p = self.palette;
+        let line = disclosure(key, format!("{label} · {name}").into(), open, row, index, entity)
+            .min_w_0()
+            .max_w_full()
+            .px_0()
+            .h(px(23.))
+            .gap(px(8.))
+            .text_color(p.muted)
+            .child(gpui_component::Icon::new(IconName::File).size(px(13.)).text_color(p.muted))
+            .child(div().flex_none().text_size(self.text_scale.reading_size(TypeRole::Ui)).child(label))
+            .when(!name.is_empty(), |line| {
+                line.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(CODE_FONT)
+                        .text_size(self.text_scale.reading_size(TypeRole::Meta))
+                        .text_color(p.faint)
+                        .child(name),
+                )
+            });
+        div()
+            .id((ElementId::from("shown-below"), tool.id.clone()))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(6.))
+            .min_w_0()
+            .max_w_full()
+            .child(line)
+            .when(open, |el| el.child(body()))
+            .into_any_element()
+    }
+
+    fn rich_card(
+        &self,
+        tool: &Tool,
+        row: &Row,
+        index: usize,
+        entity: &Entity<Self>,
+    ) -> AnyElement {
         let context = BlockContext {
             session_id: self.store.current.as_deref().unwrap_or_default(),
             palette: self.palette,
@@ -2342,72 +2460,6 @@ impl Desktop {
                 .text_size(self.text_scale.reading_size(TypeRole::Caption))
                 .text_color(self.palette.muted)
                 .child(text),
-        )
-    }
-
-    fn conversation_branch(
-        &self,
-        row: &Row,
-        session: &str,
-        entity: &Entity<Self>,
-        cx: &App,
-    ) -> Option<AnyElement> {
-        let selected = self.store.selected()?;
-        if !selected.caps.branch {
-            return None;
-        }
-        let user = row.kind == Kind::User;
-        let tooltip = if user {
-            tr("Branch from here: a new tab with this turn and everything before it")
-        } else {
-            tr("Branch from here: a new tab with the conversation up to this reply")
-        };
-        let icon = ConversationIcon(gpui_kit_assets::IconName::GitBranch, px(12.));
-        let button = transcript_action_style(action("branch-row", "Branch from here"), self.palette, cx)
-            .tooltip(tooltip)
-            .disabled(!self.can_write());
-        let button = if user {
-            button.size(px(24.)).px_0().child(icon)
-        } else {
-            button.child(reply_action_content(icon, tr("Branch"), TypeRole::Meta.scaled(self.text_scale.multiplier())))
-        };
-        let item = row.id.to_string();
-        let session_id = session.to_owned();
-        let desktop = entity.downgrade();
-        let branch = move |worktree, cx: &mut App| {
-            let _ = desktop.update(cx, |app, cx| {
-                if app.is_selected(&session_id) && app.can_write() {
-                    app.request(ClientMessage::Branch {
-                        session_id: session_id.clone(),
-                        item: item.clone(),
-                        worktree,
-                    });
-                    cx.notify();
-                }
-            });
-        };
-        if selected.branch.is_none() {
-            return Some(
-                button
-                    .on_click(move |_, _, cx| branch(None, cx))
-                    .into_any_element(),
-            );
-        }
-        Some(
-            button
-                .dropdown_menu(move |menu, _, _| {
-                    let here = branch.clone();
-                    let worktree = branch.clone();
-                    menu.item(
-                        PopupMenuItem::new("Branch here").on_click(move |_, _, cx| here(None, cx)),
-                    )
-                    .item(
-                        PopupMenuItem::new("Branch in a new worktree").on_click(move |_, _, cx| {
-                            worktree(Some(crate::protocol::LiteralBool::<true>), cx)
-                        }),
-                    )
-                })
-                .into_any_element(),
         )
     }
 
@@ -2475,9 +2527,11 @@ impl Desktop {
         use gpui_kit_assets::IconName as Icon;
         let (action_id, label, tooltip, icon) = match state {
             ReplyListen::Listen => ("listen-reply", tr("Listen"), tr("Listen to a spoken summary"), Icon::Volume2),
-            ReplyListen::Preparing => ("prepare-reply", tr("Preparing"), tr("Preparing audio"), Icon::Loader),
+            // The spinner carries the wait and the label stays put, so the button keeps its width.
+            ReplyListen::Preparing => ("prepare-reply", tr("Listen"), tr("Preparing audio"), Icon::Loader),
             ReplyListen::Stop => ("stop-reply", "", tr("Stop and close"), Icon::Square),
-            ReplyListen::Replay => ("replay-reply", tr("Replay"), tr("Listen to a spoken summary"), Icon::Volume2),
+            // Same label as Listen: one word in every state keeps the button one width.
+            ReplyListen::Replay => ("replay-reply", tr("Listen"), tr("Listen to a spoken summary"), Icon::Volume2),
         };
         let icon = if state == ReplyListen::Preparing && self.window_visible && !cx.reduce_motion() {
             gpui_component::spinner::Spinner::new().color(self.palette.faint).with_size(px(12.))
@@ -2493,8 +2547,9 @@ impl Desktop {
                 div().flex().items_center().gap(px(6.))
                     .text_size(self.text_scale.reading_size(TypeRole::Meta))
                     .child(icon)
+                    // Stop shows only its icon; the hidden label keeps that state as wide as the others.
                     .child(div().relative()
-                        .child(div().invisible().child(tr("Preparing")))
+                        .child(div().invisible().child(tr("Listen")))
                         .child(div().absolute().inset_0().child(label))),
             )
             .disabled(row.text.is_empty() || !self.can_write())
@@ -2516,7 +2571,7 @@ impl Desktop {
             });
         // GPUI's keyed tooltip disappears in the same frame as the action it describes.
         button.interactivity().tooltip(move |window, cx| {
-            gpui_component::tooltip::Tooltip::new(tooltip).build(window, cx)
+            crate::theme::Tip::new(tooltip).build(window, cx)
         });
         button
     }
@@ -2587,7 +2642,7 @@ impl Desktop {
             return None;
         }
         let session = self.store.current.as_deref()?;
-        let title = self.store.selected()?;
+        self.store.selected()?;
         let notices: Vec<_> = self
             .store
             .notifications
@@ -2635,16 +2690,6 @@ impl Desktop {
             .unwrap_or(notices[0]);
         Some(notices::NoticeStack {
             session: session.into(),
-            title: title.name.clone().into(),
-            title_font: self.panel_ui.preferences.app_font(),
-            title_controls: px(48.
-                + if title.remote.is_some() { 91. } else { 0. }
-                + self.link_chip_width()
-                + title
-                    .branch
-                    .as_ref()
-                    .map_or(0., |branch| 26. + branch.chars().count() as f32 * 7.)),
-            title_row: self.title_row_bounds.get(),
             below_history: self.opening.is_none()
                 && self.store.active.older.is_some()
                 && self.list.logical_scroll_top().item_ix == 0
@@ -2830,7 +2875,6 @@ struct ReplyActions {
     copy: CopyButton,
     send: DraftText,
     listen: Option<Button>,
-    branch: Option<AnyElement>,
     check: Option<AnyElement>,
     gutter: AnyElement,
     measure: (SharedString, f32),
@@ -2938,7 +2982,6 @@ impl RenderOnce for ReplyActions {
                             .child(CopyButton { state: Some(copy), ..self.copy })
                             .child(self.send)
                             .children(listen)
-                            .children(self.branch)
                             .children(self.check),
                     ),
             )
@@ -2961,10 +3004,10 @@ impl RenderOnce for ReplyActions {
 struct UserMessageActions {
     width: gpui::Pixels,
     via: bool,
+    paired: bool,
     queued: bool,
     animate: bool,
     copy: Option<SharedString>,
-    branch: Option<AnyElement>,
     palette: crate::theme::Palette,
     bubble: gpui::Div,
 }
@@ -2979,8 +3022,15 @@ impl RenderOnce for UserMessageActions {
             .max_w(self.width)
             .when(!self.via, |el| el.flex_row_reverse())
             .when(self.queued, |el| el.flex_wrap())
-            .child(self.bubble);
-        if self.copy.is_none() && self.branch.is_none() {
+            .child(self.bubble)
+            .when(self.paired, |row| {
+                let label = tr("From a paired session");
+                row.child(div().id("paired-message-mark").role(Role::Image).aria_label(label)
+                    .flex_none().flex().items_center().justify_center().w(px(20.)).h(px(24.)).mt(px(8.))
+                    .text_color(self.palette.faint).child(crate::panels::pairing::pair_icon())
+                    .tooltip(move |window, cx| crate::theme::Tip::new(label).build(window, cx)))
+            });
+        if self.copy.is_none() {
             return wrap;
         }
         let focus = window.use_keyed_state("user-actions-focus", cx, |_, cx| cx.focus_handle());
@@ -3010,9 +3060,6 @@ impl RenderOnce for UserMessageActions {
                         state: Some(state),
                         ..copy_button("copy-prompt", "Copy message", text)
                     })
-            }))
-            .children(self.branch.map(|branch| {
-                div().flex_none().mt(px(6.)).opacity(opacity).child(branch)
             }))
     }
 }

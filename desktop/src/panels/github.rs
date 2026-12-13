@@ -729,6 +729,10 @@ impl Desktop {
                 let _ = this.update(cx, |app, cx| app.github_sync(cx));
             });
         }
+        // The saved tab can be Metrics at launch; the first messages after connecting load it.
+        if self.panel == PanelId::Metrics {
+            self.metrics_sync();
+        }
     }
 
     /// A closed socket never answers what was sent on it (main's store.ts dropGhActs): actions end with the web's
@@ -778,6 +782,8 @@ impl Desktop {
 
     /// Loads on open, after a switch or reconnect, refreshes on agent activity and keeps the poll armed.
     pub(crate) fn github_sync(&mut self, cx: &mut Context<Self>) {
+        // The same moments (session switch, reconnect, tab shown) reload the Metrics pane when it is the one open.
+        self.metrics_sync();
         let session = self.gh_session().map(str::to_owned);
         let (Some(session), true) = (session, self.gh_live()) else {
             // Closed, hidden or offline: the next open loads again, as the web does on each return.
@@ -1013,7 +1019,7 @@ impl Desktop {
             } else {
                 kit::primary_button("confirm-ok", c.action.clone(), palette, cx)
             };
-            kit::compact_frame(dialog, 460., palette, window)
+            kit::compact_frame(dialog, 460., palette, window, cx)
                 .overlay_closable(false)
                 .on_ok(move |_, _, cx| {
                     let _ = this.update(cx, |app, cx| {
@@ -1220,7 +1226,7 @@ impl Desktop {
                         .role(Role::MenuItem)
                         .aria_label(b.name.clone())
                         .when(current, |d| d.bg(p.soft))
-                        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                        .tooltip(move |window, cx| crate::theme::Tip::new(tip.clone()).build(window, cx))
                         .child(
                             div()
                                 .flex()
@@ -1365,7 +1371,7 @@ impl Desktop {
         let shown = self.gh_shown_kind();
         let detail = wide && shown == GhKind::Changes;
         let head = self.gh_head(&state, wide, cx);
-        let lists = self.gh_lists(&state, shown, wide, cx);
+        let lists = self.gh_lists(&state, shown, wide, wide_window, cx);
         if wide {
             // .ghp-in.wide: 300px | minmax(380px,460px) | 1fr (styles.css:1040-1041)
             return root
@@ -1450,7 +1456,7 @@ impl Desktop {
                         .cursor_pointer()
                         .tooltip({
                             let tip = trf("{name} · open on GitHub", &[("name", &format!("{}/{}", repo.owner, repo.name))]);
-                            move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                            move |window, cx| crate::theme::Tip::new(tip.clone()).build(window, cx)
                         })
                         .on_click(move |_, _, cx| cx.open_url(&url))
                         .child(
@@ -1501,7 +1507,7 @@ impl Desktop {
             .when(!read_only, |d| d.cursor_pointer().hover(|d| d.bg(p.soft))
                 .child(chevron(10., false).text_color(p.muted)).tooltip({
                 let tip = state.branch.as_ref().map_or_else(|| tr("Detached HEAD. Switch or create a branch").to_owned(), |b| trf("On {branch}. Switch or create a branch", &[("branch", b)]));
-                move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                move |window, cx| crate::theme::Tip::new(tip.clone()).build(window, cx)
             }));
         let branch_picker = div()
             .relative()
@@ -1537,7 +1543,7 @@ impl Desktop {
                 .when(!enabled, |d| d.bg(p.soft).text_color(p.muted))
                 .when(running, |d| d.child(self.rail_led("gh-run-led", crate::dock::led::LedPattern::Think)))
                 .child(div().min_w_0().truncate().child(label))
-                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .tooltip(move |window, cx| crate::theme::Tip::new(tip.clone()).build(window, cx))
                 .when_some(action.filter(|_| enabled), |d, action| {
                     d.on_click(cx.listener(move |app, _, window, cx| app.gh_run("main".into(), action.clone(), None, window, cx)))
                 });
@@ -1999,7 +2005,7 @@ impl Desktop {
                             .child(div().flex_1().min_w_0().truncate().text_color(p.ink).child(c.name.clone()))
                             .child(if failed {
                                 self.gh_go(("gh-check-send", i), tr("Send to agent"), false)
-                                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(tr("Puts a prompt about this check in the message box")).build(window, cx))
+                                    .tooltip(|window, cx| crate::theme::Tip::new(tr("Puts a prompt about this check in the message box")).build(window, cx))
                                     .on_click(cx.listener(move |app, _, window, cx| app.gh_draft(prompt.clone(), window, cx)))
                                     .into_any_element()
                             } else {
@@ -2023,7 +2029,7 @@ impl Desktop {
             .into_any_element()
     }
 
-    fn gh_lists(&self, state: &GhState, shown: GhKind, wide: bool, cx: &Context<Self>) -> AnyElement {
+    fn gh_lists(&self, state: &GhState, shown: GhKind, wide: bool, diffs: bool, cx: &Context<Self>) -> AnyElement {
         let p = self.palette;
         let meta = self.text_scale.size(TypeRole::Meta);
         let session = self.gh_session().unwrap_or_default().to_owned();
@@ -2132,7 +2138,7 @@ impl Desktop {
                     }))
             }));
         let body = if shown == GhKind::Changes {
-            self.gh_changes_view(state, wide, cx)
+            self.gh_changes_view(state, wide, diffs, cx)
         } else {
             div()
                 .id("gh-list")
@@ -2276,7 +2282,7 @@ impl Desktop {
                     let prompt = format!("Work on issue #{}: {} ({})", i.number, i.title, i.url);
                     let tail = self
                         .gh_go(("gh-issue-work", i.number as usize), tr("Work on it"), false)
-                        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(tr("Puts a prompt about this issue in the message box")).build(window, cx))
+                        .tooltip(|window, cx| crate::theme::Tip::new(tr("Puts a prompt about this issue in the message box")).build(window, cx))
                         .on_click(cx.listener(move |app, _, window, cx| app.gh_draft(prompt.clone(), window, cx)))
                         .into_any_element();
                     row(stroke_icon(ISSUE_ICON, 14.).into_any_element(), link_title(format!("gh-issue-{}", i.number).into(), i.title.clone(), i.url.clone()), sub, tail)
@@ -2337,7 +2343,7 @@ impl Desktop {
             .text_size(self.text_scale.size(TypeRole::Caption))
             .whitespace_nowrap()
             .child(text.to_owned())
-            .when_some(tip, |d, tip| d.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)))
+            .when_some(tip, |d, tip| d.tooltip(move |window, cx| crate::theme::Tip::new(tip.clone()).build(window, cx)))
             .into_any_element()
     }
 
@@ -2370,7 +2376,7 @@ impl Desktop {
             .when(!disabled, |d| d.cursor_pointer().hover(|d| d.bg(p.soft)))
             .when_some(busy, |d, b| d.child(self.rail_led("gh-row-led", crate::dock::led::LedPattern::Think)).child(format!("{b}…")))
             .when(busy.is_none(), |d| d.child(label))
-            .when_some(off.map(str::to_owned).or(tip), |d, tip| d.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)))
+            .when_some(off.map(str::to_owned).or(tip), |d, tip| d.tooltip(move |window, cx| crate::theme::Tip::new(tip.clone()).build(window, cx)))
             .when(!disabled, |d| d.on_click(cx.listener(move |app, _, window, cx| app.gh_run(src_main.clone(), action.clone(), None, window, cx))));
         let desktop = cx.entity().downgrade();
         let src_more = src.to_owned();

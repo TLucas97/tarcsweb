@@ -1,5 +1,6 @@
 import { randomUUID, type UUID } from 'node:crypto';
-import { homedir } from 'node:os';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { recordSkillUse } from './skillUsage.ts';
 import { claudeHistory } from './claudeHistory.ts';
@@ -8,8 +9,8 @@ import type { AgentDefinition, HookCallback, McpServerConfig, ModelUsage, Option
 import type {
   Attachment, ContextDetail, ContextUsage, DockState, Effort, ExplainEvent, Limits, Mode, Panel, ReplayInfo, SeqEvent,
   ServerEvent, SessionMap, SessionSummary, Settings, Status, Upload, AskReply, SlashItem,
-  McpAuthReply, TimedEvent, WatchPage, WatchSub, ReplyStyle, StretchSeen, FindHit, Provider, Wake, TextLink, BrowserChoice, QuitWork, SessionKind,
-  CmdrNote, CmdrTasks, CommanderRows, PlanSpec, ProviderSide, RelayEvent,
+  McpAuthReply, TimedEvent, WatchPage, WatchSub, ReplyStyle, StretchSeen, FindHit, Provider, Wake, TextLink, BrowserChoice, QuitWork,
+  CmdrNote, CmdrTasks, PlanSpec, ProviderSide, RelayEvent,
 } from './protocol.ts';
 import { authorOf, replayText, when, type Side } from './providerSwitch.ts';
 import { cleanLinks, linkedSegs, type Seg } from './links.ts';
@@ -27,7 +28,9 @@ import { plainReadOnly } from './codeMode/gate.ts';
 import { WAKE_MAX, earlierMessages, historyOf, lastPromptText, resumePoint, subagentChecks } from './history.ts';
 import { BROWSER_TOOLS, MODS, PANEL_PACKS, browserToolOf, modDir, panelServersFor, saveMcp, savedMcp, serversFor } from './mcp.ts';
 import { browser } from './browser.ts';
-import { AGENT_NOTE_PREFIX, LINK_WAKE_PREFIX, ROUND_CANCELLED, agentNote, noteLabel, type PeerAsk, type PinnedAsk, type UiNode, type UiPromptAnswer } from './protocol.ts';
+import { openTab } from './appWindow.ts';
+import { isWslHost } from './machine.ts';
+import { AGENT_NOTE_PREFIX, LINK_WAKE_PREFIX, PAIR_WAKE_PREFIX, ROUND_CANCELLED, agentNote, noteLabel, type PeerAsk, type PinnedAsk, type UiNode, type UiPromptAnswer } from './protocol.ts';
 import { PluginSurface } from './surface.ts';
 import { AgentTracker } from './agents.ts';
 import type { LogProbe } from './procLog.ts';
@@ -38,7 +41,8 @@ import { ActiveSkills } from './activeSkills.ts';
 import { CodexAgents } from './codex/agents.ts';
 import { OpencodeAgents } from './opencode/agents.ts';
 import { ImageJobs } from './codex/images.ts';
-import { APP_TOOLS, CODE_TOOL, CODEX_TOOLS, OPENCODE_TOOLS, PLUMBING, ToolLog, VISUAL_MODE, checklistKey, describeTool, planOf, predictKey, protoKey, roundKey, roundText, uploadKey } from './tools.ts';
+import { APP_TOOLS, CODE_TOOL, CODEX_TOOLS, OPENCODE_TOOLS, PLUMBING, ToolLog, VISUAL_MODE, checklistKey, describeTool, planOf, predictKey, protoKey, resultText, roundKey, roundText, uploadKey } from './tools.ts';
+import { RunObserver } from './metrics/observer.ts';
 import { APP_TOOL_NAMES, CODEX_ONLY, PERMISSION_ANSWER, PRACTICE_ONLY, appServer, callServer, codexInstalled, type Brokers, type ClaudeBroker, type CodexBroker, type OpenCodeBroker, type ProtoChecks, type SessionBroker } from './appTools.ts';
 import { runbar } from './runbar/index.ts';
 import { grantTools, TOOL_SERVERS, type ToolGrant } from './mcpHost.ts';
@@ -47,6 +51,7 @@ import { modServer, type VisualChecks } from './modTools.ts';
 import { dataUrlImage, imageUrl, loadReplay, readReplayText, revokeAll } from './files.ts';
 import { PLACEHOLDER_MAX, displayPath, isPlaceholder, oneLine, replayOpen, wakeOfNote, wakeOfSummary } from './text.ts';
 import { Chapters, type TitleJob } from './chapters.ts';
+import { recordVisualCue, visualCue, type VisualCue } from './visualCues.ts';
 import { Titles } from './titles.ts';
 import type { Voice } from './voice.ts';
 import type { Phone } from './phone.ts';
@@ -59,6 +64,7 @@ import { isLite, tuning } from './profile.ts';
 import { gitBranch, watchHead } from './dirs.ts';
 import { slowWindowsFolder } from './machine.ts';
 import { inLanguage, say } from './modelText.ts';
+import { pinPermissions } from './commanderWatch.ts';
 import { tr } from './i18n.ts';
 import { fenceOpenAfter, previewTail, shownText } from './stretch.ts';
 import { livePrompt } from './session/promptReload.ts';
@@ -67,11 +73,12 @@ import { WorkRoots } from './session/workRoots.ts';
 import { canMoveTranscript } from './branch.ts';
 import { CHROME, McpMenu } from './session/mcpMenu.ts';
 import { PROGRESS_TOOL, capAdd, guard, progressNote } from './session/util.ts';
-import { BROWSER_HOOK_SEC, BrowserGate, agentKey } from './session/browserGate.ts';
+import { BROWSER_HOOK_SEC, BrowserGate, agentKey, panelActivity } from './session/browserGate.ts';
 import { Remote } from './session/remoteControl.ts';
 import { Handoff, endsInHandoff, type HandoffDoc, type Held } from './session/handoff.ts';
 import { originText } from './sessionOrigin.ts';
 import { Asks, waitingText, type AskPick, type AskSettle, type UiPromptAsk } from './session/asks.ts';
+import { cancelReviews } from './content/reviews.ts';
 import { Practice, type PracticeClientMessage } from './session/practice.ts';
 import { MapFeed, TOAST_MS } from './session/sessionMap.ts';
 import { SideCalls } from './session/sideCalls.ts';
@@ -80,7 +87,7 @@ import { AdvisorCalls } from './session/advisor.ts';
 import { PanelFeed } from './session/panelFeed.ts';
 import { UiReplyCheck } from './uiCheck.ts';
 import { links, type LinkHost } from './link/manager.ts';
-import { linkActMark, linkActPrompt, linkNoteMark, linkWakePrompt, wakeLockHook } from './link/tools.ts';
+import { linkActMark, linkActPrompt, linkNoteMark, linkWakePrompt, pairWakeMark, pairWakePrompt, wakeLockHook } from './link/tools.ts';
 
 // Handoff runs well before the SDK's auto-compact, so it only counts below the model's window.
 const handoffBelow = (max: number) => {
@@ -132,26 +139,29 @@ export type Hub = {
   cliIdle: () => void;
   // True while one more idle CLI fits under the cap without stopping another tab's.
   idleRoom: () => boolean;
-  // The commander's pinned asks, subagent rows and auto-approve switch; only its own map asks.
-  commanderRows: () => CommanderRows & { auto: boolean };
   groupPins: (id: string) => PinnedAsk[];
-  // A permission card in session sessionId closed; the commander turns its pin into a record line.
+  pairRows: (id: string) => import('./protocol.ts').PairRow[];
+  paired: (target: string, key: string) => boolean;
+  pairFailed: (target: string, key: string, reason: string) => void;
+  pairRequeue: (target: string, key: string) => string | undefined;
+  pairPrompt: (id: string, key: string) => string;
+  pairNews: (id: string) => { names: string; text: string } | null;
+  pairDelivered: (target: string, id: string) => void;
+  pairStopped: (target: Session) => void;
+  pairClosed: (target: Session) => void;
+  // A permission card in session sessionId closed; a group main's pin for it goes.
   askSettled: (sessionId: string, askId: string, allow: boolean, how: AskSettle) => void;
-  // Every event a normal session logs; the commander's conversation takes the cards it relays.
+  // Every event a session logs; group mains and controllers take the cards it relays.
   relay: (s: Session, e: ServerEvent) => void;
-  // A session's agents panel changed, which the commander's subagent rows follow.
+  // A session's agents panel changed, which its controller's pair rows follow.
   panelChanged: (id: string) => void;
-  // What session_overview returns to the commander with this id.
-  commanderOverview: (id: string) => Promise<string>;
 };
 
-// History pages read for a commander's replay at most; past them, older messages are not counted as left out.
+// History pages read for a provider switch's replay at most; past them, older messages are not counted as left out.
 const REPLAY_PAGES = 20;
 // A replay's sessions' state older than this is read again before the replay goes out.
 const REPLAY_FRESH_MS = 5000;
 
-// The commander never branches; its caps say so, so no branch button shows.
-const COMMANDER_CAPS = { claude: { ...PROVIDER_CAPS.claude, branch: false }, codex: { ...PROVIDER_CAPS.codex, branch: false }, opencode: { ...PROVIDER_CAPS.opencode, branch: false } };
 // The Claude CLI never starts for an OpenCode tab; reaching it there is a bug in the caller.
 const OPENCODE_UNAVAILABLE = 'This OpenCode tab cannot run Claude Code.';
 
@@ -200,7 +210,6 @@ export type SessionInit = Settings & {
   earlier?: () => Promise<TimedEvent[]>;
   // A restored tab's browser choice, null meaning it still asks; absent, the session starts from the Settings default.
   browserChoice?: BrowserChoice | null;
-  kind?: SessionKind;
 };
 
 
@@ -245,10 +254,10 @@ const bootReserve = new Set<BootMessage>();
 let bootReserveBytes = 0;
 
 export class Session {
+  private metrics = new RunObserver(this, () => this.onChange());
   readonly id: string;
   readonly accountId: string;
   readonly cwd: string;
-  readonly kind: SessionKind | undefined;
   name: string;
   branch: string | null;
   private unwatchHead: () => void;
@@ -267,6 +276,8 @@ export class Session {
   ends = 0;
   // Cached input facts keep watcher ticks independent of conversation length.
   humanInput: string | null = null;
+  // Files the user sent here, newest last, so a paired message can carry one that has no path; capped in send().
+  received: Upload[] = [];
   handoffInput = false;
   // Bumps on every agents panel change; the commander rebuilds its row for this session only after a bump.
   panelRev = 0;
@@ -337,8 +348,8 @@ export class Session {
   // Run id → the voice call its reports go to; an entry goes when the call stops the run or the main agent or panel follows it up.
   // Past CALL_RUNS_MAX, retired runs' routes are pruned; the rest are bounded by the agent managers' own caps.
   private callRuns = new Map<string, (text: string) => void>();
-  // Only active commander call grants retain listeners; revoking a grant removes its listener.
-  private commanderCalls = new Set<{ asks: (pins: PinnedAsk[]) => void; report: (text: string, kind?: 'permission' | 'delegated') => void }>();
+  // The reports of voice calls running on this session; revoking a call's grant removes it.
+  private calls = new Set<(text: string, kind?: 'permission' | 'delegated') => void>();
   // codex_agent calls seen in the stream, for a handler the CLI gave no tool_use id; capped at CODEX_HELD_MAX.
   private codexCalls: { id: string; key: string }[] = [];
   private opencodeCalls: { id: string; key: string }[] = [];
@@ -356,7 +367,7 @@ export class Session {
   // Aborts the handoff writer when this tab closes before its seed.
   readonly prepAbort = new AbortController();
   private compacting = false;
-  private compactions = 0;
+  compactions = 0;
   private lastCompact: { pre: number; post: number | null; trigger: string } | null = null;
   private compactError: string | null = null;
   private ctx: ContextUsage | null = null;
@@ -395,7 +406,7 @@ export class Session {
   // Settings → Tutor at CLI start, so forks keep the same prompt and tools.
   private cliTutor = true;
   private cliReasoning = false;
-  private cliLanguage = config.language;
+  private cliLanguage = config.agentLanguage;
   private cliPicked = pickedLanguage();
   private gate: BrowserGate;
   // An early interrupt can still end the turn as 'success'; this keeps it reported as stopped.
@@ -427,17 +438,20 @@ export class Session {
   private cliStyle: ReplyStyle | null = null;
   // Which stretches of the last reply were opened; rides on the next prompt the CLI submits.
   private stretchNote: string | null = null;
+  private pairNote = '';
   // Rides on the next prompt only, e.g. the folder change of a worktree branch.
   private onceNote: string | null = null;
-  // Set from a link's wake-on-notes send until that turn ends; wakeLockHook denies every tool call meanwhile.
-  private wakeLock = false;
-  private wakeLockHook = wakeLockHook(() => this.wakeLock);
+  // Link notes lock every tool. A pair result permits local reads.
+  private wakeLock: boolean | 'pair' = false;
+  private wakeLockHook = wakeLockHook(() => this.wakeLock, () => this.accountId);
   // The link row send() shows in place of the user echo, for the wake prompt only.
   private wakeMark: string | null = null;
   // all: a report-only Wake on notes turn, which takes no notes; otherwise a Send to my agent turn with the forwarded ones.
   private wakeAll = false;
   // A wake asked while busy runs once the turn ends.
   private wakeAfter: { peer: string; all: boolean } | null = null;
+  // A paired session finished while this one was busy; its report turn runs at the next idle moment.
+  private pairWakeDue = false;
   // The user's own message sent into a locked wake turn: the lock lifts when the CLI picks it up.
   private wakeLiftId: string | null = null;
   private remote: Remote;
@@ -501,7 +515,6 @@ export class Session {
     this.id = init.id;
     this.accountId = init.accountId ?? 'main';
     if (this.accountId !== 'main') this.hub = { ...hub, titles: new Titles(this.accountId), commands: new CommandCache() };
-    this.kind = init.kind;
     this.events = new EventLog({ id: this.id, note: (e, live) => this.skills.note(e, live), mapChanged: () => this.mapChanged() });
     this.feed = new MapFeed({
       id: this.id, cwd: init.cwd,
@@ -517,8 +530,8 @@ export class Session {
       skills: () => this.skills.snapshot(this.slash ?? this.hub.commands.get(this.cwd)),
       peers: (id) => this.hub.peers(id), peerAsk: (id) => this.hub.peerAsk(id), limits: () => this.hub.limits(this.accountId),
       accountDismissed: (id) => this.hub.accountDismissed(id), dismissAccount: (id) => this.hub.dismissAccount(id),
-      ...(init.kind === 'commander' ? { commander: () => this.hub.commanderRows() } : {}),
       groupPins: () => this.hub.groupPins(this.id),
+      pairRows: () => this.hub.pairRows(this.id),
     });
     this.panelFeed = new PanelFeed({
       id: this.id, tracker: () => this.tracker, mapListening: () => this.feed.listening, mapChanged: () => this.mapChanged(), onChange: () => this.onChange(),
@@ -550,8 +563,6 @@ export class Session {
     this.named = init.resumeId !== null;
     this.persisted = init.resumeId !== null;
     if ((this.named || init.codexThreadId || init.opencodeSessionId) && !this.spoken) this.askSpoken();
-    // The commander keeps its fixed name; no prompt renames it.
-    if (init.kind) this.named = this.userRenamed = true;
     // Saved MCP defaults win; otherwise a new session starts with the panel packs. Where browser work goes is the gate's choice.
     const mcpDefaults = init.newSession ? config.mcpDefaults : null;
     const packs = mcpDefaults ? [...mcpDefaults.keys] : init.newSession ? [PANEL_PACKS.playwright, PANEL_PACKS.devtools] : savedMcp(init.id);
@@ -651,11 +662,17 @@ export class Session {
     });
     this.beforePlan = init.mode === 'plan' ? 'default' : init.mode;
     this.tracker = new AgentTracker(this.cwd, {
+      earlyExit: (exit, path) => {
+        this.push({ type: 'proc-exit', id: randomUUID(), ...exit });
+        this.metrics.exited(exit, path);
+      },
       model: () => this.model, effort: () => this.effort, changed: () => this.panelChanged(),
       textChanged: (id) => this.panelFeed.textChanged(id),
       // Chapters are in the map, which a panel change no longer always rebuilds.
-      edited: (path, add, rm) => {
-        this.chapters.edited(path, add, rm);
+      launched: (id, parent) => this.chapters.launched(id, parent),
+      check: (id, command, exit) => this.chapters.check(id, command, exit),
+      edited: (path, add, rm, owner) => {
+        this.chapters.edited(path, add, rm, owner);
         this.mapChanged();
       },
       read: (path) => {
@@ -676,7 +693,7 @@ export class Session {
       speed: () => this.codexAgentSpeed,
       edited: (owner, path, before, after, note, add, rm) => {
         this.changes.recordTexts({ id: owner, main: false }, path, before, after, note);
-        this.chapters.edited(displayPath(this.cwd, path), add, rm);
+        this.chapters.edited(displayPath(this.cwd, path), add, rm, owner);
         this.mapChanged();
       },
       ask: (a) => this.asks.codexAsk(a),
@@ -688,7 +705,7 @@ export class Session {
       cwd: this.cwd, mode: () => this.mode, changed: () => this.panelChanged(), tracker: this.tracker,
       edited: (owner, path, before, after, note, add, rm) => {
         this.changes.recordTexts({ id: owner, main: false }, path, before, after, note);
-        this.chapters.edited(displayPath(this.cwd, path), add, rm);
+        this.chapters.edited(displayPath(this.cwd, path), add, rm, owner);
         this.mapChanged();
       },
       ask: (a) => this.asks.codexAsk(a),
@@ -756,6 +773,7 @@ export class Session {
   mapChanged() {
     if (this.syncSettlement()) this.onChange();
     this.feed.changed();
+    this.hub.panelChanged(this.id);
   }
 
   dismiss(id: string) {
@@ -833,7 +851,10 @@ export class Session {
       if (point.trimmed && !point.at) throw new Error(tr('The interrupted turn has no saved prompt.'));
       // Read from the transcript so it holds after a server restart: a cut Wake on notes turn resumes with its tools off.
       const last = lastPromptText(messages);
-      if (last?.startsWith(LINK_WAKE_PREFIX) && !last.includes('" act="1">')) this.wakeLock = this.wakeAll = true;
+      if (last?.startsWith(PAIR_WAKE_PREFIX)) {
+        this.wakeLock = 'pair';
+        this.wakeAll = true;
+      } else if (last?.startsWith(LINK_WAKE_PREFIX) && !last.includes('" act="1">')) this.wakeLock = this.wakeAll = true;
       const queue = new PromptQueue();
       if (point.trimmed && hasClaudeAccounts()) {
         // The CLI treats an explicit stop as finished. Keep its marker and continue once on the user's click.
@@ -995,6 +1016,17 @@ export class Session {
     return this.handover.writeOnly(signal);
   }
 
+  // A card only the user answers, for an app action that is not a CLI tool call.
+  confirmCard(tool: string, input: Record<string, unknown>, title: string, signal: AbortSignal) {
+    const id = randomUUID();
+    return this.asks.canUseTool(tool, input, { signal, requestId: id, toolUseID: id, title });
+  }
+
+  // A message sent now waits in the handoff's queue (handover.hold) until it ends.
+  get handoffHolds() {
+    return this.handover.running;
+  }
+
   // Codex forks only an idle thread, so a sub-session is refused before its row appears.
   get handoffBusy() {
     return this.provider === 'codex' && !!this.cx?.busy;
@@ -1129,6 +1161,7 @@ export class Session {
       const key = `${args.description}\n${args.prompt}`;
       const seen = toolUseId ? -1 : this.codexCalls.findIndex((c) => c.key === key);
       const id = toolUseId ?? (seen >= 0 ? this.codexCalls.splice(seen, 1)[0].id : `codex:${randomUUID()}`);
+      this.chapters.launched(id);
       const r = await this.codex.start(args, id);
       return say(
         `Codex agent started in the background. Agent id: ${id} (model ${r.model}${r.effort ? `, effort ${r.effort}` : ''}). It shows in the agents panel with its own progress. Its report arrives as a task-notification when it ends; do not poll or wait for it.`,
@@ -1136,6 +1169,7 @@ export class Session {
     },
     message: async (agentId, text) => {
       const how = await this.codex.message(agentId, text);
+      if (how === 'started') this.chapters.launched(this.codex.byThread(agentId) ?? agentId);
       return how === 'steered' ? say('Delivered to the running Codex agent.', 'Entregue ao agente Codex em execução.')
         : say('The Codex agent started a new turn with your message; its report arrives as a task-notification.', 'O agente Codex começou um novo turno com a sua mensagem; o relatório chega como uma task-notification.');
     },
@@ -1151,6 +1185,7 @@ export class Session {
       const key = `${args.description}\n${args.prompt}`;
       const seen = toolUseId ? -1 : this.opencodeCalls.findIndex(c => c.key === key);
       const id = toolUseId ?? (seen >= 0 ? this.opencodeCalls.splice(seen, 1)[0].id : `opencode:${randomUUID()}`);
+      this.chapters.launched(id);
       const r = await this.opencodeAgents.start(args, id);
       return say(
         `OpenCode agent started in the background. Agent id: ${id} (model ${r.model}${r.effort ? `, variant ${r.effort}` : ''}). Its report arrives as a task-notification; do not poll or wait for it.`,
@@ -1158,6 +1193,7 @@ export class Session {
     },
     message: async (id, text) => {
       const how = await this.opencodeAgents.message(id, text);
+      if (how === 'started') this.chapters.launched(this.opencodeAgents.byThread(id) ?? id);
       return how === 'steered' ? say('Delivered to the running OpenCode agent.', 'Entregue ao agente OpenCode em execução.')
         : say('The OpenCode agent started a new turn; its report arrives as a task-notification.', 'O agente OpenCode começou um novo turno; o relatório chega como uma task-notification.');
     },
@@ -1176,6 +1212,7 @@ export class Session {
   private claudeBroker: ClaudeBroker = {
     start: async (args, toolUseId) => {
       const id = toolUseId ?? `claude:${randomUUID()}`;
+      this.chapters.launched(id);
       const { model, effort } = await this.claude.start(args, id);
       return say(
         `Claude agent started in the background. Agent id: ${id} (${model}${effort ? `, effort ${effort}` : ''}). It shows in the agents panel with its own progress. Its report arrives as a task-notification when it ends; do not poll or wait for it.`,
@@ -1183,6 +1220,7 @@ export class Session {
     },
     message: async (agentId, text) => {
       const how = this.claude.message(agentId, text);
+      if (how === 'started') this.chapters.launched(agentId);
       return how === 'queued' ? say('Queued for the running Claude agent; it reads it after its current step.', 'Na fila do agente Claude em execução; ele lê depois do passo atual.')
         : say('The Claude agent started a new turn with your message; its report arrives as a task-notification.', 'O agente Claude começou um novo turno com a sua mensagem; o relatório chega como uma task-notification.');
     },
@@ -1285,74 +1323,41 @@ export class Session {
     };
     const brokers = () => ({ codex, guardFile: this.guardFile, claude: connectFor(this.accountId).status?.loggedIn === false ? undefined : claude, sessions: this.accountId === 'main' ? sessions : undefined });
     const grant = grantTools((name) => (name === 'app' ? callServer(brokers(), own).instance : null), ['app']);
-    let askTimer: ReturnType<typeof setTimeout> | undefined;
-    let known = new Set<string>();
-    const pending = new Map<string, PinnedAsk>();
-    const announce = (pins: PinnedAsk[]) => {
-      if (!pins.length) return;
-      const count = new Set(pins.map((p) => p.ask.sessionId)).size;
-      const name = oneLine(pins[0].name, 60);
-      const what = oneLine(pins[0].ask.command ?? pins[0].ask.summary, 160);
-      const text = pins.length === 1
-        ? say(`Session "${name}" is waiting for permission to ${what}; answer on the screen.`, `A sessão "${name}" está esperando permissão para ${what}; responda na tela.`)
-        : say(`${count === 1 ? 'One session is' : `${count} sessions are`} waiting for ${pins.length} permissions; answer on the screen.`,
-          `${count === 1 ? 'Uma sessão está' : `${count} sessões estão`} esperando ${pins.length} permissões; responda na tela.`);
-      call.report(text, 'permission');
-    };
-    const listener = {
-      report: call.report,
-      asks: (pins: PinnedAsk[]) => {
-        const ids = new Set(pins.map((p) => p.id));
-        for (const p of pins) if (!known.has(p.id)) pending.set(p.id, p);
-        for (const id of pending.keys()) if (!ids.has(id)) pending.delete(id);
-        known = ids;
-        if (pending.size && !askTimer) askTimer = setTimeout(() => {
-          askTimer = undefined;
-          announce([...pending.values()]);
-          pending.clear();
-        }, 100);
-      },
-    };
-    if (this.kind === 'commander') {
-      // Under auto-approve, only pins back with the user: not those the commander is checking or reviewing.
-      const pins = this.hub.commanderRows().asks.filter((p) => !p.auto || p.auto === 'held' || p.auto === 'left');
-      known = new Set(pins.map((p) => p.id));
-      this.commanderCalls.add(listener);
-      announce(pins);
-    }
+    this.calls.add(call.report);
     return {
       config: grant.config,
       revoke: () => {
         ended = true;
-        clearTimeout(askTimer);
-        this.commanderCalls.delete(listener);
+        this.calls.delete(call.report);
         grant.revoke();
         for (const [id, route] of this.callRuns) if (route === call.report) this.callRuns.set(id, dropReport);
       },
     };
   }
 
-  commanderCallAsks(pins: PinnedAsk[]) {
-    for (const call of this.commanderCalls) call.asks(pins);
-  }
-
-  commanderCallReport(text: string) {
-    for (const call of this.commanderCalls) call.report(text, 'delegated');
+  // A paired session's result, for a voice call running on this session.
+  callReport(text: string) {
+    for (const report of this.calls) report(text, 'delegated');
   }
 
   // Permission modes can skip canUseTool; the hook records main-thread calls before permission handling.
-  private commanderAnswerHook: HookCallback = async (input) => {
-    if (input.hook_event_name !== 'PreToolUse' || input.tool_name !== PERMISSION_ANSWER) return {};
+  private mainAnswerHook: HookCallback = async (input) => {
+    if (input.hook_event_name !== 'PreToolUse') return {};
+    if (input.tool_name === 'mcp__app__pair_send' || input.tool_name === 'mcp__app__pair_link') {
+      if (!input.agent_id) capAdd(this.mainAnswers, input.tool_use_id);
+      return {};
+    }
+    if (input.tool_name !== PERMISSION_ANSWER) return {};
     if (input.agent_id !== undefined) return { hookSpecificOutput: {
       hookEventName: 'PreToolUse', permissionDecision: 'deny',
-      permissionDecisionReason: say('permission_answer works only in the commander\'s own conversation, not in a subagent.', 'permission_answer só funciona na conversa do próprio comandante, não em um subagente.'),
+      permissionDecisionReason: say('permission_answer works only in the main conversation, not in a subagent.', 'permission_answer só funciona na conversa principal, não em um subagente.'),
     } };
     capAdd(this.mainAnswers, input.tool_use_id);
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } };
   };
   private mainAnswers = new Set<string>();
 
-  // A permission_answer call from the commander's main thread: a Claude call cleared above, or a Codex call, which only
+  // A pair_send, pair_link or permission_answer call from the main thread: a Claude call cleared above, or a Codex call, which only
   // the main thread's tool grant can make (Codex subagents get no app tools).
   mainAnswer(callId: string | undefined) {
     if (!callId) return false;
@@ -1369,8 +1374,7 @@ export class Session {
         return tr('Sign in to the Claude account “{name}” to use this folder.', { name: claudeAccount(this.accountId).name });
       }
       if (to.provider === this.provider || !this.sent) return this.applyModel(model, effort);
-      const busy = tr(this.kind === 'commander' ? 'The commander is busy. Change its provider when its turn, questions and agents are done.'
-        : 'This session is busy. Change its provider when its turn, questions and agents are done.');
+      const busy = tr('This session is busy. Change its provider when its turn, questions and agents are done.');
       if (this.busy() || this.preparing) {
         this.onChange();
         return busy;
@@ -1447,7 +1451,7 @@ export class Session {
     }
     const text = replayText(events, { since, window: this.windows[to.provider] ?? null, from, to, partial: older !== null && !reached() });
     if (!text) return null;
-    return { text, state: this.kind === 'commander' ? await this.hub.commanderOverview(this.id) : null, stateAt: Date.now(), checkedAt: Date.now(), sentWith: null };
+    return { text, state: null, stateAt: Date.now(), checkedAt: Date.now(), sentWith: null };
   }
 
   // The owed block as it goes out. The nonce is new each time, so nothing in the past text can close the block.
@@ -1468,13 +1472,8 @@ export class Session {
 
   // Reads the state again right before the replay goes out; a failed read keeps the older one.
   private refreshPast(r: NonNullable<Session['past']>) {
-    if (r.state === null) return Promise.resolve();
-    return this.hub.commanderOverview(this.id).then((state) => {
-      r.state = state;
-      r.stateAt = r.checkedAt = Date.now();
-    }, () => {
-      r.checkedAt = Date.now();
-    });
+    r.checkedAt = Date.now();
+    return Promise.resolve();
   }
 
   private freshen() {
@@ -1575,7 +1574,13 @@ export class Session {
       this.mapChanged();
     }
     if (!this.queuedIds.delete(id)) return;
-    // A queued prompt picked up between turns opens the next one.
+    this.hub.pairDelivered(this.id, id);
+    // Steering joins the ongoing turn. Only a delivery between turns starts fresh accounting.
+    const msg = this.queuedMsgs.get(id);
+    if (msg && !this.chapters.running) {
+      this.startChapter(id, msg.text, msg.files);
+      this.tracker.turnStart();
+    }
     if (!this.turnOpen) this.prompted = true;
     this.queuedMsgs.delete(id);
     this.push({ type: 'delivered', id });
@@ -1585,16 +1590,16 @@ export class Session {
     return (this.cx ??= new CodexMain(this.codexHost()));
   }
 
-  private codexSend(id: string, text: string, files: Upload[], segs?: Seg[] | null) {
-    void this.codexMain().send(id, text, files, segs).catch((e: unknown) => this.notSent([id], tr('{agent} could not take the message ({error}).', { agent: 'Codex', error: e instanceof Error ? e.message : String(e) })));
+  private codexSend(id: string, text: string, files: Upload[], segs?: Seg[] | null, pairNote = '') {
+    void this.codexMain().send(id, text, files, segs, pairNote).catch((e: unknown) => this.notSent([id], tr('{agent} could not take the message ({error}).', { agent: 'Codex', error: e instanceof Error ? e.message : String(e) })));
   }
 
   private opencodeMain() {
     return (this.oc ??= new OpencodeMain(this.opencodeHost()));
   }
 
-  private opencodeSend(id: string, text: string, files: Upload[], segs?: Seg[] | null) {
-    void this.opencodeMain().send(id, text, files, segs).catch((e: unknown) => this.notSent([id], tr('{agent} could not take the message ({error}).', { agent: 'OpenCode', error: e instanceof Error ? e.message : String(e) })));
+  private opencodeSend(id: string, text: string, files: Upload[], segs?: Seg[] | null, pairNote = '') {
+    void this.opencodeMain().send(id, text, files, segs, pairNote).catch((e: unknown) => this.notSent([id], tr('{agent} could not take the message ({error}).', { agent: 'OpenCode', error: e instanceof Error ? e.message : String(e) })));
   }
 
   // Messages Codex or OpenCode will never get: their bubbles go, the error names them, and a tab with no turn running goes idle.
@@ -1612,6 +1617,7 @@ export class Session {
       this.queuedMsgs.delete(id);
       const e = this.events.recentUser(id);
       if (e) lost.push(`"${oneLine(e.text || e.files?.map((f) => f.name).join(', ') || tr('Pasted text'), 60)}"`);
+      this.hub.pairFailed(this.id, id, why);
       if (!e && !unsent) continue;
       this.push({ type: 'unqueued', id, ...(unsent ? { unsent: true, retryable: this.bootMessages.get(id)?.failed === true } : {}) });
     }
@@ -1708,10 +1714,10 @@ export class Session {
     return out;
   }
 
-  private resend(msgs: [string, Held][], human = false) {
+  private resend(msgs: [string, Held][], human = false, now = false) {
     for (const [id, m] of msgs) {
       this.push({ type: 'unqueued', id });
-      this.send(m.text, m.pastes, m.files, m.thumbs, false, undefined, undefined, m.links, m.origin, human);
+      this.send(m.text, m.pastes, m.files, m.thumbs, now, this.hub.pairRequeue(this.id, id), undefined, m.links, m.origin, human);
     }
   }
 
@@ -1734,11 +1740,13 @@ export class Session {
     return (this.toolGrant ??= grantTools((name) => {
       const pack = panel.get(name);
       if (pack) {
-        return browserProxy(pack, async (signal, id) => {
+        return browserProxy(pack, async (signal, id, call) => {
           await this.gate.choose(signal);
+          const refused = this.gate.panelRefusal();
+          if (refused) throw new Error(refused);
           browser.acquire(this.id, id, () => this.busy());
           await browser.ensure();
-          browser.activity(browserToolOf(`mcp__${name}__`)!, this.id, this.turnNo);
+          browser.activity(browserToolOf(`mcp__${name}__`)!, this.id, this.turnNo, id, panelActivity(call.name, call.arguments));
         }, (id) => browser.release(this.id, id));
       }
       if (name !== 'app') return modServer(name, this.visualChecks);
@@ -1746,7 +1754,8 @@ export class Session {
       // Codex has no Agent tool to build a visual in the background, so visual_mode answers here.
       // OpenCode has no image tool of the app's; without the Codex CLI its tools stay out, as on Claude tabs.
       const omit = opencode ? ['show_chart', ...CODEX_ONLY.filter((n) => n === 'generate_image' || !codexInstalled())] : ['generate_image', 'show_chart'];
-      return appServer({ ...this.brokers(claude), visualMode: undefined }, config.tutor ? omit : [...omit, 'ask_predict', ...PRACTICE_ONLY]).instance;
+      const planCue = (done: boolean) => this.cue('end-of-task', false, done);
+      return appServer({ ...this.brokers(claude), visualMode: undefined, planCue }, config.tutor ? omit : [...omit, 'ask_predict', ...PRACTICE_ONLY]).instance;
     }, [...TOOL_SERVERS, ...panel.keys()]));
   }
 
@@ -1758,7 +1767,7 @@ export class Session {
   // These MCP tools read files in the server, outside the CLI's tool hooks.
   private guardFile = async (path: string, operation: 'Read' | 'Write', signal = new AbortController().signal) => {
     const input = { file_path: path };
-    if (!await outsideAccountPath(this.accountId, this.cwd, this.cwd, operation, input)) return;
+    if (!await outsideAccountPath(this.accountId, this.cwd, this.cwd, operation, input, this.id, this.resumeId ?? this.newTranscriptId)) return;
     const title = tr('Outside account folders: {path}', { path });
     const reply = await this.asks.canUseTool(operation, input, { signal, requestId: randomUUID(), toolUseID: randomUUID(), title });
     if (reply?.behavior !== 'allow') throw new Error(reply?.message || title);
@@ -1778,7 +1787,14 @@ export class Session {
       },
     });
     return {
-      guardFile: this.guardFile, round: this.asks.askRound, upload: this.asks.askUpload, prototype: this.asks.askPrototype, checklist: this.asks.askChecklist, open: (url) => browser.openPage(url, this.id), codex: takeBack(this.codexBroker),
+      guardFile: this.guardFile, round: this.asks.askRound, upload: this.asks.askUpload, prototype: this.asks.askPrototype, checklist: this.asks.askChecklist, codex: takeBack(this.codexBroker),
+      open: async (url) => {
+        if (this.gate.choice !== 'chrome') return browser.openPage(url, this.id);
+        const error = await openTab(url, await isWslHost());
+        if (error) throw new Error(error);
+        return 'chrome';
+      },
+      panelRefusal: () => this.gate.panelRefusal(),
       opencode: takeBack(this.opencodeBroker),
       sessions: this.hub.sessions(this.id), browserChoice, commands: (args) => runbar.agent(this.cwd, args), ...(claude ? { claude: takeBack(claude) } : {}),
       protoChecks: this.protoChecks, visualMode: (mode, signal) => this.asks.visualMode(mode, signal),
@@ -1808,7 +1824,7 @@ export class Session {
       accountId: this.accountId,
       cwd: this.cwd,
       sessionId: this.id,
-      imagePaths: this.kind === 'commander',
+      imagePaths: false,
       model: () => this.model,
       effort: () => this.effort,
       speed: () => this.speed,
@@ -1817,9 +1833,9 @@ export class Session {
       text: (id, delta) => this.replyDelta(id, delta),
       activity: (t) => this.setActivity(t),
       workCommand: (command, cwd) => this.workRoots.command(command, cwd),
-      tool: (e) => {
+      tool: (e, input) => {
         this.chapters.tool();
-        this.push(e);
+        this.push(e, input);
         this.touch();
       },
       delivered: (id) => this.deliver(id),
@@ -1839,7 +1855,18 @@ export class Session {
         this.changes.recordTexts({ id: 'main', main: true }, path, before, after, note);
         this.tracker.mainFile(path, add, rm);
       },
-      plan: (task, steps) => this.tracker.mainPlan(task, steps),
+      plan: (task, steps) => {
+        this.chapters.nativePlan(steps);
+        this.tracker.mainPlan(task, steps);
+      },
+      completionCue: async (edited, inject) => {
+        const turn = this.chapters.takeCue('end-of-task', edited);
+        if (!turn) return;
+        const session = this.codexThreadId ?? this.id;
+        await inject(visualCue('end-of-task'));
+        recordVisualCue('end-of-task', turn, session);
+      },
+      check: (id, command, exit) => this.chapters.check(id, command, exit),
       usage: (u) => {
         const used = u.last.totalTokens || u.total.totalTokens;
         const max = u.modelContextWindow;
@@ -1896,16 +1923,17 @@ export class Session {
       ownResult: (id, content, isError) => {
         this.workRoots.toolResult(id, isError);
         const ev = this.tools.result(id, content, isError);
+        if (ev?.id !== id) this.metrics.hiddenResult(id, isError ? resultText(content) : null);
         if (ev) this.push(ev);
       },
       instructions: () => {
         const p = livePrompt();
-        const base = p.codexPrompt(config.language, connectFor(this.accountId).status?.loggedIn !== false, this.codexBrowsers().length > 0);
-        return [base, config.tutor ? p.TUTOR_PROMPT : p.TUTOR_OFF, this.style === 'stretch' ? p.STRETCH_GUIDE : '', this.kind === 'commander' ? p.COMMANDER_PROMPT : ''].filter(Boolean).join('\n\n');
+        const base = p.codexPrompt(config.agentLanguage, connectFor(this.accountId).status?.loggedIn !== false, this.codexBrowsers().length > 0);
+        return [base, config.tutor ? p.TUTOR_PROMPT : p.TUTOR_OFF, this.style === 'stretch' ? p.STRETCH_GUIDE : ''].filter(Boolean).join('\n\n');
       },
-      reminder: () => livePrompt().codexReminder(config.language),
+      reminder: () => livePrompt().codexReminder(config.agentLanguage),
       note: () => {
-        const n = [livePrompt().clockNote(), this.stretchNote, this.asks.takeUiFailNote()].filter(Boolean).join('\n\n');
+        const n = [livePrompt().clockNote(), this.stretchNote, this.asks.takeUiFailNote(), this.cue('diagnosis')].filter(Boolean).join('\n\n');
         this.stretchNote = null;
         return n;
       },
@@ -1945,7 +1973,11 @@ export class Session {
         this.stopRequested = false;
         this.setStatus('working');
       },
-      plan: (steps) => this.tracker.mainPlan('', steps),
+      plan: (steps) => {
+        this.chapters.nativePlan(steps);
+        this.tracker.mainPlan('', steps);
+      },
+      check: c.check,
       context: (n, max) => {
         const used = n.input + n.cachedInput + n.cacheWriteInput + n.output;
         if (max) this.ctx = { pct: Math.round((used / max) * 100), used, max, compactAt: null, handoffAt: null, breakdown: { provider: 'opencode', ...n } };
@@ -1976,10 +2008,10 @@ export class Session {
       },
       instructions: () => {
         const p = livePrompt();
-        const base = p.opencodePrompt(config.language, mcpKey(this.id), codexInstalled(), connectFor(this.accountId).status?.loggedIn !== false, this.codexBrowsers().length > 0, p.promptFamily(this.model));
-        return [base, config.tutor ? p.TUTOR_PROMPT : p.TUTOR_OFF, this.style === 'stretch' ? p.STRETCH_GUIDE : '', this.kind === 'commander' ? p.COMMANDER_PROMPT : ''].filter(Boolean).join('\n\n');
+        const base = p.opencodePrompt(config.agentLanguage, mcpKey(this.id), codexInstalled(), connectFor(this.accountId).status?.loggedIn !== false, this.codexBrowsers().length > 0, p.promptFamily(this.model));
+        return [base, config.tutor ? p.TUTOR_PROMPT : p.TUTOR_OFF, this.style === 'stretch' ? p.STRETCH_GUIDE : ''].filter(Boolean).join('\n\n');
       },
-      turnNote: () => [livePrompt().opencodeReminder(config.language, this.model, this.effort), c.note()].filter(Boolean).join('\n\n'),
+      turnNote: () => [livePrompt().opencodeReminder(config.agentLanguage, this.model, this.effort), c.note()].filter(Boolean).join('\n\n'),
     };
   }
 
@@ -1987,6 +2019,7 @@ export class Session {
   private codexTurnEnd(ok: boolean, subtype: string, text: { id: string; text: string } | null, ms: number | null, more: boolean) {
     // A question card can outlive its call when Codex drops the request without cancelling it.
     this.asks.cancelChoices();
+    cancelReviews(this.id);
     this.asks.turnEnded();
     this.practice.turnEnded();
     this.flushUiCheck();
@@ -2047,6 +2080,7 @@ export class Session {
     const job = this.chapters.turnEnd(Date.now());
     if (job) this.requestTitle(job);
     hooks.before?.();
+    if (kind !== 'result') for (const id of hooks.lostIds ?? []) this.hub.pairFailed(this.id, id, turnLost(kind));
     this.push({ type: 'turn-end', ok: ok && !this.stopRequested, subtype });
     if (kind !== 'result') {
       if (hooks.lostIds) this.dropQueued(hooks.lostIds, turnLost(kind), kind === 'boot_timeout');
@@ -2147,7 +2181,11 @@ export class Session {
   }
 
   async stopTask(taskId: string) {
-    if (this.tracker.taskOf(taskId)?.external) {
+    const task = this.tracker.taskOf(taskId);
+    // A Code Mode command dies alone; a foreground Bash can only stop with the turn that waits on it.
+    if (task?.code && task.state === 'running') return task.code.stop();
+    if (task?.turn === 'bash' && task.state === 'running') return this.interrupt();
+    if (task?.external) {
       return this.toast(tr('Stop the agent to interrupt this command.'));
     }
     if (this.claude.has(taskId)) {
@@ -2176,7 +2214,7 @@ export class Session {
     const proc = this.tracker.taskOf(taskId);
     if (!proc) return null;
     const q = this.q as WithTaskOutput | null;
-    const external = proc.external;
+    const external = proc.external ?? proc.code;
     return {
       command: proc.command, cwd: external?.cwd ?? this.cwd, ended: proc.state !== 'running', summary: proc.summary, outputFile: proc.outputFile,
       live: async () => external
@@ -2195,7 +2233,7 @@ export class Session {
   }
 
   canContinueInWorktree(path: string) {
-    if (this.kind || this.turnRunning || this.preparing || this.asks.waiting) return false;
+    if (this.turnRunning || this.preparing || this.asks.waiting) return false;
     if (this.provider === 'claude') return !!this.transcriptId && canMoveTranscript(path);
     return this.provider === 'codex' && !!this.codexThreadId;
   }
@@ -2230,6 +2268,8 @@ export class Session {
     if (!this.settlementLive || this.closed) return false;
     const now = Date.now();
     const work = this.tracker.workState();
+    if (this.turnRunning || work.pending) this.pairSince ??= now;
+    else this.pairSince = undefined;
     const wakes = this.wakes.filter((w) => w.at >= this.turnEndAt - WAKE_LATE_MS && w.at + 30_000 > now);
     const blocked = this.turnRunning || this.preparing || this.asks.waiting || work.pending || this.queuedIds.size
       || this.preHeld.length || this.codexHeld.length || this.reportWakes.size || wakes.length;
@@ -2253,6 +2293,36 @@ export class Session {
       this.settlementTimer.unref();
     }
     return changed;
+  }
+
+  private pairToolsStale = false;
+  pairRoleChanged() {
+    if (this.accountId !== 'main' || !this.q && !this.runtime?.loaded) return;
+    if (this.busy()) this.pairToolsStale = true;
+    else this.release();
+  }
+
+  pairEvent(e: Extract<ServerEvent, { type: 'pair-draft' | 'pair-result' }> & { at?: number }) { this.push(e); }
+
+  private pairPins = new Map<string, PinnedAsk>();
+  private pairSince?: number;
+  pairRow(): import('./protocol.ts').PairRow {
+    const agents = this.agentBrief();
+    const pins = new Map<string, PinnedAsk>();
+    pinPermissions(this, pins, this.pairPins);
+    this.pairPins = pins;
+    const asks = [...pins.values()];
+    const questions: import('./protocol.ts').PairQuestion[] = [];
+    for (const [id, a] of this.askCards) {
+      if (a.card) continue;
+      const prompt = a.detail?.kind === 'question' ? a.detail.questions[0]?.question : undefined;
+      questions.push({ id, tool: a.tool, title: prompt ? oneLine(prompt, 120) : a.summary || waitingText(a), at: a.at, detail: a.detail });
+    }
+    return {
+      id: this.id, queued: this.queuedIds.size, asks, now: this.feed.nowText(), since: this.pairSince,
+      ...(questions.length && { questions }),
+      agents: agents.slice(0, 12).map(({ id, name, state, now }) => ({ id, name, state, now })), more: Math.max(0, agents.length - 12),
+    };
   }
 
   agentBrief() {
@@ -2304,18 +2374,20 @@ export class Session {
 
   summary(): SessionSummary & { backgroundWork?: boolean } {
     const unread = links.unread(this.id);
+    const procs = this.tracker.backgroundProcs();
     return {
+      stuck: this.metrics.stuck, earlyExit: this.metrics.earlyExit,
       activity: this.preparing || this.activity, cost: this.cost, lastReply: this.lastReply,
       id: this.id, name: this.name, cwd: this.cwd, branch: this.branch, state: this.dockState(),
       ...(this.workRoots.roots.length ? { workRoots: this.workRoots.roots.map((root) =>
         this.canContinueInWorktree(root.path) ? { ...root, canContinue: true as const } : root) } : {}),
       needsYou: this.asks.waiting, ...(unread ? { linkUnread: unread.count } : {}), background: this.tracker.agentsRunning(), lastActive: this.lastActive, doneAt: this.doneAt, mode: this.mode, model: this.model, effort: this.effort, speed: this.speed,
       codexAgentSpeed: this.codexAgentSpeed, ...(this.advisor ? { advisor: true } : {}), backgroundWork: this.tracker.workPending(),
+      ...(procs ? { backgroundProcs: procs } : {}),
       mcp: this.mcp.summary(), browserChoice: this.gate.choice,
       mcpCount: this.mcp.count, ...(this.remote.state ? { remote: this.remote.state } : {}), ...(this.interrupted ? { interrupted: true as const } : {}),
       ...(this.unseenDone && this.lastEnd === 'failed' ? { failed: true as const } : {}),
-      provider: this.provider, caps: (this.kind === 'commander' ? COMMANDER_CAPS : PROVIDER_CAPS)[this.provider], fresh: !this.sent, ...(this.spoken ? { spoken: this.spoken } : {}),
-      ...(this.kind ? { kind: this.kind } : {}),
+      provider: this.provider, caps: PROVIDER_CAPS[this.provider], fresh: !this.sent, ...(this.spoken ? { spoken: this.spoken } : {}),
     };
   }
 
@@ -2483,11 +2555,9 @@ export class Session {
   }
 
   // The newest user and agent messages within budget characters, oldest first; who names the agent by this tab's provider.
-  // The commander may have had several, so each of its replies is named by its id prefix.
   recentMessages(budget: number) {
     const agent = this.agentName;
-    const who = (id: string) => (this.kind === 'commander' ? PROVIDER_LABEL[authorOf(id)] : agent);
-    return this.events.messages(budget).map((m) => ({ id: m.id, who: m.user ? say('User', 'Usuário') : who(m.id), text: m.text }));
+    return this.events.messages(budget).map((m) => ({ id: m.id, who: m.user ? say('User', 'Usuário') : agent, text: m.text }));
   }
 
   // An outline of the whole session, oldest first, reaching past what the event log still holds.
@@ -2551,6 +2621,14 @@ export class Session {
       || (!this.runtime && this.queuedIds.size > 0) || (!exceptResume && !!this.resumeAttempt);
   }
 
+  private startChapter(id: string, text: string, files: Upload[]) {
+    this.metrics.begin(id, text);
+    const label = (noteLabel(text) ?? text) || (files.length ? files.map(f => f.name).join(', ') : tr('Pasted text'));
+    this.chapters.start(id, label, Date.now());
+    this.changes.startTurn(id);
+    return label;
+  }
+
   // Pasted blocks travel with the prompt as plain text, ahead of what was typed; files go first as their own blocks.
   // cid is the client's id for the message: the echo carries it, and a retry of an already sent one is dropped.
   // links tie text spans to attachments; with any, the content interleaves them (server/links.ts).
@@ -2582,14 +2660,20 @@ export class Session {
       const thumb = thumbs[i] ? dataUrlImage(thumbs[i]!) : null;
       return { name: f.name, kind: f.kind, ...(thumb ? { thumb } : {}), ...(src ? { src } : {}) };
     });
+    if (human && !origin && files.length && this.accountId === 'main') {
+      this.received.push(...files);
+      while (this.received.length > 20 || this.received.reduce((n, f) => n + f.data.length, 0) > 40_000_000) this.received.shift();
+    }
     links = cleanLinks(text, links, files.length + pastes.length);
     const held = { text, pastes, files, thumbs, links, origin };
     const booting = this.provider === 'claude' && (!this.q || this.cancelBoot);
     const rejected = booting && !this.reserveBootMessage(id, held);
     const queued = !rejected && this.status === 'working';
-    const user = { type: 'user' as const, id, text, ...(origin ? { origin } : {}), ...(pastes.length ? { pastes } : {}), ...(shown.length ? { files: shown } : {}), ...(links.length ? { links } : {}), ...(queued ? { queued } : {}) };
+    const paired = this.hub.paired(this.id, id);
+    const user = { type: 'user' as const, id, text, ...(paired && { paired: true as const }), ...(origin ? { origin } : {}), ...(pastes.length ? { pastes } : {}), ...(shown.length ? { files: shown } : {}), ...(links.length ? { links } : {}), ...(queued ? { queued } : {}) };
     const linkTurn = !!this.wakeMark;
     const echo = this.wakeMark ? { type: 'link-mark' as const, id: `link:${id}`, text: this.wakeMark, at: Date.now() } : user;
+
     this.wakeMark = null;
     if (rejected) {
       this.push(echo);
@@ -2611,19 +2695,20 @@ export class Session {
     const claimChallenge = text.startsWith(CLAIMS_CHALLENGE) || text.startsWith(CLAIMS_CHALLENGE_PREFIX);
     this.side.dropClaims(claimChallenge ? text : null, queued ? id : undefined);
     this.push(echo);
+    const pairNote = !paired && human && !origin ? this.hub.pairPrompt(this.id, id) : '';
     const typed = [...pastes, origin ? originText(text, origin) : text].filter((t) => t.trim()).join('\n\n');
     const segs = linkedSegs(text, pastes, files, links, origin ? originText('', origin) : '');
     const content: string | ContentBlockParam[] = segs
       ? segs.map((s) => ('file' in s ? fileBlock(s.file) : { type: 'text' as const, text: s.text }))
       : files.length ? [...files.map(fileBlock), ...(typed ? [{ type: 'text' as const, text: typed }] : [])] : typed;
-    const label = (noteLabel(text) ?? text) || (files.length ? files.map((f) => f.name).join(', ') : tr('Pasted text'));
-    this.chapters.start(id, label, Date.now());
-    this.changes.startTurn(id);
+    const label = queued ? text : this.startChapter(id, text, files);
     this.activity = '';
     this.sent = true;
-    if (this.provider === 'codex') this.codexSend(id, typed, files, segs);
-    else if (this.provider === 'opencode') this.opencodeSend(id, typed, files, segs);
+    if (this.provider === 'codex') this.codexSend(id, typed, files, segs, pairNote);
+    else if (this.provider === 'opencode') this.opencodeSend(id, typed, files, segs, pairNote);
     else {
+      const note = [pairNote, queued && this.queuedImages(id, files)].filter(Boolean).join('\n\n');
+      if (note) this.pairNote = [this.pairNote, note].filter(Boolean).join('\n\n').slice(-32000);
       // A commander's owed replay goes first, as its own block, so the user row never shows it.
       const replay = this.attachReplay(id);
       const body = replay ? [{ type: 'text' as const, text: replay }, ...(typeof content === 'string' ? [{ type: 'text' as const, text: content }] : content)] : content;
@@ -2637,9 +2722,18 @@ export class Session {
     }
     // A new session is named after its first prompt instead of its folder; a link turn's prompt is not the user's.
     if (!this.named && !linkTurn) this.nameFromPrompt(label);
-    this.tracker.turnStart();
+    if (!queued) this.tracker.turnStart();
     this.setStatus('working');
     this.touch();
+  }
+
+  // The CLI saves no file for an image sent mid-turn, and the session needs one to pass it to its agents.
+  private queuedImages(id: string, files: Upload[]) {
+    const images = files.filter((f) => f.kind === 'image');
+    const dir = join(tmpdir(), `claude-${process.getuid?.()}`, this.cwd.replace(/[^a-zA-Z0-9]/g, '-'), this.resumeId ?? this.newTranscriptId, 'images');
+    const paths = images.map((f, i) => join(dir, `${id.slice(0, 8)}-${i + 1}.${f.mime.split('/')[1]}`));
+    if (paths.length) void mkdir(dir, { recursive: true, mode: 0o700 }).then(() => Promise.all(images.map((f, i) => writeFile(paths[i], f.data, 'base64')))).catch(console.error);
+    return paths.map((path, i) => `${images[i].name}: [Image: source: ${path}]`).join('\n');
   }
 
   // A retry follows its original closely, so only the recent end of the log is searched.
@@ -2734,6 +2828,29 @@ export class Session {
     const after = this.wakeAfter;
     this.wakeAfter = null;
     if (after) setTimeout(() => this.linkWake(after.peer, after.all), 0);
+    if (this.pairWakeDue) {
+      this.pairWakeDue = false;
+      setTimeout(() => this.pairWake(), 0);
+    }
+  }
+
+  // A paired session's result starts a read-only turn here.
+  // Other providers have no lock hook, so their results keep riding on the user's next message.
+  pairWake() {
+    if (this.closed || this.provider !== 'claude') return;
+    if (this.preparing || this.switching || this.pastStale || this.turnBusy()) {
+      this.pairWakeDue = true;
+      if (this.pastStale && !this.preparing && !this.switching) this.freshen();
+      return;
+    }
+    const news = this.hub.pairNews(this.id);
+    if (!news) return;
+    this.wakeMark = pairWakeMark(news.names);
+    this.pairNote = [this.pairNote, news.text].filter(Boolean).join('\n\n').slice(-32000);
+    this.wakeLock = 'pair';
+    this.wakeAll = true;
+    this.send(pairWakePrompt(news.names), [], [], [], false, randomUUID(), undefined, [], undefined, false);
+    if (this.status !== 'working') this.wakeLock = false;
   }
 
   private cancelResume() {
@@ -2749,11 +2866,14 @@ export class Session {
 
   async interrupt() {
     if (this.cancelResume()) return;
+    this.metrics.end();
+    if (!this.turnRunning) this.hub.pairStopped(this);
     this.tracker.markInterrupted();
     this.stopRequested = true;
     // A plan the user stopped is not one a handoff should resume.
     this.handover.planOpen = false;
     this.asks.cancelChoices();
+    cancelReviews(this.id);
     this.practice.cancelWait();
     this.handover.abort();
     if (this.runtime) return this.runtime.interrupt();
@@ -2914,6 +3034,8 @@ export class Session {
 
   // Resolves once the CLI process is gone.
   close() {
+    this.metrics.end();
+    this.hub.pairClosed(this);
     this.offAccount?.();
     this.closingBlockers ??= this.completionBlockers;
     this.settlementLive = false;
@@ -2927,6 +3049,7 @@ export class Session {
     this.dropCodex();
     this.dropOpencode();
     this.asks.cancelChoices();
+    cancelReviews(this.id);
     this.practice.dispose();
     this.hub.phone.cancel(this.id);
     this.side.close();
@@ -3018,14 +3141,22 @@ export class Session {
     void this.stopCli();
   }
 
-  private push(e: ServerEvent) {
+  private push(e: ServerEvent, input?: unknown) {
+    if ((e.type === 'tool' && !e.partial) || e.type === 'tool-result' || e.type === 'turn-end' || e.type === 'status'
+      || e.type === 'permission' || e.type === 'permission-resolved' || e.type === 'user') {
+      this.metrics.observe(e, input);
+    }
+    if (e.type === 'turn-end') {
+      const receipt = this.chapters.receipt(Date.now(), this.tracker.processes());
+      if (receipt && e.ok) this.events.push(receipt);
+    } else if (e.type === 'tool') this.chapters.observe(e);
     if (e.type === 'user') {
       if (e.phone && !e.origin) this.humanInput = e.id;
       this.handoffInput = endsInHandoff(e.text);
     }
     this.events.push(e);
     if (this.syncSettlement()) this.onChange();
-    if (!this.kind) this.hub.relay(this, e);
+    this.hub.relay(this, e);
   }
 
   // A turn the CLI starts itself (a background agent's notification) sends no state change, so its reply marks it working.
@@ -3044,6 +3175,7 @@ export class Session {
 
   // A turn no prompt opened gets an update header naming what woke the agent.
   private turnBegan() {
+    this.metrics.begin();
     this.claimTurnStart = this.events.cursor;
     const self = !this.prompted;
     const from = this.wakes.filter((w) => w.at >= this.turnEndAt - WAKE_LATE_MS).map(({ via, name }) => ({ via, name }));
@@ -3091,6 +3223,10 @@ export class Session {
         for (const h of held) this.send(h.text, h.pastes, h.files, h.thumbs, false, h.cid, undefined, h.links, h.origin);
       });
     }
+    if (this.pairToolsStale && !this.busy()) {
+      this.pairToolsStale = false;
+      this.release();
+    }
     // Restarts right away (not on the next send) so the MCP menu shows the change applied.
     if (this.cliStale && !this.busy()) {
       this.cliStale = false;
@@ -3123,14 +3259,15 @@ export class Session {
     this.lastTextId = id;
     this.uiCheck.add(id, delta);
     this.appendText(id, delta);
-    this.chapters.text(delta);
+    this.chapters.text(delta, id);
     this.setActivity('Writing a reply');
   }
 
   // A main agent's tool call, from Claude's tool_use or a Codex item on one of our MCP servers.
   private mainToolCall(id: string, name: string, input: unknown) {
     const ev = this.tools.call(id, name, input);
-    if (ev) this.push(ev);
+    if (ev) this.push(ev, input);
+    else this.metrics.observe({ type: 'tool', id, name, verb: '', summary: '' }, input);
     if (name === APP_TOOLS.round) this.asks.choiceSeen(id, name, roundKey(input));
     if (name === APP_TOOLS.predict) this.asks.choiceSeen(id, name, predictKey(input));
     if (name === APP_TOOLS.upload) this.asks.choiceSeen(id, name, uploadKey(input));
@@ -3159,21 +3296,20 @@ export class Session {
     if (rt) {
       if (!msg) return;
       if (!rt.unqueue(id)) return this.toast(tr('{agent} already has that message', { agent: PROVIDER_LABEL[this.provider] }));
-      this.queuedIds.delete(id);
-      this.queuedMsgs.delete(id);
-      this.push({ type: 'unqueued', id });
-      if (then === 'now') this.send(msg.text, msg.pastes, msg.files, msg.thumbs, true, undefined, undefined, msg.links, msg.origin);
-      return;
+    } else {
+      const q = this.q as (Query & { cancelAsyncMessage?: (uuid: string) => Promise<boolean> }) | null;
+      if (!msg || !q?.cancelAsyncMessage) return;
+      this.cancelling.add(id);
+      const ok = await q.cancelAsyncMessage(id).catch(() => false).finally(() => this.cancelling.delete(id));
+      if (!ok) return this.toast(tr('Claude already read that message'));
     }
-    const q = this.q as (Query & { cancelAsyncMessage?: (uuid: string) => Promise<boolean> }) | null;
-    if (!msg || !q?.cancelAsyncMessage) return;
-    this.cancelling.add(id);
-    const ok = await q.cancelAsyncMessage(id).catch(() => false).finally(() => this.cancelling.delete(id));
-    if (!ok) return this.toast(tr('Claude already read that message'));
     this.queuedIds.delete(id);
     this.queuedMsgs.delete(id);
-    this.push({ type: 'unqueued', id });
-    if (then === 'now') this.send(msg.text, msg.pastes, msg.files, msg.thumbs, true, undefined, undefined, msg.links, msg.origin);
+    if (then === 'now') this.resend([[id, msg]], true, true);
+    else {
+      this.hub.pairFailed(this.id, id, tr('Message was not delivered.'));
+      this.push({ type: 'unqueued', id });
+    }
   }
 
   // pick is a round's answers or an upload's files.
@@ -3205,13 +3341,31 @@ export class Session {
     return {};
   };
 
+  private cue(name: VisualCue, edited = false, completed?: boolean) {
+    const turn = this.chapters.takeCue(name, edited, completed);
+    if (!turn) return '';
+    recordVisualCue(name, turn, this.resumeId ?? this.id);
+    return visualCue(name);
+  }
+
+  private completionHook: HookCallback = async input => {
+    if (input.hook_event_name !== 'PostToolUse' || input.agent_id) return {};
+    const plan = input.tool_name === APP_TOOLS.plan;
+    const completed = plan ? !!planOf(input.tool_name, input.tool_input)?.steps.every(s => s.status === 'done') : undefined;
+    const note = this.cue('end-of-task', !plan, completed);
+    return note ? { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: note } } : {};
+  };
+
   // Rides on every user message; read at call time so a prompt.ts edit applies on the next message.
   private promptHook: HookCallback = async (input) => {
     const own = this.resumeAttempt || input.hook_event_name !== 'UserPromptSubmit' || this.remote.ownPrompt(input.prompt);
     if (this.remote.wanted && !own) return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: phoneNote() } };
     // A locked wake turn cannot act, so forwarded notes wait for the next turn.
     const linked = links.promptNote(this.id, !(this.wakeLock && this.wakeAll));
-    const notes = [livePrompt().clockNote(), livePrompt().claudeReminder(this.model, this.effort, pickedLanguage()), this.browserNote, this.stretchNote, this.onceNote, this.asks.takeUiFailNote(), linked].filter(Boolean);
+    const notes = [livePrompt().clockNote(), livePrompt().claudeReminder(this.model, this.effort, pickedLanguage()), this.browserNote, this.stretchNote, this.onceNote, this.asks.takeUiFailNote(), linked, this.pairNote].filter(Boolean);
+    const cue = this.cue('diagnosis');
+    if (cue) notes.push(cue);
+    this.pairNote = '';
     this.stretchNote = this.browserNote = this.onceNote = null;
     return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: notes.join('\n\n') } };
   };
@@ -3232,13 +3386,14 @@ export class Session {
 
   // Code Mode: the main thread searches inside the code tool; subagents keep Grep and Glob (researcher has no Bash).
   private codeSearchHook: HookCallback = async (input) => {
-    if (input.hook_event_name !== 'PreToolUse' || input.agent_id) return {};
+    if (input.hook_event_name !== 'PreToolUse' || input.agent_id || this.wakeLock === 'pair') return {};
     const why = say(`Code Mode is on: search with grep() or glob() inside ${CODE_TOOL}.`, `O Code Mode está ligado: busque com grep() ou glob() dentro de ${CODE_TOOL}.`);
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } };
   };
 
   private codeRunner = codeBroker({
-    accountId: () => this.accountId,
+    readOnly: () => this.wakeLock === 'pair',
+    accountId: () => this.accountId, tabId: () => this.id,
     cwd: () => this.cwd, mode: () => this.mode, hookRewrites: () => config.codeHookRewrites, sessionId: () => this.resumeId ?? this.newTranscriptId,
     transcriptPath: async () => (await transcriptPath(this.cwd, this.resumeId ?? this.newTranscriptId, this.accountId)) ?? '',
     // A subagent's inner rows would only pile up as orphans in the chat.
@@ -3247,6 +3402,10 @@ export class Session {
       this.push(e);
     },
     askTool: (tool, input, opts) => this.asks.askTool(tool, input, opts, null),
+    command: (id, cmd) => {
+      this.tracker.codeStart(id, cmd);
+      return { output: (chunk) => this.tracker.codeOutput(id, chunk), end: (r) => this.tracker.codeEnd(id, r) };
+    },
   });
 
   // Subagents report their steps so the Work panel can check them off; no decision, so permissions stay as they are.
@@ -3383,7 +3542,7 @@ export class Session {
     const off = this.mcp.off();
     // The live CLI's browser section, so a handoff fork keeps the same prompt prefix.
     const p = inLanguage(this.cliLanguage, livePrompt);
-    const append = [p.visualPrompt(this.cliCodex), this.cliBrowser, this.cliTutor ? p.TUTOR_PROMPT : p.TUTOR_OFF, this.style === 'stretch' ? p.STRETCH_GUIDE : '', this.kind === 'commander' ? p.COMMANDER_PROMPT : '', this.cliPicked ? p.languagePrompt(this.cliPicked) : ''].filter(Boolean).join('\n\n');
+    const append = [p.visualPrompt(this.cliCodex), this.cliBrowser, this.cliTutor ? p.TUTOR_PROMPT : p.TUTOR_OFF, this.style === 'stretch' ? p.STRETCH_GUIDE : '', this.cliPicked ? p.languagePrompt(this.cliPicked) : ''].filter(Boolean).join('\n\n');
     const omit = ['show_chart', ...(this.cliCodex ? [] : CODEX_ONLY), ...(this.cliTutor ? [] : ['ask_predict', ...PRACTICE_ONLY])];
     return {
       systemPrompt: { type: 'preset', preset: 'claude_code', append },
@@ -3436,21 +3595,22 @@ export class Session {
     this.cliBrowser = livePrompt().browserPrompt(this.gate.layers(), !!this.cliAgents);
     this.browserNote = null;
     this.cliCodex = codexInstalled();
-    this.cliCodeMode = config.codeMode && this.kind !== 'commander';
+    this.cliCodeMode = config.codeMode;
     this.cliTutor = config.tutor;
     this.cliReasoning = config.showReasoning;
-    this.cliLanguage = config.language;
+    this.cliLanguage = config.agentLanguage;
     this.cliPicked = pickedLanguage();
     const base = this.baseOptions(this.brokers(), this.codeRunner);
     this.appMcp = base.mcpServers!.app;
     this.mcp.cliStarted();
     this.cliStyle = this.style;
     const folderName = basename(this.cwd) || this.cwd;
-    const pathHooks = accountToolHooks(this.accountId, this.cwd, this.asks.canUseTool);
+    const pathHooks = accountToolHooks(this.accountId, this.cwd, this.asks.canUseTool, false, this.id);
     // A CLI warmed before the first account was added still has its all-tools hook.
     const liveGuard: HookCallback = async (input, toolId, options) => {
-      if (this.wakeLock || !hasClaudeAccounts() || input.hook_event_name !== 'PreToolUse') return this.wakeLockHook(input, toolId, options);
-      const [guard] = accountToolHooks(this.accountId, this.cwd, this.asks.canUseTool);
+      const wake = await this.wakeLockHook(input, toolId, options);
+      if ('hookSpecificOutput' in wake || !hasClaudeAccounts() || input.hook_event_name !== 'PreToolUse') return wake;
+      const [guard] = accountToolHooks(this.accountId, this.cwd, this.asks.canUseTool, false, this.id);
       if (!new RegExp(guard.matcher!).test(input.tool_name)) return {};
       const signal = AbortSignal.any([options.signal, AbortSignal.timeout(25_000)]);
       return guard.hooks[0](input, toolId, { ...options, signal }).catch(() => ({
@@ -3463,7 +3623,7 @@ export class Session {
       // A custom CLI may predate support for MCP servers in initialize.
       mcpServersDelivery: base.pathToClaudeCodeExecutable ? 'argv' : 'initialize',
       // permission_answer gets main-thread approval from its PreToolUse hook in every permission mode.
-      allowedTools: [...APP_TOOL_NAMES, ...(hasClaudeAccounts() ? ['mcp__app__session_search'] : []), ...(this.kind === 'commander' ? ['Read', 'Grep', 'Glob'] : [])],
+      allowedTools: [...APP_TOOL_NAMES, ...(hasClaudeAccounts() ? ['mcp__app__session_search'] : [])],
       includePartialMessages: true,
       // Subagent text feeds the agents panel; the conversation still skips it.
       forwardSubagentText: true,
@@ -3477,13 +3637,14 @@ export class Session {
         PreToolUse: [
           ...pathHooks,
           { hooks: [pathHooks.length ? this.wakeLockHook : liveGuard] },
-          ...(this.kind === 'commander' ? [{ matcher: `^${PERMISSION_ANSWER}$`, hooks: [this.commanderAnswerHook] }] : []),
+          ...(this.accountId === 'main' ? [{ matcher: `^(mcp__app__pair_(send|link)|${PERMISSION_ANSWER})$`, hooks: [this.mainAnswerHook] }] : []),
           { matcher: '^(Agent|Task)$', hooks: [this.agentHook] }, { matcher: '^SendMessage$', hooks: [this.sendHook] }, { matcher: `^${VISUAL_MODE}$`, hooks: [this.visualModeHook] },
           { matcher: BROWSER_TOOLS, hooks: [this.gate.preHook], timeout: BROWSER_HOOK_SEC },
           ...(this.cliCodeMode ? [{ matcher: '^Bash$', hooks: [this.codeBashHook] }, { matcher: '^(Grep|Glob)$', hooks: [this.codeSearchHook] }] : []),
         ],
         PostToolUse: [
           { matcher: 'Edit|MultiEdit|Write|NotebookEdit', hooks: [this.fileHook] },
+          { matcher: '^(Edit|MultiEdit|Write|NotebookEdit|mcp__app__show_plan)$', hooks: [this.completionHook] },
           { matcher: BROWSER_TOOLS, hooks: [this.gate.doneHook] },
         ],
         PostToolUseFailure: [{ matcher: BROWSER_TOOLS, hooks: [this.gate.doneHook] }],
@@ -3637,7 +3798,10 @@ export class Session {
         if (!this.cx && this.queuedIds.size) this.dropQueued([...this.queuedIds], tr('Claude Code stopped before it read a queued message.'));
       }
       // Skipped when a newer process already took over.
-      if (!this.q && !this.queue) this.tracker.processEnded();
+      if (!this.q && !this.queue) {
+        this.metrics.end();
+        this.tracker.processEnded();
+      }
     }
   }
 
@@ -3721,15 +3885,27 @@ export class Session {
       this.uiCheck.add(id, delta);
     }
     this.push({ type: 'text', id, delta });
-    this.chapters.text(text);
+    this.chapters.text(text, id);
   }
 
   private onToolResult(id: string, content: unknown, isError: boolean) {
     const ev = this.tools.result(id, content, isError);
+    if (ev?.id !== id) this.metrics.hiddenResult(id, isError ? resultText(content) : null);
     if (ev) this.push(ev);
     this.side.toolDone(id, content, isError);
     this.side.bashFinished(id, content, isError);
+    if (isError) this.restartHungBrowser(resultText(content));
   }
+
+  // The CLI keeps a browser pack whose call timed out, still stuck on the hung page, so every later call would time out too.
+  private restartHungBrowser(text: string) {
+    const server = /^MCP server "([^"]+)" tool "[^"]+" timed out after /.exec(text)?.[1];
+    if (!server || !this.q || this.restarting.has(server) || !browserToolOf(`mcp__${server}__call`, this.cwd)) return;
+    this.restarting.add(server);
+    void this.q.reconnectMcpServer(server).catch((err) => console.warn(`[session ${this.id}] could not restart ${server}:`, err))
+      .finally(() => this.restarting.delete(server));
+  }
+  private restarting = new Set<string>(); // Browser servers being reconnected now; one entry per server at most.
 
   private onResult(m: ResultMessage) {
     if (this.resumeAttempt) {

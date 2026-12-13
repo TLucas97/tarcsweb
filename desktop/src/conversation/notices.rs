@@ -7,11 +7,11 @@ use crate::{
     shell::Desktop,
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext as _, Context, FontWeight, InteractiveElement, IntoElement,
     ParentElement, RenderOnce, Role, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
-use gpui_component::{Disableable as _, button::ButtonVariants as _};
+use gpui_component::{Disableable as _, button::{ButtonCustomVariant, ButtonVariants as _}};
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
@@ -76,10 +76,6 @@ fn checker_preferences() -> Option<PathBuf> {
 #[derive(IntoElement)]
 pub(super) struct NoticeStack {
     pub(super) session: gpui::SharedString,
-    pub(super) title: gpui::SharedString,
-    pub(super) title_font: gpui::SharedString,
-    pub(super) title_controls: gpui::Pixels,
-    pub(super) title_row: Option<gpui::Bounds<gpui::Pixels>>,
     pub(super) below_history: bool,
     pub(super) narrow: bool,
     pub(super) palette: crate::theme::Palette,
@@ -92,7 +88,8 @@ pub(super) struct NoticeStack {
 struct NoticePresentation {
     open: bool,
     focus: gpui::FocusHandle,
-    panel_bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    surface_size: Rc<Cell<Option<gpui::Size<gpui::Pixels>>>>,
+    transition: Option<(gpui::Size<gpui::Pixels>, Instant)>,
     seen: HashSet<String>,
     solo: Option<(String, Duration)>,
     solo_focus: gpui::FocusHandle,
@@ -104,16 +101,81 @@ struct NoticePresentation {
     redraw: Option<gpui::Task<()>>,
 }
 
+impl NoticePresentation {
+    fn set_open(&mut self, open: bool) {
+        self.open = open;
+        self.transition = self.surface_size.get().map(|size| (size, Instant::now()));
+        if open {
+            self.solo = None;
+            self.merging = None;
+        }
+    }
+}
+
+// Kept per session outside the element tree: the stack unmounts while it has nothing to show, and keyed state would
+// drop the measured column and the seen ids with it.
+#[derive(Default)]
+struct NoticeStates(std::collections::HashMap<gpui::SharedString, (gpui::Entity<gpui::Bounds<gpui::Pixels>>, gpui::Entity<NoticePresentation>)>);
+
+impl gpui::Global for NoticeStates {}
+
+fn session_state(
+    session: &gpui::SharedString,
+    cx: &mut App,
+) -> (gpui::Entity<gpui::Bounds<gpui::Pixels>>, gpui::Entity<NoticePresentation>) {
+    if let Some(state) = cx.try_global::<NoticeStates>().and_then(|states| states.0.get(session)) {
+        return state.clone();
+    }
+    let origin = cx.new(|_| gpui::Bounds::default());
+    let presentation = cx.new(|cx| NoticePresentation {
+        open: false,
+        focus: cx.focus_handle(),
+        surface_size: Rc::default(),
+        transition: None,
+        seen: HashSet::new(),
+        solo: None,
+        solo_focus: cx.focus_handle(),
+        solo_hovered: false,
+        merging: None,
+        count: 0,
+        count_change: None,
+        started: None,
+        redraw: None,
+    });
+    let states = &mut cx.default_global::<NoticeStates>().0;
+    // One entry per session seen this run; a long run drops them all rather than grow.
+    if states.len() >= 64 {
+        states.clear();
+    }
+    states.insert(session.clone(), (origin.clone(), presentation.clone()));
+    (origin, presentation)
+}
+
+// The notice and the transcript share a column, even when the notice is narrower.
+fn measure_origin(origin: gpui::Entity<gpui::Bounds<gpui::Pixels>>) -> impl IntoElement {
+    gpui::canvas(
+        move |bounds, window, cx| {
+            let bounds = gpui::Bounds::new(bounds.origin, gpui::size(bounds.size.width, px(0.)));
+            if *origin.read(cx) != bounds {
+                origin.update(cx, |value, _| *value = bounds);
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
 impl RenderOnce for NoticeStack {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         const SOLO_DURATION: Duration = Duration::from_secs(10);
         let p = self.palette;
-        let origin = window.use_keyed_state(
-            (gpui::ElementId::from("notices-origin"), self.session.clone()),
-            cx,
-            |_, _| gpui::Bounds::<gpui::Pixels>::default(),
-        );
+        let (origin, state) = session_state(&self.session, cx);
         let container = *origin.read(cx);
+        if container.size.width <= px(0.) {
+            return div().relative().h(px(48.)).w_full().flex_none().child(measure_origin(origin)).into_any_element();
+        }
         let container_left = container.left();
         let viewport = window.viewport_size();
         let desktop = window.root::<gpui_component::Root>().flatten()
@@ -123,67 +185,23 @@ impl RenderOnce for NoticeStack {
             .as_ref()
             .and_then(|desktop| desktop.read(cx).connection_notice_bottom(viewport.width))
             .map_or(stack_top, |bottom| stack_top.max(bottom + px(6.) - container.top()));
-        let placement = div().absolute().top(stack_top);
-        let max_left = (viewport.width - px(24.)).max(px(0.));
-        let width = px(420.).min(max_left);
-        let (placement, chip_offset, chip_center) = if self.narrow {
-            (
-                placement.left(viewport.width - px(12.) - width - container_left).w(width),
-                px(0.),
-                viewport.width - px(12.),
-            )
+        let right = (viewport.width - px(12.)).max(px(12.));
+        let (left, width) = if self.narrow {
+            let width = px(620.).min(right - px(12.));
+            (right - width, width)
         } else {
-            let mut font = gpui::font(self.title_font);
-            font.weight = FontWeight::BOLD;
-            let run = gpui::TextRun {
-                len: self.title.len(),
-                font,
-                color: p.ink,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let title_width = window
-                .text_system()
-                .shape_line(self.title, px(12.), &[run], None)
-                .width;
-            // The row box can stretch to the column, so only its left edge is taken.
-            let row_left = self.title_row.map_or(container_left, |row| row.left());
-            let center = row_left + px(12.) + (title_width + self.title_controls) / 2.;
-            let right = px(12.) + max_left;
-            let left = window.pixel_snap((center - width / 2.).clamp(px(12.), right - width));
-            let chip_center = window.pixel_snap(center.clamp(px(12.), right));
-            (
-                placement.left(left - container_left).w(width),
-                chip_center - left - width / 2.,
-                chip_center,
-            )
+            let center = container_left + px(16.) + (container.size.width - px(80.)) / 2.;
+            let center = window.pixel_snap(center.clamp(px(12.), right));
+            let width = px(620.).min((center - px(12.)).min(right - center) * 2.);
+            (center - width / 2., width)
         };
         let composer_height = desktop.as_ref().map_or(px(54.), |desktop| {
-            desktop.read(cx).composer_triggers.composer_height()
+            desktop.read(cx).composer_triggers.layout_height()
         });
         let motion = window.is_visible() && !cx.reduce_motion()
             && !desktop.is_some_and(|desktop| desktop.read(cx).lite_mode());
-        let state = window.use_keyed_state(
-            (gpui::ElementId::from("notices-open"), self.session.clone()),
-            cx,
-            |_, cx| NoticePresentation {
-                open: false,
-                focus: cx.focus_handle(),
-                panel_bounds: Rc::default(),
-                seen: HashSet::new(),
-                solo: None,
-                solo_focus: cx.focus_handle(),
-                solo_hovered: false,
-                merging: None,
-                count: 0,
-                count_change: None,
-                started: None,
-                redraw: None,
-            },
-        );
         let visible = window.is_visible();
-        let (open, focus, panel_bounds, solo, solo_focus, merging, count, count_change) = state.update(cx, |presentation, cx| {
+        let (open, focus, surface_size, transition, solo, solo_focus, merging, count, count_change) = state.update(cx, |presentation, cx| {
             let now = Instant::now();
             if let Some(started) = presentation.started.take()
                 && let Some((_, remaining)) = presentation.solo.as_mut()
@@ -220,7 +238,11 @@ impl RenderOnce for NoticeStack {
                 }
                 presentation.solo = Some((id.clone(), SOLO_DURATION));
             }
-            presentation.seen = self.content.iter().map(|(id, _)| id.clone()).collect();
+            // A notice hidden for a while (its permission row on screen) is not new when it comes back.
+            if presentation.seen.len() > 256 {
+                presentation.seen.clear();
+            }
+            presentation.seen.extend(self.content.iter().map(|(id, _)| id.clone()));
             if presentation.solo.is_none() {
                 presentation.solo_hovered = false;
             }
@@ -261,10 +283,16 @@ impl RenderOnce for NoticeStack {
             }) {
                 presentation.count_change = None;
             }
+            if !motion || presentation.transition.is_some_and(|(_, start)| {
+                now.duration_since(start) >= Duration::from_millis(180)
+            }) {
+                presentation.transition = None;
+            }
             (
                 presentation.open,
                 presentation.focus.clone(),
-                presentation.panel_bounds.clone(),
+                presentation.surface_size.clone(),
+                presentation.transition,
                 presentation.solo.clone(),
                 presentation.solo_focus.clone(),
                 presentation.merging.clone(),
@@ -289,7 +317,7 @@ impl RenderOnce for NoticeStack {
                             });
                             window.refresh();
                         })
-                        .max_w_full()
+                        .max_w(px(420.).min(width))
                         .rounded(px(10.))
                         .border_1()
                         .border_color(p.line)
@@ -323,9 +351,7 @@ impl RenderOnce for NoticeStack {
                 merging_content = Some(
                     div()
                         .id("notice-merging")
-                        .absolute()
-                        .max_w_full()
-                        .top(px(36. * (1. - progress)))
+                        .max_w(px(420.).min(width))
                         .opacity(1. - progress)
                         .rounded(px(10.))
                         .border_1()
@@ -341,8 +367,8 @@ impl RenderOnce for NoticeStack {
         let frame = div()
             .id((gpui::ElementId::from("heads-ups"), self.session.clone()))
             .relative()
-            .max_w(width)
-            .w_full()
+            .left(left - container_left)
+            .w(width)
             .text_size(self.size)
             .text_color(p.muted)
             .role(Role::Status)
@@ -352,191 +378,124 @@ impl RenderOnce for NoticeStack {
             .when(self.narrow, |frame| frame.items_end())
             .when(!self.narrow, |frame| frame.items_center())
             .gap(px(6.));
-        // Measure the transcript origin independently of the pill and panel widths.
-        let overlay = div().absolute().inset_0().child(
-            gpui::canvas(
-                move |bounds, window, cx| {
-                    if *origin.read(cx) != bounds {
-                        origin.update(cx, |value, _| *value = bounds);
-                        window.request_animation_frame();
+        let content = if open {
+            let room = (viewport.height - composer_height - container.top() - stack_top - px(190.))
+                .max(px(44.));
+            let scroll = window.use_keyed_state("notice-rows-scroll", cx, |_, _| {
+                gpui::ScrollHandle::new()
+            }).read(cx).clone();
+            let rows = stacked.into_iter().map(|row| {
+                // The dismiss control already insets its glyph inside the button.
+                div().size_full().pl(px(14.)).pr(px(6.)).flex().items_center()
+                    .child(div().w_full().min_w_0().child(row))
+                    .into_any_element()
+            }).collect();
+            let close = move |window: &mut Window, cx: &mut App| {
+                state.update(cx, |presentation, cx| {
+                    presentation.set_open(false);
+                    cx.notify();
+                });
+                window.refresh();
+            };
+            let outside = close.clone();
+            let escape = close.clone();
+            Some(div()
+                .id("notice-panel")
+                .role(Role::Group)
+                .aria_expanded(true)
+                .track_focus(&focus)
+                .tab_stop(true)
+                .w(width)
+                .cursor_pointer()
+                .block_mouse_except_scroll()
+                .on_mouse_down_out(move |_, window, cx| outside(window, cx))
+                .on_click(move |_, window, cx| close(window, cx))
+                .capture_key_down(move |event, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        escape(window, cx);
                     }
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .inset_0(),
-        );
-        if count == 0 && merging.is_none() {
-            return gpui::deferred(overlay.child(placement.child(frame.children(solo_content))))
-                .into_any_element();
-        }
-        let close = state.clone();
-        let escape = state.clone();
-        let outside_panel_bounds = panel_bounds.clone();
-        let count_label = |count: usize| trf(if count == 1 { "{n} notice" } else { "{n} notices" }, &[("n", &count)]);
-        let label = count_label(count.max(1));
-        let readout = if let Some((previous, started)) = count_change {
-            window.request_animation_frame();
-            let millis = started.elapsed().as_secs_f32() * 1000.;
-            let incoming = crate::theme::bezier(crate::theme::OUT, (millis / 280.).min(1.));
-            let outgoing = 1. - crate::dock::css_ease((millis / 160.).min(1.));
-            div().relative().whitespace_nowrap()
-                .child(div().opacity(incoming).relative().top(px(3. * (1. - incoming))).child(label.clone()))
-                .children((outgoing > 0.).then(|| {
-                    div().absolute().top_0().right_0().opacity(outgoing).child(count_label(previous))
-                }))
-        } else {
-            div().child(label.clone())
-        };
-        let toggle = super::action("toggle-notices", tr("Show notices"))
-            .relative()
-            .left(chip_offset)
-            .accessibility_label(format!(
-                "{} {label}: {}",
-                tr(if open { "Hide" } else { "Show" }),
-                self.summary
-            ))
-            .tooltip(if open { tr("Hide notices") } else { tr("Show notices") })
-            .toggled(open)
-            .justify_start()
-            .h(px(30.))
-            .rounded(px(9.))
-            .pl(px(10.))
-            .pr(px(11.))
-            .bg(p.surface)
-            .text_size(self.size)
-            .text_color(p.muted)
-            .border_1()
-            .border_color(p.line)
-            .when(count == 0, |toggle| toggle.invisible())
-            .child(
-                div()
-                    .size(px(6.))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(p.appearance.color("--decor").unwrap_or(p.muted)),
-            )
-            .child(readout)
-            .when(open, |toggle| {
-                toggle.on_mouse_down_out(move |event, window, cx| {
-                    if outside_panel_bounds
-                        .get()
-                        .is_some_and(|area| area.contains(&event.position))
-                    {
-                        return;
-                    }
-                    close.update(cx, |presentation, cx| {
-                        presentation.open = false;
+                })
+                .child(notice_rows("notice-rows", rows, room, px(44.), scroll))
+                .into_any_element())
+        } else if count > 0 {
+            let count_label = |n: usize| trf(if n == 1 { "{n} notice" } else { "{n} notices" }, &[("n", &n)]);
+            let label = count_label(count);
+            let readout = if let Some((previous, started)) = count_change {
+                window.request_animation_frame();
+                let millis = started.elapsed().as_secs_f32() * 1000.;
+                let incoming = crate::theme::bezier(crate::theme::OUT, (millis / 280.).min(1.));
+                let outgoing = 1. - crate::dock::css_ease((millis / 160.).min(1.));
+                div().relative().whitespace_nowrap()
+                    .child(div().opacity(incoming).child(label.clone()))
+                    .children((outgoing > 0.).then(|| {
+                        div().absolute().top_0().right_0().opacity(outgoing).child(count_label(previous))
+                    }))
+            } else {
+                div().child(label.clone())
+            };
+            Some(super::action("toggle-notices", "Show notices")
+                .custom(ButtonCustomVariant::new(cx).foreground(p.muted))
+                .accessibility_label(format!("{} {label}: {}", tr("Show"), self.summary))
+                .tooltip(tr("Show notices"))
+                .justify_start()
+                .h(px(30.))
+                .px(px(10.))
+                .rounded(px(9.))
+                .text_size(self.size)
+                .text_color(p.muted)
+                .child(div().size(px(6.)).flex_none().rounded_full()
+                    .bg(p.appearance.color("--decor").unwrap_or(p.muted)))
+                .child(readout)
+                .on_click(move |_, window, cx| {
+                    state.update(cx, |presentation, cx| {
+                        presentation.set_open(true);
+                        presentation.focus.focus(window, cx);
                         cx.notify();
                     });
                     window.refresh();
                 })
-            })
-            .on_click(move |_, window, cx| {
-                state.update(cx, |presentation, cx| {
-                    presentation.open = !presentation.open;
-                    if presentation.open {
-                        presentation.solo = None;
-                        presentation.focus.focus(window, cx);
-                    }
-                    cx.notify();
-                });
-                window.refresh();
-            });
-        let toggle = if !motion {
-            toggle.into_any_element()
+                .into_any_element())
         } else {
-            let size = self.size;
-            toggle
-                .with_animation(
-                    "notice-chip-in",
-                    Animation::new(Duration::from_millis(200))
-                        .with_easing(|t| crate::theme::bezier(crate::theme::OUT, t)),
-                    move |el, progress| {
-                        let scale = 0.9 + 0.1 * progress;
-                        el.opacity(progress)
-                            .h(px(30. * scale))
-                            .pl(px(10. * scale))
-                            .pr(px(11. * scale))
-                            .text_size(size * scale)
-                    },
-                )
-                .into_any_element()
+            None
         };
-        let frame = frame
-            .track_focus(&focus)
-            .tab_stop(true)
-            .aria_expanded(open)
-            .when(open, |frame| {
-                frame.capture_key_down(move |event, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        escape.update(cx, |presentation, cx| {
-                            presentation.open = false;
-                            cx.notify();
-                        });
-                        window.refresh();
-                    }
-                })
-            })
-            .child(toggle)
-            .children(solo_content)
-            .children(merging_content)
-            .children(open.then(|| {
-                let panel_width = px(620.).min((viewport.width - px(32.)).max(px(0.)));
-                let panel_left = (chip_center - panel_width / 2.)
-                    .clamp(px(12.), (viewport.width - px(12.) - panel_width).max(px(12.)));
-                let frame_left = chip_center - chip_offset - if self.narrow { width } else { width / 2. };
-                let panel_top = stack_top + px(38.);
-                let height = (viewport.height - composer_height - px(190.))
-                    .min(viewport.height - composer_height - container.top() - panel_top - px(12.))
-                    .max(px(0.));
-                let scroll = window.use_keyed_state("notice-rows-scroll", cx, |_, _| {
-                    gpui::ScrollHandle::new()
-                }).read(cx).clone();
-                let panel = div()
-                    .id("notice-panel")
-                    .absolute()
-                    .left(panel_left - frame_left)
-                    .top(px(38.))
-                    .flex()
-                    .flex_col()
-                    .w(panel_width)
-                    .block_mouse_except_scroll()
-                    .rounded(px(12.))
-                    .bg(p.surface)
-                    .p(px(4.))
-                    .border_1()
-                    .border_color(p.line)
-                    .child(notice_rows("notice-rows", stacked, height, px(36.), scroll))
-                    .child(
-                        gpui::canvas(
-                            move |bounds, _, _| panel_bounds.set(Some(bounds)),
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    );
-                if motion {
-                    panel.with_animation(
-                        "notice-panel-in",
-                        Animation::new(Duration::from_millis(180))
-                            .with_easing(crate::dock::css_out),
-                        move |panel, progress| {
-                            let remaining = 1. - progress;
-                            let inset = panel_width * (0.01 * remaining);
-                            panel.opacity(progress)
-                                .left(panel_left - frame_left + inset)
-                                .top(px(38. - 4. * remaining))
-                                .w(panel_width - inset * 2.)
-                        },
-                    ).into_any_element()
-                } else {
-                    panel.into_any_element()
-                }
-            }));
-        // Above the large sidebar, like the web's `.hin` z-index.
-        gpui::deferred(overlay.child(placement.child(frame))).into_any_element()
+        let surface = content.map(|content| {
+            let narrow = self.narrow;
+            let progress = transition.map_or(1., |(_, start)| {
+                window.request_animation_frame();
+                crate::dock::css_out((start.elapsed().as_secs_f32() / 0.18).min(1.))
+            });
+            let from = transition.map(|(size, _)| size);
+            let backdrop = gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    // Scale the painted surface around its anchor while the row keeps its final layout.
+                    let size = from.map_or(bounds.size, |from| gpui::size(
+                        from.width + (bounds.size.width - from.width) * progress,
+                        from.height + (bounds.size.height - from.height) * progress,
+                    ));
+                    surface_size.set(Some(size));
+                    let x = if narrow { bounds.right() - size.width } else { bounds.center().x - size.width / 2. };
+                    let area = gpui::Bounds::new(gpui::point(x, bounds.top()), size);
+                    window.paint_quad(gpui::quad(area, px(9.), p.surface, px(1.), p.line, gpui::BorderStyle::Solid));
+                },
+            ).absolute().inset_0();
+            let opacity = if let Some(from) = from.filter(|_| open) {
+                // Reveal the row once the painted edges clear its horizontal inset.
+                let inset = if narrow { 8. } else { 16. };
+                let remaining = f32::from(width - from.width).max(inset) * (1. - progress);
+                (1. - remaining / inset).max(0.)
+            } else {
+                progress
+            };
+            div().min_h(from.map_or(px(0.), |size| size.height))
+                .child(div().relative().child(backdrop).child(div().opacity(opacity).child(content)))
+        });
+        let frame = frame.children(surface).children(solo_content).children(merging_content);
+        div().relative().flex_none().w_full().pt(stack_top).pb(px(8.))
+            .child(measure_origin(origin))
+            .child(gpui::deferred(frame))
+            .into_any_element()
     }
 }
 
@@ -766,8 +725,33 @@ impl Desktop {
             self.store.notice = Some(tr("No composer open").into());
         } else if !text.is_empty() {
             self.attach_text(text, window, cx);
+            self.dismiss_plugin_notice();
         }
         cx.notify();
+    }
+
+    /// Once attached, the notice has done its job: press its own Dismiss, as the user would.
+    fn dismiss_plugin_notice(&mut self) {
+        let Some(session) = self.store.current.clone() else {
+            return;
+        };
+        let Some(request) = self.store.plugin_bands.get(&session).and_then(|tree| {
+            let (button, path) = plugin_button(tree, &mut Vec::new(), &["dismiss", &tr("Dismiss").to_lowercase()])?;
+            let press = button.press.as_ref()?;
+            Some(ClientMessage::UiPress {
+                session_id: session.clone(),
+                key: button.props.as_ref().and_then(|props| props.get("key"))
+                    .and_then(serde_json::Value::as_str).map(str::to_owned),
+                plugin: press.plugin.clone(),
+                path,
+                href: None,
+            })
+        }) else {
+            return;
+        };
+        if self.request(request) {
+            self.plugin_notice_open = false;
+        }
     }
 
     pub(super) fn render_notice_controls(
@@ -1210,32 +1194,29 @@ fn plugin_text(node: &UiNode) -> String {
         .to_owned()
 }
 
-fn plugin_learn_more<'a>(
-    node: &'a UiNode,
-    path: &mut Vec<f64>,
-) -> Option<(&'a UiElement, Vec<f64>)> {
+fn plugin_learn_more<'a>(node: &'a UiNode, path: &mut Vec<f64>) -> Option<(&'a UiElement, Vec<f64>)> {
+    // Plugins label it in English whatever the app's language (web: /learn more/i).
+    plugin_button(node, path, &["learn more", tr("learn more")])
+}
+
+/// The notice's first button whose label or role contains one of `words` (lowercase), with its path in the tree.
+fn plugin_button<'a>(node: &'a UiNode, path: &mut Vec<f64>, words: &[&str]) -> Option<(&'a UiElement, Vec<f64>)> {
     let UiNode::Element(element) = node else {
         return None;
     };
     if element.r#type == "Button" {
-        let mut label = element
-            .props
-            .as_ref()
-            .and_then(|props| props.get("label"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let prop = |key| element.props.as_ref().and_then(|props| props.get(key)).and_then(serde_json::Value::as_str);
+        let mut label = prop("label").unwrap_or_default().to_owned();
         for child in element.children.iter().flatten() {
             plugin_summary(child, &mut label);
         }
-        return label
-            .to_lowercase()
-            .contains(tr("learn more"))
-            .then(|| (element, path.clone()));
+        let label = label.to_lowercase();
+        let role = prop("role").unwrap_or_default();
+        return words.iter().any(|word| label.contains(word) || role == *word).then(|| (element, path.clone()));
     }
     for (index, child) in element.children.iter().flatten().enumerate() {
         path.push(index as f64);
-        let found = plugin_learn_more(child, path);
+        let found = plugin_button(child, path, words);
         path.pop();
         if found.is_some() {
             return found;

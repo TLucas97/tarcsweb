@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, createWriteStream, mkdirSync, openSync } from 'node:fs';
+import { closeSync, constants, createWriteStream, existsSync, mkdirSync, openSync, writeSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { homedir } from 'node:os';
@@ -55,7 +55,10 @@ async function installed(link = active) {
 }
 
 function changes(inputs, current, force) {
-  return Object.keys(inputs).filter(part => force || inputs[part].version.fingerprint !== current?.versions[part]?.fingerprint);
+  return Object.keys(inputs).filter(part => force
+    || inputs[part].version.fingerprint !== current?.versions[part]?.fingerprint
+    || (part === 'native' && current?.dir && process.arch === 'x64'
+      && !existsSync(join(current.dir, 'native/lib/libpdfium.so'))));
 }
 
 function run(command, cli, cwd, report) {
@@ -93,7 +96,7 @@ async function copy(source, destination) {
   await copyFile(source, destination, constants.COPYFILE_FICLONE);
 }
 
-async function build(inputs, parts, current, report) {
+async function build(inputs, parts, current, force, report, reportPdfium) {
   const dir = await mkdtemp(join(prefix, 'build-'));
   const versions = {};
   let part;
@@ -120,6 +123,14 @@ async function build(inputs, parts, current, report) {
         await copy(process.execPath, join(destination, 'tarcsweb-node'));
         const files = inputs.server.files.filter(file => file.endsWith('.ts'));
         await run(join(destination, 'tarcsweb-node'), ['--input-type=module', '-e', checkServer, ...files], destination, report);
+        if (process.platform === 'linux' && process.arch === 'x64') {
+          try {
+            await run('flock', [gpuiBuildLock, process.execPath, 'scripts/tauri/cef.mjs', destination, 'x86_64-unknown-linux-gnu'], root, report);
+          } catch (error) {
+            await rm(join(destination, 'desktop/browser-host/runtime'), { recursive: true, force: true });
+            report(`CEF unavailable, using Chrome: ${error.message}\n`);
+          }
+        }
       } else if (part === 'web') {
         await run(process.execPath, ['node_modules/vite/bin/vite.js', 'build', '--outDir', destination], root, report);
       } else if (part === 'tauri') {
@@ -129,8 +140,17 @@ async function build(inputs, parts, current, report) {
         await run('cargo', ['build', '--release', '--offline', '--locked', '-j', '2', '--target', target], join(root, 'src-tauri'), report);
         await copy(join(root, 'src-tauri/target', target, 'release/tarcsweb'), join(destination, 'tarcsweb'));
       } else {
-        await run('flock', [gpuiBuildLock, 'cargo', 'build', '--release', '--offline', '-j', '2'], join(root, 'desktop'), report);
-        await copy(join(root, 'desktop/target/release/tarcsweb-desktop'), join(destination, 'tarcsweb-desktop'));
+        let source = join(root, 'desktop/target/release');
+        if (!force && inputs.native.version.fingerprint === current?.versions.native?.fingerprint) {
+          source = join(current.dir, 'native');
+        } else {
+          await run('flock', [gpuiBuildLock, 'cargo', 'build', '--release', '--offline', '-j', '2'], join(root, 'desktop'), report);
+        }
+        // A long-running supervisor must use the installer from the checkout it just built.
+        const nativeModule = new URL('./native.mjs', import.meta.url);
+        nativeModule.searchParams.set('build', inputs.native.version.fingerprint);
+        const { installNative } = await import(nativeModule);
+        await installNative(source, destination, { report: reportPdfium });
       }
       versions[part] = { ...inputs[part].version, builtAt: new Date().toISOString() };
     }
@@ -268,7 +288,10 @@ async function supervise() {
           splash.stdin.on('error', () => {});
         }
         progress(`Building ${stale.join(', ')}…\n`);
-        current = await build(inputs, stale, base, progress);
+        current = await build(inputs, stale, base, force, progress, message => {
+          writeSync(appLog, message);
+          progress(message);
+        });
       } else {
         await refreshVersions(base, inputs);
         if (prepared) current = prepared;

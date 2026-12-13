@@ -71,6 +71,8 @@ function richLabel(d: RichDetail): [string, string] {
     case 'visual-mode': return [tr("Question"), d.mode.title || tr("Where to build")];
     case 'practice': return [tr("Practice"), d.topic];
     case 'practice-offer': return [tr("Practice"), d.title];
+    case 'content-job': return [tr("Generation"), d.job.title];
+    case 'review': return [tr("Review"), d.review.title];
   }
 }
 

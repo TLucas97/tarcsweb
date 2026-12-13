@@ -57,7 +57,7 @@ fn legend_item(ctx: &BlockContext<'_>, tint: Hsla, label: String) -> impl IntoEl
         .child(div().size(px(8.)).rounded(px(2.)).bg(tint))
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(ctx.text_scale.reading_size(TypeRole::Caption))
                 .text_color(ctx.palette.muted)
                 .child(found_text(ctx, label)),
         )
@@ -86,16 +86,17 @@ pub(super) fn chart(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
     if raw == "stat" && data.get("legacySpec").is_some() {
         let p = ctx.palette;
         let unit = data.get("unit").and_then(Value::as_str).unwrap_or_default();
-        let items = list(data, &["series"], 1, usize::MAX)?;
+        let values = data.get("series")?.as_array()?.first()?.get("values")?.as_array()?;
+        let labels = data.get("labels")?.as_array()?;
         let body =
             div()
                 .flex()
                 .flex_wrap()
                 .gap(px(10.))
                 .p(px(14.))
-                .children(items.iter().filter_map(|item| {
-                    let value = item.get("values")?.as_array()?.first()?.as_f64()?;
-                    let name = item.get("name")?.as_str()?.to_owned();
+                .children(values.iter().enumerate().filter_map(|(index, value)| {
+                    let value = value.as_f64()?;
+                    let name = labels.get(index).and_then(Value::as_str).unwrap_or_default().to_owned();
                     Some(
                         div()
                             .w(px(140.))
@@ -103,7 +104,7 @@ pub(super) fn chart(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
                             .child(
                                 div()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_size(px(24.))
+                                    .text_size(px(24. * ctx.text_scale.multiplier()))
                                     .child(format!("{}{unit}", display_number(value, 2))),
                             )
                             .child(muted(p, name)),
@@ -269,7 +270,7 @@ pub(super) fn chart(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
         } else {
             Vec::new()
         };
-        multi_plot(kind, labels, marks, series, stacked && bars, &unit, legacy, p, motion)
+        multi_plot(kind, labels, marks, series, stacked && bars, &unit, legacy, p, motion, ctx.text_scale.multiplier())
     };
     Some(card_with_header(
         data,
@@ -294,9 +295,9 @@ pub(super) fn chart(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
             columns: heading,
             records,
             p,
-            body: labeled_plot(summary, div().relative().h(px(height * zoom)).w_full().child(plot))
+            body: Box::new(move |_| labeled_plot(summary, div().relative().h(px(height * zoom)).w_full().child(plot))
                 .when(horizontal, |el| el.px(px(16.)))
-                .into_any_element(),
+                .into_any_element()),
         }),
         Some(metadata),
     ))
@@ -313,6 +314,7 @@ fn multi_plot(
     legacy: bool,
     p: Palette,
     motion: MotionProgress,
+    text_scale: f32,
 ) -> AnyElement {
     let horizontal = kind == "bar";
     let bars = horizontal || kind == "column";
@@ -671,7 +673,7 @@ fn multi_plot(
                 )
                 .flex_1()
                 .min_w_0()
-                .text_size(px(11.))
+                .text_size(px(11. * text_scale))
                 .truncate()
                 .text_center()
                 .when(!bars && i == 0, |label| label.text_left())
@@ -690,7 +692,7 @@ fn multi_plot(
         div()
             .size_full()
             .flex()
-            .child(BarLabels { labels, marks, palette: p })
+            .child(BarLabels { labels, marks, palette: p, text_scale })
             .child(div().flex_1().min_w_0().h_full().child(interactive_plot))
             .into_any_element()
     } else {
@@ -720,7 +722,7 @@ fn multi_plot(
                                     .to_owned()
                             },
                         )
-                        .text_size(px(10.))
+                        .text_size(px(10. * text_scale))
                     })),
             )
             .child(
@@ -741,14 +743,15 @@ struct BarLabels {
     labels: Vec<String>,
     marks: Vec<AnyElement>,
     palette: Palette,
+    text_scale: f32,
 }
 
 impl RenderOnce for BarLabels {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        let label_size = px(11.);
-        // The web's column: the widest label measured at 12px, capped at 220, plus a 12px gap.
+        let label_size = px(11. * self.text_scale);
+        // Size the column for its scaled labels, up to the web's width cap.
         let width = self.labels.iter().flat_map(|label| label.lines())
-            .map(|label| text_width(window, label, px(12.)))
+            .map(|label| text_width(window, label, px(12. * self.text_scale)))
             .fold(0_f32, f32::max);
         div()
             .flex()
@@ -775,7 +778,7 @@ impl RenderOnce for BarLabels {
                             .truncate(),
                     )
                     .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(name.clone()).build(window, cx)
+                        crate::theme::Tip::new(name.clone()).build(window, cx)
                     })
             }))
     }
@@ -788,8 +791,28 @@ struct DataReadout {
     stride: usize,
     columns: Vec<String>,
     records: Vec<Vec<String>>,
-    body: AnyElement,
+    body: Box<dyn FnOnce(Option<usize>) -> AnyElement>,
     p: Palette,
+}
+
+fn chart_data_table(columns: &[String], records: &[Vec<String>]) -> gpui::Stateful<Div> {
+    div()
+        .id("plot-data")
+        .role(Role::Table)
+        .aria_label(tr("Chart values"))
+        .absolute()
+        .size(px(0.))
+        .overflow_hidden()
+        .children(std::iter::once(columns).chain(records.iter().map(Vec::as_slice))
+            .enumerate().map(|(row, values)| {
+                div().id(("plot-record", row)).role(Role::Row).children(
+                    values.iter().enumerate().map(|(cell, value)| {
+                        div().id(("plot-value", cell))
+                            .role(if row == 0 { Role::ColumnHeader } else { Role::Cell })
+                            .aria_label(value.clone())
+                    }),
+                )
+            }))
 }
 
 impl RenderOnce for DataReadout {
@@ -814,9 +837,10 @@ impl RenderOnce for DataReadout {
                 });
             });
         }
-        let live = focused
+        let active = focused
             .then_some(selected.unwrap_or(Some(first)))
-            .flatten()
+            .flatten();
+        let live = active
             .and_then(|index| self.records.get(index))
             .map(|row| {
                 row.iter()
@@ -831,36 +855,7 @@ impl RenderOnce for DataReadout {
                     .collect::<Vec<_>>()
                     .join(" · ")
             });
-        let table = window.is_a11y_active().then(|| {
-            let row = |index: usize, values: &[String], header: bool| {
-                div().id(("plot-record", index)).role(Role::Row).children(
-                    values.iter().enumerate().map(|(cell, value)| {
-                        div()
-                            .id(("plot-value", cell))
-                            .role(if header {
-                                Role::ColumnHeader
-                            } else {
-                                Role::Cell
-                            })
-                            .aria_label(value.clone())
-                    }),
-                )
-            };
-            div()
-                .id("plot-data")
-                .role(Role::Table)
-                .aria_label(tr("Chart values"))
-                .absolute()
-                .size(px(0.))
-                .overflow_hidden()
-                .child(row(0, &self.columns, true))
-                .children(
-                    self.records
-                        .iter()
-                        .enumerate()
-                        .map(|(index, values)| row(index + 1, values, false)),
-                )
-        });
+        let table = window.is_a11y_active().then(|| chart_data_table(&self.columns, &self.records));
         div()
             .id("data-readout-plot")
             .role(Role::Group)
@@ -893,7 +888,7 @@ impl RenderOnce for DataReadout {
                     cx.notify();
                 });
             })
-            .child(self.body)
+            .child((self.body)(active))
             .children(live.map(|text| {
                 div()
                     .id("plot-readout")
@@ -1065,15 +1060,15 @@ pub(super) fn stats(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
                             div()
                                 .min_w_0()
                                 .max_w_full()
-                                .text_size(px(24.))
-                                .line_height(px(29.))
+                                .text_size(px(24. * ctx.text_scale.multiplier()))
+                                .line_height(px(29. * ctx.text_scale.multiplier()))
                                 .font_weight(FontWeight::BOLD)
                                 .child(value),
                         )
                         .children(delta.map(|value| tag(p, value, style))),
                 )
                 .child(muted(p, label).min_w_0().text_size(ctx.text_scale.reading_size(crate::theme::TypeRole::Meta)))
-                .children(hint.map(|s| muted(p, s).text_size(px(12.))))
+                .children(hint.map(|s| muted_inline(p, ("stat-hint", i), s).text_size(ctx.text_scale.reading_size(TypeRole::Caption))))
                 .children(trend.map(|series| {
                     let summary = trf("Trend: {series}", &[("series", &format_args!("{series:?}"))]);
                     let chart = LineChart::new(series.into_iter().enumerate())
@@ -1096,7 +1091,7 @@ pub(super) fn stats(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
         ctx,
         tr("Stats"),
         columns as f32 * 190. - 1.,
-        StatsGrid { tiles, columns },
+        StatsGrid { tiles, columns, occurrence: ctx.motion.as_ref().map(|motion| motion.key.clone()) },
     ))
 }
 
@@ -1105,6 +1100,7 @@ pub(super) fn stats(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
 struct StatsGrid {
     tiles: Vec<gpui::Div>,
     columns: usize,
+    occurrence: Option<ElementId>,
 }
 
 impl gpui::RenderOnce for StatsGrid {
@@ -1120,8 +1116,8 @@ impl gpui::RenderOnce for StatsGrid {
                 natural
             }
         };
-        let state = window.use_keyed_state("stats-columns", cx, |_, _| natural);
-        let columns = (*state.read(cx)).max(1);
+        let state = occurrence_state(window, cx, "stats-columns", self.occurrence, || natural);
+        let columns = (*state.read(cx)).clamp(1, natural);
         let mut rows = Vec::new();
         let mut rest = self.tiles.into_iter().peekable();
         while rest.peek().is_some() {
@@ -1133,10 +1129,7 @@ impl gpui::RenderOnce for StatsGrid {
                 let next = fit(bounds.size.width);
                 if next != *state.read(cx) {
                     let state = state.clone();
-                    window.on_next_frame(move |_, cx| state.update(cx, |current, cx| {
-                        *current = next;
-                        cx.notify();
-                    }));
+                    window.on_next_frame(move |window, cx| update_measurement(&state, next, window, cx));
                 }
             })
             .id("stats-grid")
@@ -1182,6 +1175,7 @@ pub(super) fn donut(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyElem
             items, labels, total, suffix, center, summary, p,
             title: title.unwrap_or_else(|| total.to_string()),
             zoom: ctx.stage.map_or(1., |stage| stage.scale),
+            text_scale: ctx.text_scale.multiplier(),
             lite: ctx.motion.as_ref().is_some_and(|motion| motion.lite),
             motion: ctx.motion.as_ref().map(|motion| motion.progress.clone()).unwrap_or_default(),
         },
@@ -1200,6 +1194,7 @@ struct DonutPlot {
     title: String,
     p: Palette,
     zoom: f32,
+    text_scale: f32,
     lite: bool,
     motion: MotionProgress,
 }
@@ -1293,6 +1288,15 @@ impl RenderOnce for DonutPlot {
         let leave = state.clone();
         let keyboard = state.clone();
         let count = self.items.len();
+        let table = window.is_a11y_active().then(|| {
+            let columns = [tr("Label"), tr("Value"), tr("Share")].map(str::to_owned);
+            let records = self.items.iter().map(|(label, value, _)| vec![
+                label.clone(),
+                format!("{}{}", display_number(*value, 2), self.suffix),
+                donut_percent(*value, self.total),
+            ]).collect::<Vec<_>>();
+            chart_data_table(&columns, &records)
+        });
         div()
             .id("donut-plot")
             .role(Role::Group)
@@ -1320,6 +1324,7 @@ impl RenderOnce for DonutPlot {
                     "left" | "up" => Some(index.map_or(count - 1, |i| (i + count - 1) % count)),
                     "home" => Some(0),
                     "end" => Some(count - 1),
+                    "escape" => None,
                     _ => return,
                 };
                 keyboard.update(cx, |hover, _| hover.select(next, animate));
@@ -1342,8 +1347,8 @@ impl RenderOnce for DonutPlot {
                 })
                 .child(ring)
                 .child(div().absolute().inset_0().flex().flex_col().items_center().justify_center()
-                    .child(div().max_w_full().truncate().text_size(px(22. * self.zoom)).font_weight(FontWeight::BOLD).child(main))
-                    .child(muted(p, caption).max_w(px(92. * self.zoom)).text_size(px(12. * self.zoom)).truncate())))
+                    .child(div().max_w_full().truncate().text_size(px(22. * self.zoom * self.text_scale)).font_weight(FontWeight::BOLD).child(main))
+                    .child(muted(p, caption).max_w(px(92. * self.zoom)).text_size(px(12. * self.zoom * self.text_scale)).truncate())))
             .child(div().flex_1().min_w_0().flex().flex_col()
                 .children(self.items.into_iter().zip(self.labels).enumerate().map(|(i, ((_, value, tint), label))| {
                     let state = state.clone();
@@ -1359,9 +1364,10 @@ impl RenderOnce for DonutPlot {
                         })
                         .child(div().size(px(10.)).flex_none().rounded(px(3.)).bg(tint))
                         .child(div().flex_1().min_w_0().truncate().child(label))
-                        .child(div().w(px(width as f32 * 8.)).text_right().child(value.to_string()))
+                        .child(div().flex_none().min_w(px(width as f32 * 8.)).whitespace_nowrap().text_right().child(value.to_string()))
                         .child(muted(p, donut_percent(value, self.total)).w(px(44.)).text_right())
                 })))
+            .children(table)
             .child(canvas(move |bounds, window, cx| {
                 if redraw && window.is_visible() && bounds.intersects(&window.content_mask().bounds) {
                     window.request_animation_frame();
@@ -1466,7 +1472,7 @@ pub(super) fn progress(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyE
                 el.flex_col()
             }
         })
-        .children(items.into_iter().map(|it| it.render(p, mode == "gauge")));
+        .children(items.into_iter().enumerate().map(|(i, it)| it.render(p, mode == "gauge", i, ctx.text_scale)));
     Some(card(
         data,
         ctx,
@@ -1482,13 +1488,13 @@ pub(super) fn progress(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyE
                 .collect(),
             records,
             p,
-            body: row.into_any_element(),
+            body: Box::new(move |_| row.into_any_element()),
         },
     ))
 }
 
 impl Progress {
-    fn render(self, p: Palette, gauge: bool) -> AnyElement {
+    fn render(self, p: Palette, gauge: bool, index: usize, scale: TextScale) -> AnyElement {
         let value = self.value / self.max;
         let max = if self.unit.is_empty() {
             display_number(self.max, 2)
@@ -1566,7 +1572,7 @@ impl Progress {
                         .bottom_0()
                         .text_center()
                         .font_weight(FontWeight::BOLD)
-                        .text_size(px(19.))
+                        .text_size(px(19. * scale.multiplier()))
                         .child(self.value.to_string()),
                 )
                 .into_any_element()
@@ -1590,7 +1596,7 @@ impl Progress {
             .role(Role::Group)
             .aria_label(summary)
             .tooltip(move |window, cx| {
-                gpui_component::tooltip::Tooltip::new(readout.clone()).build(window, cx)
+                crate::theme::Tip::new(readout.clone()).build(window, cx)
             })
             .flex()
             .flex_col()
@@ -1618,7 +1624,7 @@ impl Progress {
                     ),
                 ))
             })
-            .children(self.hint.map(|hint| muted(p, hint)))
+            .children(self.hint.map(|hint| muted_inline(p, ("progress-hint", index), hint)))
             .into_any_element()
     }
 }
@@ -1655,7 +1661,7 @@ pub(super) fn heatmap(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyEl
     ];
     let ramp: [Hsla; 13] =
         std::array::from_fn(|i| color(p, &format!("--hm{i}"), rgb(light_ramp[i]).into()));
-    let dark = p.appearance != crate::theme::Appearance::Light;
+    let dark = !p.appearance.is_light();
     let mut values = grid.iter().flat_map(|row| row.iter().copied().flatten());
     let (lo, hi) = if let Some(first) = values.next() {
         let (lo, hi) = values.fold((first, first), |(lo, hi), n| (lo.min(n), hi.max(n)));
@@ -1666,7 +1672,6 @@ pub(super) fn heatmap(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyEl
     let cell = (480. / cols.len() as f32).clamp(10., 55.);
     let cell_height = if cols.len() <= 10 { 27. } else { 18. };
     let show_values = cell > 12. && rows.len() * cols.len() <= 60;
-    let grid_width = (cols.len() as f32) * (cell + 2.);
     let missing = (0..rows.len()).any(|row| {
         grid.get(row).is_none_or(|values| values.len() < cols.len() || values.iter().take(cols.len()).any(Option::is_none))
     });
@@ -1686,100 +1691,116 @@ pub(super) fn heatmap(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyEl
             })
         })
         .collect();
-    let col_header = div()
-        .flex()
-        .gap(px(2.))
-        .pl(px(74.))
-        .children(cols.iter().map(|name| {
-            muted(p, name.clone())
-                .text_size(px(12.))
-                .w(px(cell))
-                .truncate()
-        }));
-    let unit_label = unit.as_str();
-    let body = div()
-        .id("heat-grid")
-        .overflow_x_scroll()
-        .p(px(14.))
-        .child(
-            div()
-                .min_w(px(grid_width + 74.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(col_header)
-                .children(rows.iter().enumerate().map(|(r, name)| {
-                    let row = grid.get(r);
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(2.))
-                        .child(muted(p, name.clone()).w(px(72.)).truncate())
-                        .children(cols.iter().enumerate().map(move |(c, col)| {
-                            let value = row.and_then(|row| row.get(c)).copied().flatten();
-                            let index = value.map(|n| {
-                                let ratio = if hi == lo {
-                                    0.6
-                                } else {
-                                    ((n - lo) / (hi - lo)).clamp(0., 1.)
-                                };
-                                (ratio * 12.).round() as usize
-                            });
-                            let shade = index.map_or(p.soft, |i| ramp[i]);
-                            let label = format!(
-                                "{name} · {col}: {}",
-                                value.map_or_else(|| tr("No data").into(), |n| format!("{}{unit_label}", display_number(n, 6)))
-                            );
-                            div()
-                                .id(format!("heat-{r}-{c}"))
-                                .role(Role::Cell)
-                                .aria_label(label.clone())
-                                .tooltip(move |window, cx| {
-                                    gpui_component::tooltip::Tooltip::new(label.clone())
-                                        .build(window, cx)
-                                })
-                                .w(px(cell))
-                                .h(px(cell_height))
-                                .rounded(px(3.))
-                                .border_2()
-                                .border_color(gpui::transparent_black())
-                                .hover(|style| style.border_color(p.ink))
-                                .bg(shade)
-                                .when_some(value.filter(|_| show_values), |el, n| {
-                                    el.text_size(px(10.))
-                                        .text_center()
-                                        .text_color(if (index.unwrap_or_default() > 5) != dark {
-                                            Hsla::from(rgb(0xffffff))
-                                        } else {
-                                            Hsla::from(rgb(0x17253e))
-                                        })
-                                        .child(n.to_string())
-                                })
-                        }))
-                })),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .pt(px(8.))
-                .pl(px(74.))
-                .child(muted(p, format!("{}{unit}", display_number(lo, 2))))
-                .child(
-                    div()
-                        .flex()
-                        .w(px(96.))
-                        .h(px(8.))
-                        .rounded(px(2.))
-                        .overflow_hidden()
-                        .children(ramp.map(|shade| div().flex_1().bg(shade))),
-                )
-                .child(muted(p, format!("{}{unit}", display_number(hi, 2))))
-                .when(missing, |key| key
-                    .child(div().ml(px(10.)).size(px(10.)).rounded(px(2.)).bg(p.soft))
-                    .child(muted(p, tr("No data")))),
-        );
+    let stride = cols.len();
+    let text_scale = ctx.text_scale.multiplier();
+    let body = move |active: Option<usize>| {
+        let active_row = active.map(|i| i / stride);
+        let active_col = active.map(|i| i % stride);
+        let col_header = div()
+            .flex()
+            .gap(px(2.))
+            .pl(px(74.))
+            .children(cols.iter().enumerate().map(|(c, name)| {
+                // Columns share the card's width up to 160px and shrink to fit it, as the web's heatmap pitch.
+                muted(p, name.clone())
+                    .text_size(px(12. * text_scale))
+                    .flex_1()
+                    .min_w_0()
+                    .max_w(px(160.))
+                    .when(active_col == Some(c), |el| el.text_color(p.ink).bg(p.selection))
+                    .truncate()
+            }));
+        let unit_label = unit.as_str();
+        let body = div()
+            .id("heat-grid")
+            .overflow_x_scroll()
+            .p(px(14.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(col_header)
+                    .children(rows.iter().enumerate().map(|(r, name)| {
+                        let row = grid.get(r);
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(muted(p, name.clone()).w(px(72.)).truncate()
+                                .when(active_row == Some(r), |el| el.text_color(p.ink).bg(p.selection)))
+                            .children(cols.iter().enumerate().map(move |(c, col)| {
+                                let value = row.and_then(|row| row.get(c)).copied().flatten();
+                                let index = value.map(|n| {
+                                    let ratio = if hi == lo {
+                                        0.6
+                                    } else {
+                                        ((n - lo) / (hi - lo)).clamp(0., 1.)
+                                    };
+                                    (ratio * 12.).round() as usize
+                                });
+                                let shade = index.map_or(p.soft, |i| ramp[i]);
+                                let label = format!(
+                                    "{name} · {col}: {}",
+                                    value.map_or_else(|| tr("No data").into(), |n| format!("{}{unit_label}", display_number(n, 6)))
+                                );
+                                div()
+                                    .id(format!("heat-{r}-{c}"))
+                                    .role(Role::Cell)
+                                    .aria_label(label.clone())
+                                    .tooltip(move |window, cx| {
+                                        crate::theme::Tip::new(label.clone())
+                                            .build(window, cx)
+                                    })
+                                    .flex_1()
+                                    .min_w_0()
+                                    .max_w(px(160.))
+                                    .h(px(cell_height))
+                                    .rounded(px(3.))
+                                    .border_2()
+                                    .border_color(gpui::transparent_black())
+                                    .when(active_row == Some(r) || active_col == Some(c), |el| el.border_color(p.selection))
+                                    .when(active == Some(r * stride + c), |el| el.border_color(p.ink))
+                                    .hover(|style| style.border_color(p.ink))
+                                    .bg(shade)
+                                    .when_some(value.filter(|_| show_values), |el, n| {
+                                        el.text_size(px(10. * text_scale))
+                                            .text_center()
+                                            .text_color(if (index.unwrap_or_default() > 5) != dark {
+                                                Hsla::from(rgb(0xffffff))
+                                            } else {
+                                                Hsla::from(rgb(0x17253e))
+                                            })
+                                            .child(n.to_string())
+                                    })
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .pt(px(8.))
+                    .pl(px(74.))
+                    .child(muted(p, format!("{}{unit}", display_number(lo, 2))))
+                    .child(
+                        div()
+                            .flex()
+                            .w(px(96.))
+                            .h(px(8.))
+                            .rounded(px(2.))
+                            .overflow_hidden()
+                            .children(ramp.map(|shade| div().flex_1().bg(shade))),
+                    )
+                    .child(muted(p, format!("{}{unit}", display_number(hi, 2))))
+                    .when(missing, |key| key
+                        .child(div().ml(px(10.)).size(px(10.)).rounded(px(2.)).bg(p.soft))
+                        .child(muted(p, tr("No data")))),
+            );
+        body.into_any_element()
+    };
     Some(card(
         data,
         ctx,
@@ -1788,11 +1809,11 @@ pub(super) fn heatmap(data: &Value, ctx: &VisualContext<'_, '_>) -> Option<AnyEl
         DataReadout {
             title: tr("Heatmap. Arrow keys read the cells.").into(),
             focus_last: false,
-            stride: cols.len(),
+            stride,
             columns: vec![tr("Cell").into(), tr("Value").into()],
             records,
             p,
-            body: body.into_any_element(),
+            body: Box::new(body),
         },
     ))
 }

@@ -8,6 +8,8 @@ import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:pa
 // What the checker reads from an ask: the tool's own name, the full shell command, file paths as the tool gave them,
 // the folder a command runs in when it is not the session's, and a Codex request for write access to a whole folder.
 export type AskFacts = { tool: string; command?: string; paths?: string[]; cwd?: string; grantRoot?: string };
+// The card pair_link shows before pairing a session of another Claude account.
+export const PAIR_ACCOUNT_TOOL = 'PairAnotherAccount';
 
 type Row = { name: string; re: RegExp; unless?: RegExp };
 
@@ -976,10 +978,12 @@ async function gitWhy(args: Word[], base: string | null, ctx: Roots) {
 const FILE_TOOLS = /^(?:Read|Grep|Glob|Edit|MultiEdit|Write|NotebookEdit)$/;
 const EDITS = /^(?:Edit|MultiEdit|Write|NotebookEdit)$/;
 
-// Why an ask stays with the user under auto-approve, or null when the commander may judge it. roots: the asking
+// Why an ask stays with the user under auto-approve, or null when the controller may judge it. roots: the asking
 // session's folder and its worktree; the first is where relative paths start. Runs once per ask, so it may read the disk.
 export async function destructive(f: AskFacts | undefined, roots: string[]): Promise<string | null> {
   if (!f) return 'Not a command or file change the checker can read';
+  // Pairing with another account opens its transcripts here: only the user's own click counts.
+  if (f.tool === PAIR_ACCOUNT_TOOL) return 'Pairing with another account needs the user';
   if (f.grantRoot) return `Asks for write access to a whole folder (${shown(f.grantRoot)})`;
   const ctx = await rootsOf(roots);
   const cwd = f.cwd ?? roots[0] ?? null;

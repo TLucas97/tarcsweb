@@ -53,6 +53,9 @@ export function watchAsk(el: Element, id: string) {
   };
 }
 
+// Other one-click answers (a paired session's draft) share the same guard.
+export const markAnswering = (id: string) => void mark(id);
+
 function mark(id: string) {
   useAnswering.setState((s) => ({ ids: { ...s.ids, [id]: true } }));
   setTimeout(() => useAnswering.setState((s) => {

@@ -2,11 +2,11 @@ import { tr } from './i18n.ts';
 import { createContext, useContext } from 'react';
 import { create } from 'zustand';
 import type {
-  RelayFrom, RelayedEvent,
+  RelayFrom, RelayedEvent, TurnReceipt,
   AiHit, Attachment, DiffDetail, Dir, ExplainEvent, Folder, Limits, LogSource, LogSourceInfo, Panel, PastSession, ReplayInfo, RichDetail, SearchHit, SeqEvent, ServerMessage, SessionMap, SessionSummary,
   Settings, Status, VoiceClip, ReplayVoice, AskReply, Question, Mode, SlashItem, ChangeCard, McpRow, McpPhase, RoundPick, GenImage, BrowserVideo, Wake, TextLink,
   AskedFile, ProtoAnswer, ReplayPng, ChecklistAnswer, AgentState, ProcState, VisualModeAnswer, GhState, GhList, GhAction, FileDiff, LinkState,
-  PracticeClosing, PracticeMark, PracticeView,
+  PracticeClosing, PracticeMark, PracticeView, ClaudeAccountView, ContentJob, ReviewAnswer,
 } from '../../server/protocol.ts';
 import { dropDiffs, dropSessionDiffs, putDiff, putGaps, putIndex, putReverted } from './diffs.ts';
 import { applyTree } from './tree.ts';
@@ -14,16 +14,19 @@ import { mergePanel, putAgentText } from './panel.ts';
 import { deliverTimeline } from './watch/open.ts';
 import { putAgentActivity } from './agentActivity.ts';
 import { isPills, onPills } from './narrow.ts';
+import { useContent } from './content/state.ts';
+import { deliveredBy, hasImageLine, mediaOf, shownLater, type PathRoot } from './shownMedia.ts';
 
 // A sign-in started from the MCP menu: asking for the page, waiting for the user there, or checking once they are back.
 export type McpAuth = { step: 'opening' | 'waiting' | 'checking'; url?: string; manual?: boolean; error?: string };
 export type McpList = { servers: McpRow[]; live: boolean; phase?: McpPhase; error?: string; auth?: Record<string, McpAuth> };
 
-export type ToolResult = { error: string | null; choice?: number | null; answer?: string; round?: RoundPick[] | null; roundExtra?: string; proto?: ProtoAnswer | null; checklist?: ChecklistAnswer | null; visualMode?: VisualModeAnswer | null; png?: string; img?: string; images?: GenImage[]; ms?: number; brief?: string; video?: BrowserVideo; uploads?: AskedFile[]; pagePngs?: ReplayPng[]; theme?: 'auto'; practice?: PracticeClosing };
+export type ToolResult = { error: string | null; choice?: number | null; answer?: string; round?: RoundPick[] | null; roundExtra?: string; proto?: ProtoAnswer | null; checklist?: ChecklistAnswer | null; visualMode?: VisualModeAnswer | null; png?: string; img?: string; images?: GenImage[]; ms?: number; brief?: string; video?: BrowserVideo; uploads?: AskedFile[]; pagePngs?: ReplayPng[]; theme?: 'auto'; practice?: PracticeClosing; review?: ReviewAnswer | null; job?: ContentJob };
 // note: a plain explanation of why a failed Bash call failed.
 // group: the list this call sits in, so a change to the call also renews its group. desc: a Bash call's own description.
 // calls: the calls a code program made, nested under its row; parent: on each of those, the code call's id.
-export type ToolItem = { kind: 'tool'; id: string; name: string; verb: string; summary: string; diff: DiffDetail | null; result: ToolResult | null; note?: string; group?: string; desc?: string; calls?: string[]; parent?: string };
+// dup: a later row of the same turn shows this file again, so this one folds to a line (Draft.foldShown).
+export type ToolItem = { kind: 'tool'; id: string; name: string; verb: string; summary: string; diff: DiffDetail | null; result: ToolResult | null; note?: string; group?: string; desc?: string; calls?: string[]; parent?: string; dup?: boolean };
 // group: the tool list this reasoning was folded into, once a call followed it.
 export type ThinkingItem = { kind: 'thinking'; id: string; text: string; since?: number; end?: number; live: boolean; at?: number; group?: string };
 export type Tldr = { text: string; words: number };
@@ -31,18 +34,18 @@ type AdvisorEvent = Extract<import('../../server/protocol.ts').ServerEvent, { ty
 export type AdvisorItem = { kind: 'advisor' } & Omit<AdvisorEvent, 'type'>;
 // seen: Claude read back the picture of this render_ui call.
 // replaced: a newer card of the same replay, or a render_ui call with `replace`, took its place, so this one renders nothing.
-// at: when the call was first seen (epoch ms), for cards that time themselves.
-export type RichItem = Relayed & { kind: 'rich'; id: string; name: string; detail: RichDetail; partial: boolean; result: ToolResult | null; seen: boolean; replaced?: boolean; at?: number };
+// at: when the call was first seen (epoch ms), for cards that time themselves. dup: as on ToolItem.
+export type RichItem = Relayed & { kind: 'rich'; id: string; name: string; detail: RichDetail; partial: boolean; result: ToolResult | null; seen: boolean; replaced?: boolean; at?: number; dup?: boolean };
 // born, touched: seqs of the event that made the item and of the last one that changed it, set by Draft.put; dropOlder
 // cuts only where every row above was last touched before the cut row was born, so a reload rebuilds them exactly.
 type Stamp = { born?: number; touched?: number };
-// A card relayed into the commander's conversation: relay is its session, and its key there is "<sessionId>:<id>".
+// A card relayed into a main's or a controller's conversation: relay is its session, and its key there is "<sessionId>:<id>".
 // gone: its session stopped waiting for an answer.
 type Relayed = { relay?: RelayFrom; gone?: boolean };
 // at on user, agent, group and update items: when the row first arrived (epoch ms), for the update header and the "New" divider.
 export type Item = Stamp & Relayed & (
-  | { kind: 'user'; id: string; text: string; origin?: import('../../server/protocol.ts').SessionOrigin; pastes?: string[]; files?: Attachment[]; links?: TextLink[]; queued?: boolean; stopped?: boolean; unsent?: boolean; retryable?: boolean; phone?: boolean; at?: number }
-  | { kind: 'agent'; id: string; text: string; tldr?: Tldr; at?: number }
+  | { kind: 'user'; id: string; text: string; origin?: import('../../server/protocol.ts').SessionOrigin; pastes?: string[]; files?: Attachment[]; links?: TextLink[]; queued?: boolean; stopped?: boolean; unsent?: boolean; retryable?: boolean; phone?: boolean; paired?: boolean; at?: number }
+  | { kind: 'agent'; id: string; text: string; tldr?: Tldr; receipt?: TurnReceipt; at?: number }
   | ThinkingItem
   | ToolItem
   // Consecutive plain tool calls, shown as one collapsible list. thoughts: the reasoning rows that came right before a call, by call id.
@@ -61,13 +64,17 @@ export type Item = Stamp & Relayed & (
   | { kind: 'error'; id: string; message: string }
   // The cards of one turn's file changes, one per agent; always the last item of its turn.
   | { kind: 'changes'; id: string; cards: ChangeCard[] }
-  // A note the app drew in the commander's conversation about other sessions.
-  | { kind: 'cmdr'; id: string; note: import('../../server/protocol.ts').CmdrNote; at?: number }
   // A session-link milestone ("Ana unlinked"), drawn as a divider.
   | { kind: 'link-mark'; id: string; text: string; at: number }
+  // A background command that exited on its own right after starting, with a non-zero code.
+  | ({ kind: 'proc-exit'; id: string } & import('../../server/protocol.ts').EarlyExit)
+  // A message the agent wrote for a paired session, then what became of it; and that session's answer.
+  | { kind: 'pair-draft'; id: string; draft: import('../../server/protocol.ts').PairDraft }
+  | { kind: 'pair-result'; id: string; target: string; name: string; ok: boolean; text: string; summary?: string[] }
 );
 export type ReplayView = { key: string; page: number };
-export type ConfirmAsk = { title: string; body: string; action: string; danger?: boolean; run: () => void };
+// alt: a second way to go on, drawn between Cancel and the main action.
+export type ConfirmAsk = { title: string; body: string; action: string; danger?: boolean; run: () => void; alt?: { action: string; run: () => void } };
 // The explain panel: one thread of answers about a selected excerpt; svg is the answer's drawing, if any.
 export type ExplainAnswer = { question: string; text: string; svg: string | null };
 export type ExplainView = {
@@ -90,7 +97,7 @@ export type Conv = {
   order: string[]; items: Record<string, Item>; status: Status; lastSeq: number;
   // Indexes kept by the reducer so selectors stay O(1): open asks and choices, the newest plan, change cards by agent.
   asks: number; lastPlan: string | null; cardsOf: Record<string, CardRef[]>;
-  // The commander's notes about other sessions, oldest first, for its Activity card; they are in order only under 1024px.
+  // App-drawn notes kept outside the order, oldest first; none are sent now.
   notes: string[];
   // A session opened without a cached conversation, until its backlog (or its map, when it has none) arrives.
   loading: boolean;
@@ -105,7 +112,9 @@ export type Conv = {
 export type Listing = { branch: string | null; dirs: Dir[] } | { error: string };
 export type PaletteMode = 'switch' | 'folder';
 // An image open full screen: what is on screen now, the full file if any, and where it opened from.
-export type Viewing = { src: string; full: string | null; alt: string; from: DOMRect; ratio: number };
+// A gallery adds its pages, the one opened, and where page i sits now (null: not on screen) for the close.
+export type ViewPage = { src: string; full: string | null; alt: string; ratio: number };
+export type Viewing = ViewPage & { from: DOMRect; list?: ViewPage[]; index?: number; origin?: (i: number) => DOMRect | null };
 // inline: shown in the full-screen agents view instead of the popover. pick: the source the user chose, null follows the newest.
 // quiet.at: when the newest output came, on this client's clock.
 export type ProcLog = {
@@ -121,14 +130,14 @@ type State = Conv & {
   current: string | null;
   roster: SessionSummary[];
   viewRoots: Record<string, string>;
-  // The Commander's power switch is on.
-  commanderOn: boolean;
   // A yes/no question shown in a modal (ConfirmDialog.tsx); run goes on the confirm button.
   confirm: ConfirmAsk | null;
+  // The session whose Pair sessions dialog is open (PairDialog.tsx).
+  pairing: string | null;
+  // A new session in a folder an extra Claude account owns, waiting for the account (NewSessionAccount.tsx).
+  newIn: { cwd: string; owner: ClaudeAccountView; open: (account?: 'main') => void } | null;
   groups: import('../../server/protocol.ts').GroupState[];
   groupSummary: { sessionId: string; text: string } | null;
-  // The commander's log as last fetched; its reader takes it and clears it.
-  commanderLog: import('../../server/protocol.ts').CommanderLogEntry[] | null;
   past: PastSession[];
   // False until the first list of past sessions arrives, so an empty list is not read as "still loading".
   pastLoaded: boolean;
@@ -226,11 +235,11 @@ export const useStore = create<State>(() => ({
   current: null,
   roster: [],
   viewRoots: {},
-  commanderOn: false,
   confirm: null,
+  pairing: null,
+  newIn: null,
   groups: [],
   groupSummary: null,
-  commanderLog: null,
   past: [],
   pastLoaded: false,
   folder: null,
@@ -326,7 +335,7 @@ function cacheConv(s: State) {
   while (convCache.size > CONV_CACHE_MAX) convCache.delete(convCache.keys().next().value!);
 }
 
-// From 1024px the commander's Activity card lists the notes, so they stay out of the chat's order.
+// From 1024px notes stay out of the chat's order.
 let notesAside = !isPills();
 // The order with the notes taken out, or put back where their seq places them.
 function placeNotes(c: Pick<Conv, 'order' | 'items' | 'notes'>, aside: boolean) {
@@ -429,6 +438,24 @@ export function currentSummary(s: State) {
   return s.current ? s.roster.find((r) => r.id === s.current) : undefined;
 }
 
+// Folder by session id, built once per roster array, so selectors that need it stay O(1).
+const folders = new WeakMap<SessionSummary[], Map<string, string>>();
+export function folderOf(s: State, id: string | null | undefined) {
+  if (!id) return undefined;
+  let m = folders.get(s.roster);
+  if (!m) folders.set(s.roster, (m = new Map(s.roster.map((r) => [r.id, r.cwd]))));
+  return m.get(id);
+}
+
+const pathRoot = (s: State): PathRoot => ({ cwd: folderOf(s, s.current) ?? '', home: s.home });
+
+// A replayed job card starts from the newest state this page has seen, not the one in the old tool event.
+function liveJob(detail: RichDetail): RichDetail {
+  if (detail.kind !== 'content-job') return detail;
+  const seen = useContent.getState().jobs[detail.job.id];
+  return seen && seen !== detail.job ? { kind: 'content-job', job: seen } : detail;
+}
+
 export const currentViewRoot = (s: State) => s.current ? s.viewRoots[s.current] : undefined;
 
 export function selectViewRoot(sessionId: string, path?: string) {
@@ -440,21 +467,8 @@ export function selectViewRoot(sessionId: string, path?: string) {
   useStore.setState({ viewRoots: path ? { ...viewRoots, [sessionId]: path } : viewRoots });
 }
 
-// The roster split once per roster array, so the selectors below stay O(1) and return stable references.
-const splits = new WeakMap<SessionSummary[], { tabs: SessionSummary[]; commander: SessionSummary | undefined }>();
-function splitRoster(roster: SessionSummary[]) {
-  let c = splits.get(roster);
-  if (!c) {
-    const commander = roster.find((r) => r.kind === 'commander');
-    splits.set(roster, (c = { tabs: commander ? roster.filter((r) => r !== commander) : roster, commander }));
-  }
-  return c;
-}
-// Open sessions as folder lists show them: the commander has its own dock entry instead.
-export const folderTabs = (s: Pick<State, 'roster'>) => splitRoster(s.roster).tabs;
-export const commanderRow = (s: Pick<State, 'roster'>) => splitRoster(s.roster).commander;
-// The commander's tab is on screen.
-export const onCommander = (s: Pick<State, 'roster' | 'current'>) => !!s.current && commanderRow(s)?.id === s.current;
+// Open sessions as folder lists show them.
+export const folderTabs = (s: Pick<State, 'roster'>) => s.roster;
 
 // Swaps the visible conversation; the caller subscribes the socket afterwards.
 export function selectSession(id: string | null) {
@@ -591,7 +605,7 @@ export function pickChoiceLocal(sessionId: string, id: string, pick: number | st
   });
 }
 
-// The session a card belongs to: the one on screen, or the source of a card relayed into the commander's or its main's conversation.
+// The session a card belongs to: the one on screen, or the source of a card relayed into its main's or its controller's conversation.
 export const Source = createContext<string | null>(null);
 export function useSession() {
   const from = useContext(Source);
@@ -620,7 +634,8 @@ export function openReplay(view: ReplayView | null) {
 
 export const isAsk = (it: Item) => !it.gone && (
   (it.kind === 'permission' && it.answer === null) ||
-  (it.kind === 'rich' && (it.detail.kind === 'choice' || it.detail.kind === 'round' || it.detail.kind === 'upload' || it.detail.kind === 'prototype' || it.detail.kind === 'checklist' || it.detail.kind === 'visual-mode') && !it.partial && !it.result));
+  (it.kind === 'rich' && (it.detail.kind === 'choice' || it.detail.kind === 'round' || it.detail.kind === 'upload' || it.detail.kind === 'prototype' || it.detail.kind === 'checklist' || it.detail.kind === 'visual-mode' || it.detail.kind === 'review') && !it.partial && !it.result) ||
+  (it.kind === 'rich' && it.detail.kind === 'content-job' && it.detail.job.state === 'awaiting-approval' && !it.result));
 
 // Copy-on-write view of the conversation: items, order and cardsOf are copied once, on the first write, however many events run.
 class Draft {
@@ -636,10 +651,12 @@ class Draft {
   innerOrphans: Map<string, SeqEvent[]>;
   streaming: string | null;
   notes: string[];
-  // The store's own conversation keeps commander notes out of the order while the Activity card lists them.
+  // The store's own conversation keeps notes out of the order while aside.
   aside = false;
   // The seq of the event being applied; 0 for local changes, which keep the stamps they carry.
   seq = 0;
+  // The session's folders, for matching the relative paths of tool rows to absolute ones.
+  root: PathRoot | null = null;
   private owned = { order: false, items: false, cards: false, orphans: false, notes: false };
   private ownedInnerOrphans = new Set<string>();
 
@@ -738,6 +755,25 @@ class Draft {
     }
   }
 
+  // Walks the turn that holds row `end` backwards and folds every render of a file the turn shows again later.
+  // Runs only when a delivery arrives, so its cost is one turn per show_image, review or image line.
+  foldShown(end = this.order.length - 1) {
+    const later = new Set<string>();
+    for (let i = end; i >= 0; i--) {
+      const it = this.items[this.order[i]];
+      if (!it || it.kind === 'user' || it.kind === 'update') return;
+      if (it.kind === 'group') {
+        for (const id of it.tools) {
+          const t = this.items[id];
+          if (t?.kind === 'tool' && !t.dup && shownLater(mediaOf(t, this.root), later)) this.putTool({ ...t, dup: true });
+        }
+        continue;
+      }
+      if (it.kind === 'rich' && !it.dup && shownLater(mediaOf(it, this.root), later)) this.put(this.order[i], { ...it, dup: true });
+      for (const k of deliveredBy(it, this.root)) later.add(k);
+    }
+  }
+
   setCards(owner: string, list: CardRef[]) {
     if (!this.owned.cards) (this.cardsOf = { ...this.cardsOf }), (this.owned.cards = true);
     this.cardsOf[owner] = list;
@@ -757,7 +793,7 @@ class Draft {
     this.put(key, item);
   }
 
-  // A commander note about other sessions: always indexed, and a chat row only while no Activity card shows it.
+  // A note: always indexed, and a chat row only while not aside.
   addNote(item: Item) {
     if (!this.owned.notes) (this.notes = [...this.notes]), (this.owned.notes = true);
     this.notes.push(item.id);
@@ -839,7 +875,7 @@ class Draft {
 const permKey = (d: Draft, id: string) => (d.items[id]?.kind === 'permission' ? id : `perm:${id}`);
 
 const resultOf = (e: Extract<RelayedEvent, { type: 'tool-result' }>): ToolResult =>
-  ({ error: e.error, choice: e.choice, answer: e.answer, round: e.round, roundExtra: e.roundExtra, proto: e.proto, checklist: e.checklist, visualMode: e.visualMode, png: e.png, img: e.img, images: e.images, ms: e.ms, brief: e.brief, video: e.video, uploads: e.uploads, pagePngs: e.pagePngs, theme: e.theme, practice: e.practice });
+  ({ error: e.error, choice: e.choice, answer: e.answer, round: e.round, roundExtra: e.roundExtra, proto: e.proto, checklist: e.checklist, visualMode: e.visualMode, png: e.png, img: e.img, images: e.images, ms: e.ms, brief: e.brief, video: e.video, uploads: e.uploads, pagePngs: e.pagePngs, theme: e.theme, practice: e.practice, review: e.review, job: e.job });
 
 // Only the touched item gets a new object, so only its row re-renders.
 function apply(d: Draft, e: SeqEvent) {
@@ -847,22 +883,13 @@ function apply(d: Draft, e: SeqEvent) {
   switch (e.type) {
     case 'user':
       d.quietDone();
-      return d.add({ kind: 'user', id: e.id, text: e.text, ...(e.origin ? { origin: e.origin } : {}), ...(e.pastes?.length ? { pastes: e.pastes } : {}), ...(e.files?.length ? { files: e.files } : {}), ...(e.links?.length ? { links: e.links } : {}), ...(e.queued ? { queued: true } : {}), ...(e.stopped ? { stopped: true } : {}), ...(e.phone ? { phone: true } : {}), ...(e.at ? { at: e.at } : {}) });
+      return d.add({ kind: 'user', id: e.id, text: e.text, ...(e.origin ? { origin: e.origin } : {}), ...(e.pastes?.length ? { pastes: e.pastes } : {}), ...(e.files?.length ? { files: e.files } : {}), ...(e.links?.length ? { links: e.links } : {}), ...(e.queued ? { queued: true } : {}), ...(e.stopped ? { stopped: true } : {}), ...(e.phone ? { phone: true } : {}), ...(e.paired ? { paired: true } : {}), ...(e.at ? { at: e.at } : {}) });
     case 'wake':
       if (!d.items[e.id]) d.add({ kind: 'update', id: e.id, from: e.from, ...(e.at ? { at: e.at } : {}) });
       return;
-    case 'cmdr-note': {
-      // A collapsing note comes again with the same id; it keeps its first spot and time.
-      const cur = d.items[e.id];
-      if (cur?.kind === 'cmdr') d.put(e.id, { ...cur, note: e.note });
-      else if (!cur) {
-        const item: Item = { kind: 'cmdr', id: e.id, note: e.note, ...(e.at ? { at: e.at } : {}) };
-        // A handoff marks a point of the commander's own conversation, so it is always a chat row.
-        if (e.note.kind === 'handoff') d.add(item);
-        else d.addNote(item);
-      }
+    // Rows of the retired overseer session; nothing sends them now.
+    case 'cmdr-note':
       return;
-    }
     // The card keeps its own id and sits under the relay's key, so ids of two sessions never meet.
     case 'cmdr-relay': {
       const ev = e.event;
@@ -897,6 +924,26 @@ function apply(d: Draft, e: SeqEvent) {
     case 'link-mark':
       if (!d.items[e.id]) d.add({ kind: 'link-mark', id: e.id, text: e.text, at: e.at });
       return;
+    case 'proc-exit':
+      if (!d.items[e.id]) d.add({ kind: 'proc-exit', id: e.id, name: e.name, code: e.code, ms: e.ms, at: e.at, ...(e.taskId ? { taskId: e.taskId } : {}) });
+      return;
+    // A state change comes with the same id; the card keeps its place.
+    case 'pair-draft': {
+      const item: Item = { kind: 'pair-draft', id: e.id, draft: e };
+      const { streaming } = d;
+      if (d.items[e.id]?.kind === 'pair-draft') d.put(e.id, item);
+      else if (!d.items[e.id]) d.add(item);
+      d.streaming = streaming;
+      return;
+    }
+    // Its own key: the server may give it the id of the draft it answers. It can land while this session's reply streams.
+    case 'pair-result': {
+      const id = `pair:${e.id}`;
+      const { streaming } = d;
+      if (!d.items[id]) d.add({ kind: 'pair-result', id, target: e.target, name: e.name, ok: e.ok, text: e.text, ...(e.summary ? { summary: e.summary } : {}) });
+      d.streaming = streaming;
+      return;
+    }
     case 'advisor': {
       const { id, state, since, model, error, text, usage, billing } = e;
       const item: AdvisorItem = { kind: 'advisor', id, state, since, model, error, text, usage, billing };
@@ -937,6 +984,9 @@ function apply(d: Draft, e: SeqEvent) {
         d.put(e.id, { ...cur, text: cur.text + e.delta });
         d.streaming = e.id;
       } else d.add({ kind: 'agent', id: e.id, text: e.delta, ...(e.at ? { at: e.at } : {}) });
+      // Only the line the chunk lands on and the chunk itself are checked for an image line.
+      const old = cur?.kind === 'agent' ? cur.text : '';
+      if (hasImageLine(old.slice(old.lastIndexOf('\n') + 1) + e.delta)) d.foldShown();
       return;
     }
     case 'thinking-delta':
@@ -974,9 +1024,10 @@ function apply(d: Draft, e: SeqEvent) {
         else if (!old) d.orphan(e);
       }
       if (e.detail && e.detail.kind !== 'diff') {
-        const item: RichItem = { kind: 'rich', id: e.id, name: e.name, detail: e.detail, partial: !!e.partial, result: null, seen: false, ...(e.at ? { at: e.at } : {}) };
-        if (cur?.kind === 'rich') d.put(e.id, { ...item, result: cur.result, seen: cur.seen, ...(cur.at ? { at: cur.at } : {}) });
+        const item: RichItem = { kind: 'rich', id: e.id, name: e.name, detail: liveJob(e.detail), partial: !!e.partial, result: null, seen: false, ...(e.at ? { at: e.at } : {}) };
+        if (cur?.kind === 'rich') d.put(e.id, { ...item, result: cur.result, seen: cur.seen, ...(cur.at ? { at: cur.at } : {}), ...(cur.dup ? { dup: true } : {}) });
         else if (!cur) d.add(item);
+        if (e.detail.kind === 'review' && !e.partial) d.foldShown();
         return;
       }
       // A building card whose call turned out to be a check gives way to the check's plain row.
@@ -1002,8 +1053,10 @@ function apply(d: Draft, e: SeqEvent) {
       const cur = d.items[e.id];
       const result = resultOf(e);
       if (cur?.kind === 'tool') d.putTool({ ...cur, result });
-      else if (cur?.kind === 'rich') d.put(e.id, { ...cur, result });
-      else if (!cur) d.orphan(e);
+      else if (cur?.kind === 'rich') {
+        d.put(e.id, { ...cur, result });
+        if (cur.detail.kind === 'picture' && !e.error && e.images?.length) d.foldShown();
+      } else if (!cur) d.orphan(e);
       return;
     }
     case 'permission': {
@@ -1033,6 +1086,12 @@ function apply(d: Draft, e: SeqEvent) {
       return;
     case 'error':
       return d.add({ kind: 'error', id: `err-${e.seq}`, message: e.message });
+    case 'receipt': {
+      const cur = d.items[e.id];
+      if (cur?.kind === 'agent') d.put(e.id, { ...cur, receipt: e.receipt });
+      else if (!cur) d.orphan(e);
+      return;
+    }
     case 'tldr': {
       const cur = d.items[e.id];
       if (cur?.kind === 'agent') d.put(e.id, { ...cur, tldr: { text: e.text, words: e.words } });
@@ -1083,9 +1142,10 @@ export function foldConv(c: Conv | null, events: SeqEvent[], replace = false): C
 
 // An older page goes above what is loaded, then replays the orphans that point into it. A reply split by the cut
 // is joined, and the page's last tool list merges into the first loaded one (keeping the loaded id).
-function prepend(c: Conv, events: SeqEvent[], older: number | null): Partial<Conv> {
+function prepend(c: Conv, events: SeqEvent[], older: number | null, root: PathRoot): Partial<Conv> {
   const p = new Draft({ ...emptyConv(), older });
   p.aside = notesAside;
+  p.root = root;
   for (const e of events) apply(p, e);
   // A prompt already loaded below answers this page's quiet notices.
   if (c.order.some((k) => c.items[k]?.kind === 'user')) {
@@ -1112,7 +1172,7 @@ function prepend(c: Conv, events: SeqEvent[], older: number | null): Partial<Con
       else p.orphan(e);
     }
   }
-  const items = { ...p.items, ...c.items };
+  let items = { ...p.items, ...c.items };
   const head: string[] = [];
   const joined = new Set<string>();
   for (const k of p.order) {
@@ -1145,8 +1205,17 @@ function prepend(c: Conv, events: SeqEvent[], older: number | null): Partial<Con
   }
   const cardsOf = { ...c.cardsOf };
   for (const [owner, list] of Object.entries(p.cardsOf)) cardsOf[owner] = [...list, ...(c.cardsOf[owner] ?? [])];
+  const order = [...head, ...tail];
+  // A turn the page cut in two: its delivery may sit below while the earlier renders of that file arrive on this page.
+  const opens = tail.findIndex((k) => items[k]?.kind === 'user' || items[k]?.kind === 'update');
+  if (head.length && opens !== 0) {
+    const f = new Draft({ ...c, order, items });
+    f.root = root;
+    f.foldShown(head.length + (opens < 0 ? tail.length : opens) - 1);
+    items = f.items;
+  }
   return {
-    order: [...head, ...tail], items, cardsOf, asks: c.asks + p.asks, lastPlan: c.lastPlan ?? p.lastPlan, older,
+    order, items, cardsOf, asks: c.asks + p.asks, lastPlan: c.lastPlan ?? p.lastPlan, older,
     notes: p.notes.length ? [...p.notes.filter((k) => !c.items[k]), ...c.notes] : c.notes,
     orphans: [...p.orphans, ...left].slice(-ORPHANS_MAX), innerOrphans: p.innerOrphans,
   };
@@ -1301,7 +1370,7 @@ function reduceExplain(x: ExplainView | null, msg: ExplainEvent): ExplainView | 
   }
 }
 
-// A map patch carries only changed rows (chapters, commander rows, a group's asks), and the id order when it changed; untouched rows keep their objects.
+// A map patch carries only changed rows (chapters, a group's asks), and the id order when it changed; untouched rows keep their objects.
 function mergeRows<T extends { id: string }>(prev: T[], rows: T[], order: string[] | undefined) {
   if (!rows.length && !order) return prev;
   const byId = new Map(prev.map((c) => [c.id, c]));
@@ -1424,23 +1493,19 @@ export function applyMessage(msg: ServerMessage): string | void {
     case 'group-summary':
       useStore.setState({ groupSummary: { sessionId: msg.sessionId, text: msg.text } });
       return;
-    case 'commander-log':
-      useStore.setState({ commanderLog: msg.entries });
-      return;
     case 'sessions':
       useStore.setState((s) => {
         const pend = s.settingsPending;
         const open = Object.keys(pend).length ? msg.open.map((r) => withPending(r, pend[r.id])) : msg.open;
         const roster = shareRoster(s.roster, open);
-        const commanderOn = msg.commander === true;
-        if (roster === s.roster) return commanderOn === s.commanderOn ? s : { commanderOn };
+        if (roster === s.roster) return s;
         const viewRoots = { ...s.viewRoots };
         for (const [id, path] of Object.entries(viewRoots)) {
           if (roster.find((r) => r.id === id)?.workRoots?.some((root) => root.path === path)) continue;
           delete viewRoots[id];
           pruneGh((key) => key === id);
         }
-        return { roster, commanderOn, viewRoots, ...mergeDock(s, roster), ...pruneClosed(s, roster) };
+        return { roster, viewRoots, ...mergeDock(s, roster), ...pruneClosed(s, roster) };
       });
       return;
     case 'settings-result':
@@ -1483,15 +1548,12 @@ export function applyMessage(msg: ServerMessage): string | void {
       putAgentText(msg.sessionId, msg.id, msg.detail);
       return;
     case 'map': {
-      const { type: _t, sessionId, full, chapterOrder, cmdrOrder, groupAskOrder, ...map } = msg;
+      const { type: _t, sessionId, full, chapterOrder, groupAskOrder, ...map } = msg;
       // The map follows the backlog, so a session with no history stops loading here.
       useStore.setState((s) => {
         const prev = s.maps[sessionId];
-        const cmdr = map.cmdr && prev?.cmdr && !full
-          ? { asks: mergeRows(prev.cmdr.asks, map.cmdr.asks, cmdrOrder?.asks), agents: mergeRows(prev.cmdr.agents, map.cmdr.agents, cmdrOrder?.agents) }
-          : map.cmdr;
         const groupAsks = map.groupAsks && prev?.groupAsks && !full ? mergeRows(prev.groupAsks, map.groupAsks, groupAskOrder) : map.groupAsks;
-        const next = full || !prev ? map : { ...map, chapters: mergeRows(prev.chapters, map.chapters, chapterOrder), ...(cmdr ? { cmdr } : {}), ...(groupAsks ? { groupAsks } : {}) };
+        const next = full || !prev ? map : { ...map, chapters: mergeRows(prev.chapters, map.chapters, chapterOrder), ...(groupAsks ? { groupAsks } : {}) };
         return { maps: { ...s.maps, [sessionId]: next }, ...(s.loading && sessionId === s.current ? { loading: false } : {}) };
       });
       return;
@@ -1662,6 +1724,7 @@ export function applyMessage(msg: ServerMessage): string | void {
     case 'quit-check':
     case 'pong':
     case 'stt':
+    case 'captions-draft':
     case 'call':
     case 'voice-audio':
     case 'voice-line':
@@ -1712,6 +1775,7 @@ export function applyMessage(msg: ServerMessage): string | void {
         if (msg.sessionId !== s.current) return s;
         const d = new Draft(msg.replace ? { ...emptyConv(), older: msg.older ?? null } : s);
         d.aside = notesAside;
+        d.root = pathRoot(s);
         for (const e of msg.events) {
           if (e.seq <= d.lastSeq) continue;
           apply(d, e);
@@ -1723,7 +1787,7 @@ export function applyMessage(msg: ServerMessage): string | void {
       });
       return;
     case 'history':
-      useStore.setState((s) => (msg.sessionId !== s.current || s.older !== msg.before || msg.error ? s : prepend(s, msg.events, msg.older)));
+      useStore.setState((s) => (msg.sessionId !== s.current || s.older !== msg.before || msg.error ? s : prepend(s, msg.events, msg.older, pathRoot(s))));
       for (const fn of historyWaiters) fn(msg);
       return;
     case 'history-found':
@@ -1755,12 +1819,45 @@ export function applyMessage(msg: ServerMessage): string | void {
     case 'link-reveal':
     case 'link-env-result':
     case 'link-secret-result':
+    // pairing.ts waits for it.
+    case 'pair-set':
+    // metrics/state.ts takes these in socket.ts.
+    case 'metrics-turns':
+    case 'incidents':
+    case 'metrics-compare':
+    case 'incident-filed':
+    // content/state.ts takes these in socket.ts.
+    case 'content-providers':
+    case 'content-assets':
+    case 'content-asset':
       return;
+    // The job card's row follows its job too, so the waiting-on-you count drops once the approval is answered.
+    case 'content-job': {
+      const key = msg.job.toolUseId ? `content:${msg.job.toolUseId}` : null;
+      const sid = msg.job.sessionId;
+      if (!key || !sid) return;
+      // A session kept in the cache gets the same patch, so its count is right when it opens again.
+      const cached = sid !== useStore.getState().current ? convCache.get(sid) : undefined;
+      const old = cached?.items[key];
+      if (cached && old?.kind === 'rich' && old.detail.kind === 'content-job' && !old.result) {
+        const next: RichItem = { ...old, detail: { kind: 'content-job', job: msg.job } };
+        convCache.set(sid, { ...cached, items: { ...cached.items, [key]: next }, asks: cached.asks + Number(isAsk(next)) - Number(isAsk(old)) });
+        return;
+      }
+      return useStore.setState((s) => {
+        const it = s.items[key];
+        if (sid !== s.current || it?.kind !== 'rich' || it.detail.kind !== 'content-job' || it.result) return s;
+        const d = new Draft(s);
+        d.put(key, { ...it, detail: { kind: 'content-job', job: msg.job } });
+        return d.done();
+      });
+    }
     default:
       useStore.setState((s) => {
         if (msg.sessionId !== s.current || msg.seq <= s.lastSeq) return s;
         const d = new Draft(s);
         d.aside = notesAside;
+        d.root = pathRoot(s);
         apply(d, msg);
         d.lastSeq = msg.seq;
         return d.done();

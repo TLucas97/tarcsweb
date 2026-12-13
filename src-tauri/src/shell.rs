@@ -19,6 +19,10 @@ use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_notification::NotificationExt;
 
+pub const TRAY_ID: &str = "main";
+// The native client's tray Quit (EXIT_QUIT_ALL in desktop/src/main.rs).
+const NATIVE_QUIT_ALL: i32 = 5;
+
 struct NativeClient {
     child: std::process::Child,
     chooser: bool,
@@ -140,6 +144,39 @@ impl Shell {
 
     pub fn attached(&self) -> bool {
         self.motor.lock().is_ok_and(|motor| motor.attached)
+    }
+
+    // One tray at a time: a running native client owns it, otherwise this app shows its own.
+    // An appindicator can't be unregistered (a rebuild fails), so it is built late and only hidden after.
+    pub fn sync_tray(&self, app: &tauri::AppHandle) {
+        if !self.tray.load(Ordering::Acquire) {
+            return;
+        }
+        let handle = app.clone();
+        let result = app.run_on_main_thread(move || {
+            let shell = handle.state::<Shell>();
+            // A held lock means a native start is underway; it syncs again when done.
+            let Ok(slot) = shell.native.try_lock() else { return };
+            let native = slot.as_ref().map(|client| client.chooser);
+            drop(slot);
+            if shell.quitting.load(Ordering::Acquire) {
+                return;
+            }
+            let result = match (native, handle.tray_by_id(TRAY_ID)) {
+                (Some(false), Some(tray)) => tray.set_visible(false),
+                (None, Some(tray)) => tray.set_visible(true),
+                // Without a tray, closing the window has to quit instead of hiding it.
+                (None, None) => crate::build_tray(&handle)
+                    .inspect_err(|_| shell.tray.store(false, Ordering::Release)),
+                _ => Ok(()),
+            };
+            if let Err(error) = result {
+                shell.log(&format!("Tray unavailable: {error}"));
+            }
+        });
+        if let Err(error) = result {
+            self.log(&format!("Could not update the tray: {error}"));
+        }
     }
 
     pub fn origin(&self) -> String {
@@ -375,7 +412,9 @@ impl Shell {
             });
         }
         if mode == "desktop" {
-            return self.show(app, path);
+            let shown = self.show(app, path);
+            self.sync_tray(app);
+            return shown;
         }
         // An attached server does not take this app's token, so the default browser opens it instead.
         let error = if attached {
@@ -396,6 +435,7 @@ impl Shell {
         };
         if let Some(error) = error {
             self.show(app, None)?;
+            self.sync_tray(app);
             if notify_error {
                 let _ = app
                     .notification()
@@ -409,6 +449,7 @@ impl Shell {
             return Err(error);
         }
         self.browser_took_over(app);
+        self.sync_tray(app);
         Ok(())
     }
 
@@ -482,6 +523,7 @@ impl Shell {
             ));
         }
         let shown = self.show(app, Some(path.unwrap_or("/")));
+        self.sync_tray(app);
         let token = if self.attached() {
             self.attached_server_token().map(|server| server.map(|(_, token)| token))
         } else {
@@ -602,11 +644,13 @@ impl Shell {
                 app.state::<Shell>().fail_native_switch(generation, &failure);
             });
         }
+        drop(slot);
         // A switch closes the webview only once the server confirms it (engine-opened).
         if !choose && generation.is_none() {
             self.handoff.store(false, Ordering::Release);
             Self::close_window(app);
         }
+        self.sync_tray(app);
         Ok(())
     }
 
@@ -636,6 +680,10 @@ impl Shell {
             if shell.quitting.load(Ordering::Acquire) {
                 return;
             }
+            if !chooser && status.code() == Some(NATIVE_QUIT_ALL) {
+                Self::quit(app.clone());
+                return;
+            }
             if !chooser && !status.success() {
                 let failure = NativeFailure::exit(status);
                 if !generation.is_some_and(|gen| shell.fail_native_switch(gen, &failure))
@@ -645,9 +693,11 @@ impl Shell {
                         shell.log(&error);
                     }
                 }
+                shell.sync_tray(&app);
                 return;
             }
             if shell.handoff.load(Ordering::Acquire) || app.get_webview_window("main").is_some() {
+                shell.sync_tray(&app);
                 return;
             }
             let cancelled = chooser && status.code() == Some(3);
@@ -664,6 +714,9 @@ impl Shell {
                 .is_ok_and(|(mode, _)| mode.as_deref() == Some("native"));
             if cancelled || !(shell.tray.load(Ordering::Acquire) && native_saved) {
                 Self::quit(app.clone());
+            } else {
+                // The window closed but the server keeps running: this tray reopens it.
+                shell.sync_tray(&app);
             }
             return;
         });
@@ -914,6 +967,7 @@ impl Shell {
                                             Self::close_window(&app);
                                         }
                                     }
+                                    shell.sync_tray(&app);
                                 }
                                 Some(_) => shell.browser_took_over(&app),
                             },
@@ -1026,6 +1080,7 @@ impl Shell {
                     *state = Some(error);
                 }
                 let _ = shell.show(&app, None);
+                shell.sync_tray(&app);
             }
             shell.starting.store(false, Ordering::Release);
             while shell.ready.load(Ordering::Acquire) && !shell.quitting.load(Ordering::Acquire) {
@@ -1219,6 +1274,7 @@ pub async fn apply_open_mode(app: tauri::AppHandle, path: Option<String>) -> Val
 // For the fallback chooser page: the engines the server offers and the saved one.
 #[tauri::command]
 pub async fn engine_choices(app: tauri::AppHandle) -> Value {
+    let failed = app.state::<Shell>().native_failed.load(Ordering::Acquire);
     tauri::async_runtime::spawn_blocking(move || app.state::<Shell>().request("/api/shell", None))
         .await
         .map_err(|e| e.to_string())
@@ -1226,12 +1282,13 @@ pub async fn engine_choices(app: tauri::AppHandle) -> Value {
         .map_or_else(
             |error| json!({ "error": error }),
             |info| {
-                let open_mode = if info["askEngine"] == true && info["openMode"] == "native" {
+                // Only a failed native start moves the pick off native; a user who asked to be asked keeps both settings.
+                let open_mode = if failed && info["openMode"] == "native" {
                     json!("desktop")
                 } else {
                     info["openMode"].clone()
                 };
-                json!({ "engines": info["engines"], "openMode": open_mode })
+                json!({ "engines": info["engines"], "openMode": open_mode, "remember": failed || info["askEngine"] != true })
             },
         )
 }

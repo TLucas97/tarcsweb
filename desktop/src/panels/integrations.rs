@@ -12,7 +12,7 @@ use gpui::{
     Styled, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{
-    Disableable as _, Sizable as _,
+    Disableable as _,
     button::{Button, ButtonVariants as _},
 };
 
@@ -177,7 +177,7 @@ impl SettingsDialog {
                     }))
                     .when(!changes && can_apply, |row| row.child(hint(app, tr("settings.json already matches. Nothing to write."))))
                     .child(div().flex().gap(px(6.))
-                        .child(Button::new("cancel-terminal-preview").cursor_pointer().small().ghost().label(tr("Cancel"))
+                        .child(Button::new("cancel-terminal-preview").cursor_pointer().ghost().label(tr("Cancel"))
                             .on_click(move |_, _, cx| {
                                 let _ = cancel.update(cx, |app, cx| {
                                     app.panel_ui.integrations.terminal_preview = None;
@@ -185,7 +185,7 @@ impl SettingsDialog {
                                 });
                             }))
                         .when(can_apply, |row| row.child(
-                            Button::new("apply-terminal-preview").cursor_pointer().small().primary()
+                            Button::new("apply-terminal-preview").cursor_pointer().primary()
                                 .label(if !changes { tr("Done") } else if on { tr("Add hooks") } else { tr("Remove hooks") })
                                 .disabled(!enabled)
                                 .on_click(move |_, _, cx| {
@@ -199,7 +199,7 @@ impl SettingsDialog {
             .children(state.result.iter().cloned().map(|text| div().text_color(p.muted).child(text)))
     }
 
-    pub(super) fn folder_integration(&self, app: &Desktop, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn folder_integration(&self, app: &Desktop, cx: &Context<Self>) -> gpui::Div {
         let p = app.palette;
         let state = &app.panel_ui.integrations;
         let Some(menu) = &state.folder else {

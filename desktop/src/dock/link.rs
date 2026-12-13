@@ -876,17 +876,6 @@ impl Desktop {
         }
     }
 
-    // Room the chip takes in the title row, estimated like the branch chip for the notice stack.
-    pub(crate) fn link_chip_width(&self) -> f32 {
-        let link = self.store.current.as_ref().and_then(|id| self.store.links.get(id));
-        if link.is_none() && !self.dock_motion.menu_open(&ChromeMenu::Link) {
-            return 0.;
-        }
-        let (_, label) = chip_of(link);
-        let badge = if unread(link) > 0 { 22. } else { 0. };
-        37. + label.chars().count().min(20) as f32 * 7. + badge
-    }
-
     // Some(expanded) while the linked chat shows, for the popover's size and padding.
     pub(super) fn link_chat_mode(&self) -> Option<bool> {
         let link = self.store.current.as_ref().and_then(|id| self.store.links.get(id));
@@ -1046,8 +1035,8 @@ impl Desktop {
         Button::new(id)
             .cursor_pointer()
             .ghost()
-            .h(px(30.))
-            .px(px(11.))
+            .h(px(34.))
+            .px(px(14.))
             .rounded(px(8.))
             .bg(p.soft)
             .border_1()
@@ -1056,19 +1045,19 @@ impl Desktop {
             .child(div().text_size(size).child(label.into()))
     }
 
-    // Web `.lk-btn.sm`: 26px, meta text.
+    // Web `.lk-btn.sm`: 30px, meta text.
     fn link_small(&self, id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
-        self.link_button_sized(id, label, self.fs(META)).h(px(26.)).px(px(10.))
+        self.link_button_sized(id, label, self.fs(META)).h(px(30.)).px(px(12.))
     }
 
     fn link_small_go(&self, id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, ok: bool, disabled: bool, cx: &Context<Self>) -> Button {
-        self.link_go_sized(id, label, false, ok, disabled, self.fs(META), cx).h(px(26.)).px(px(10.))
+        self.link_go_sized(id, label, false, ok, disabled, self.fs(META), cx).h(px(30.)).px(px(12.))
     }
 
-    // Web `.lk-rs-a .lk-btn`: the rail's 24px caption buttons.
+    // Web `.lk-rs-a .lk-btn`: the rail's 28px caption buttons.
     fn link_tiny(&self, id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, ok: bool) -> Button {
         let t = tones(&self.palette);
-        self.link_button_sized(id, label, self.fs(CAPTION)).h(px(24.)).px(px(8.)).when(ok, |button| button.text_color(t.green))
+        self.link_button_sized(id, label, self.fs(CAPTION)).h(px(28.)).px(px(10.)).when(ok, |button| button.text_color(t.green))
     }
 
     fn link_icon_button(&self, id: &'static str, glyph: &str, label: &'static str) -> Button {
@@ -1257,8 +1246,8 @@ impl Desktop {
         Button::new(id)
             .cursor_pointer()
             .custom(ButtonCustomVariant::new(cx).color(bg).foreground(fg).hover(hover).active(hover))
-            .h(px(30.))
-            .px(px(12.))
+            .h(px(34.))
+            .px(px(14.))
             .rounded(px(8.))
             .bg(bg)
             .when_some(ring, |button, ring| button.border_1().border_color(ring))
@@ -1294,13 +1283,13 @@ impl Desktop {
     ) -> gpui::Div {
         let p = self.palette;
         let focused = !readonly && input.focus_handle(cx).is_focused(window);
-        let ring = if failed { p.red } else if focused { tones(&p).coral_soft } else { p.line2 };
+        let ring = if failed { p.red } else if focused { p.muted } else { p.line2 };
         div().relative().min_w_0().h(px(height)).rounded(px(8.)).bg(p.bg)
-            .border(px(if focused && !failed { 1.5 } else { 1. })).border_color(ring)
+            .border_1().border_color(ring)
             .text_color(if readonly { p.muted } else { p.ink })
             .when(mono, |field| field.font_family(CODE_FONT))
             .child(Input::new(input).appearance(false).h_full().w_full()
-                .pl(px(if focused { 8.5 } else { 9. })).pr(px(reserved))
+                .pl(px(9.)).pr(px(reserved))
                 .text_size(px(size)).readonly(readonly).aria_label(label))
             .when(!placeholder.is_empty() && input.read(cx).value().is_empty(), |field| {
                 field.child(div().absolute().left(px(9.)).top_0().bottom_0().flex().items_center()
@@ -1361,6 +1350,7 @@ impl Desktop {
                 field.left(px(shift)).when(has_action, |field| field.child(
                     div().absolute().right(px(3.)).top(px(3.))
                         .child(self.link_go_button("link-join", tr("Link"), false, false, parse_invite(&text).is_none(), cx)
+                            .h(px(30.)).px(px(12.))
                             .on_click(cx.listener(|app, _, _, cx| app.link_join(cx)))),
                 ))
             }))
@@ -1766,7 +1756,7 @@ impl Desktop {
         let input = ui.env_path.as_ref()?;
         let refused = note.map(|(_, _, message)| message.clone());
         Some(div().flex().flex_col().gap(px(6.)).mt(px(2.))
-            .child(self.link_input(input, tr(".env file"), "", META, 30., true, false, 8., refused.is_some(), window, cx))
+            .child(self.link_input(input, tr(".env file"), "", META, 34., true, false, 9., refused.is_some(), window, cx))
             .children(refused.map(|message| div().id(key("env-error")).role(Role::Alert).text_size(meta).line_height(meta * 1.4)
                 .text_color(p.red).whitespace_normal().child(message)))
             .child(div().flex().justify_end().gap(px(6.))
@@ -2043,8 +2033,8 @@ impl Desktop {
         frame.items_end().child(
             // The editor insets its own text 10/8 px, the web textarea's 10/7 padding.
             div().relative().flex_1().min_w_0().min_h(px(34.)).max_h(px(160.)).pr(px(30.))
-                .rounded(px(8.)).bg(p.bg).border(px(if focused { 1.5 } else { 1. }))
-                .border_color(if focused { t.coral_soft } else { p.line2 })
+                .rounded(px(8.)).bg(p.bg).border_1()
+                .border_color(if focused { p.muted } else { p.line2 })
                 .child(Textarea::new(note).appearance(false).p_0().w_full()
                     .text_size(size).line_height(size * 1.45).aria_label(trf("Note to {name}", &[("name", &peer.name)])))
                 .child(Button::new("link-send-note").ghost().cursor_pointer().absolute().right(px(3.)).bottom(px(3.))

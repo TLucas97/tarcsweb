@@ -104,7 +104,7 @@ pub(crate) fn label_model(id: &str) -> String {
     .into()
 }
 
-fn effort_name(effort: &Effort) -> &str {
+pub(super) fn effort_name(effort: &Effort) -> &str {
     match effort {
         Effort::Low => "low",
         Effort::Medium => "medium",
@@ -322,7 +322,7 @@ impl Desktop {
             return;
         }
         let message = match provider {
-            Provider::Claude => ClientMessage::ClaudeModels,
+            Provider::Claude => ClientMessage::ClaudeModels { account_id: None },
             Provider::Codex => ClientMessage::CodexModels,
             Provider::Opencode => ClientMessage::OpencodeModels,
             Provider::Unknown(_) => return,
@@ -412,7 +412,7 @@ impl Desktop {
             .map_or((&session.mode, false), |(_, mode)| (mode, true)))
     }
 
-    fn displayed_composer_model(&self) -> Option<(&str, &Effort, bool)> {
+    pub(super) fn displayed_composer_model(&self) -> Option<(&str, &Effort, bool)> {
         let session = self.store.selected()?;
         Some(self.composer_ui.settings.pending.get(&session.id)
             .and_then(|pending| pending.model.as_ref())
@@ -514,7 +514,9 @@ impl Desktop {
         let (mode, desc) = MODES
             .iter()
             .find(|(value, _, _)| value == current_mode)
-            .map_or((tr("Mode"), ""), |(_, label, desc)| (*label, tr(desc)));
+            .map_or(("Mode", ""), |(_, label, desc)| (*label, tr(desc)));
+        // The key stays English for the Accept edits check; every place the user reads gets the translation.
+        let mode_name = tr(mode);
         let advisor = session.provider == Provider::Claude && session.advisor == Some(true);
         let effort = effort_name(current_effort);
         let model_open = self.composer_ui.picker.opened_by(Picker::Model);
@@ -578,9 +580,9 @@ impl Desktop {
             .ghost()
             .h(px(28.))
             .when(mode_open, |button| button.bg(p.soft))
-            .accessibility_label(trf("Permission mode, {mode}", &[("mode", &mode)]))
+            .accessibility_label(trf("Permission mode, {mode}", &[("mode", &mode_name)]))
             .tooltip(trf("Permission mode: {mode}. {desc} (Shift+Tab cycles)", &[
-                ("mode", &mode), ("desc", &desc),
+                ("mode", &mode_name), ("desc", &desc),
             ]))
             .child(
                 div()
@@ -601,7 +603,7 @@ impl Desktop {
                             div().when(mode_pending, |label| label.opacity(0.55)).child(if mode == "Accept edits" {
                                 tr("Edits")
                             } else {
-                                mode
+                                mode_name
                             })
                         }),
                     ),
@@ -706,14 +708,14 @@ impl Desktop {
                 self.composer_menu_row(
                     ("mode-option", index),
                     None,
-                    *label,
+                    tr(label),
                     Some(tr(desc).into()),
                     Some(self.composer_check_side(current == Some(index), Some(index))),
                     false,
                     (15., 13.),
                 )
                 .role(gpui::Role::MenuItemRadio)
-                .aria_label(*label)
+                .aria_label(tr(label))
                 .aria_toggled(if current == Some(index) { gpui::accesskit::Toggled::True } else { gpui::accesskit::Toggled::False })
                 .on_hover(cx.listener(move |app, on: &bool, _, cx| {
                     app.hover_composer_row(index, *on, cx)
@@ -1144,7 +1146,7 @@ impl Desktop {
                 .flex_none()
                 .mt(px(2.))
                 .mb(px(4.))
-                .h(px(30.))
+                .h(px(34.))
                 .px(px(10.))
                 .flex()
                 .items_center()
@@ -1155,7 +1157,7 @@ impl Desktop {
                     Input::new(search)
                         .appearance(false)
                         .w_full()
-                        .h(px(30.))
+                        .h(px(34.))
                         .px(px(0.))
                         .py(px(0.))
                         .text_size(px(12.6))

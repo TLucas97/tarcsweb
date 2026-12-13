@@ -1,4 +1,5 @@
 mod appearance;
+mod account;
 mod arrange;
 pub(crate) mod led;
 mod link;
@@ -15,7 +16,7 @@ pub(crate) use subsession::bind_keys as bind_subsession_keys;
 
 use crate::{
     i18n::{tr, trf},
-    protocol::{AgentState, ClientMessage, DockState, SessionKind, SessionSummary},
+    protocol::{AgentState, ClientMessage, DockState, SessionSummary},
     shell::Desktop,
     theme::{Palette, TypeRole},
 };
@@ -67,6 +68,7 @@ gpui_kit_assets::icon_assets!(
         Sparkles,
         Terminal,
         Trash,
+        Unlink,
         User,
         TextAlignStart
     ]
@@ -87,10 +89,6 @@ pub(crate) fn path_icon(view_box: u8, path: &str) -> gpui_component::Icon {
 
 fn folder_icon() -> gpui_component::Icon {
     path_icon(16, "M1.8 4.2c0-.7.5-1.2 1.2-1.2h3l1.5 1.6h5.5c.7 0 1.2.5 1.2 1.2v6.2c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2z").size(px(14.))
-}
-fn commander_icon() -> gpui_component::Icon {
-    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><circle cx="7" cy="7" r="2"/><path d="M7 5V1.8M8.7 8l2.8 1.6M5.3 8 2.5 9.6"/><circle cx="7" cy="1.6" r=".6"/><circle cx="11.9" cy="9.9" r=".6"/><circle cx="2.1" cy="9.9" r=".6"/></svg>"#;
-    gpui_component::Icon::empty().data(svg.as_bytes())
 }
 
 pub(crate) fn chrome_led(size: f32) -> gpui::Div {
@@ -305,13 +303,13 @@ impl Desktop {
     ) -> impl IntoElement {
         let selected = self.store.selected();
         let narrow = window.viewport_size().width < px(720.);
-        let compact = narrow && selected.is_some_and(|session| session.kind != Some(SessionKind::Commander));
+        let compact = narrow && selected.is_some();
         let path = selected.map(folder_path);
         let folder = path.map_or(tr("Sessions"), basename);
         let fixed = 370. + 96. + if width >= px(685.) { 34. } else { 0. };
         let fit = (1. + ((f32::from(width) - fixed - 170.) / 96.).floor()).clamp(3., 9.) as usize;
         let tab_ids = if narrow {
-            selected.into_iter().filter(|session| session.kind != Some(SessionKind::Commander)).collect()
+            selected.into_iter().collect()
         } else {
             self.fitted_tabs(fit)
         };
@@ -382,7 +380,7 @@ impl Desktop {
                                 div().max_w(px(if compact { 72. } else { 160. })).truncate().child(folder.to_owned())
                             }))
                             .child(self.chrome_chevron(ChromeMenu::Folders, 200, 12., cx))
-                            .children(self.folder_attention_badge())
+                            .children(self.folder_attention_badge(path))
                             .children(self.folder_done_badge()),
                     )
                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -420,7 +418,6 @@ impl Desktop {
                 )
             })
             .child(div().mx(px(4.)).w(px(1.)).h(px(12.)).flex_none().bg(self.palette.line))
-            .children(self.commander_control(false, cx))
             .child(
                 div()
                     .id("dock-tabs")
@@ -463,7 +460,7 @@ impl Desktop {
                     .disabled(!self.store.connected() || self.stress.is_some())
                     .on_click(cx.listener(|app, _, window, cx| {
                         if let Some(cwd) = app.store.selected().map(|session| session.cwd.clone()) {
-                            app.open_folder(cwd);
+                            app.open_folder(cwd, window, cx);
                             cx.notify();
                         } else {
                             app.open_all_folders(window, cx);
@@ -471,8 +468,7 @@ impl Desktop {
                     }))),
             ))
             .when(
-                width >= px(685.)
-                    && !selected.is_some_and(|s| s.kind == Some(SessionKind::Commander)),
+                width >= px(685.),
                 |dock| dock.child(self.place_dock_control(true, DockItem::Mode, self.dock_mode_button(false, cx)
                     .w_auto().h(px(28.)).px(px(9.))
                     .when(expansion > 0., |button| button.child(Self::dock_hover_label(tr("Sidebar"), opacity, expansion))))),
@@ -492,59 +488,6 @@ impl Desktop {
         measured.measure(DockItem::Frame, dock)
     }
 
-    pub(super) fn commander_control(&self, side: bool, cx: &Context<Self>) -> Option<AnyElement> {
-        let commander = self.store.roster.iter().find(|row| row.kind == Some(SessionKind::Commander));
-        let enabled = self.store.settings.as_ref().and_then(|settings| settings.commander)
-            .unwrap_or(commander.is_some());
-        if !enabled {
-            return None;
-        }
-        let id = commander.map(|row| row.id.clone());
-        let connected = self.store.connected() && self.stress.is_none();
-        let p = self.palette;
-        let armed = id.as_ref().is_some_and(|id| self.dock_motion.tab_close_armed.as_ref() == Some(id));
-        let select_id = id.clone();
-        let middle_id = id.clone();
-        let button = Button::new("commander-tab").cursor_pointer().ghost().small().tooltip(tr("Commander"))
-            .size(px(if side { 36. } else { 28. }))
-            .accessibility_label(commander.map_or_else(
-                || tr("Open the Commander session").to_owned(),
-                |row| trf("Commander, {state}", &[("state", &crate::state::dock_status(&row.state))]),
-            ))
-            .disabled(!connected)
-            .child(div().relative().child(commander_icon().size(px(14.)))
-                .when(commander.is_some_and(|row| row.needs_you), |icon| {
-                    icon.child(div().absolute().top_0().right_0().size(px(5.)).rounded_full().bg(p.amber))
-                }))
-            .on_click(cx.listener(move |app, event, window, cx| {
-                if let Some(id) = &select_id {
-                    app.select_clicked(id.clone(), event, window, cx);
-                } else {
-                    app.request(ClientMessage::CommanderOpen { model: None, effort: None, speed: None, codex_agent_speed: None });
-                }
-                cx.notify();
-            }));
-        Some(div().id("commander-control").group("commander-control").relative().flex_none().child(button)
-            .on_aux_click(cx.listener(move |app, event: &gpui::ClickEvent, _, cx| {
-                if matches!(event, gpui::ClickEvent::Mouse(mouse) if mouse.up.button == gpui::MouseButton::Middle)
-                    && let Some(id) = &middle_id
-                {
-                    app.close_tab_direct(id, cx);
-                }
-            }))
-            .children(id.filter(|_| connected).map(|id| {
-                Button::new("close-commander").cursor_pointer().ghost().xsmall().absolute().right_0().top_0()
-                    .size(px(18.)).bg(p.surface).text_color(if armed { p.red } else { p.muted })
-                    .icon(chrome_icon(IconName::Close).size(px(11.))).accessibility_label(tr("Close Commander"))
-                    .when(!armed, |button| button.invisible().group_hover("commander-control", |button| button.visible()))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        cx.stop_propagation();
-                        app.close_tab_direct(&id, cx);
-                    }))
-            }))
-            .children(armed.then(|| self.close_tab_tip()))
-            .into_any_element())
-    }
 
     fn close_tab_tip(&self) -> impl IntoElement {
         let p = self.palette;
@@ -558,6 +501,13 @@ impl Desktop {
         ).with_priority(2))
     }
 
+    pub(crate) fn session_led(&self, key: String, pattern: led::LedPattern, animate: bool) -> led::Led {
+        let p = self.palette;
+        let on = if pattern == led::LedPattern::Fault { p.red } else { p.accent };
+        let live = animate && self.window_visible && !self.lite_mode() && self.store.connected();
+        led::Led::new(key, pattern, on, p.faint.opacity(0.4), live)
+    }
+
     /// The session's state in a 7 px slot: an LED while it works, needs you, failed or finished unread; else a dot.
     pub(super) fn status_dot(&self, session: &SessionSummary) -> gpui::Div {
         use led::LedPattern;
@@ -568,7 +518,7 @@ impl Desktop {
             Some(LedPattern::Needs)
         } else if session.state == DockState::Working {
             Some(led::activity_of(session.activity.as_deref()))
-        } else if session.background {
+        } else if session.at_background() {
             Some(LedPattern::Delegating)
         } else if session.failed.is_some() {
             Some(LedPattern::Fault)
@@ -576,11 +526,8 @@ impl Desktop {
             unread.then_some(LedPattern::Check)
         });
         if let Some(pattern) = pattern {
-            let p = self.palette;
-            let on = if pattern == LedPattern::Fault { p.red } else { p.accent };
-            let live = self.window_visible && !self.lite_mode() && self.store.connected();
             return div().flex_none().child(
-                led::Led::new(format!("dock-{}", session.id), pattern, on, p.faint.opacity(0.4), live).in_slot(7.),
+                self.session_led(format!("dock-{}", session.id), pattern, true).in_slot(7.),
             );
         }
         let dot = div().flex_none().size(px(7.)).rounded_full();
@@ -633,8 +580,7 @@ impl Desktop {
             ))
     }
 
-    pub(super) fn folder_attention_badge(&self) -> Option<gpui::Div> {
-        let current = self.store.selected().map(folder_path);
+    pub(super) fn folder_attention_badge(&self, current: Option<&str>) -> Option<gpui::Div> {
         let mut elsewhere = self
             .store
             .roster
@@ -643,7 +589,7 @@ impl Desktop {
         let need = elsewhere
             .clone()
             .any(|s| s.needs_you || s.state == DockState::Waiting);
-        let busy = elsewhere.any(|s| s.background || s.state == DockState::Working);
+        let busy = elsewhere.any(|s| s.at_background() || s.state == DockState::Working);
         (need || busy)
             .then(|| {
                 div()
@@ -730,7 +676,7 @@ impl Desktop {
 
     fn clock_sessions(&self) -> impl Iterator<Item = &crate::protocol::PastSession> {
         let folder = self.store.selected().map(|s| s.cwd.as_str());
-        self.store.past.iter().filter(move |s| {
+        self.store.past_for_active_account().filter(move |s| {
             folder == Some(s.cwd.as_str())
                 && !s.archived
                 && !self.store.roster.iter().any(|live| live.id == s.id)
@@ -777,11 +723,23 @@ impl Desktop {
 
     pub(crate) fn open_all_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.all_sessions_focus.focus(window, cx);
-        if let Some(folder) = self.store.selected().map(|s| folder_path(s).to_owned()) {
+        let anchor = if self.dock_layout(window.viewport_size().width) == DockLayout::Sidebar {
+            self.sidebar_anchor_session()
+        } else {
+            self.store.selected()
+        };
+        if let Some(folder) = anchor.map(|session| folder_path(session).to_owned()) {
             self.open_folder_switcher(folder, window, cx);
         } else {
             self.open_palette(false, window, cx);
         }
+    }
+
+    fn sidebar_anchor_session(&self) -> Option<&SessionSummary> {
+        let selected = self.store.selected()?;
+        crate::panels::pairing::controller(selected)
+            .and_then(|owner| self.store.roster.iter().find(|session| session.id == owner))
+            .or(Some(selected))
     }
 
     fn dock_hover_label(label: &str, opacity: f32, expansion: f32) -> gpui::Div {
@@ -822,7 +780,6 @@ impl Desktop {
             .tab_order
             .iter()
             .filter_map(|id| self.store.roster.iter().find(|session| &session.id == id))
-            .filter(|session| session.kind != Some(SessionKind::Commander))
             .collect();
         tabs.sort_by_key(|session| {
             self.panel_ui
@@ -834,10 +791,11 @@ impl Desktop {
         tabs
     }
 
-    pub(crate) fn open_folder(&mut self, cwd: String) {
+    fn request_open_folder(&mut self, cwd: String, account: Option<crate::protocol::pairing::OpenAccount>) {
         if self.stress.is_none() {
             self.request(ClientMessage::Open {
                 cwd,
+                account,
                 mode: None,
                 model: None,
                 effort: None,
@@ -860,12 +818,12 @@ impl Desktop {
         });
         cx.spawn_in(window, async move |weak, cx| {
             let Ok(result) = chooser.await else { return };
-            let _ = cx.update(|_, cx| {
+            let _ = cx.update(|window, cx| {
                 let _ = weak.update(cx, |app, cx| {
                     match result {
                         Ok(Some(paths)) => {
                             if let Some(cwd) = paths.first().and_then(|path| path.to_str()) {
-                                app.open_folder(cwd.to_owned());
+                                app.open_folder(cwd.to_owned(), window, cx);
                             }
                         }
                         Err(_) => {
@@ -899,8 +857,7 @@ impl Desktop {
             let nested = self.nested_recent_ids();
             let mut recent: Vec<_> = self
                 .store
-                .past
-                .iter()
+                .past_for_active_account()
                 .filter(|session| {
                     !session.archived
                         && !active_order.contains(&session.id)
@@ -975,9 +932,9 @@ impl Desktop {
                                         let desktop = desktop.clone();
                                         menu = menu.item(
                                             PopupMenuItem::new(basename(path).to_owned()).on_click(
-                                                move |_, _, cx| {
+                                                move |_, window, cx| {
                                                     let _ = desktop.update(cx, |app, cx| {
-                                                        app.open_folder(cwd.clone());
+                                                        app.open_folder(cwd.clone(), window, cx);
                                                         app.dock_open = false;
                                                         cx.notify();
                                                     });
@@ -1092,7 +1049,7 @@ impl Desktop {
         let selected = self.is_selected(&id);
         let dot = if session.needs_you || session.state == DockState::Waiting {
             self.palette.amber
-        } else if session.state == DockState::Working || session.background {
+        } else if session.state == DockState::Working || session.at_background() {
             self.palette.accent
         } else {
             self.idle_tab_dot(session)
@@ -1271,9 +1228,9 @@ impl Desktop {
                     .bg(bg).text_color(color).opacity(opacity)
                     .icon(chrome_icon(IconName::Close).size(px(11.)))
                     .accessibility_label(trf(if armed { "Stop and close {session}" } else { "Close {session}" }, &[("session", &session.name)]))
-                    .on_click(cx.listener(move |app, _, _, cx| {
+                    .on_click(cx.listener(move |app, _, window, cx| {
                         cx.stop_propagation();
-                        app.close_tab_direct(&button_close_id, cx);
+                        app.close_tab_direct(&button_close_id, window, cx);
                     })))
             })
             .children((armed && editing.is_none()).then(|| self.close_tab_tip()))
@@ -1337,7 +1294,7 @@ impl Desktop {
                     if expanded {
                         app.close_session(close_id.clone(), window, cx);
                     } else {
-                        app.close_tab_direct(&close_id, cx);
+                        app.close_tab_direct(&close_id, window, cx);
                     }
                 }),
             )

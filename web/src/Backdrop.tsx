@@ -1,7 +1,7 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { useStore } from './store.ts';
-import { usePref, useSavedPref } from './prefs.ts';
-import { reduceMotion, useLite } from './perf.ts';
+import { usePref } from './prefs.ts';
+import { useAmbient } from './perf.ts';
 import { useWatching } from './watch/open.ts';
 import { useThemeMode } from './theme.ts';
 
@@ -12,22 +12,30 @@ const MAX_PULSES = 4;
 // Distance from v back to the grid line at or before it.
 const off = (v: number) => ((v % CELL) + CELL) % CELL;
 
-// Off in Settings means the grid is not mounted at all: no timers, no pointer listener. Watch covers it, so it rests then too.
 export function Backdrop() {
-  const on = usePref('backdrop');
-  const saved = useSavedPref('backdrop');
-  const lite = useLite();
+  const kind = usePref('backdrop');
+  const still = useAmbient();
   const watching = useWatching();
   const carbon = useThemeMode() === 'carbon';
-  // Carbon paints its own still sheen, so the grid never mounts.
-  if (watching || carbon) return null;
-  if (on) return <Grid />;
-  // Lite reads the pref as off but keeps a chosen grid as one static layer: no lamp, timers or listeners.
-  return lite && saved ? <div className="bd" aria-hidden="true" /> : null;
+  if (watching || (carbon && kind === 'grid') || kind === 'plain') return null;
+  return (
+    <div className={`bd bd-${kind}`} aria-hidden="true">
+      {!still && kind === 'grid' && <Lights />}
+    </div>
+  );
 }
 
-// Faint grid behind the app: light runs along the lines and the area under the mouse lights up.
-function Grid() {
+function onVisibility(fn: () => void) {
+  document.addEventListener('visibilitychange', fn);
+  return () => document.removeEventListener('visibilitychange', fn);
+}
+
+function Lights() {
+  const hidden = useSyncExternalStore(onVisibility, () => document.hidden);
+  return hidden ? null : <Lamp />;
+}
+
+function Lamp() {
   const root = useRef<HTMLDivElement>(null);
   const lamp = useRef<HTMLDivElement>(null);
   const lit = useRef<HTMLDivElement>(null);
@@ -37,11 +45,9 @@ function Grid() {
 
     // The lamp eases toward the pointer; the loop stops once it settles, so a still mouse costs nothing.
     const frame = () => {
-      const still = reduceMotion();
-      const k = still ? 1 : 0.2;
-      x += (tx - x) * k;
-      y += (ty - y) * k;
-      on += (ton - on) * (still ? 1 : 0.1);
+      x += (tx - x) * 0.2;
+      y += (ty - y) * 0.2;
+      on += (ton - on) * 0.1;
       const lx = x - LAMP / 2;
       const ly = y - LAMP / 2;
       const busy = Math.abs(tx - x) + Math.abs(ty - y) > 0.3 || Math.abs(ton - on) > 0.005;
@@ -95,7 +101,7 @@ function Grid() {
       };
     };
     // Rests while the tab is hidden or unfocused and while a reply streams.
-    const quiet = () => document.hidden || !document.hasFocus() || reduceMotion() || useStore.getState().status === 'working';
+    const quiet = () => document.hidden || !document.hasFocus() || useStore.getState().status === 'working';
     let timer = 0;
     const schedule = () => {
       timer = window.setTimeout(() => {
@@ -118,7 +124,7 @@ function Grid() {
   }, []);
 
   return (
-    <div className="bd" ref={root} aria-hidden="true">
+    <div ref={root}>
       <div className="bd-lamp" ref={lamp}>
         <div className="bd-lit" ref={lit}></div>
       </div>

@@ -399,6 +399,7 @@ function AgentsFull({ agents, procs, sessionId, sel, onSel }: {
 // Stops a running process from a log's header; the row's own state says when it ended.
 function LogStop({ sessionId, p }: { sessionId: string; p: ProcRow | undefined }) {
   if (p?.state !== 'running') return null;
+  if (p.turn === 'bash') return <button type="button" className="btnx" onClick={() => send({ type: 'interrupt', sessionId })}><Stop />{" "}{tr("Stop the turn")}</button>;
   return <button type="button" className="btnx" onClick={() => send({ type: 'stop-task', sessionId, taskId: p.id })}><Stop />{" "}{tr("Stop")}</button>;
 }
 
@@ -507,9 +508,11 @@ const OWNER_TAG: Partial<Record<Owner['kind'], string>> = { codex: 'Codex', open
 // Who started a process: the main session, a subagent, or a Codex/OpenCode agent with a small tag.
 function OwnerTag({ o, q }: { o: Owner; q: string }) {
   const tag = OWNER_TAG[o.kind];
+  // The server names the main thread in English.
+  const label = o.kind === 'main' ? tr('Main session') : o.label;
   return (
-    <span className={`pr-own ${o.kind}`} title={tr("Started by {name}", { name: `${tag ? `${tag} · ` : ''}${o.label}` })}>
-      {tag && <i>{tag}</i>}<span>{hl(o.label, q)}</span>
+    <span className={`pr-own ${o.kind}`} title={tr("Started by {name}", { name: `${tag ? `${tag} · ` : ''}${label}` })}>
+      {tag && <i>{tag}</i>}<span>{hl(label, q)}</span>
     </span>
   );
 }
@@ -554,12 +557,14 @@ function ProcItem({ p, q, sessionId, own = true }: { p: ProcRow; q: string; sess
         <ProcLed state={p.state} />
         <span className={`c${p.label ? '' : ' mono'}`}>{hl(name, q)}</span>
         {note && <span className="i">{note}</span>}
+        {p.turn && p.state === 'running' && <span className="pr-turn">{tr('in the turn')}</span>}
         {own && p.owner && <OwnerTag o={p.owner} q={q} />}
         <span className="t"><ProcClock p={p} /></span>
       </button>
-      {p.state === 'running' && (
-        <button className="pr-stop" aria-label={`Stop ${name}`} title={tr("Stop")} onClick={() => send({ type: 'stop-task', sessionId, taskId: p.id })}><Stop /></button>
-      )}
+      {p.state === 'running' && (p.turn === 'bash'
+        // A foreground Bash cannot stop alone; only the turn that waits on it can.
+        ? <button className="pr-stop turn" onClick={() => send({ type: 'interrupt', sessionId })}>{tr('Stop the turn')}</button>
+        : <button className="pr-stop" aria-label={`Stop ${name}`} title={tr("Stop")} onClick={() => send({ type: 'stop-task', sessionId, taskId: p.id })}><Stop /></button>)}
     </div>
   );
 }
@@ -860,9 +865,8 @@ function HeaderSearch({ searching, setSearch, query, onQuery, placeholder, what,
 }
 
 // The Agents tab of SideCard; on is its tab showing, full the card in full screen.
-// head and others, on the commander's tab only: the count over every session, and the other sessions' agents under its own.
 // slot: the card header's spot for this tab's search and Stop all.
-export function Agents({ on, full, head, others, slot }: { on: boolean; full: boolean; head?: string; others?: ReactNode; slot?: HTMLElement | null }) {
+export function Agents({ on, full, slot }: { on: boolean; full: boolean; slot?: HTMLElement | null }) {
   const sessionId = useStore((s) => s.current);
   const panel = useStore((s) => (s.current ? s.panels[s.current] : undefined));
   const [sel, setSel] = useState<string | null>(null);
@@ -1011,9 +1015,7 @@ export function Agents({ on, full, head, others, slot }: { on: boolean; full: bo
     <>
       {on && slot && createPortal(tools, slot)}
       <section className={`panel${full ? ' full' : ''}`} id="sc-agents" role="tabpanel" aria-labelledby="sc-t-agents" hidden={!on}>
-        {head !== undefined && <div className="ph"><span className="now">{head}</span></div>}
         <div className="body"><div>
-          {head !== undefined && <div className="pr-h cmd-sec"><span>{tr("This session")}</span>{runningCount > 0 && <span><Flap text={`${runningCount} running`} /></span>}</div>}
           {full && sessionId && active ? (
             <AgentsFull agents={rows} procs={panel?.procs ?? []} sessionId={sessionId} sel={sel} onSel={setSel} />
           ) : (
@@ -1032,7 +1034,6 @@ export function Agents({ on, full, head, others, slot }: { on: boolean; full: bo
             )}
           </div>
           )}
-          {others}
           {sessionId && (finished.length > 0 || hidden.size > 0 || usedSum > 0) && (
             <div className="aclean">
               {finished.length > 0 && <button className="btnx" onClick={clearFinished}>{tr(finished.length === 1 ? "Clear {n} finished##singular" : "Clear {n} finished", { n: finished.length })}</button>}

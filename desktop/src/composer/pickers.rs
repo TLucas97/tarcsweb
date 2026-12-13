@@ -19,12 +19,12 @@ use gpui_component::input::{
     TextareaState,
 };
 use gpui_component::{
-    Disableable as _, Sizable as _,
+    Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit_assets::IconName;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::{
     cell::Cell,
     ops::Range,
@@ -206,6 +206,20 @@ struct MentionLookup {
     result: Option<MentionResult>,
 }
 
+const VIDEO_EXTS: [&str; 4] = ["mp4", "webm", "mov", "m4v"];
+
+fn is_reference_video(entry: &MentionEntry) -> bool {
+    !entry.dir && entry.name.rsplit_once('.').is_some_and(|(_, ext)| {
+        VIDEO_EXTS.iter().any(|value| ext.eq_ignore_ascii_case(value))
+    })
+}
+
+#[derive(Default)]
+struct ReferenceVideos {
+    requests: Vec<String>,
+    entries: Vec<MentionEntry>,
+}
+
 #[derive(Default)]
 pub(super) struct PickerState {
     open: Option<Picker>,
@@ -217,6 +231,8 @@ pub(super) struct PickerState {
     search: Option<Entity<InputState>>,
     reference_path: Option<Entity<InputState>>,
     references: Vec<String>,
+    reference_videos: bool,
+    video_search: Option<ReferenceVideos>,
     library: Option<AnyView>,
     // Focus target of the + , mode and model menus; rows move with `selected`.
     menu_focus: Option<FocusHandle>,
@@ -277,6 +293,8 @@ impl PickerState {
         self.search = None;
         self.reference_path = None;
         self.references.clear();
+        self.reference_videos = false;
+        self.video_search = None;
         self.library = None;
         self.menu_focus = None;
         self.nav = false;
@@ -322,6 +340,13 @@ impl PickerState {
                 more,
                 abs,
             } => {
+                if let Some(search) = &mut self.video_search
+                    && let Some(index) = search.requests.iter().position(|pending| pending == req)
+                {
+                    search.requests.remove(index);
+                    search.entries.extend(entries.iter().filter(|entry| is_reference_video(entry)).cloned());
+                    return true;
+                }
                 if let Some(lookup) = self.lookup.as_mut().filter(|lookup| lookup.req == *req) {
                     let result = MentionResult {
                         entries: entries.clone(),
@@ -783,7 +808,7 @@ impl Desktop {
             }
             AddRow::Mode => {
                 let (mode, pending) = self.displayed_composer_mode().map_or((None, false), |(mode, pending)| (Some(mode), pending));
-                let name = MODES.iter().find(|(m, _, _)| Some(m) == mode).map_or("", |(_, name, _)| *name);
+                let name = MODES.iter().find(|(m, _, _)| Some(m) == mode).map_or("", |(_, name, _)| tr(name));
                 let risk = mode == Some(&Mode::BypassPermissions);
                 (
                     menu_icon(14, "M7 1.6 2.6 3.2v3.3c0 2.7 1.9 4.9 4.4 5.9 2.5-1 4.4-3.2 4.4-5.9V3.2z", 1.3),
@@ -837,7 +862,7 @@ impl Desktop {
         if index == 0 {
             self.close_composer_picker(cx);
             self.pick_composer_files(window, cx);
-        } else {
+        } else if index == 1 {
             self.toggle_composer_picker(Picker::Reference, window, cx);
         }
     }
@@ -852,6 +877,29 @@ impl Desktop {
         picker.scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.load_mention(MentionQuery::List(path), window, cx);
         self.sync_reference_path(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_reference_videos(&mut self, cx: &mut Context<Self>) {
+        let picker = &mut self.composer_ui.picker;
+        picker.reference_videos = !picker.reference_videos;
+        picker.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        if picker.reference_videos && picker.video_search.is_none()
+            && let Some(session_id) = self.store.current.clone()
+        {
+            let mut search = ReferenceVideos::default();
+            for extension in VIDEO_EXTS {
+                let req = format!("composer-video-{}", rand::random::<u64>());
+                if self.request(ClientMessage::MentionFind {
+                    session_id: session_id.clone(),
+                    query: format!(".{extension}"),
+                    req: req.clone(),
+                }) {
+                    search.requests.push(req);
+                }
+            }
+            self.composer_ui.picker.video_search = Some(search);
+        }
         cx.notify();
     }
 
@@ -897,6 +945,9 @@ impl Desktop {
         let filter = picker.search.as_ref().map(|field| field.read(cx).value())
             .unwrap_or_default().trim().to_lowercase();
         let picked = &picker.references;
+        let videos = picker.reference_videos;
+        let video_results = picker.video_search.as_ref();
+        let loading_videos = videos && video_results.is_some_and(|search| !search.requests.is_empty());
         let button = |id| Button::new(id).ghost().small().h(px(30.)).rounded(px(8.)).cursor_pointer();
         let go = |id, label, folder: String| button(id).label(label)
             .on_click(cx.listener(move |app, _, window, cx| app.load_reference_folder(folder.clone(), window, cx)));
@@ -905,11 +956,23 @@ impl Desktop {
             .max_h((window.viewport_size().height * 0.46).min(px(340.)))
             .flex().flex_col().overflow_y_scroll().track_scroll(&picker.scroll);
         let error = result.and_then(|result| result.error.as_deref()).or(picker.status.as_deref().map(picker_status));
-        if let Some(error) = error {
+        if let Some(error) = error.filter(|_| !videos) {
             list = list.child(div().p(px(8.)).text_color(p.muted).child(error.to_owned()));
-        } else if let Some(result) = result {
+        } else if result.is_some() || videos {
             let mut count = 0;
-            for entry in &result.entries {
+            let mut seen = HashSet::new();
+            let folder = result.into_iter().flat_map(|result| &result.entries);
+            let searched = video_results.filter(|_| videos).into_iter().flat_map(|search| &search.entries);
+            let mut entries: Vec<_> = folder.chain(searched)
+                .filter(|entry| !videos || (is_reference_video(entry) && seen.insert(&entry.path)))
+                .collect();
+            if videos {
+                entries.sort_by(|a, b| {
+                    b.mtime.unwrap_or(f64::NEG_INFINITY).total_cmp(&a.mtime.unwrap_or(f64::NEG_INFINITY))
+                        .then_with(|| a.path.cmp(&b.path))
+                });
+            }
+            for entry in entries {
                 if (!filter.starts_with('.') && entry.name.starts_with('.'))
                     || (!filter.is_empty() && !entry.name.to_lowercase().contains(&filter))
                 {
@@ -918,7 +981,7 @@ impl Desktop {
                 count += 1;
                 let checked = picked.contains(&entry.path);
                 let path = entry.path.clone();
-                let name = if entry.dir { format!("{}/", entry.name) } else { entry.name.clone() };
+                let name = if videos { entry.path.clone() } else if entry.dir { format!("{}/", entry.name) } else { entry.name.clone() };
                 list = list.child(div()
                     .id((gpui::ElementId::from("reference-row"), gpui::SharedString::from(path.clone())))
                     .rounded(px(8.)).flex().items_center()
@@ -948,11 +1011,13 @@ impl Desktop {
                         go("reference-open", "›", folder).accessibility_label(trf("Open {name}", &[("name", &entry.name)]))
                     })));
             }
-            if count == 0 {
+            if loading_videos {
+                list = list.child(div().p(px(8.)).text_color(p.muted).child(tr("Loading…")));
+            } else if count == 0 {
                 list = list.child(div().p(px(8.)).text_color(p.muted)
-                    .child(if filter.is_empty() { tr("Empty folder") } else { tr("Nothing here matches") }));
+                    .child(if videos { tr("No videos found") } else if filter.is_empty() { tr("Empty folder") } else { tr("Nothing here matches") }));
             }
-            if result.more {
+            if !videos && result.is_some_and(|result| result.more) {
                 list = list.child(div().p(px(8.)).text_color(p.muted).child(tr("Long folder: only the first entries show.")));
             }
         } else {
@@ -969,11 +1034,16 @@ impl Desktop {
                         if let Some(path) = &parent { app.load_reference_folder(path.clone(), window, cx); }
                     })))
                 .children(picker.reference_path.as_ref().map(|path| {
-                    div().flex_1().min_w_0().font_family(CODE_FONT).child(Input::new(path).small().aria_label(tr("Folder path")))
+                    div().flex_1().min_w_0().font_family(CODE_FONT).child(Input::new(path).aria_label(tr("Folder path")))
                 }))
                 .child(go("reference-session", tr("Session"), String::new()))
                 .child(go("reference-home", tr("Home"), "~".into())))
-            .children(picker.search.as_ref().map(|filter| Input::new(filter).small().aria_label(tr("Filter"))))
+            .child(div().flex().items_center().gap(px(4.))
+                .children(picker.search.as_ref().map(|filter| {
+                    div().flex_1().min_w_0().child(Input::new(filter).aria_label(tr("Filter")))
+                }))
+                .child(button("reference-videos").label(tr("Videos")).selected(videos)
+                    .on_click(cx.listener(|app, _, _, cx| app.toggle_reference_videos(cx)))))
             .child(list)
             .child(div().flex().items_center().gap(px(4.)).border_t_1().border_color(p.line).pt(px(6.))
                 .child(div().flex_1().text_color(p.muted).text_size(self.text_scale.size(TypeRole::Meta))
@@ -987,7 +1057,7 @@ impl Desktop {
                 }))
                 .child(button("reference-cancel").label(tr("Cancel"))
                     .on_click(cx.listener(|app, _, window, cx| app.dismiss_composer_menu(window, cx))))
-                .child(Button::new("reference-submit").primary().small().h(px(30.)).px(px(14.)).rounded(px(8.))
+                .child(Button::new("reference-submit").primary().h(px(34.)).px(px(14.)).rounded(px(8.))
                     .label(tr("Reference")).disabled(picked.is_empty())
                     .on_click(cx.listener(|app, _, window, cx| app.insert_composer_references(window, cx)))))
     }
@@ -1689,7 +1759,7 @@ impl Desktop {
                     self.store.notice = Some(tr("Use /mode ask, accept, plan, auto or bypass").into());
                 }
             }
-            "new" => self.open_folder(session.cwd.clone()),
+            "new" => self.open_folder(session.cwd.clone(), window, cx),
             "rename" if args.is_empty() => {
                 self.store.notice = Some(tr("Type the new name after /rename").into())
             }
@@ -1721,9 +1791,7 @@ impl Desktop {
                     style: None,
                 });
             }
-            "close" => {
-                self.request(ClientMessage::Close { session_id });
-            }
+            "close" => self.send_close(session_id, window, cx),
             "rc" if session.caps.remote => {
                 let on = match low.as_str() {
                     "on" => Some(true),
@@ -1993,8 +2061,8 @@ impl Desktop {
         let (shadow_color, shadow_blur) = if matches!(kind, Picker::Model | Picker::Usage) {
             // GPUI uses Gaussian sigma, half the CSS blur radius.
             let color = match p.appearance {
-                crate::theme::Appearance::Light => gpui::Hsla::from(gpui::rgb(0x3c321e)).opacity(0.35),
-                crate::theme::Appearance::Dark => gpui::black().opacity(0.56),
+                crate::theme::Appearance::Light | crate::theme::Appearance::Mist => gpui::Hsla::from(gpui::rgb(0x3c321e)).opacity(0.35),
+                crate::theme::Appearance::Dark | crate::theme::Appearance::Forest | crate::theme::Appearance::Kanagawa | crate::theme::Appearance::Flexoki | crate::theme::Appearance::Gruvbox | crate::theme::Appearance::Nord => gpui::black().opacity(0.56),
                 crate::theme::Appearance::Carbon => gpui::black().opacity(0.70),
             };
             (color, px(20.))

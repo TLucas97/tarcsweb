@@ -143,8 +143,10 @@ function Matrix({ b }: { b: Data }) {
             {crits.map((c, i) => (
               <tr key={i} data-r={i}>
                 <th scope="row" className="ub-k">
-                  {c.name}
-                  {weighted && <span className="ub-mx-w" title={tr('Weight')}><span className="ub-sr">{tr(', weight ')}</span>×{fmt(w(i))}</span>}
+                  <div className="ub-mx-key">
+                    {c.name}
+                    {weighted && <span className="ub-mx-w" title={tr('Weight')}><span className="ub-sr">{tr(', weight ')}</span>×{fmt(w(i))}</span>}
+                  </div>
                 </th>
                 {cells.map((row, j) => {
                   const x = row[i];

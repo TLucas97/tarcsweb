@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "windows": { "nsis": { "installerHooks": "windows/notifications.nsh" } },
+    "resources": {
+      "icons/128x128.png": "toast.png",
+      "resources/pdfium/": "pdfium/",
+      "resources/video/tarcsweb_media.dll": "tarcsweb_media.dll"
+    }
+  }
+}

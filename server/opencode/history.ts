@@ -1,8 +1,10 @@
+import { resolve } from 'node:path';
 import { noteLabel, type ServerEvent, type TimedEvent } from '../protocol.ts';
 import { PLUMBING, ToolLog } from '../tools.ts';
 import { Chapters } from '../chapters.ts';
 import { tuning } from '../profile.ts';
-import { NOTE_START, oneLine, wakeOfNote } from '../text.ts';
+import { NOTE_START, displayPath, oneLine, wakeOfNote } from '../text.ts';
+import { split } from '../changes/diff.ts';
 import { readOrigin } from '../sessionOrigin.ts';
 import { linkWakeMark } from '../link/tools.ts';
 import { TOOL_SERVERS } from '../mcpHost.ts';
@@ -65,6 +67,13 @@ export function patchCards(cwd: string, id: string, files: FileDiff[]): ToolEven
 export const diffsOf = (metadata: unknown): FileDiff[] =>
   (Array.isArray(obj(metadata).files) ? (obj(metadata).files as unknown[]) : []).map(obj).filter((f) => typeof f.file === 'string' && typeof f.patch === 'string') as FileDiff[];
 
+// Some writes supply content but no file patch, both live and on replay.
+export function writeFallback(cwd: string, input: Obj) {
+  const after = input.content;
+  if (typeof after !== 'string' || !str(input.path)) return null;
+  return { dest: resolve(cwd, str(input.path)), after, add: split(after).length };
+}
+
 // OpenCode can call a shell run that exited non-zero a success; the card should still read as failed.
 export const shellFailed = (metadata: unknown) => {
   const exit = obj(metadata).exit;
@@ -85,7 +94,10 @@ function eventsOf(messages: Message[], cwd: string, chapters: Chapters, tools: T
   const out: TimedEvent[] = [];
   for (const m of messages) {
     const at = m.time?.created ?? null;
-    const put = (e: ServerEvent, when: number | null = at) => out.push(when === null ? e : { ...e, at: when });
+    const put = (e: ServerEvent, when: number | null = at) => {
+      chapters.observe(e);
+      out.push(when === null ? e : { ...e, at: when });
+    };
     if (m.type === 'user') {
       const decoded = readOrigin(userText(str(m.text)));
       const text = decoded.text;
@@ -99,11 +111,13 @@ function eventsOf(messages: Message[], cwd: string, chapters: Chapters, tools: T
       }
       const mark = linkWakeMark(text);
       put(mark ? { type: 'link-mark', id: `link:${id}`, text: mark, at: at ?? 0 } : { type: 'user', id, ...decoded });
-      if (chapters.size) chapters.end(at);
-      chapters.start(id, noteLabel(text) ?? text, at);
+      if (!chapters.running) chapters.start(id, noteLabel(text) ?? text, at);
       continue;
     }
     if (m.type === 'idle') {
+      chapters.end(m.time?.completed ?? at);
+      const receipt = chapters.receipt(m.time?.completed ?? at);
+      if (receipt && m.outcome !== 'failed') put(receipt);
       const e = obj(m.error);
       if (m.outcome === 'failed' && e.message) put({ type: 'error', message: `OpenCode: ${oneLine(str(e.message), 400)}` });
       continue;
@@ -112,7 +126,7 @@ function eventsOf(messages: Message[], cwd: string, chapters: Chapters, tools: T
     m.content.forEach((c, i) => {
       if (c.type === 'text' && c.text) {
         put({ type: 'text', id: `oc:${m.id}:${i}`, delta: c.text });
-        chapters.text(c.text + '\n');
+        chapters.text(c.text + '\n', `oc:${m.id}:${i}`);
         return;
       }
       if (c.type !== 'tool') return;
@@ -136,17 +150,24 @@ function eventsOf(messages: Message[], cwd: string, chapters: Chapters, tools: T
         return;
       }
       const call = nativeCall(name, input);
+      if (name === 'todowrite' && !failed) chapters.nativePlan(todosOf(input.todos));
       if (!PLUMBING.has(call.name)) chapters.tool();
       const ev = tools.call(id, call.name, call.input);
       if (ev) put(ev, start);
       if (state.status !== 'completed' && !failed) return;
       const res = tools.result(id, content, failed || (call.name === 'Bash' && shellFailed(state.metadata)));
       if (res) put(res, end);
+      if (call.name === 'Bash') {
+        const exit = obj(state.metadata).exit;
+        chapters.check(id, str(input.command), typeof exit === 'number' ? exit : null);
+      }
       if (!failed && (name === 'edit' || name === 'write')) {
-        for (const f of diffsOf(state.metadata)) {
-          const d = changeDetail(cwd, { path: f.file, kind: { type: 'update', move_path: null }, diff: f.patch });
-          chapters.edited(d.path, d.add, d.rm);
+        const files = diffsOf(state.metadata);
+        for (const { detail } of patchCards(cwd, id, files)) {
+          if (detail?.kind === 'diff') chapters.edited(detail.path, detail.add, detail.rm);
         }
+        const write = !files.length && name === 'write' && writeFallback(cwd, input);
+        if (write) chapters.edited(displayPath(cwd, write.dest), write.add, 0);
       }
     });
   }

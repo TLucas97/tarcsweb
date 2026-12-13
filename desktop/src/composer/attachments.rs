@@ -1762,7 +1762,7 @@ impl Desktop {
                     ),
             );
         }
-        let dark = !matches!(palette.appearance, crate::theme::Appearance::Light);
+        let dark = !palette.appearance.is_light();
         let entries = tray
             .files
             .iter()
@@ -1828,7 +1828,7 @@ impl Desktop {
                     chip.p(px(3.))
                         .tooltip({
                             let name = trf("Attachment {n}: {name}", &[("n", &num), ("name", &name)]);
-                            move |window, cx| gpui_component::tooltip::Tooltip::new(name.clone()).build(window, cx)
+                            move |window, cx| crate::theme::Tip::new(name.clone()).build(window, cx)
                         })
                         .child(
                             div()
@@ -1839,7 +1839,7 @@ impl Desktop {
                                 .tab_stop(true)
                                 .cursor_pointer()
                                 .tooltip(|window, cx| {
-                                    gpui_component::tooltip::Tooltip::new(tr("Draw on this image")).build(window, cx)
+                                    crate::theme::Tip::new(tr("Draw on this image")).build(window, cx)
                                 })
                                 .rounded(px(6.))
                                 .focus_visible(|style| style.border_2().border_color(palette.accent))
@@ -1874,7 +1874,7 @@ impl Desktop {
                         .text_size(self.text_scale.reading_size(TypeRole::Meta))
                         .tooltip({
                             let name = trf("Attachment {n}: {name}", &[("n", &num), ("name", &name)]);
-                            move |window, cx| gpui_component::tooltip::Tooltip::new(name.clone()).build(window, cx)
+                            move |window, cx| crate::theme::Tip::new(name.clone()).build(window, cx)
                         })
                         .child(badge)
                         .child(
@@ -1908,7 +1908,7 @@ impl Desktop {
                         .hover(|style| style.bg(palette.hover))
                         .focus_visible(|style| style.border_2().border_color(palette.accent))
                         .tooltip(|window, cx| {
-                            gpui_component::tooltip::Tooltip::new(tr("Edit the pasted text")).build(window, cx)
+                            crate::theme::Tip::new(tr("Edit the pasted text")).build(window, cx)
                         })
                         .on_click(cx.listener(move |app, _, window, cx| {
                             app.edit_paste_chip(key, window, cx)

@@ -28,6 +28,10 @@ import { markReported, seenSince } from './stretch/store.ts';
 import { useClaudeReady } from './setup.ts';
 import { AccountChip } from './AccountChip.tsx';
 import { SkillChip, splitSkills, withSkills, type SkillRef } from './skills/ref.tsx';
+import { canControl } from './pairing.ts';
+
+// The chain button's popover loads only in a session that can control others.
+const PairOpenButton = lazy(() => import('./PairOpen.tsx').then((m) => ({ default: m.PairOpenButton })));
 import { SkillsButton } from './skills/Entry.tsx';
 import { ActiveSkills } from './skills/Active.tsx';
 import { BoardButton } from './board/Entry.tsx';
@@ -431,6 +435,7 @@ export function Composer() {
   const formRef = useRef<HTMLFormElement>(null);
   const formEl = useLayoutVars(formRef);
   const promptRef = useRef<HTMLTextAreaElement>(null);
+  const canPair = useStore((s) => canControl(currentSummary(s)));
   const [focusMode, setFocusMode] = useState<'compact' | 'expanded' | 'dismissed'>('compact');
   const focusFrame = useRef(0);
   const focusSurface = useRef<HTMLSpanElement>(null);
@@ -596,12 +601,11 @@ export function Composer() {
   // The mode Shift+Tab picked, read out by screen readers.
   const [modeNote, setModeNote] = useState('');
   const [, apply] = useSettings();
-  // Codex tabs have no slash commands or voice input yet.
+  // Codex tabs have no slash commands yet. Dictation runs on the server's Claude Code engine in every session.
   const slashOn = useStore((s) => currentSummary(s)?.caps?.slash !== false);
-  const voiceCap = useStore((s) => currentSummary(s)?.caps?.voiceInput !== false);
   const voicePref = usePref('voiceInput');
   const claudeOk = useClaudeReady();
-  const voiceInput = voicePref && voiceCap && claudeOk;
+  const voiceInput = voicePref && claudeOk;
   const dictPhase = useDictation().phase;
   // In Tauri, Escape cancels a held take before it closes the composer.
   useEscape(expanded && !(inTauri() && (dictPhase === 'waiting' || dictPhase === 'listening')), exitFocus);
@@ -1367,6 +1371,7 @@ export function Composer() {
       />
       {/* The footer: status on the left after the +, then skills, model, mode, gauge, mic and Send on the right. */}
       <div className="tools">
+        {canPair && <Suspense fallback={null}><PairOpenButton /></Suspense>}
         {slashOn && slash.argHint}
         <input
           ref={pickRef} type="file" multiple hidden accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/*,.md,.json,.ts,.tsx,.js,.jsx,.py,.rs,.go,.yaml,.yml,.toml,.csv,.log,.sh,.sql,.html,.css"

@@ -2,6 +2,7 @@ import { Suspense, lazy, useEffect, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { isReady, useSetup } from './setup.ts';
 import { isLite } from './perf.ts';
+import type { SettingsTarget } from './settingsIndex.ts';
 
 // A plain module ref, not React.lazy: lazy suspends on its first render even when the chunk is in, and React holds that reveal ~300 ms.
 let Settings: typeof import('./Settings.tsx').default | null = null;
@@ -29,7 +30,27 @@ const GearIcon = () => (
 export { GearIcon, loadSettings as warmSettings };
 
 let opener: (() => void) | null = null;
-export const openSettings = () => opener?.();
+// Where the next open should land (Ctrl+K picks a setting); Settings takes it on mount, or hears it while open.
+let target: SettingsTarget | null = null;
+const targetSubs = new Set<() => void>();
+export const openSettings = (to?: SettingsTarget) => {
+  if (to) {
+    target = to;
+    for (const fn of targetSubs) fn();
+  }
+  opener?.();
+};
+export const takeSettingsTarget = () => {
+  const t = target;
+  target = null;
+  return t;
+};
+export function onSettingsTarget(fn: () => void) {
+  targetSubs.add(fn);
+  return () => {
+    targetSubs.delete(fn);
+  };
+}
 
 // Hosts the dialog, which grows out of origin and shrinks back into it. Its code loads once the app is idle, so a click opens it in the same frame.
 export function SettingsHost({ origin }: { origin: RefObject<HTMLElement | null> }) {

@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { displayNotice, folderTabs, setPalette, useStore, type PaletteMode } from './store.ts';
+import { activeAccount, inAccount } from './historyAccount.ts';
 import { openSession, send, showStart } from './socket.ts';
 import { closeSession, confirmBusy, deleteSession, listDirs, newKey, openNew, renameSession, resumeKey, resumeSession, setArchived } from './actions.ts';
 import {
@@ -7,15 +8,18 @@ import {
 } from './bits.tsx';
 import { chainTo, levelLabel, parentOf, resolvePath, searchPath } from './paths.ts';
 import { activityOf } from './led.tsx';
+import { atBackground, backgroundTitle } from './bgWork.ts';
 import type { DockState, PastSession, SessionSummary } from '../../server/protocol.ts';
 import { WidgetButton } from './widgets/WidgetButton.tsx';
 import { Skeleton } from './skeleton/Reveal.tsx';
 import { tr, trx } from './i18n.ts';
+import { GearIcon, openSettings } from './SettingsEntry.tsx';
+import { PANE_LABEL, SETTINGS_INDEX, type SettingsTarget } from './settingsIndex.ts';
 
 const closeBusy = (id: string) => confirmBusy(id, 'Press again to stop it and close') && closeSession(id);
 
 // page: a folder's own page, with a new-session row and every session started there.
-type Action = { go: string } | { resume: string } | { folder: true } | { path: string } | { page: string } | { start: true } | { ai: true };
+type Action = { go: string } | { resume: string } | { folder: true } | { path: string } | { page: string } | { start: true } | { ai: true } | { setting: SettingsTarget };
 // codex: the row gets the provider marker.
 type Sess = { id: string; name: string; open: boolean; archived: boolean; codex: boolean };
 type Row = {
@@ -92,7 +96,9 @@ function useRows(
   const roster = useWhileOpen(folderTabs);
   const current = useWhileOpen((s) => s.current);
   const curPattern = useWhileOpen((s) => activityOf(s.current ? s.maps[s.current]?.now : undefined));
-  const past = useWhileOpen((s) => s.past);
+  const allPast = useWhileOpen((s) => s.past);
+  const account = useWhileOpen(activeAccount);
+  const past = allPast.filter((p) => inAccount(p, account));
   const folders = useWhileOpen((s) => s.folders);
   const home = useWhileOpen((s) => s.home);
   const listing = useWhileOpen((s) => (level ? s.dirs[level] : undefined));
@@ -120,12 +126,12 @@ function useRows(
   const live = shownPast.filter((x) => !x.archived);
   const rank = (id: string, st: DockState) => (id === current ? 1 : RANK[st]);
   const openOrder = (a: SessionSummary, b: SessionSummary) => tier(a.name) - tier(b.name) || rank(a.id, a.state) - rank(b.id, b.state);
-  const sessText = (x: { name: string; branch: string | null; kind?: SessionSummary['kind'] }) => `${x.name} ${x.branch ?? ''}${x.kind === 'commander' ? ` ${tr(x.name)}` : ''}`;
+  const sessText = (x: { name: string; branch: string | null }) => `${x.name} ${x.branch ?? ''}`;
   const openRow = (x: SessionSummary, sub = false): Row => {
     const cur = x.id === current;
     return {
       key: `o:${x.id}`, act: { go: x.id }, sess: { id: x.id, name: x.name, open: true, archived: false, codex: x.provider === 'codex' }, sub,
-      icon: <Glyph state={x.state} pattern={cur ? curPattern : undefined} background={x.background} />, name: x.kind === 'commander' ? tr(x.name) : x.name, meta: x.branch, warn: x.state === 'waiting',
+      icon: <Glyph state={x.state} pattern={cur ? curPattern : undefined} background={atBackground(x)} bgTitle={backgroundTitle(x)} />, name: x.name, meta: x.branch, warn: x.state === 'waiting',
       side: cur ? <span className="chip2">{tr('current')}</span> : x.state === 'working' ? '' : x.state === 'waiting' ? tr('needs approval') : ago(x.lastActive),
     };
   };
@@ -146,7 +152,7 @@ function useRows(
   const addHits = (): string | undefined => {
     if (q.length < 2 || !searched || searched.query !== query.trim() || searched.cwd !== page) return;
     const listed = new Set(rows.flatMap((r) => (r.sess ? [r.sess.id] : [])));
-    const hits = searched.hits.filter((h) => h.archived === archived && !listed.has(h.id));
+    const hits = searched.hits.filter((h) => h.archived === archived && !listed.has(h.id) && inAccount(h, account));
     hits.forEach((h, i) => {
       const open = openIds.has(h.id);
       rows.push({
@@ -229,6 +235,15 @@ function useRows(
     hint = addHits();
   }
   if (mode === 'switch') {
+    // A typed setting name lists that setting; picking it opens Settings on its row.
+    if (q) {
+      SETTINGS_INDEX.filter((x) => has(`${x.label} ${tr(x.label)} ${x.words ?? ''}`)).slice(0, FOUND_MAX).forEach((x, i) =>
+        rows.push({
+          key: `set:${x.pane}:${x.label}`, act: { setting: { pane: x.pane, tab: x.tab, field: x.label } }, section: i === 0 ? 'Settings' : undefined,
+          icon: <GearIcon />, name: tr(x.label), side: tr(PANE_LABEL[x.pane]),
+        }),
+      );
+    }
     if (current && has(`Back to Start home ${tr('Back to Start')}`)) {
       rows.push({ key: 'start', act: { start: true }, icon: <HomeIcon />, name: <span style={{ color: 'var(--muted)' }}>{tr('Back to Start')}</span> });
     }
@@ -350,7 +365,7 @@ export function Palette() {
   const notice = useWhileOpen((s) => s.notice);
   const home = useWhileOpen((s) => s.home);
   const dirs = useWhileOpen((s) => s.dirs);
-  const archivedCount = useWhileOpen((s) => s.past.filter((p) => p.archived).length);
+  const archivedCount = useWhileOpen((s) => s.past.filter((p) => p.archived && inAccount(p, activeAccount(s))).length);
   const pending = useWhileOpen((s) => s.pendingOpen);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -592,6 +607,9 @@ export function Palette() {
     } else if ('start' in act) {
       setPalette(null);
       showStart();
+    } else if ('setting' in act) {
+      setPalette(null);
+      openSettings(act.setting);
     } else if ('resume' in act) {
       resumeSession(act.resume);
     } else {

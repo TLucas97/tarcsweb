@@ -5,6 +5,7 @@ import { useStore, type RichItem } from './store.ts';
 import { MidCut, Pending } from './bits.tsx';
 import { ToolImage } from './LocalImage.tsx';
 import { send } from './socket.ts';
+import { CopyImageBtn } from './CopyImage.tsx';
 
 type Detail = Extract<RichDetail, { kind: 'image' }>;
 // A job gives up after 6 minutes; a card still waiting past this belongs to a session that closed while it ran.
@@ -48,6 +49,7 @@ export function ImageGen({ item }: { item: RichItem }) {
         <span className="tool mono">generate_image</span>
         <span className="n" title={d.prompt}>{d.prompt || tr("Image")}</span>
         {r ? r.ms !== undefined && <span className="end ig-t">{clock(r.ms)}</span> : !stale && elapsed !== null && <span className="end ig-t">{clock(elapsed)}</span>}
+        {!r?.error && images.length === 1 && <span className="fh-acts"><CopyImageBtn src={images[0].src} className="fh-ic" /></span>}
       </div>
       {r?.error ? (
         <div className="vmsg bad">{r.error}</div>
@@ -56,7 +58,10 @@ export function ImageGen({ item }: { item: RichItem }) {
           {images.map((img) => (
             <figure key={img.path}>
               <ToolImage src={img.src} alt={img.path.split('/').pop() || tr("Image")} />
-              <figcaption className="mono" title={img.path}><MidCut text={tilde(img.path, home)} title={false} /></figcaption>
+              <figcaption className="mono" title={img.path}>
+                <MidCut text={tilde(img.path, home)} title={false} />
+                {images.length > 1 && <CopyImageBtn src={img.src} className="fh-ic" />}
+              </figcaption>
             </figure>
           ))}
           {!images.length && <div className="vmsg">{tr("No image came back.")}</div>}

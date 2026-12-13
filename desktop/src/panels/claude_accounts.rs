@@ -338,7 +338,7 @@ impl SettingsDialog {
             .when(account.logged_in == Some(false) && !busy, |head| {
                 head.child(div().pr(px(16.)).child(
                     kit::primary_button(SharedString::from(format!("account-sign-in-{}", account.id)), tr("Sign in"), p, cx)
-                        .h(px(30.)).px(px(12.)).kit_disabled(!enabled)
+                        .h(px(34.)).px(px(14.)).kit_disabled(!enabled)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.account_request(ClientMessage::ClaudeAccountLoginStart { account_id: sign_in.clone() }, cx);
                         })),
@@ -467,7 +467,7 @@ impl SettingsDialog {
                 .when(ask == Ask::SignOut && account_id == "main", |text| {
                     text.child(hint(app, trf("This also signs out the {cli} CLI.", &[("cli", &"claude")])))
                 }))
-            .child(kit::danger_button("account-ask-ok", action, p, cx).h(px(30.)).px(px(12.))
+            .child(kit::danger_button("account-ask-ok", action, p, cx).h(px(34.)).px(px(14.))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.accounts_ui.ask = None;
                     let in_use = view.desktop.read(cx).store.roster.iter().any(|row| row.account_id.as_ref() == Some(&account_id));
@@ -553,7 +553,7 @@ fn body() -> Div {
 }
 
 fn quiet_button(id: &'static str, label: &'static str, color: gpui::Hsla) -> Button {
-    Button::new(id).cursor_pointer().ghost().h(px(30.)).px(px(10.)).text_color(color)
+    Button::new(id).cursor_pointer().ghost().h(px(34.)).px(px(12.)).text_color(color)
         .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::NORMAL).child(label))
         .accessibility_label(label)
 }

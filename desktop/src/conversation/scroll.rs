@@ -12,10 +12,14 @@ const PIN_INSET: Pixels = px(80.);
 const GLIDE: Duration = Duration::from_millis(480);
 const STRETCH_GLIDE: Duration = Duration::from_millis(320);
 const STRETCH_INSET: Pixels = px(80.);
-pub(super) const BOTTOM_INSET: Pixels = px(56.);
+// The list's tail room: the bottom fade (BOTTOM_FADE) plus 8px, so the latest line rests fully clear of it.
+pub(super) const BOTTOM_INSET: Pixels = px(40.);
+pub(super) const BOTTOM_FADE: Pixels = px(32.);
 
 #[derive(Default)]
 pub(crate) struct ConversationScroll {
+    /// The list's fade bands, set when it lays out; the shell paints them after the conversation part.
+    pub(crate) edges: std::rc::Rc<std::cell::Cell<[Option<crate::theme::fades::Edge>; 2]>>,
     pub(super) pt_br: std::cell::Cell<bool>,
     sends: VecDeque<(String, String)>,
     pin: Option<SendPin>,
@@ -57,6 +61,9 @@ pub(crate) struct ConversationScroll {
     stretch_released_tail: bool,
     // Whether the "Start of conversation" row showed last frame; it takes room from the list, so it needs hysteresis.
     pub(super) history_top: std::cell::Cell<bool>,
+    pub(super) bottom_padding: std::cell::Cell<Pixels>,
+    // The footer cards' state last frame (shown, measured height); showing them shrinks the list, so they need hysteresis.
+    pub(super) footer: std::rc::Rc<std::cell::Cell<(bool, Pixels)>>,
 }
 
 struct SendPin {
@@ -248,6 +255,11 @@ impl Desktop {
     }
 
     pub(crate) fn latest_is_far(&self) -> bool {
+        let (gap, threshold) = self.latest_distance();
+        gap > threshold
+    }
+
+    fn latest_distance(&self) -> (Pixels, Pixels) {
         let threshold = if self.conversation_scroll.pin.is_some() {
             px(48.)
         } else {
@@ -262,7 +274,17 @@ impl Desktop {
                 px(0.)
             }
         });
-        gap > threshold
+        (gap, threshold)
+    }
+
+    /// Whether the footer cards show this frame. Showing them takes their height from the list, which moves the gap up
+    /// by that height and the threshold down by 0.6 of it, so hiding waits for a band wider than that 1.6x swing.
+    pub(super) fn show_footer(&self) -> bool {
+        let (shown, height) = self.conversation_scroll.footer.get();
+        let (gap, threshold) = self.latest_distance();
+        let show = if shown { gap <= threshold + height * 1.6 + px(24.) } else { gap <= threshold };
+        self.conversation_scroll.footer.set((show, height));
+        show
     }
 
     pub(crate) fn remember_conversation_position(&mut self, next: &str) {

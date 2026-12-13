@@ -11,6 +11,7 @@ const error = document.querySelector('#error');
 async function load() {
   const state = await invoke('engine_choices');
   if (state.error) return void (error.textContent = state.error);
+  document.querySelector('#remember').checked = state.remember !== false;
   const engines = (state.engines || []).filter((e) => e.available && LABELS[e.mode]);
   list.replaceChildren(...engines.map((e, i) => {
     const row = document.createElement('label');

@@ -21,7 +21,7 @@ use crate::{
     protocol::{CallLine, CallLineRole, CallReport, CallState, ServerMessage},
     shell::Desktop,
     theme::{
-        Appearance, CODE_FONT, TypeRole,
+        CODE_FONT, TypeRole,
         dialog::{self, KitDisabled as _},
     },
 };
@@ -149,7 +149,7 @@ impl Desktop {
                     .relative()
                     .size(diameter)
                     .opacity(if done { 0.35 } else { 1. })
-                    .child(img(orb_image(p.appearance != Appearance::Light)).size_full())
+                    .child(img(orb_image(!p.appearance.is_light())).size_full())
                     .when(call.state == CallState::Live, |orb| {
                         orb.child(
                             div()

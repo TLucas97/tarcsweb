@@ -1264,7 +1264,6 @@ impl Render for DiffView {
                                 row.child(
                                     Button::new("diff-revert-hunk").cursor_pointer()
                                         .outline()
-                                        .small()
                                         .text_color(p.muted)
                                         .label(tr("Revert change"))
                                         .tooltip(if can_revert {
@@ -1281,7 +1280,6 @@ impl Render for DiffView {
                             .child(
                                 Button::new("diff-revert-file").cursor_pointer()
                                     .outline()
-                                    .small()
                                     .text_color(p.muted)
                                     .label(tr("Revert file"))
                                     .tooltip(if can_revert {
@@ -1300,7 +1298,6 @@ impl Render for DiffView {
                         row.child(
                             Button::new("diff-open-file").cursor_pointer()
                                 .outline()
-                                .small()
                                 .text_color(p.muted)
                                 .label(tr("Open file"))
                                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -1388,7 +1385,6 @@ impl Render for DiffView {
                             row.child(
                                 Button::new("diff-undo").cursor_pointer()
                                     .ghost()
-                                    .small()
                                     .label(tr("Undo revert"))
                                     .disabled(!can_revert)
                                     .on_click(

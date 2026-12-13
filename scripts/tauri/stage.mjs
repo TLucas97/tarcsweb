@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { run } from './run.mjs';
 import { snapshot } from './versions.mjs';
+import { installCef } from './cef.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const target = process.argv[2];
@@ -40,6 +41,9 @@ try {
   // The server imports shared UI schemas.
   await cp(join(root, 'web/src'), join(stage, 'web/src'), { recursive: true });
   await cp(join(root, 'mods'), join(stage, 'mods'), { recursive: true });
+  // server/browser.ts and server/mcp.ts import the CEF host adapter from here.
+  await mkdir(join(stage, 'desktop/browser-host'), { recursive: true });
+  for (const file of ['host.ts', 'adapter.mjs']) await copyFile(join(root, 'desktop/browser-host', file), join(stage, 'desktop/browser-host', file));
   await cp(join(root, 'dist'), join(stage, 'dist'), { recursive: true });
   await copyFile(join(root, 'package.json'), join(stage, 'package.json'));
   const suffix = platforms[target].startsWith('win32-') ? '.exe' : '';
@@ -71,6 +75,7 @@ try {
   const packagePath = join(stage, 'node_modules', '@anthropic-ai', `claude-agent-sdk-${platforms[target]}`);
   await rm(packagePath, { recursive: true, force: true });
   await cp(join(scratch, 'package'), packagePath, { recursive: true });
+  await installCef(stage, target);
   console.log(`Staged ${target} app at ${stage}`);
 } finally {
   await rm(scratch, { recursive: true, force: true });

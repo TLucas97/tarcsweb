@@ -57,9 +57,10 @@ export function OriginTag({ origin }: { origin: SessionOrigin }) {
   const groups = useStore((s) => s.groups);
   const name = nameOf({ roster, groups }, origin.sessionId);
   if (origin.role === 'call') return <span className="rc-from" title={tr('Sent from a voice call')}>{tr('From voice call')}</span>;
-  if (origin.role === 'commander') return <span className="rc-from" title={tr(origin.actor === 'user' ? 'You sent this from the commander session' : 'The commander session sent this')}>{tr('From commander')}</span>;
-  if (origin.role === 'delegated') return <span className="rc-from" title={tr('The app sent this when a session the commander gave work to ended its turn')}>{trx('Task ended in {session}', { session: <b dir="auto">{name ?? tr('a closed session')}</b> })}</span>;
-  if (origin.role === 'approval') return <span className="rc-from" title={tr('Auto-approve is on: the app sent these asks from other sessions for the commander to answer')}>{tr('Asks for auto-approve')}</span>;
+  // Older conversations still carry messages from the retired overseer session.
+  if (origin.role === 'commander') return <span className="rc-from" title={tr('Sent by another session')}>{tr('From another session')}</span>;
+  if (origin.role === 'delegated') return <span className="rc-from" title={tr('The app sent this when a session ended its turn')}>{trx('Task ended in {session}', { session: <b dir="auto">{name ?? tr('a closed session')}</b> })}</span>;
+  if (origin.role === 'approval') return <span className="rc-from" title={tr('Auto-approve is on: the app sent these asks from paired sessions for this session to answer')}>{tr('Asks for auto-approve')}</span>;
   if (origin.role === 'consult') return <span className="rc-from" title={tr('You asked about a permission waiting in this session')}>{trx('About an ask in {session}', { session: <b dir="auto">{name ?? tr('a closed session')}</b> })}</span>;
   const [kind, unnamed] = ROLE[origin.role];
   const where = name ?? unnamed;

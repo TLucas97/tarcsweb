@@ -21,13 +21,22 @@ use std::{cell::Cell, fmt::Write as _, rc::Rc, sync::Arc, time::{Duration, Insta
 enum Tool {
     Pencil,
     Arrow,
+    Curve,
     Rect,
     Text,
 }
 
-const TOOLS: [(Tool, &str, &str, &str); 4] = [
+impl Tool {
+    /// Tools whose points are a polyline rather than two corners.
+    fn freehand(self) -> bool {
+        matches!(self, Tool::Pencil | Tool::Curve)
+    }
+}
+
+const TOOLS: [(Tool, &str, &str, &str); 5] = [
     (Tool::Pencil, "Pencil", "p", "M10.6 2.6l2.8 2.8-7.9 7.9H2.7v-2.8zM9 4.2l2.8 2.8"),
     (Tool::Arrow, "Arrow", "a", "M3.5 12.5l8.5-8.5M6.5 3.5H12v5.5"),
+    (Tool::Curve, "Freehand arrow", "f", "M2.5 13C4 9 7 12.5 8.5 9S11 5 12.5 3.5M8.5 3.5h4v4"),
     (Tool::Rect, "Rectangle", "r", "M3 4h10v8H3z"),
     (Tool::Text, "Text", "t", "M3.5 4V3h9v1M8 3v10M6.2 13h3.6"),
 ];
@@ -295,7 +304,7 @@ impl Annotator {
             self.placing = true;
             return;
         }
-        let pts = if self.tool == Tool::Pencil { vec![x, y] } else { vec![x, y, x, y] };
+        let pts = if self.tool.freehand() { vec![x, y] } else { vec![x, y, x, y] };
         self.live = Some(Mark { tool: self.tool, color: self.color, w: self.thick(), pts, text: String::new(), fs: 0. });
         cx.notify();
     }
@@ -309,7 +318,7 @@ impl Annotator {
             return;
         };
         let pts = &mut live.pts;
-        if live.tool == Tool::Pencil {
+        if live.tool.freehand() {
             let (lx, ly) = (pts[pts.len() - 2], pts[pts.len() - 1]);
             // Samples closer than half a screen pixel add nothing visible.
             if (x - lx).hypot(y - ly) >= 0.5 / k {
@@ -333,8 +342,12 @@ impl Annotator {
             return;
         };
         let p = &mark.pts;
-        // A click with the arrow or rectangle draws nothing.
-        let keep = mark.tool == Tool::Pencil || (p[2] - p[0]).hypot(p[3] - p[1]) * self.scale >= 4.;
+        // A click with either arrow or the rectangle draws nothing.
+        let keep = match mark.tool {
+            Tool::Pencil => true,
+            Tool::Curve => path_len(p) * self.scale >= 4.,
+            _ => (p[2] - p[0]).hypot(p[3] - p[1]) * self.scale >= 4.,
+        };
         if keep {
             let mut next = self.marks.clone();
             next.push(mark);
@@ -471,12 +484,16 @@ impl Annotator {
         cx.stop_propagation();
     }
 
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    // A fresh capture can be attached as it is; editing an existing attachment needs a change.
+    fn needs_mark(&self) -> bool {
+        !matches!(self.target, AnnotationTarget::Capture(_))
+    }
+
+    fn export(&mut self, copy: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.end_draft(true, window, cx);
-        if self.saving || self.closing.is_some() || self.marks.is_empty() {
+        if self.saving || self.closing.is_some() || self.marks.is_empty() && self.needs_mark() {
             return;
         }
-        self.saving = true;
         self.error = None;
         cx.notify();
         let (nw, nh) = self.natural;
@@ -484,6 +501,14 @@ impl Annotator {
         let (ow, oh) = (((nw * k).round() as u32).max(1), ((nh * k).round() as u32).max(1));
         let marks_svg = svg_document(&self.marks, self.natural, (ow, oh));
         let (image, svg) = (self.image.clone(), self.svg.clone());
+        if copy {
+            crate::conversation::images::copy_png(
+                move || flatten(&image, &marks_svg, (ow, oh), &svg),
+                self.desktop.clone(), window, cx,
+            );
+            return;
+        }
+        self.saving = true;
         let name = format!("{}.png", self.name.rsplit_once('.').map_or(self.name.as_str(), |(stem, _)| stem));
         let render = cx.background_executor().spawn(async move {
             let png = flatten(&image, &marks_svg, (ow, oh), &svg)?;
@@ -608,16 +633,16 @@ fn svg_document(marks: &[Mark], natural: (f32, f32), out: (u32, u32)) -> String 
             Tool::Pencil if p.len() == 2 => {
                 write!(svg, r#"<circle cx="{}" cy="{}" r="{}" fill="{c}"/>"#, p[0], p[1], w / 2.)
             }
-            Tool::Pencil => {
-                // Quadratic curves through the midpoints keep corners round between samples.
-                let mut d = format!("M{} {}", p[0], p[1]);
-                let mut i = 2;
-                while i + 3 < p.len() {
-                    let _ = write!(d, " Q{} {} {} {}", p[i], p[i + 1], (p[i] + p[i + 2]) / 2., (p[i + 1] + p[i + 3]) / 2.);
-                    i += 2;
-                }
-                let _ = write!(d, " L{} {}", p[p.len() - 2], p[p.len() - 1]);
-                write!(svg, r#"<path d="{d}" stroke="{c}" stroke-width="{w}"/>"#)
+            Tool::Pencil => write!(svg, r#"<path d="{}" stroke="{c}" stroke-width="{w}"/>"#, smooth_path(p)),
+            // A press without a drag has no direction yet.
+            Tool::Curve if p.len() < 4 => Ok(()),
+            Tool::Curve => {
+                let (shaft, head) = curve_arrow(p, w);
+                write!(
+                    svg,
+                    r#"<path d="{}" stroke="{c}" stroke-width="{w}"/><path d="M{} {} L{} {} L{} {} Z" fill="{c}" stroke="{c}" stroke-width="{w}"/>"#,
+                    smooth_path(&shaft), head[0], head[1], head[2], head[3], head[4], head[5]
+                )
             }
             Tool::Rect => write!(
                 svg,
@@ -670,6 +695,52 @@ fn arrow(p: &[f32], w: f32) -> [[f32; 6]; 2] {
             y2 - head * (a + 0.45).sin(),
         ],
     ]
+}
+
+/// Quadratic curves through the midpoints keep corners round between samples.
+fn smooth_path(p: &[f32]) -> String {
+    let mut d = format!("M{} {}", p[0], p[1]);
+    let mut i = 2;
+    while i + 3 < p.len() {
+        let _ = write!(d, " Q{} {} {} {}", p[i], p[i + 1], (p[i] + p[i + 2]) / 2., (p[i + 1] + p[i + 3]) / 2.);
+        i += 2;
+    }
+    let _ = write!(d, " L{} {}", p[p.len() - 2], p[p.len() - 1]);
+    d
+}
+
+fn path_len(p: &[f32]) -> f32 {
+    p.windows(4).step_by(2).map(|s| (s[2] - s[0]).hypot(s[3] - s[1])).sum()
+}
+
+/// A freehand arrow's shaft and head. The head aims from the last sample at least `reach` back from the tip,
+/// so a jittery final point cannot twist it; the shaft drops the samples under the head and ends inside it.
+fn curve_arrow(p: &[f32], w: f32) -> (Vec<f32>, [f32; 6]) {
+    let n = p.len();
+    let (tx, ty) = (p[n - 2], p[n - 1]);
+    let head = (w * 4.5).min(path_len(p) * 0.6);
+    let far = |i: usize, d: f32| (p[i] - tx).hypot(p[i + 1] - ty) >= d;
+    let mut i = n - 4;
+    while i > 0 && !far(i, head.max(w * 2.)) {
+        i -= 2;
+    }
+    let a = (ty - p[i + 1]).atan2(tx - p[i]);
+    let cut = head * 0.6;
+    let mut j = n - 2;
+    while j > 0 && !far(j, cut) {
+        j -= 2;
+    }
+    let mut shaft = p[..j + 2].to_vec();
+    shaft.extend([tx - a.cos() * cut, ty - a.sin() * cut]);
+    let tip = [
+        tx,
+        ty,
+        tx - head * (a - 0.45).cos(),
+        ty - head * (a - 0.45).sin(),
+        tx - head * (a + 0.45).cos(),
+        ty - head * (a + 0.45).sin(),
+    ];
+    (shaft, tip)
 }
 
 fn escape(text: &str) -> String {
@@ -755,14 +826,25 @@ fn paint_mark(mark: &Mark, origin: gpui::Point<Pixels>, k: f32, window: &mut Win
                 window.paint_path(path, color);
             }
         }
-        Tool::Arrow => {
-            let [shaft, head] = arrow(p, mark.w);
+        Tool::Arrow | Tool::Curve => {
+            let (shaft, head) = if mark.tool == Tool::Curve {
+                if p.len() < 4 {
+                    return;
+                }
+                curve_arrow(p, mark.w)
+            } else {
+                let [shaft, head] = arrow(p, mark.w);
+                (shaft[..4].to_vec(), head)
+            };
             let mut path = PathBuilder::stroke(px(w));
             path.move_to(at(shaft[0], shaft[1]));
-            path.line_to(at(shaft[2], shaft[3]));
+            for pair in shaft[2..].chunks_exact(2) {
+                path.line_to(at(pair[0], pair[1]));
+            }
             if let Ok(path) = path.build() {
                 window.paint_path(path, color);
             }
+            dot(shaft[0], shaft[1], window);
             let mut tip = PathBuilder::fill();
             tip.add_polygon(&[at(head[0], head[1]), at(head[2], head[3]), at(head[4], head[5])], true);
             if let Ok(tip) = tip.build() {
@@ -801,7 +883,8 @@ impl Render for Annotator {
             |b| (f32::from(b.size.width), f32::from(b.size.height)),
         );
         let (nw, nh) = self.natural;
-        let k = (stage.0 / nw).min(stage.1 / nh).min(MAX_ZOOM).max(0.01);
+        // One px on each side is left for the ring that marks the picture's edge.
+        let k = ((stage.0 - 2.) / nw).min((stage.1 - 2.) / nh).min(MAX_ZOOM).max(0.01);
         if (k - self.scale).abs() > f32::EPSILON {
             self.scale = k;
             self.version += 1;
@@ -867,14 +950,14 @@ impl Render for Annotator {
                 .items_center()
                 .gap(px(8.))
                 .child(div().text_color(ink).child(tr("Discard changes?")))
-                .child(Button::new("annotate-keep").cursor_pointer().small().ghost().label(tr("Keep editing")).on_click(cx.listener(
+                .child(Button::new("annotate-keep").cursor_pointer().ghost().label(tr("Keep editing")).on_click(cx.listener(
                     |view, _, window, cx| {
                         view.confirm = false;
                         view.focus.focus(window, cx);
                         cx.notify();
                     },
                 )))
-                .child(Button::new("annotate-discard").cursor_pointer().small().danger().label(tr("Discard")).on_click(cx.listener(
+                .child(Button::new("annotate-discard").cursor_pointer().danger().label(tr("Discard")).on_click(cx.listener(
                     |view, _, window, cx| view.close(window, cx),
                 )))
         } else {
@@ -885,7 +968,6 @@ impl Render for Annotator {
                 .children(self.error.clone().map(|error| div().text_color(muted).child(error)))
                 .child(
                     Button::new("annotate-cancel").cursor_pointer()
-                        .small()
                         .ghost()
                         .label(tr("Cancel"))
                         .tooltip(tr("Cancel (Esc)"))
@@ -893,19 +975,27 @@ impl Render for Annotator {
                         .on_click(cx.listener(|view, _, window, cx| view.ask_close(window, cx))),
                 )
                 .child(
+                    Button::new("annotate-copy").cursor_pointer()
+                        .ghost()
+                        .label(tr("Copy"))
+                        .disabled(busy || self.marks.is_empty() && self.draft.is_none() && self.needs_mark())
+                        .on_click(cx.listener(|view, _, window, cx| view.export(true, window, cx))),
+                )
+                .child(
                     Button::new("annotate-save").cursor_pointer()
-                        .small()
                         .primary()
                         .label(if busy { tr("Saving…") } else { tr("Save") })
-                        .tooltip(if self.marks.is_empty() {
+                        .tooltip(if matches!(self.target, AnnotationTarget::Capture(_)) {
+                            tr("Attach the image")
+                        } else if self.marks.is_empty() {
                             tr("Draw something to save")
                         } else if matches!(self.target, AnnotationTarget::Board { .. }) {
                             tr("Attach the drawing")
                         } else {
                             tr("Replace the attachment with this drawing")
                         })
-                        .disabled(busy || self.marks.is_empty() && self.draft.is_none())
-                        .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
+                        .disabled(busy || self.marks.is_empty() && self.draft.is_none() && self.needs_mark())
+                        .on_click(cx.listener(|view, _, window, cx| view.export(false, window, cx))),
                 )
         };
         let toolbar = div()
@@ -1014,6 +1104,8 @@ impl Render for Annotator {
             .child(img(self.image.clone()).absolute().inset_0().size_full())
             .children(layer.map(|layer| img(layer).absolute().inset_0().size_full()))
             .child(painter)
+            // A crisp ring just outside the picture, so it is clear where drawing lands.
+            .child(div().absolute().inset(px(-1.)).border_1().border_color(ink.opacity(0.45)))
             .children(text_box)
             .on_mouse_down(MouseButton::Left, cx.listener(|view, event: &MouseDownEvent, window, cx| {
                 view.pointer_down(event, window, cx);

@@ -1,6 +1,6 @@
 import { tr } from './i18n.ts';
 import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
-import { currentSummary, currentViewRoot, displayNotice, onCommander, practiceShown, sessionOrder, setPalette, useStore } from './store.ts';
+import { currentSummary, currentViewRoot, displayNotice, practiceShown, sessionOrder, setPalette, useStore } from './store.ts';
 import { WorkRootChip } from './WorkRootChip.tsx';
 import { openSession, send } from './socket.ts';
 import { closeByKey, renameSession } from './actions.ts';
@@ -23,7 +23,7 @@ import { Backdrop } from './Backdrop.tsx';
 import { ClickRipple } from './Ripple.tsx';
 import { useDesktopNotices } from './Notify.ts';
 import { useRobotSounds } from './Sounds.ts';
-import { HeaderActions, HeaderMenu } from './HeaderMenu.tsx';
+import { HeaderActions } from './HeaderMenu.tsx';
 import { ConnectGate } from './SettingsEntry.tsx';
 import { useFavicon } from './favicon.ts';
 import { Boot } from './Boot.tsx';
@@ -34,7 +34,6 @@ import { RemoteChip } from './Remote.tsx';
 import { LinkChip } from './Link.tsx';
 import { UpdateNotice } from './Update.tsx';
 import { useLayoutVars } from './layoutVars.ts';
-import { usePills } from './narrow.ts';
 import { WidgetsMount } from './widgets/Entry.tsx';
 import { TourMount } from './tour/Entry.tsx';
 import { LiteSuggest } from './LiteEntry.tsx';
@@ -55,9 +54,9 @@ const ExplainButton = lazy(() => import('./Explain.tsx').then((m) => ({ default:
 const loadImageViewer = () => import('./ImageViewer.tsx');
 const ImageViewer = lazy(() => loadImageViewer().then((m) => ({ default: m.ImageViewer })));
 const CallHost = lazy(() => import('./CallPanel.tsx'));
-const CommanderBar = lazy(() => import('./Commander.tsx'));
 const ConfirmDialog = lazy(() => import('./ConfirmDialog.tsx'));
-const CommanderActivity = lazy(() => import('./Commander.tsx').then((m) => ({ default: m.CommanderActivity })));
+const PairDialog = lazy(() => import('./PairDialog.tsx'));
+const NewSessionAccount = lazy(() => import('./NewSessionAccount.tsx'));
 const Practice = lazy(() => import('./Practice.tsx'));
 
 // Mounts its child the first time `on` is true and keeps it, so its close animation still plays.
@@ -83,6 +82,13 @@ function ConfirmMount() {
   return ask ? <ChunkGuard><Suspense fallback={null}><ConfirmDialog ask={ask} /></Suspense></ChunkGuard> : null;
 }
 
+function PairMount() {
+  const session = useStore((s) => (s.pairing ? s.roster.find((r) => r.id === s.pairing) : undefined));
+  const newIn = useStore((s) => s.newIn);
+  if (!session && !newIn) return null;
+  return <ChunkGuard><Suspense fallback={null}>{newIn ? <NewSessionAccount key={newIn.cwd} ask={newIn} /> : <PairDialog key={session!.id} session={session!} />}</Suspense></ChunkGuard>;
+}
+
 function CallMount() {
   return <Later on={useCallOpen()}><CallHost /></Later>;
 }
@@ -96,13 +102,6 @@ function ReplayMount() {
 function PracticeMount() {
   const on = useStore(practiceShown);
   return on ? <ChunkGuard><Suspense fallback={null}><Practice /></Suspense></ChunkGuard> : null;
-}
-
-// The commander's Activity card; under 1024px its notes are rows of the conversation instead (store.ts, notesAside).
-function ActivityMount() {
-  const on = useStore(onCommander);
-  const pills = usePills();
-  return on && !pills ? <ChunkGuard><Suspense fallback={null}><CommanderActivity /></Suspense></ChunkGuard> : null;
 }
 
 // Ctrl+K, the first reader, image or ui block should not wait on the network.
@@ -134,7 +133,7 @@ function Title() {
   const notice = useStore((s) => (s.palette ? null : s.notice));
   const info = useStore((s) => s.noticeInfo);
   const noticeLabel = notice && displayNotice(notice);
-  const name = summary?.kind === 'commander' ? tr(summary.name) : summary?.name;
+  const name = summary?.name;
   const folder = summary ? baseName(summary.cwd) : '';
   // A dot in the tab title when any session waits for an answer, so a background tab still says so.
   const waiting = useStore((s) => s.roster.some((r) => r.needsYou));
@@ -157,8 +156,7 @@ function Title() {
       <VoicePlayer />
       {/* Its own row only while the voice player sits above it; otherwise display: contents. */}
       <div className="trow">
-        {/* The commander keeps its fixed name, as its dock entry does. */}
-        {summary?.kind === 'commander' ? <span className="ttl-b"><b>{name}</b></span> : summary && (editing ? (
+        {summary && (editing ? (
           <RenameInput className="ttl-nm" value={summary.name} onDone={(n) => { if (n) renameSession(summary.id, n); setEditing(false); }} />
         ) : (
           <button
@@ -168,7 +166,6 @@ function Title() {
             <b>{summary.name}</b><PencilIcon />
           </button>
         ))}
-        <HeaderMenu />
         {branch && (
           <span className="br mono ttl-repo" title={`${selected ? baseName(selected.path) : folder} · ${branch}`}>
             <span className="bt">{selected ? baseName(selected.path) : folder}</span><BranchIcon /><span className="bt">{branch}</span>
@@ -179,7 +176,6 @@ function Title() {
         {/* Keyed so a note draft or typed code never carries over to another session's link. */}
         {summary && <LinkChip key={summary.id} />}
         {!connected && <span className="br">{tr("Reconnecting…")}</span>}
-        {summary?.kind === 'commander' && <ChunkGuard><Suspense fallback={null}><CommanderBar /></Suspense></ChunkGuard>}
       </div>
       {noticeLabel && (info ? <span className="br tn" role="status" title={noticeLabel}>{noticeLabel}</span> : <span className="br tn bad" role="alert" title={noticeLabel}>{noticeLabel}</span>)}
     </div>
@@ -304,7 +300,6 @@ function LiveApp() {
       <Conversation />
       <PracticeMount />
       <SideCard />
-      <ActivityMount />
       <VoiceQueue />
       <Toasts />
       <UpdateNotice />
@@ -322,6 +317,7 @@ function LiveApp() {
       <RunBar />
       <PaletteMount />
       <ConfirmMount />
+      <PairMount />
       <ReplayMount />
       <CallMount />
       <FocusView />

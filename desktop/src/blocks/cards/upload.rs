@@ -7,6 +7,7 @@ use gpui::{
     SvgRenderer, Window,
 };
 use gpui_component::Disableable;
+use gpui_kit_assets::IconName;
 use std::path::PathBuf;
 use std::{
     collections::VecDeque,
@@ -77,6 +78,7 @@ pub(super) fn upload(
             accept: accept.to_vec(),
             partial,
             p,
+            scale: ctx.text_scale,
         },
         None,
     )
@@ -141,6 +143,7 @@ struct UploadBody {
     accept: Vec<String>,
     partial: bool,
     p: Palette,
+    scale: TextScale,
 }
 
 impl RenderOnce for UploadBody {
@@ -168,7 +171,6 @@ impl RenderOnce for UploadBody {
             !self.partial && !draft.busy && draft.sent.is_none() && self.target.available(cx);
         let select = Button::new("choose-files").cursor_pointer()
             .label(tr("Choose files"))
-            .small()
             .disabled(!enabled || draft.files.len() >= MAX_FILES)
             .on_click({
                 let accept = self.accept.clone();
@@ -288,6 +290,7 @@ impl RenderOnce for UploadBody {
             .flex()
             .flex_col()
             .gap(px(8.))
+            .text_size(px(18. * self.scale.multiplier()))
             .when(!self.accept.is_empty(), |el| {
                 el.child(muted(p, trf("Accepted: {types}", &[("types", &self.accept.join(", "))])))
             })
@@ -321,7 +324,9 @@ impl RenderOnce for UploadBody {
                     .child(div().min_w_0().child(file.name.clone()))
                     .child(
                         Button::new(("remove", i)).cursor_pointer()
-                            .label(tr("Remove"))
+                            .icon(IconName::Close)
+                            .accessibility_label(tr("Remove"))
+                            .tooltip(tr("Remove"))
                             .small()
                             .ghost()
                             .disabled(!enabled)
@@ -343,6 +348,7 @@ impl RenderOnce for UploadBody {
                         .id("upload-drop-zone")
                         .flex()
                         .flex_wrap()
+                        .justify_end()
                         .items_center()
                         .gap(px(8.))
                         .child(muted(p, tr("Drop files here, or")))
@@ -388,7 +394,6 @@ impl RenderOnce for UploadBody {
                         .child(
                             Button::new("cancel-upload").cursor_pointer()
                                 .label(tr("Cancel"))
-                                .small()
                                 .ghost()
                                 .disabled(!enabled)
                                 .on_click(action(false)),
@@ -396,7 +401,6 @@ impl RenderOnce for UploadBody {
                         .child(
                             Button::new("send-upload").cursor_pointer()
                                 .label(tr("Send files"))
-                                .small()
                                 .primary()
                                 .disabled(!enabled || draft.files.is_empty())
                                 .on_click(action(true)),

@@ -1,6 +1,7 @@
 name: Tauri desktop bundles
 
 on:
+  pull_request:
   workflow_dispatch:
     inputs:
       tag:
@@ -54,7 +55,7 @@ jobs:
       - name: Install Linux GPUI build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get install -y clang libclang-dev libasound2-dev libfontconfig-dev libfreetype-dev \
+          sudo apt-get install -y cmake clang libclang-dev libasound2-dev libfontconfig-dev libfreetype-dev \
             libwayland-dev wayland-protocols libx11-xcb-dev libxcb1-dev libxkbcommon-dev \
             libxkbcommon-x11-dev libvulkan-dev
       - name: Check the macOS Metal compiler
@@ -80,6 +81,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
           if [[ "$target" == *-msvc ]]; then
             export RUSTFLAGS='-C target-feature=+crt-static'
+            export CMAKE_POLICY_DEFAULT_CMP0091=NEW CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
           fi
           cargo build --release --locked -j 4 --manifest-path desktop/Cargo.toml --target-dir desktop/target --target "$target"
           native="desktop/target/$target/release/tarcsweb-desktop$suffix"
@@ -87,13 +89,11 @@ jobs:
             echo "::error::Native GPUI build did not produce $native"
             exit 1
           fi
-          mkdir -p src-tauri/binaries
-          cp "$native" "src-tauri/binaries/tarcsweb-desktop-$target$suffix"
-          printf '%s\n' '{"bundle":{"externalBin":["binaries/tarcsweb-node","binaries/tarcsweb-desktop"]}}' > src-tauri/tauri.native.conf.json
           echo "TARCSWEB_NATIVE_BIN=$native" >> "$GITHUB_ENV"
       # Fetches the Node sidecar, stages the app and bundles; the AppImage needs its repack step.
       - name: Build desktop bundles
-        run: node scripts/tauri/build.mjs ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config "${{ github.workspace }}/src-tauri/tauri.native.conf.json"
+        if: github.event_name != 'pull_request'
+        run: node scripts/tauri/build.mjs ${{ matrix.target }} --bundles ${{ matrix.bundles }}
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -104,6 +104,9 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      - name: Build unsigned PR bundles
+        if: github.event_name == 'pull_request'
+        run: node scripts/tauri/build.mjs ${{ matrix.target }} --bundles ${{ matrix.bundles }}
       - name: Verify the native sidecar in Linux and macOS bundles
         if: runner.os != 'Windows'
         shell: bash
@@ -121,19 +124,38 @@ jobs:
 
           if [[ "$RUNNER_OS" == Linux ]]; then
             native=usr/bin/tarcsweb-desktop
+            plugin=usr/bin/libtarcsweb_media.so
+            cef=usr/lib/tarcsweb/app/desktop/browser-host/runtime
+            linux_files=("$native" "$plugin" usr/bin/lib/libpdfium.so usr/bin/lib/LICENSE usr/bin/lib/licenses/pdfium.txt "$cef/browser-host" "$cef/libcef.so")
             for installer in "$bundle"/deb/*.deb; do
-              dpkg-deb --fsys-tarfile "$installer" | tar -x -C "$check_dir" "$native"
+              dpkg-deb -x "$installer" "$check_dir"
               require_native "$check_dir/$native" "$installer"
-              rm "$check_dir/$native"
+              require_native "$check_dir/$cef/browser-host" "$installer"
+              for file in "${linux_files[@]}"; do
+                if [[ ! -s "$check_dir/$file" ]]; then
+                  echo "::error::$file missing from $installer"
+                  exit 1
+                fi
+                rm "$check_dir/$file"
+              done
             done
             for installer in "$bundle"/appimage/*.AppImage; do
-              (cd "$check_dir" && "$installer" --appimage-extract "$native")
-              require_native "$check_dir/squashfs-root/$native" "$installer"
-              rm "$check_dir/squashfs-root/$native"
+              (cd "$RUNNER_TEMP" && "$installer" --appimage-extract > /dev/null)
+              for file in "${linux_files[@]}"; do
+                if [[ ! -s "$RUNNER_TEMP/squashfs-root/$file" ]]; then
+                  echo "::error::$file missing from $installer"
+                  exit 1
+                fi
+              done
+              require_native "$RUNNER_TEMP/squashfs-root/$native" "$installer"
+              require_native "$RUNNER_TEMP/squashfs-root/$cef/browser-host" "$installer"
             done
+            echo "PANEL_APP=$RUNNER_TEMP/squashfs-root/usr/lib/tarcsweb/app" >> "$GITHUB_ENV"
           else
             native=tarcsweb.app/Contents/MacOS/tarcsweb-desktop
+            echo "PANEL_APP=$bundle/macos/tarcsweb.app/Contents/Resources/app" >> "$GITHUB_ENV"
             require_native "$bundle/macos/$native" "$bundle/macos/tarcsweb.app"
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then shopt -s nullglob; fi
             for installer in "$bundle"/macos/*.app.tar.gz; do
               tar -xzf "$installer" -C "$check_dir" "$native"
               require_native "$check_dir/$native" "$installer"
@@ -155,18 +177,22 @@ jobs:
         run: |
           $installers = Get-ChildItem -Path 'src-tauri/target/${{ matrix.target }}/release/bundle/nsis' -Filter '*.exe' -File
           if (!$installers) { throw 'No NSIS installer was produced' }
-          $sevenZip = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
           foreach ($installer in $installers) {
             $checkDir = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
             New-Item -ItemType Directory -Path $checkDir | Out-Null
-            & $sevenZip x -y -r "-o$checkDir" $installer.FullName 'tarcsweb-desktop.exe'
-            if ($LASTEXITCODE -ne 0) { throw "Could not inspect $($installer.Name)" }
+            $process = Start-Process $installer.FullName -ArgumentList "/S /D=$checkDir" -PassThru -Wait
+            if ($process.ExitCode -ne 0) { throw "Could not install $($installer.Name)" }
             $native = Get-ChildItem -LiteralPath $checkDir -Recurse -Force -Filter 'tarcsweb-desktop.exe' -File |
               Where-Object { $_.Name -eq 'tarcsweb-desktop.exe' -and $_.Length -gt 0 } |
               Select-Object -First 1
             if (!$native) { throw "Native GPUI executable missing from $($installer.Name)" }
-            Remove-Item -LiteralPath $checkDir -Recurse -Force
+            "PANEL_APP=$checkDir\app" >> $env:GITHUB_ENV
           }
+      - uses: ./.github/actions/browser-panel
+        timeout-minutes: 5
+        with:
+          app: ${{ env.PANEL_APP }}
+          artifact: browser-installer-${{ matrix.target }}
       - name: Record the commit used to build the installers
         shell: bash
         run: git rev-parse HEAD > 'src-tauri/target/${{ matrix.target }}/release/bundle/built-sha.txt'
@@ -188,7 +214,7 @@ jobs:
 
   publish:
     needs: bundle
-    if: success() && (github.event_name == 'release' || inputs.tag != '')
+    if: success() && (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != ''))
     runs-on: ubuntu-latest
     permissions:
       contents: write

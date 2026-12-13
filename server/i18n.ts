@@ -11,3 +11,7 @@ export function tr(key: string, vars: Record<string, string | number> = {}) {
   const text = (config.language === 'pt-BR' ? catalog[key] : undefined) ?? key.split('##', 1)[0]!;
   return text.replace(/\{(\w+)\}/g, (m, k: string) => String(vars[k] ?? m));
 }
+
+export function formatNumber(value: number, options?: Intl.NumberFormatOptions) {
+  return value.toLocaleString(config.language === 'pt-BR' ? 'pt-BR' : 'en-US', options);
+}

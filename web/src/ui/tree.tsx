@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { tr } from '../i18n.ts';
 import { FileIcon } from '../FileTree.tsx';
-import { Card } from './card.tsx';
+import { Card, selecting } from './card.tsx';
 import { defineUi } from './define.ts';
 import { EASE_OUT, rise, type Stage } from './motion.ts';
 import { StatusMark } from './files.tsx';
@@ -50,7 +50,7 @@ function Level({ list, icons, closed, fresh, flip }: { list: T[]; icons: boolean
         return (
           <li key={n.id}>
             {parent ? (
-              <button type="button" className={`ub-tr-row${n.hl ? ' ub-tr-hl' : ''}`} aria-expanded={open} onClick={() => flip(n.id)}>
+              <button type="button" className={`ub-tr-row${n.hl ? ' ub-tr-hl' : ''}`} aria-expanded={open} onClick={(e) => selecting(e) || flip(n.id)}>
                 <span className="ub-tr-chev">{CHEV}</span>
                 {inner}
               </button>

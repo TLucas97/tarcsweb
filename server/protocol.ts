@@ -40,12 +40,12 @@ export const providerOf = (model: string): Provider => (model.startsWith(OPENCOD
 // Efforts each provider's settings accept; OpenCode's come from the model's variants, so the full list.
 export const PROVIDER_EFFORTS: Record<Provider, Effort[]> = { claude: EFFORTS, codex: CODEX_EFFORTS, opencode: CODEX_EFFORTS };
 // What the client may offer on a tab; Codex lacks the Claude Code features below.
-// branch: "Branch from here"; the Codex wrapper can only fork a whole thread, not up to a turn.
-export type Caps = { remote: boolean; mcpMenu: boolean; slash: boolean; voiceInput: boolean; handoff: boolean; deepExplain: boolean; branch: boolean };
+export type Caps = { remote: boolean; mcpMenu: boolean; slash: boolean; voiceInput: boolean; handoff: boolean; deepExplain: boolean };
 export const PROVIDER_CAPS: Record<Provider, Caps> = {
-  claude: { remote: true, mcpMenu: true, slash: true, voiceInput: true, handoff: true, deepExplain: true, branch: true },
-  codex: { remote: false, mcpMenu: false, slash: false, voiceInput: false, handoff: false, deepExplain: false, branch: false },
-  opencode: { remote: false, mcpMenu: false, slash: false, voiceInput: false, handoff: false, deepExplain: false, branch: false },
+  claude: { remote: true, mcpMenu: true, slash: true, voiceInput: true, handoff: true, deepExplain: true },
+  // Dictation runs on the server's Claude Code engine, so every provider has it.
+  codex: { remote: false, mcpMenu: false, slash: false, voiceInput: true, handoff: false, deepExplain: false },
+  opencode: { remote: false, mcpMenu: false, slash: false, voiceInput: true, handoff: false, deepExplain: false },
 };
 
 export type CodexSpeed = 'standard' | 'fast';
@@ -132,9 +132,9 @@ export type SettingsView = {
   groupAutoCleanup: boolean;
   linkRelay?: string;
   linkRelayForced?: boolean;
-  // The commander session is available; absent from older servers.
-  commander?: boolean;
   language: ConfigLanguage; ntfy: { topic: string; server: string } | null; handoffAt: number | null; youShouldKnow: boolean;
+  // What agents reply and write in. Follows the interface language until set.
+  agentLanguage?: ConfigLanguage;
   claimAutoCheck?: boolean;
   claimCheckers?: ClaimChecker[];
   // Legacy settings clients still read this name.
@@ -155,6 +155,7 @@ export type SettingsView = {
   defaults?: Settings;
   providerDefaults?: ProviderDefaults;
   browserDefault?: BrowserDefault;
+  browserEngine?: 'cef' | 'chrome';
   // The voice of a voice call; null keeps Codex's default.
   callVoice?: CallVoice | null;
   recapRenderer?: 'kokoro' | 'codex';
@@ -185,8 +186,9 @@ export type SettingsPatch = {
   providerDefaults?: Partial<ProviderDefaults>;
   claimAutoCheck?: boolean;
   claimCheckers?: ClaimChecker[];
-  groupAutoCleanup?: boolean; commander?: boolean; language?: ConfigLanguage; ntfy?: boolean; handoffAt?: number | false; idleHandoff?: boolean; codeMode?: boolean; codeHookRewrites?: boolean; tutor?: boolean; keepAwake?: boolean; youShouldKnow?: boolean; claimCheck?: boolean; perf?: PerfProfile; browserAgents?: boolean; defaults?: Settings;
+  groupAutoCleanup?: boolean; language?: ConfigLanguage; agentLanguage?: ConfigLanguage; ntfy?: boolean; handoffAt?: number | false; idleHandoff?: boolean; codeMode?: boolean; codeHookRewrites?: boolean; tutor?: boolean; keepAwake?: boolean; youShouldKnow?: boolean; claimCheck?: boolean; perf?: PerfProfile; browserAgents?: boolean; defaults?: Settings;
   browserDefault?: BrowserDefault; callVoice?: CallVoice | null; visualBuild?: VisualBuild;
+  browserEngine?: 'cef' | 'chrome';
   recapRenderer?: 'kokoro' | 'codex'; recapVoice?: CallVoice | null;
   openMode?: OpenMode; askEngine?: boolean;
 };
@@ -295,7 +297,8 @@ export const TAB_HTML_MAX = 8 << 20;
 export const TAB_BYTES_MAX = 32 << 20;
 // wrote: KB of a visual's or prototype's input streamed so far, set only on its building card while the call streams.
 export type RichDetail =
-  | { kind: 'visual'; html: string; width: number; height: number; durationMs: number; title: string; interactive: boolean; wrote?: number }
+  // fit 'content': the page reflows at the column width and reports its own height; absent keeps the fixed, scaled canvas.
+  | { kind: 'visual'; html: string; width: number; height: number; durationMs: number; title: string; interactive: boolean; wrote?: number; fit?: 'content' }
   // ask_prototype: a live page the user tunes, sized like render_ui; question says what to tune or pick.
   // variants replace html with 2-4 pages shown side by side; placeholders names what will not ship as drawn.
   // styled: the pages link the project's own stylesheets, so they keep the light base instead of following the app's theme.
@@ -314,13 +317,81 @@ export type RichDetail =
   // visual_mode's card, pushed by the server (no tool_use of its own): where to build the next visual.
   | { kind: 'visual-mode'; mode: VisualModeSpec }
   | { kind: 'image'; prompt: string; count: number }
-  // show_image: the picture itself comes signed in the result's images.
-  | { kind: 'picture'; path: string; caption: string }
+  // show_image: signed pictures, videos and PDFs come in the result's images, in order.
+  // paths: every requested file (path first), only when the call asked for more than one; old entries have none.
+  | { kind: 'picture'; path: string; caption: string; paths?: string[] }
   // ask_upload: accept holds normalized patterns (see acceptsFile).
-  | { kind: 'upload'; prompt: string; accept: string[] };
+  | { kind: 'upload'; prompt: string; accept: string[] }
+  // A content tool's job card; content-job messages keep it current.
+  | { kind: 'content-job'; job: ContentJob }
+  | { kind: 'review'; review: ReviewSpec };
 export type ToolDetail = DiffDetail | RichDetail;
-// A picture generate_image saved: src is its signed URL, path where it lives on disk.
-export type GenImage = { src: string; path: string };
+export type ShownMediaKind = 'video' | 'pdf' | 'audio';
+// Keep the original name for display and the session copy for opening outside.
+export type GenImage = { src: string; path: string; kind?: ShownMediaKind; localPath?: string };
+
+export type ReviewAsset = {
+  id: string;
+  revision: number;
+  kind: 'video' | 'image' | 'audio';
+  path: string;
+  sha256: string;
+  createdAt: number;
+  source?: { provider: string; model?: string; costMicroUsd?: number; jobId?: string };
+};
+
+// time-range: a video stretch, presentation timestamps of its first and last shown frames (endUs > startUs).
+export type ReviewAnchor =
+  | { kind: 'time'; ptsUs: number; streamId?: number }
+  | { kind: 'time-range'; startUs: number; endUs: number; streamId?: number }
+  | { kind: 'range'; startSample: number; endSample: number; sampleRate: number }
+  | { kind: 'point'; x: number; y: number; w?: number; h?: number };
+
+// chosenRevision tells revisions of one asset apart; older answers name the asset only.
+export type ReviewPick = { id: string; candidates: { assetId: string; revision: number }[]; chosen: string; chosenRevision?: number; note?: string; at: number };
+export type ReviewComment = {
+  id: string; assetId: string; revision: number; anchors: ReviewAnchor[];
+  text: string; author: 'owner' | 'agent'; at: number; resolved?: boolean;
+};
+
+// Content tools. Money is integer micro-USD; month is local 'YYYY-MM'.
+export type ContentKind = 'video' | 'image' | 'voice' | 'sfx' | 'music' | 'transcript';
+// key says where the value lives, never the value. balance: the provider's own free read, as display text.
+// zeroMeansPlan: cap 0 means "use the plan's credits"; otherwise cap 0 means "ask before any spend".
+export type ContentProviderView = {
+  id: string; label: string; kinds: ContentKind[]; key: 'keyring' | 'file' | 'missing';
+  capMicroUsd: number; spentMicroUsd: number; reservedMicroUsd: number; month: string; zeroMeansPlan?: boolean;
+  // Plan credits settled this month, for providers that bill in credits.
+  spentCredits?: number;
+  balance?: string | null; error?: string | null;
+};
+export type ContentJobState = 'awaiting-approval' | 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
+// approval: why it waits (a paid step, or the monthly cap). output: a non-asset file such as a transcript.
+export type ContentJob = {
+  id: string; sessionId: string | null; toolUseId?: string; project: string;
+  provider: string; model?: string; kind: ContentKind; title: string; state: ContentJobState;
+  estimateMicroUsd: number; costMicroUsd?: number; free?: boolean;
+  // Plan credits the provider reported (ElevenLabs), shown instead of dollars.
+  creditsUsed?: number;
+  approval?: { reason: 'step' | 'cap'; text: string };
+  progress?: number; assetId?: string; revision?: number; output?: string; error?: string;
+  createdAt: number; endedAt?: number;
+};
+// url is signed; size and duration come from the saved file when known.
+export type ContentRevisionView = ReviewAsset & { url: string; bytes: number; note?: string; durationMs?: number; width?: number; height?: number };
+export type ContentNote = { id: string; at: number; author: 'owner' | 'agent'; text: string; revision?: number };
+// revisions: oldest first.
+export type ContentAssetView = {
+  id: string; project: string; title: string; kind: ReviewAsset['kind'];
+  revisions: ContentRevisionView[]; notes: ContentNote[]; createdAt: number; updatedAt: number;
+};
+// content_review's card: pick chooses one of the candidates; comments pin to anchors on any of them.
+// text: words approved with them (a caption, a script, an outline); a text-only review has no candidates.
+export type ReviewSpec = { title: string; question?: string; pick: boolean; text?: string; candidates: ContentRevisionView[] };
+export const REVIEW_TEXT_MAX = 12_000;
+export type ReviewAnswer = { pick?: ReviewPick; comments: ReviewComment[]; note?: string };
+export const REVIEW_CANDIDATES_MAX = 6;
+export const REVIEW_COMMENTS_MAX = 40;
 // A file the user gave ask_upload, saved at path; src is a signed URL for pictures only.
 export type AskedFile = { path: string; name: string; bytes: number; src?: string };
 export const ASK_UPLOAD_MAX = 10;
@@ -373,7 +444,8 @@ type OwnEvent =
   // pastes: long pasted blocks sent with the prompt, shown as chips.
   // queued: sent while Claude works; it waits until the CLI picks it up ('delivered').
   // stopped: interrupted before Claude answered it. phone: sent through Remote Control (Claude app or claude.ai).
-  | { type: 'user'; id: string; text: string; origin?: SessionOrigin; pastes?: string[]; files?: Attachment[]; links?: TextLink[]; queued?: boolean; stopped?: boolean; phone?: boolean }
+  | { type: 'user'; id: string; text: string; origin?: SessionOrigin; pastes?: string[]; files?: Attachment[]; links?: TextLink[]; queued?: boolean; stopped?: boolean; phone?: boolean; paired?: true }
+  // paired: the user sent it from the session that controls this one; its model reads a plain message.
   | { type: 'delivered'; id: string }
   | { type: 'unqueued'; id: string; unsent?: true; retryable?: boolean }
   | { type: 'text'; id: string; delta: string }
@@ -386,12 +458,14 @@ type OwnEvent =
   | { type: 'tool'; id: string; name: string; verb: string; summary: string; desc?: string; detail?: ToolDetail; partial?: boolean; fold?: string; replaces?: string; parent?: string }
   // choice is the picked option index for ask_choice (old transcripts only; null when nobody answered); png is a render_ui picture.
   // round holds ask_round's answers in question order (null when the round was cancelled); proto and checklist are ask_prototype's and ask_checklist's, the same way.
-  // images and ms: generate_image's saved pictures and how long it took, or show_image's one picture. brief: a failed command's telling output line.
+  // images: files shown by generate_image or show_image. ms: generation time. brief: a failed command's telling output line.
   // video: the recording browser_record saved. uploads: the files the user gave ask_upload. pagePngs: a replay's rendered pages, by page id.
   // theme: a render_ui or ask_prototype page made with the theme tokens, so it follows the app's theme; older results have none.
   | {
       type: 'tool-result'; id: string; error: string | null; choice?: number | null; answer?: string; round?: RoundPick[] | null; roundExtra?: string; proto?: ProtoAnswer | null; checklist?: ChecklistAnswer | null; png?: string; img?: string;
       visualMode?: VisualModeAnswer | null; images?: GenImage[]; ms?: number; brief?: string; video?: BrowserVideo; uploads?: AskedFile[]; pagePngs?: ReplayPng[]; theme?: 'auto';
+      // review: content_review's answer (null when cancelled). job: a content tool's job as it ended.
+      review?: ReviewAnswer | null; job?: ContentJob;
       // parent: set on calls made inside a code program, as on their tool event.
       parent?: string;
       // practice_open's late result: the block's closing data, read back from practice_wait's ended lines.
@@ -427,7 +501,63 @@ type OwnEvent =
   // consecutive notes of one kind collapse into it.
   | { type: 'cmdr-note'; id: string; note: CmdrNote }
   // A session-link milestone drawn as a divider line ("Ana unlinked · 17:52"); never sent to a model.
-  | { type: 'link-mark'; id: string; text: string; at: number };
+  | { type: 'link-mark'; id: string; text: string; at: number }
+  // A message this session's agent wrote for a paired session; only the user's pair-send delivers it. Sent again with the same id.
+  | PairDraft
+  // A paired session ended a turn a pair-send started; drawn by the app, and it never starts a turn here.
+  // text: the whole final report; summary: its first lines, at most 3, for the card (absent on old saves).
+  | { type: 'pair-result'; id: string; target: string; name: string; ok: boolean; text: string; summary?: string[] }
+  | { type: 'receipt'; id: string; receipt: TurnReceipt }
+  // A background command that ended on its own soon after starting, with a non-zero code. taskId opens its log (proc-log).
+  | ({ type: 'proc-exit'; id: string } & EarlyExit);
+
+// Run metrics: open calls past their category's time limit are stuck.
+export const TOOL_CATEGORIES = ['browser', 'build', 'devserver', 'capture', 'agent', 'shell', 'file', 'web', 'mcp', 'user', 'code', 'other'] as const;
+export type ToolCategory = (typeof TOOL_CATEGORIES)[number];
+export type ToolOutcome = 'ok' | 'error' | 'timeout' | 'interrupted';
+// One call as stored; an open call has end, ms and outcome null. label: the short line shown (a tool name or a command).
+// parent: the code program that ran it. background: a run_in_background command, never stuck.
+export type ToolRun = {
+  id: string; sessionId: string; turn: string; provider: Provider; tool: string; server?: string; category: ToolCategory; label: string;
+  start: number; end: number | null; ms: number | null; outcome: ToolOutcome | null; parent?: string; background?: true; stuck?: true;
+};
+// The oldest call of a session open past its limit; the clients count "for N min" from since.
+export type StuckCall = { id: string; tool: string; label: string; category: ToolCategory; since: number; limitMs: number };
+export type EarlyExit = { name: string; code: number; ms: number; at: number; taskId?: string };
+// One turn's tool time. spans: newest turns' calls, capped (more: how many were cut); totals: ms per category with overlaps
+// merged; model: the turn's time with no call open.
+export type TurnSpan = { id: string; category: ToolCategory; tool: string; label: string; start: number; end: number | null; outcome: ToolOutcome | null; stuck?: true };
+export type TurnTimeline = { turn: string; prompt: string; start: number; end: number | null; spans: TurnSpan[]; more: number; totals: Partial<Record<ToolCategory, number>>; model: number };
+export type IncidentKind = 'stuck' | 'timeout' | 'early-exit';
+// open: the call is still running. logs: files tied to it (a command's output, a browser console log).
+export type Incident = {
+  id: string; kind: IncidentKind; sessionId: string; sessionName: string; provider: Provider; tool: string; label: string; category: ToolCategory;
+  at: number; ms: number | null; outcome: ToolOutcome | null; open: boolean; logs: { label: string; path: string }[]; issue?: { url: string; number: number };
+};
+// week: its Monday, YYYY-MM-DD (local time). n: calls that week.
+export type MetricWeek = { n: number; p50: number; p95: number };
+// key: a tool name or `category:<c>`. weeks follows MetricsCompare.weeks; null where there were no calls.
+// regression: the newest week's p95 is ratio times the baseline (median p95 of the weeks before), both with enough calls.
+export type MetricRow = { key: string; label: string; category: ToolCategory; weeks: (MetricWeek | null)[]; regression?: { week: string; ratio: number; base: number } };
+// since: the oldest stored call (null when none); minN: calls a week needs before its numbers count.
+export type MetricsCompare = { weeks: string[]; rows: MetricRow[]; since: number | null; total: number; minN: number };
+export type IncidentDryRun = { repo: string; command: string; title: string; body: string };
+
+export type ReceiptCheck = { command: string; status: 'ran' | 'passed' | 'failed' };
+export type ReceiptPlan = { done: number; total: number };
+export type TurnReceipt = { ms: number; files: ChapterFile[]; add: number; rm: number; plan?: ReceiptPlan; checks: ReceiptCheck[] };
+
+// text becomes what the user sent, edits included; queued: the target was working when it was sent;
+// held: the target's handoff holds it until the handoff ends. open: sending it opens a new paired session, with text
+// as its handoff; target stays "" until then.
+// auto: went out under the controller's Autopilot without a card; clients draw it as a compact row that expands.
+export type PairDraft = { type: 'pair-draft'; id: string; target: string; name: string; account?: string; text: string; files?: Attachment[]; state: 'pending' | 'sent' | 'queued' | 'held' | 'discarded' | 'failed'; error?: string; brief?: PairBrief; open?: PairOpen; auto?: true };
+// Where a drafted paired session opens: folder, model and effort, its own worktree or not, and the user's request.
+// account: the Claude account id it opens in; absent means the account that owns the folder (accountForFolder).
+export type PairOpen = { folder: string; model: string; effort: string; worktree: boolean; instruction: string; account?: string };
+// What the controller says the draft covers, checked by the user on the card: the user's points, the skills it names
+// with why, the skill search it ran, and what it added on its own. eval: the user chose a grading step for this handoff.
+export type PairBrief = { points: string[]; skills: { name: string; why: string }[]; search: string; added: string[]; eval?: boolean };
 
 // The commander's conversation only: another session's card, drawn there as it is in its own tab. id is
 // "<sessionId>:<the card's id there>" and event is that session's own event. cmdr-relay-end: the ask stopped waiting unanswered.
@@ -599,7 +729,8 @@ export type ProcState = 'running' | 'done' | 'failed' | 'stopped';
 // exit is read from the notification summary text; the SDK has no numeric exit code field.
 // label: the Bash tool's short description, when the call had one. tool: the Bash call's id, so its row in the conversation can follow the job.
 // ms: how long the command ran as Claude Code measured it, foreground time included; absent until it ends or from older CLIs.
-export type ProcRow = { id: string; command: string; label: string | null; state: ProcState; startedAt: number; endedAt: number | null; summary: string | null; exit: number | null; tool?: string; ms?: number; owner?: { kind: 'main' | 'agent' | 'codex' | 'opencode'; id?: string; label: string } };
+// turn: a command the turn waits on, listed once it runs long; 'code' stops alone, 'bash' only by stopping the turn.
+export type ProcRow = { id: string; command: string; label: string | null; state: ProcState; startedAt: number; endedAt: number | null; summary: string | null; exit: number | null; tool?: string; ms?: number; owner?: { kind: 'main' | 'agent' | 'codex' | 'opencode'; id?: string; label: string }; turn?: 'code' | 'bash' };
 export type Panel = { active: boolean; agents: AgentRow[]; procs: ProcRow[] };
 // On the wire: full on subscribe, then only changed rows; an order lists every row id and comes only when the ids changed.
 export type PanelPatch = { active: boolean; full: boolean; agents: AgentRow[]; procs: ProcRow[]; agentOrder?: string[]; procOrder?: string[] };
@@ -689,11 +820,13 @@ export const TRANSFER_PREFIX = 'This session was opened from another session. A 
 export const TASK_PREFIX = 'This session was opened from another session, which had no conversation to hand off yet.';
 // The prompt of a link's wake-on-notes turn; the conversation shows it as a link row, never as a user message.
 export const LINK_WAKE_PREFIX = '<linked_session_wake from="';
+// The prompt of the report-only turn a controller gets when a paired session finishes; shown as a row like the link's.
+export const PAIR_WAKE_PREFIX = '<paired_session_wake from="';
 // The chapter and timeline label for a note message, or null for an ordinary prompt.
 export const noteLabel = (text: string) =>
   text.startsWith(HANDOFF_PREFIX) ? 'Context handoff' : text.startsWith(SWITCH_PREFIX) ? 'Provider handoff' : text.startsWith(TRANSFER_PREFIX) ? 'Session handoff'
     : text.startsWith(TASK_PREFIX) ? 'Session task' : text.startsWith(SUMMARY_PREFIX) ? 'Compaction summary'
-    : text.startsWith(LINK_WAKE_PREFIX) ? 'Linked session note' : null;
+    : text.startsWith(LINK_WAKE_PREFIX) ? 'Linked session note' : text.startsWith(PAIR_WAKE_PREFIX) ? 'Paired session result' : null;
 // A message typed in the agents panel for a Claude subagent; the main thread relays it with SendMessage.
 export const AGENT_NOTE_PREFIX = '[Message for agent ';
 export const agentNote = (name: string, agentId: string, text: string) =>
@@ -715,26 +848,30 @@ export type SessionMap = {
   cutTurn?: { note: string; pending: boolean };
   chapters: Chapter[]; now: string; need: boolean; headsUps: HeadsUp[]; usage: SessionUsage; handoff: HandoffState | null; toasts: Toast[]; above: UiNode | null;
   skills: ActiveSkill[];
-  // The commander's map only; cmdrAuto is its auto-approve switch.
-  cmdr?: CommanderRows;
-  cmdrAuto?: boolean;
   // A main's children's plain permissions; auto-approve fields are absent.
   groupAsks?: PinnedAsk[];
+  // A controller's map only: its paired sessions in pairing order, always the whole list.
+  pairs?: PairRow[];
 };
-// Not full: chapters, cmdr and groupAsks hold changed rows; their order fields carry all ids when membership/order changed.
-export type MapPatch = SessionMap & { full: boolean; chapterOrder?: string[]; cmdrOrder?: { asks?: string[]; agents?: string[] }; groupAskOrder?: string[] };
-// A plain permission waiting in another session, pinned above the commander's message box; id is "<sessionId> <ask id>".
-// at: when the commander first saw it. auto, under auto-approve only: queued waits for the commander's turn to end,
-// reviewing is with the commander, held and left stay with the user and why says so (the list's match or the commander's reason).
+// One paired session; its name, account and state come from the roster. agents: live first, at most 12, more counts the rest.
+// direct: the controller's messages go out without a draft card. auto: the controller judges this target's safe asks.
+// now: the target's current step (its map's now line); since: when its current work started, absent while idle;
+// questions: ask cards waiting there; result: the id of the latest pair-result card it sent here.
+export type PairRow = { id: string; queued: number; asks: PinnedAsk[]; agents: { id: string; name: string; state: AgentState; now: string }[]; more: number; direct?: boolean; auto?: boolean; now?: string; since?: number; questions?: PairQuestion[]; result?: string };
+// An ask card waiting in a paired session, answered there with that session's own message (round-answer, checklist-answer,
+// permission-answer with a reply). id is the card's id in the target; detail is present for the kinds the Linked tab answers in place.
+export type PairQuestion = { id: string; tool: string; title: string; at: number; detail?: Extract<ToolDetail, { kind: 'round' | 'checklist' }> | { kind: 'question'; questions: Question[] } };
+// Not full: chapters and groupAsks hold changed rows; their order fields carry all ids when membership/order changed.
+export type MapPatch = SessionMap & { full: boolean; chapterOrder?: string[]; groupAskOrder?: string[] };
+// A plain permission waiting in another session; id is "<sessionId> <ask id>". at: when it was first pinned.
+// auto, under a controller's auto-approve only: queued waits for the controller's turn to end, reviewing is with the
+// controller, held and left stay with the user and why says so (the checker's match or the controller's reason).
 export type PinnedAsk = { id: string; ask: PeerAsk; name: string; cwd: string; at: number; auto?: 'queued' | 'reviewing' | 'held' | 'left'; why?: string };
 // A session's plan, else its main thread's reported steps: the few steps around the current one, out of total.
 export type CmdrTasks = { done: number; total: number; steps: PlanSpec['steps'] };
 // One session's subagents for the commander's session list (id is the session's), live ones first; more counts those left out.
 // live counts every running or waiting subagent, listed or not. tasks is absent while the session has no plan or steps.
 export type CmdrAgents = { id: string; agents: { id: string; name: string; state: AgentState }[]; more: number; live: number; tasks?: CmdrTasks };
-export type CommanderRows = { asks: PinnedAsk[]; agents: CmdrAgents[] };
-// One line of the commander's log (commanderLog.ts): by says who wrote it; open marks a follow-up not closed yet.
-export type CommanderLogEntry = { id: string; at: number; by: 'commander' | 'app'; text: string; sessionId?: string; sessionName?: string; open: boolean; closedAt?: number };
 // seven_day_overage_included is the CLI's key for the Fable-only weekly window.
 export type LimitKey = 'five_hour' | 'seven_day' | 'seven_day_opus' | 'seven_day_sonnet' | 'seven_day_overage_included';
 // pct is 0-100; resetsAt is epoch ms.
@@ -746,8 +883,6 @@ export type Limits = { windows: Partial<Record<LimitKey, LimitWindow>>; status: 
 // "Ask commander" about an ask waiting in sessionId; approval hands it asks to answer under auto-approve, sessionId
 // being the first one's session.
 export type SessionOrigin = { sessionId: string; role: 'main' | 'child' | 'peer' | 'call' | 'commander' | 'delegated' | 'consult' | 'approval'; actor: 'user' | 'agent' };
-// The app-wide session that oversees the others; at most one exists.
-export type SessionKind = 'commander';
 export type GroupMember = { id: string; savedId: string | null; name: string; cwd: string; provider: Provider; worktree: { path: string; repo: string; branch: string; sourceCwd?: string } | null };
 export type SessionGroup = { id: string; accountId?: string; main: GroupMember; children: GroupMember[]; entries: { seq: number; author: string; text: string; at: number }[]; revision: number; read: number; touchedAt: number };
 export type GroupState = Omit<SessionGroup, 'entries'> & { unread: number; cleanupAt: number | null; cleanupNotice: boolean };
@@ -756,8 +891,9 @@ export type SessionSummary = Settings & {
   accountId?: string;
   accountName?: string;
   group?: { id: string; mainId: string };
-  // Absent for a normal session. The commander has its own dock entry and stays out of folder lists.
-  kind?: SessionKind;
+  // Pairing: the sessions this one controls, or the one that controls it; never both.
+  // autopilot: this controller's pair_send and open_session go out without the user's card.
+  pair?: { controls: string[]; autopilot?: true } | { by: string };
   activity?: string;
   cost?: number | null;
   lastReply?: string;
@@ -776,6 +912,12 @@ export type SessionSummary = Settings & {
   background: boolean;
   // Background work of any kind, except recognized persistent services (a dev server).
   backgroundWork?: boolean;
+  // Background commands still running, dev servers left out: how many, and the longest running one's name and start.
+  backgroundProcs?: { count: number; name: string; since: number };
+  // A tool call open past its category's limit; absent otherwise.
+  stuck?: StuckCall;
+  // The newest early exit of a background command this turn or since; cleared when the next turn starts.
+  earlyExit?: EarlyExit;
   lastActive: number;
   // When the last turn ended; unlike lastActive, background agents do not move it.
   doneAt: number;
@@ -1027,12 +1169,9 @@ export type ServerMessage =
   // Reply to a subscribe, sent before the replay. A new serverId means every log restarted.
   // defaults: the settings a new session starts with, from the user's config. protocol: the server's PROTOCOL_VERSION.
   | { type: 'hello'; serverId: string; reset: boolean; sessionId: string | null; found: boolean; defaults: Settings; browserKey: string; protocol?: number; nativeCall?: true }
-  // commander: the Commander's power switch is on.
-  | { type: 'sessions'; open: SessionSummary[]; commander?: boolean }
+  | { type: 'sessions'; open: SessionSummary[] }
   | { type: 'groups'; groups: GroupState[] }
   | { type: 'group-summary'; sessionId: string; text: string }
-  // Answer to commander-log-read: every kept entry, oldest first.
-  | { type: 'commander-log'; entries: CommanderLogEntry[] }
   // Sessions in a terminal, sent on connect and to every client on each change.
   | { type: 'terminal'; sessions: TerminalSession[] }
   // Answer to terminal-hooks-load, or to terminal-hooks-set with its req; backup is the copy made before writing.
@@ -1089,6 +1228,7 @@ export type ServerMessage =
   // Answers one client's voice-line; url is null when it could not be rendered.
   | { type: 'voice-line'; text: string; glitch: boolean; url: string | null }
   | SttMessage
+  | CaptionsDraft
   | CallMessage
   | { type: 'call-levels'; callId: string; mic: number; out: number }
   // Sent on connect and after each check; the server checks only at boot and on connect-check.
@@ -1115,6 +1255,11 @@ export type ServerMessage =
   | { type: 'settings'; settings: SettingsView; reply?: { id: string; error: string | null } }
   // Sent on connect and to every client whenever a check or an update moves.
   | { type: 'update'; update: UpdateStatus }
+  // Content tools: providers answer content-providers-load and content-provider-set (reply carries its id).
+  | { type: 'content-providers'; providers: ContentProviderView[]; reply?: { id: string; error: string | null } }
+  | { type: 'content-assets'; folder: string; project: string; assets: ContentAssetView[] }
+  | { type: 'content-asset'; asset: ContentAssetView }
+  | { type: 'content-job'; job: ContentJob }
   | { type: 'open-surface-result'; id: string; error: string | null }
   // Answer to engine-switch; later means it was saved and opens at the next launch.
   | { type: 'engine-switch-result'; id: string; error: string | null; later?: boolean }
@@ -1142,6 +1287,13 @@ export type ServerMessage =
   // Answer to tree-find: the best matching file paths; more means some were left out. git: the list follows .gitignore.
   | ({ type: 'tree-found'; sessionId: string; query: string; viewRoot?: string } & ({ paths: string[]; more: boolean; git: boolean } | { error: string }))
   | { type: 'changes-detail'; sessionId: string; id: string; path: string; diff: FileDiff | null }
+  // Run metrics, answers to the loads below. turns: newest first, at most 30.
+  | { type: 'metrics-turns'; sessionId: string; turns: TurnTimeline[] }
+  // items: newest first, at most 200. Sent again to every client that loaded them when one is added or changes.
+  | { type: 'incidents'; items: Incident[] }
+  | ({ type: 'metrics-compare' } & MetricsCompare)
+  // dryRun: set when CW_INCIDENT_DRY_RUN=1; the gh command that would have run, and what it would have filed.
+  | { type: 'incident-filed'; id: string; req: string; url: string | null; error: string | null; dryRun?: IncidentDryRun }
   // Answers to gh-load, gh-list and gh-action; an action answer carries the fresh state when it ran.
   | { type: 'gh-state'; sessionId: string; viewRoot?: string; state: GhState }
   | ({ type: 'gh-list'; sessionId: string; viewRoot?: string } & (GhList | { kind: GhList['kind']; error: string }))
@@ -1164,6 +1316,8 @@ export type ServerMessage =
   // Organize: progress after each batch, then one final answer; a fresh catalog follows it (and a stop).
   | { type: 'skills-organize-progress'; done: number; total: number }
   | { type: 'skills-organized'; found: number; checked: number; sorted?: number; error?: string }
+  // Answer to pair-set.
+  | { type: 'pair-set'; sessionId: string; error: string | null }
   | WatchTimelineMessage
   | WatchSubsMessage
   | AgentActivityMessage;
@@ -1178,7 +1332,7 @@ export type WatchTimelineMessage = { type: 'watch-timeline'; sessionId: string }
 export type WatchSubsMessage = { type: 'watch-subs'; sessionId: string; subs: WatchSub[] };
 
 // path is what a mention writes: relative inside the session folder, else "~/…" or absolute; folders end in "/".
-export type MentionEntry = { name: string; path: string; dir: boolean };
+export type MentionEntry = { name: string; path: string; dir: boolean; mtime?: number };
 // ignored: git ignores it in the session's repo.
 export type TreeEntry = { name: string; dir: boolean; link?: true; ignored?: true };
 // text is null for binary, too large or failed reads.
@@ -1229,6 +1383,8 @@ export type ReplayVoice = {
 // take is the client's take id: a message with it is about that take, one without it is an engine state.
 // Every take ends with exactly one message carrying text, error or cancelled.
 export type SttState = 'idle' | 'starting' | 'ready' | 'recording' | 'transcribing' | 'unavailable';
+export type CaptionSegment = { text: string; startMs: number; endMs: number };
+export type CaptionsDraft = { type: 'captions-draft'; path: string; durationMs?: number; segments?: CaptionSegment[]; error?: string };
 export type SttMessage = { type: 'stt'; state: SttState; take?: number; text?: string; error?: string; cancelled?: true };
 
 // A voice call with Codex realtime, one per socket, named by the client's callId. offer numbers its SDP offers: sdp
@@ -1316,6 +1472,23 @@ export type ClientMessage =
   | { type: 'group-message'; sessionId: string; target: string; text: string }
   | { type: 'group-read'; sessionId: string }
   | { type: 'group-keep' | 'group-delete'; groupId: string }
+  // Replaces the list of sessions sessionId controls; answered with pair-set. Empty unpairs all.
+  | { type: 'pair-set'; sessionId: string; targets: string[] }
+  // The user's answer to a pending pair-draft (id) in the controller sessionId.
+  | { type: 'pair-send'; sessionId: string; id: string; text: string }
+  | { type: 'pair-discard'; sessionId: string; id: string }
+  // The controller sessionId's send mode for one target: direct sends without a draft card.
+  | { type: 'pair-direct'; sessionId: string; target: string; direct: boolean }
+  // The controller sessionId's auto-approve for one target: on, asks the checker passes go to the controller's model.
+  | { type: 'pair-auto'; sessionId: string; target: string; on: boolean }
+  // The user's edit of a pending draft before sending: target moves a pair_send draft to another session the controller
+  // controls; open replaces an open_session draft's folder, model, effort and worktree. A refusal comes back as the draft's error.
+  | { type: 'pair-retarget'; sessionId: string; id: string; target?: string; open?: Omit<PairOpen, 'instruction'> }
+  // The composer's "New linked session" popover: asks the controller's agent to draft an open_session with these values
+  // fixed; text is what the user typed, sent along as the request (may be empty).
+  | { type: 'pair-open-request'; sessionId: string; open: Omit<PairOpen, 'instruction'>; text: string }
+  // The controller sessionId's Autopilot: on, its pair_send and open_session deliver without a card. Kept per session.
+  | { type: 'pair-autopilot'; sessionId: string; on: boolean }
   | { type: 'hello'; sessionId: string | null; afterSeq: number; serverId?: string; nativeCall?: true }
   // App-level heartbeat: the server answers pong, so the client notices a link the browser still thinks is open.
   | { type: 'ping' }
@@ -1376,18 +1549,9 @@ export type ClientMessage =
   // The question changed before the answer came; ends the model call.
   | { type: 'search-ai-stop' }
   // Omitted settings come from the server's defaults for new tabs.
-  | ({ type: 'open'; cwd: string } & Partial<Settings>)
+  // account main: the main Claude account, even in a folder an extra account owns.
+  | ({ type: 'open'; cwd: string; account?: 'main' } & Partial<Settings>)
   | { type: 'resume'; id: string; widget?: true }
-  // Opens the commander session, creating it when none exists; answered with opened. A model applies only when it is created.
-  | { type: 'commander-open'; model?: string; effort?: Effort; speed?: CodexSpeed; codexAgentSpeed?: CodexSpeed }
-  // "Ask commander" on a pinned ask: starts a commander turn about ask id waiting in sessionId.
-  | { type: 'commander-consult'; sessionId: string; id: string }
-  // The commander's auto-approve switch; the commander's map reports the state.
-  | { type: 'commander-auto'; on: boolean }
-  // The Commander's power: off closes it and drops what the watch reports meanwhile; on lets commander-open start it.
-  | { type: 'commander-power'; on: boolean }
-  // Asks for the commander's log, to read on screen; answered with commander-log.
-  | { type: 'commander-log-read' }
   // req asks for a settings-result answer.
   | { type: 'set-mode'; sessionId: string; mode: Mode; req?: string }
   // keys name files in ~/.claude/mcp; servers maps other server names to on/off. mcp-status asks for the menu with fresh states.
@@ -1405,15 +1569,14 @@ export type ClientMessage =
   | { type: 'switch-provider'; sessionId: string; model: string; effort: Effort }
   | { type: 'request-session'; sessionId: string; folder: string; instruction: string }
   // Close stops the live query; the transcript stays.
-  | { type: 'close'; sessionId: string }
+  // unpair: a paired target leaves its controller's pair before it closes.
+  | { type: 'close'; sessionId: string; unpair?: boolean }
   | { type: 'rename'; id: string; title: string }
   // A new title written from the whole conversation so far.
   | { type: 'retitle'; id: string }
   | { type: 'archive'; id: string; archived: boolean }
   // worktree: also remove the managed worktree of a branch tab (refused when it has uncommitted changes).
   | { type: 'delete'; id: string; worktree?: true }
-  // A new tab forked from this one through item (a user turn or a reply), optionally in its own git worktree.
-  | { type: 'branch'; sessionId: string; item: string; worktree?: true }
   | { type: 'continue-in-worktree'; sessionId: string; viewRoot: string }
   | { type: 'list-dirs'; path: string }
   | { type: 'stop-task'; sessionId: string; taskId: string }
@@ -1443,6 +1606,16 @@ export type ClientMessage =
   | { type: 'visual-mode-answer'; sessionId: string; id: string; where: VisualWhere; remember: boolean; figure?: boolean; skipped?: true }
   // id is the ask_upload tool_use id; no files cancels the ask.
   | { type: 'upload-answer'; sessionId: string; id: string; files?: Upload[] }
+  // Content tools. key: a new value for the keyring, never echoed back; null removes it.
+  | { type: 'content-providers-load' }
+  | { type: 'content-provider-set'; id: string; provider: string; key?: string | null; capMicroUsd?: number }
+  // folder: the session's folder; the server maps it to its content project.
+  | { type: 'content-assets-load'; folder: string }
+  | { type: 'content-asset-note'; project: string; assetId: string; revision?: number; text: string }
+  | { type: 'content-job-answer'; jobId: string; approve: boolean }
+  | { type: 'content-job-cancel'; jobId: string }
+  // id is the content_review tool_use id; no answer cancels the review.
+  | { type: 'review-answer'; sessionId: string; id: string; answer?: ReviewAnswer }
   // Takes a queued message back before Claude reads it; now sends it again as an interrupting message.
   | { type: 'retry-unsent'; sessionId: string; id: string }
   | { type: 'unqueue'; sessionId: string; id: string; then: 'remove' | 'now' }
@@ -1451,6 +1624,15 @@ export type ClientMessage =
   | { type: 'image-stop'; sessionId: string; id: string }
   | { type: 'changes-load'; sessionId: string; id: string; path: string }
   // GitHub pane: load on open (fresh skips the cache), lists on demand, actions answered by gh-done with the same req.
+  // Run metrics. incidents-load also subscribes the socket to later incidents messages; incident-file runs only on the user's click.
+  | { type: 'metrics-load'; sessionId: string }
+  | { type: 'incidents-load' }
+  | { type: 'metrics-compare-load'; weeks?: number }
+  // An agent writes the issue from the incident (context: the user's optional note) and files it to the build's repo.
+  | { type: 'incident-file'; id: string; req: string; context?: string }
+  // Removes one entry (a false positive) or a whole history. turn needs sessionId; week hides a row by its key.
+  | { type: 'metrics-dismiss'; scope: 'incident' | 'turn' | 'week'; id: string; sessionId?: string; weeks?: number }
+  | { type: 'metrics-clear'; scope: 'incidents' | 'turns' | 'weeks'; sessionId?: string; weeks?: number }
   | { type: 'gh-load'; sessionId: string; viewRoot?: string; fresh?: boolean }
   | { type: 'gh-list'; sessionId: string; viewRoot?: string; kind: GhList['kind'] }
   | { type: 'gh-action'; sessionId: string; viewRoot?: string; req: string; action: GhAction }
@@ -1493,6 +1675,8 @@ export type ClientMessage =
   // Voice input: warm boots the engine on composer intent; start and stop follow the Space hold, cancel drops a take.
   | { type: 'stt-warm' }
   | { type: 'stt-start' | 'stt-stop' | 'stt-cancel'; take: number }
+  // Draft captions for a local audio or video file, transcribed by ElevenLabs.
+  | { type: 'captions-draft'; path: string }
   | { type: 'client-diag'; scope: 'dictation'; events: Record<string, string | number | boolean | null | undefined>[] }
   // Voice call: call-start opens this socket's call; for the running call, a higher offer number redials it.
   | { type: 'call-start'; sessionId: string; callId: string; sdp: string; offer: number }
@@ -1553,6 +1737,7 @@ export type ClientMessage =
   | { type: 'raise'; title: string }
   // Opens an http(s) page in the user's own Chrome.
   | { type: 'open-url'; url: string }
+  | { type: 'open-local'; sessionId: string; path: string }
   // A composed visual (render_ui, ask_prototype) opened the same way; the server stores it and opens its signed URL.
   | { type: 'open-html'; html: string; title: string }
   // thread groups one panel's follow-ups; turns is what the panel already shows.
@@ -1574,7 +1759,7 @@ export type ClientMessage =
 
 // Browser panel. It talks over its own socket (/ws/browser); live frames arrive there as binary JPEG messages.
 export type BrowserStatus = 'stopped' | 'starting' | 'live' | 'error';
-export type BrowserTab = { id: string; title: string; url: string };
+export type BrowserTab = { id: string; title: string; url: string; owner?: string | null };
 // The tool layers that can drive the panel's Chrome, one header badge each.
 export type BrowserTool = 'claude' | 'playwright' | 'devtools';
 // engine names the Chrome in use; port is its DevTools port, which the panel packs attach to. held: stopped by the owner,
@@ -1586,6 +1771,9 @@ export type BrowserTool = 'claude' | 'playwright' | 'devtools';
 // setupWindow: the panel's profile is open as a normal Chrome window on the desktop, so the panel shows no page until it
 // closes. setupError: why the last setup window could not open or closed with an error.
 export type BrowserState = {
+  surface?: { memfd: string; socket: string; target: string } | null;
+  activity?: { session: string; text: string; at: number } | null;
+  notice?: { text: string; at: number } | null;
   status: BrowserStatus; error: string | null; engine: string | null; port: number | null; held: boolean; agents: boolean;
   tabs: BrowserTab[]; active: string | null; canBack: boolean; canForward: boolean; loading: boolean; tools: BrowserTool[];
   unavailable: Partial<Record<BrowserTool, string>>;
@@ -1628,7 +1816,9 @@ export type BrowserButton = 'none' | 'left' | 'middle' | 'right';
 export const BROWSER_TEXT_MAX = 100_000;
 // mods is the CDP bitmask: Alt 1, Ctrl 2, Meta 4, Shift 8.
 export type BrowserClientMessage =
-  | { type: 'feedback'; action: 'hover' | 'pick' | 'screenshot' | 'off'; x?: number; y?: number }
+  | { type: 'feedback'; action: 'area'; x: number; y: number; w: number; h: number }
+  | { type: 'feedback'; action: 'marks'; ids: string[]; color?: string }
+  | { type: 'feedback'; action: 'hover' | 'pick' | 'screenshot' | 'off'; x?: number; y?: number; color?: string }
   // open keeps Chrome alive; visible streams frames, at most w x h device px. dpr turns that back into the CSS size the window takes.
   // sw x sh is the panel's monitor in CSS px, which sizes the hidden screen.
   | { type: 'view'; open: boolean; visible: boolean; w: number; h: number; dpr?: number; sw?: number; sh?: number }

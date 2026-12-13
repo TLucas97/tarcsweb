@@ -45,6 +45,17 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
+    pub(super) fn binding(&self, params: &Value) {
+        let Some(event) = params["payload"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) else { return };
+        if event.get("fxLink").is_some() != (params["name"] == "__visualLinkHost") {
+            return;
+        }
+        if let Ok(mut events) = self.events.lock() && events.len() < 256 {
+            events.push(event);
+        }
+        let _ = self.notify.try_send(());
+    }
+
     pub(crate) fn new(notify: async_channel::Sender<()>) -> Self {
         Self {
             frame: Mutex::new(None),
@@ -822,8 +833,8 @@ fn read_loop(mut reader: BufReader<PipeReader>, chrome: std::sync::Weak<Chrome>,
                 let get = params.pointer("/request/method").and_then(Value::as_str) == Some("GET");
                 let form = document && chrome.forms.lock().ok().is_some_and(|mut forms| forms.remove(frame));
                 let id = params["requestId"].clone();
-                // Sandbox allow-scripts: no form submission in any frame, the page never leaves its file, and frames
-                // may still navigate themselves; a 204 cancels a navigation and leaves the frame as it was.
+                // A 204 cancels a navigation and leaves the frame as it was. Nested GETs still load, so embeds work as on the web;
+                // link clicks in the page itself go through the bridge.
                 if guard.is_none() {
                     chrome.send("Fetch.failRequest", json!({ "requestId": id, "errorReason": "BlockedByClient" }), Some(session));
                 } else if document && (!get || form || (top && !own)) {
@@ -839,28 +850,22 @@ fn read_loop(mut reader: BufReader<PipeReader>, chrome: std::sync::Weak<Chrome>,
             Some("Page.frameNavigated") => {
                 let frame = &message["params"]["frame"];
                 let guard = chrome.guards.lock().ok().and_then(|g| g.get(session).cloned());
-                if let Some(Guard { frame: target, own: Some((page, sent)), .. }) = guard
-                    && frame["id"].as_str() == Some(target.as_str())
-                    && frame["url"].as_str().map(decoded).as_deref() != Some(page.as_str())
-                {
-                    chrome.send("Page.navigate", json!({ "url": sent }), Some(session));
+                if let (Some(guard), Some(id), Some(url)) = (guard, frame["id"].as_str(), frame["url"].as_str()) {
+                    if let Some((page, sent)) = guard.own.filter(|_| guard.frame == id) {
+                        if decoded(url) != page {
+                            chrome.send("Page.navigate", json!({ "url": sent }), Some(session));
+                        }
+                    } else if !matches!(url, "about:blank" | "about:srcdoc") {
+                        chrome.send("Page.navigate", json!({ "url": "about:blank", "frameId": id }), Some(session));
+                    }
                 }
                 continue;
             }
             Some("Page.screencastFrame") => {}
             Some("Runtime.bindingCalled") => {
                 let slot = chrome.routes.lock().ok().and_then(|r| r.get(session).cloned());
-                let event = message
-                    .pointer("/params/payload")
-                    .and_then(Value::as_str)
-                    .and_then(|payload| serde_json::from_str::<Value>(payload).ok());
-                if let (Some(slot), Some(event)) = (slot, event) {
-                    if let Ok(mut events) = slot.events.lock()
-                        && events.len() < 256
-                    {
-                        events.push(event);
-                    }
-                    let _ = slot.notify.try_send(());
+                if let Some(slot) = slot {
+                    slot.binding(&message["params"]);
                 }
                 continue;
             }
@@ -894,7 +899,7 @@ fn publish(slot: &Slot, data: &str, settled: bool, renderer: &SvgRenderer) {
     }
 }
 
-fn base64(text: &str) -> Option<Vec<u8>> {
+pub(super) fn base64(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0u32);
     for byte in text.bytes() {
