@@ -1418,14 +1418,6 @@ impl ColumnInsets {
         } else {
             card.max(browser) + px(3. * GAP + 64.)
         };
-        // From 1024px the column (at most 1080) centres on the window, the title's axis, and narrows on both sides near the
-        // dock or the Work card instead of moving (web `--half`).
-        let (left, right) = if viewport >= px(1024.) {
-            let half = px(540.).min(viewport / 2. - left).min(viewport / 2. - right).max(px(0.));
-            (viewport / 2. - half, viewport / 2. - half)
-        } else {
-            (left, right)
-        };
         let (composer_left, composer_right) = if narrow { (px(12.), px(12.)) } else { (left, right) };
         Self {
             left,
