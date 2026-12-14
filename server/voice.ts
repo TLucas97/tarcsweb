@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { tr } from './i18n.ts';
-import { say } from './modelText.ts';
+import { forModel, say } from './modelText.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, open, readdir, rename, rm, stat, utimes } from 'node:fs/promises';
@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ask, type Asking } from './titles.ts';
 import type { CallVoice, Provider, ReplayVoice, VoiceClip } from './protocol.ts';
-import { CACHE_DIR, config, t } from './config.ts';
+import { CACHE_DIR, config } from './config.ts';
 import { fullText } from './stretch.ts';
 import { tuning } from './profile.ts';
 import type { WebSocket } from 'ws';
@@ -75,7 +75,7 @@ Devolva só o texto a ser lido, sem markdown, até 110 palavras:
 - Símbolos viram palavras. Nome técnico em inglês que soaria estranho, escreva como um brasileiro pronuncia, como "rúk" para hook e "deplói" para deploy.
 - Ignore a linha "I can go deeper on" e ofertas de aprofundar.`;
 
-const recapInput = () => t({ en: { prompt: 'User request', answer: "Agent's final answer" }, 'pt-BR': { prompt: 'Pedido do usuário', answer: 'Resposta final do agente' } });
+const recapInput = () => forModel({ en: { prompt: 'User request', answer: "Agent's final answer" }, 'pt-BR': { prompt: 'Pedido do usuário', answer: 'Resposta final do agente' } });
 
 const NARRATE_EN = `You are a patient teacher. The listener just opened a replay: a short series of visual pages that explains something. You will record one spoken summary of the whole replay for them, in English.
 
@@ -111,7 +111,7 @@ Devolva só o texto a ser lido em voz alta, entre 180 e 300 palavras:
 - Pontue para a voz pausar: vírgula para pausa curta, ponto para pausa longa.
 - Não leia número nem título de página como rótulo. Não acrescente fatos que as páginas não mostram.`;
 
-const narrateInput = () => t({ en: { title: 'Replay title', page: 'Page' }, 'pt-BR': { title: 'Título do replay', page: 'Página' } });
+const narrateInput = () => forModel({ en: { title: 'Replay title', page: 'Page' }, 'pt-BR': { title: 'Título do replay', page: 'Página' } });
 // Explanation quality matters more than speed here, so the script comes from Sonnet.
 const NARRATE_MODEL = 'claude-sonnet-5-5';
 const NARRATE_MS = 120_000;
@@ -201,7 +201,7 @@ export class Voice {
     if (!this.on || this.latest.get(sessionId)?.reply === reply) return;
     if (!this.available && config.recapRenderer !== 'codex') return this.emit({ type: 'notice', message: UNAVAILABLE_ERROR() });
     const id = randomUUID();
-    const choice: RenderChoice = { renderer: config.recapRenderer, voice: config.recapRenderer === 'codex' ? config.recapVoice : config.voice.name, language: config.language };
+    const choice: RenderChoice = { renderer: config.recapRenderer, voice: config.recapRenderer === 'codex' ? config.recapVoice : config.voice.name, language: config.agentLanguage };
     const identity = JSON.stringify([choice, createHash('sha256').update(`${prompt}\n${raw}`).digest('hex')]);
     const done = [...this.clips.values()].find((c) => c.sessionId === sessionId && c.reply === reply && c.identity === identity && c.renderer === choice.renderer);
     if (done) {
@@ -268,7 +268,7 @@ export class Voice {
     };
     if (!tuning().voiceRecaps) return send('failed', { error: LITE_ERROR() });
     if (!codexVoice.usable(owner)) return send('failed', { error: tr('Codex voice is unavailable in this window.') });
-    const language = config.language;
+    const language = config.agentLanguage;
     const key = JSON.stringify([voice, language]);
     const cached = this.previews.get(key);
     if (cached) {
@@ -314,7 +314,7 @@ export class Voice {
 
   // The replay viewer's Listen button: one summary per replay, made once; a click while it is being made only re-sends its state.
   narrate(sessionId: string, replay: string, load: () => Promise<ReplayText | null>, provider: Provider, owner?: WebSocket, accountId = 'main') {
-    const choice: RenderChoice = { renderer: config.recapRenderer, voice: config.recapRenderer === 'codex' ? config.recapVoice : config.voice.name, language: config.language };
+    const choice: RenderChoice = { renderer: config.recapRenderer, voice: config.recapRenderer === 'codex' ? config.recapVoice : config.voice.name, language: config.agentLanguage };
     const key = `${sessionId}:${replay}:${JSON.stringify(choice)}`;
     const base = { type: 'replay-voice', sessionId, id: replay, step: null, url: null, text: '', words: 0, error: null } as const;
     if (!tuning().voiceRecaps) return this.emit({ ...base, state: 'failed', error: LITE_ERROR() });
@@ -541,7 +541,7 @@ export class Voice {
     }
   }
 
-  private render(text: string, path: string, robot?: RobotMode, language = config.language, signal?: AbortSignal) {
+  private render(text: string, path: string, robot?: RobotMode, language = config.agentLanguage, signal?: AbortSignal) {
     if (!tuning().voiceRecaps) throw new Spoken(LITE_ERROR());
     if (signal?.aborted) return Promise.resolve(false);
     mkdirSync(join(path, '..'), { recursive: true });

@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { tr, trx } from '../i18n.ts';
 import { InlineText } from '../InlineText.tsx';
 import { Card } from './card.tsx';
@@ -6,6 +6,10 @@ import { schema, type Data } from './checklist.schema.ts';
 import { defineUi } from './define.ts';
 import { count, draw, fade, grow, pop, rise, type Stage } from './motion.ts';
 type Mark = 'done' | 'todo' | 'blocked';
+// The desktop client's checklist (blocks/structure.rs) uses the same limits.
+const PAIR_MIN = 4;
+const PAIR_TEXT = 90;
+const PAIR_NOTE = 120;
 
 function markOf(it: Data['items'][number]): Mark {
   if (it.state === 'blocked') return 'blocked';
@@ -51,6 +55,8 @@ function Checklist({ b }: { b: Data }) {
   const done = marks.filter((m) => m === 'done').length;
   const blocked = marks.filter((m) => m === 'blocked').length;
   const n = b.items.length;
+  // Two columns only for lists of short lines; the card's width decides in CSS.
+  const pair = n >= PAIR_MIN && b.items.every((it) => it.text.length <= PAIR_TEXT && (it.note?.length ?? 0) <= PAIR_NOTE);
   return (
     <Card title={b.title} label={tr('Checklist')} stage={enter} className="ub-cl">
       <div className="ub-cl-p">
@@ -67,7 +73,7 @@ function Checklist({ b }: { b: Data }) {
           <i className="ub-cl-f" style={{ width: `${(done / n) * 100}%` }}></i>
         </span>
       </div>
-      <ul className="ub-cl-l">
+      <ul className={pair ? 'ub-cl-l ub-cl-2' : 'ub-cl-l'} style={pair ? ({ '--rows': Math.ceil(n / 2) } as CSSProperties) : undefined}>
         {b.items.map((it, i) => {
           const m = marks[i];
           return (

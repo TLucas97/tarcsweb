@@ -35,8 +35,8 @@ export function useLayoutVars<T extends HTMLElement>(ref?: RefObject<T | null>) 
   );
 }
 
-// The notice slot of the commander's header bar, in window px (Commander.tsx measures it; HeadsUps.tsx puts the notices
-// there). tight: no room for a notice card, so notices keep to their chip. null while there is no bar.
+// A header bar's notice slot, in window px (HeadsUps.tsx puts the notices there). tight: no room for a notice card,
+// so notices keep to their chip. null while there is no bar.
 export type NoticeSlot = { left: number; right: number; top: number; tight: boolean };
 let slot: NoticeSlot | null = null;
 const slotSubs = new Set<() => void>();

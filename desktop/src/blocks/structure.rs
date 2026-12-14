@@ -132,11 +132,14 @@ pub(super) fn callout(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vi
                     .flex_col()
                     .gap(px(4.))
                     .whitespace_normal()
+                    .children(title.map(|title| {
+                        div().font_weight(FontWeight::SEMIBOLD).child(inline_text(p, "callout-title", title))
+                    }))
                     .children(body.iter().flat_map(|body| {
                         body.lines()
                             .filter(|line| !line.trim().is_empty())
                             .enumerate()
-                            .map(|(i, line)| div().child(SelectableText::new(("callout-line", i), line.to_owned())))
+                            .map(|(i, line)| inline_text(p, ("callout-line", i), line.to_owned()))
                     })),
             ),
     ))
@@ -391,12 +394,12 @@ pub(super) fn timeline(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &V
                                 .child(
                                     div()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .child(SelectableText::new(("timeline-label", index), item.label.clone())),
+                                        .child(inline_text(p, ("timeline-label", index), item.label.clone())),
                                 )
                                 .when(active, |el| el.child(tag(p, tr("Now"), "warning"))),
                         )
                         .children(item.note.clone().map(|note| {
-                            muted_copy(p, ("timeline-note", index), note)
+                            muted_inline(p, ("timeline-note", index), note)
                                 .text_size(ctx.text_scale.reading_size(crate::theme::TypeRole::Meta))
                         })),
                 )
@@ -476,6 +479,7 @@ pub(super) fn steps(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Visu
             wordy,
             palette: ctx.palette,
             text_scale: ctx.text_scale,
+            occurrence: ctx.motion.as_ref().map(|motion| motion.key.clone()),
         },
     ))
 }
@@ -497,6 +501,7 @@ struct StepsBody {
     wordy: bool,
     palette: Palette,
     text_scale: crate::theme::TextScale,
+    occurrence: Option<ElementId>,
 }
 
 impl RenderOnce for StepsBody {
@@ -504,7 +509,7 @@ impl RenderOnce for StepsBody {
         let p = self.palette;
         let count = self.items.len();
         let wordy = self.wordy;
-        let state = window.use_keyed_state("steps-layout", cx, |_, _| false);
+        let state = occurrence_state(window, cx, "steps-layout", self.occurrence, || false);
         let horizontal = *state.read(cx);
         div()
             .on_children_prepainted(move |bounds, window, cx| {
@@ -515,12 +520,7 @@ impl RenderOnce for StepsBody {
                         .is_some_and(|b| b.size.width >= px(count as f32 * 140.));
                 if next != *state.read(cx) {
                     let state = state.clone();
-                    window.on_next_frame(move |_, cx| {
-                        state.update(cx, |current, cx| {
-                            *current = next;
-                            cx.notify();
-                        })
-                    });
+                    window.on_next_frame(move |window, cx| update_measurement(&state, next, window, cx));
                 }
             })
             .px(px(16.))
@@ -553,7 +553,7 @@ impl RenderOnce for StepsBody {
                             .border_1()
                             .border_color(border)
                             .text_color(fg)
-                            .text_size(px(12.))
+                            .text_size(self.text_scale.reading_size(TypeRole::Caption))
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex()
                             .items_center()
@@ -617,7 +617,7 @@ impl RenderOnce for StepsBody {
                                             .child(SelectableText::new(("step-title", index), item.label.clone())),
                                     )
                                     .children(item.note.clone().map(|note| {
-                                        muted_copy(p, ("step-detail", index), note)
+                                        muted_inline(p, ("step-detail", index), note)
                                             .text_size(self.text_scale.reading_size(crate::theme::TypeRole::Meta))
                                             .line_height(px(17.4 * self.text_scale.multiplier()))
                                     })),
@@ -651,7 +651,7 @@ pub(super) fn checklist(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &
     let motion = ctx.motion.as_ref().map(|motion| motion.progress.clone()).unwrap_or_default();
     let stagger = (420. / len.max(1) as f32).min(55.);
     let span = ((len - 1) as f32 * stagger + 260.).max(360.);
-    // The web's `.ub-cl` sizes to its widest line, notes included, between 320 and 560 px.
+    // Full screen keeps the web's `.ub-cl` size: its widest line, notes included, between 320 and 560 px.
     let width = items
         .iter()
         .map(|item| {
@@ -661,6 +661,11 @@ pub(super) fn checklist(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &
         .max()
         .unwrap_or(0);
     let width = (64. + width as f32 * 6.6).clamp(320., 560.);
+    // Short lines pair up in two columns on a wide card, with the web's limits (checklist.tsx PAIR_*).
+    let pair = len >= 4
+        && items.iter().all(|item| {
+            item.label.chars().count() <= 90 && item.note.as_ref().map_or(0, |note| note.chars().count()) <= 120
+        });
     let zoom = ctx.stage.map_or(1., |stage| stage.scale);
     let text_zoom = ctx.text_scale.multiplier() * zoom;
     let note_size = crate::theme::TypeRole::Meta.scaled(text_zoom);
@@ -707,84 +712,103 @@ pub(super) fn checklist(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &
                 cue: Cue::new(0., CHECKLIST_TALLY),
             },
         )
-        .child(div().id("checklist-items").role(Role::List).children(
-            items.into_iter().enumerate().map(|(i, item)| {
-                let done = item.state == Some(State::Done);
-                let blocked = item.state == Some(State::Blocked);
-                let status = if done {
-                    tr("Done")
-                } else if blocked {
-                    tr("Blocked")
-                } else {
-                    tr("Not done")
-                };
-                let marker = div()
-                    .flex_none()
-                    .size(px(16. * zoom))
-                    .mt(px(2. * zoom))
-                    .rounded(px(4. * zoom))
-                    .flex()
-                    .justify_center()
-                    .items_center()
-                    .text_size(px(12. * zoom))
-                    .line_height(px(16. * zoom))
-                    .when(done, |el| el.bg(p.ink).text_color(p.bg).child("✓"))
-                    .when(blocked, |el| {
-                        el.bg(p.red.opacity(0.12))
-                            .border_1()
-                            .border_color(p.red)
-                            .text_color(p.red)
-                            .child("−")
-                    })
-                    .when(!done && !blocked, |el| el.border_1().border_color(p.line2));
-                let marker = if done || blocked {
-                    MotionFade {
-                        body: marker,
-                        motion: motion.clone(),
-                        cue: Cue::new(120. + i as f32 * stagger, CHECKLIST_CHECK),
-                    }.into_any_element()
-                } else {
-                    marker.into_any_element()
-                };
-                let body = div()
-                    .id(("checklist-item", i))
-                    .role(Role::ListItem)
-                    .aria_label(format!("{status}: {}", item.label))
-                    .flex()
-                    .items_start()
-                    .gap(px(10. * zoom))
-                    .py(px(7. * zoom))
-                    .border_t_1()
-                    .border_color(p.soft)
-                    .child(marker)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1. * zoom))
-                            .child(
-                                div()
-                                    .line_height(px(20. * text_zoom))
-                                    .text_color(if done { p.muted } else { p.ink })
-                                    .child(gpui_base::SelectableText::new(("checklist-label", i), item.label)),
-                            )
-                            .children(item.note.map(|note| {
-                                div()
-                                    .text_size(note_size)
-                                    .line_height(note_size * 1.45)
-                                    .text_color(if blocked { p.red } else { p.muted })
-                                    .child(gpui_base::SelectableText::new(("checklist-note", i), note))
-                            })),
-                    );
-                MotionFade {
-                    body,
-                    motion: motion.clone(),
-                    cue: Cue::new(60. + i as f32 * stagger, CHECKLIST_ITEM),
-                }
-            }),
-        ));
+        .child(div().id("checklist-items").role(Role::List).child(two_columns(
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| checklist_item(i, item, p, &motion, stagger, zoom, text_zoom, note_size))
+                .collect(),
+            pair.then_some(px(600. * zoom)),
+            px(28. * zoom),
+        )));
     Some(card(data, ctx, tr("Checklist"), width, body))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn checklist_item(
+    i: usize,
+    item: Entry,
+    p: Palette,
+    motion: &MotionProgress,
+    stagger: f32,
+    zoom: f32,
+    text_zoom: f32,
+    note_size: Pixels,
+) -> AnyElement {
+    let done = item.state == Some(State::Done);
+    let blocked = item.state == Some(State::Blocked);
+    let status = if done {
+        tr("Done")
+    } else if blocked {
+        tr("Blocked")
+    } else {
+        tr("Not done")
+    };
+    let marker = div()
+        .flex_none()
+        .size(px(16. * zoom))
+        .mt(px(2. * zoom))
+        .rounded(px(4. * zoom))
+        .flex()
+        .justify_center()
+        .items_center()
+        .text_size(px(12. * zoom))
+        .line_height(px(16. * zoom))
+        .when(done, |el| el.bg(p.ink).text_color(p.bg).child("✓"))
+        .when(blocked, |el| {
+            el.bg(p.red.opacity(0.12))
+                .border_1()
+                .border_color(p.red)
+                .text_color(p.red)
+                .child("−")
+        })
+        .when(!done && !blocked, |el| el.border_1().border_color(p.line2));
+    let marker = if done || blocked {
+        MotionFade {
+            body: marker,
+            motion: motion.clone(),
+            cue: Cue::new(120. + i as f32 * stagger, CHECKLIST_CHECK),
+        }.into_any_element()
+    } else {
+        marker.into_any_element()
+    };
+    let body = div()
+        .id(("checklist-item", i))
+        .role(Role::ListItem)
+        .aria_label(format!("{status}: {}", item.label))
+        .flex()
+        .items_start()
+        .gap(px(10. * zoom))
+        .py(px(7. * zoom))
+        .border_t_1()
+        .border_color(p.soft)
+        .child(marker)
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(1. * zoom))
+                .child(
+                    div()
+                        .line_height(px(20. * text_zoom))
+                        .text_color(if done { p.muted } else { p.ink })
+                        .child(inline_text(p, ("checklist-label", i), item.label)),
+                )
+                .children(item.note.map(|note| {
+                    div()
+                        .text_size(note_size)
+                        .line_height(note_size * 1.45)
+                        .text_color(if blocked { p.red } else { p.muted })
+                        .child(inline_text(p, ("checklist-note", i), note))
+                })),
+        );
+    MotionFade {
+        body,
+        motion: motion.clone(),
+        cue: Cue::new(60. + i as f32 * stagger, CHECKLIST_ITEM),
+    }
+    .into_any_element()
 }
 
 #[derive(IntoElement)]
@@ -813,7 +837,7 @@ fn row_cell(p: Palette, content: impl IntoElement, highlighted: bool) -> Div {
         .border_color(p.soft)
         // The web's `.ub-pk`: #f7faf6 in light, `--greenT` in dark, so green chips keep their fill.
         .when(highlighted, |el| {
-            el.bg(if p.appearance == crate::theme::Appearance::Light {
+            el.bg(if p.appearance.is_light() {
                 gpui::rgb(0xf7faf6).into()
             } else {
                 tone(p, "good").1
@@ -958,7 +982,8 @@ pub(super) fn compare(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vi
                 let best = pick.as_ref() == Some(name);
                 row_cell(
                     p,
-                    div()
+                    // items_start keeps the tags hugging their text instead of the column width.
+                    div().flex().flex_col().items_start().gap(px(4.))
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(SelectableText::new(("compare-name", o), name.clone())))
                         .when(best, |el| el.child(tag(p, tr("Recommended"), "good")))
                         .children(badge.clone().map(|badge| tag(p, badge, "neutral"))),
@@ -983,7 +1008,7 @@ pub(super) fn compare(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vi
                         let value = facts.get(key).and_then(fact).unwrap_or_else(|| "—".into());
                         row_cell(
                             p,
-                            div().child(SelectableText::new(("compare-fact", k * 4 + o), value)),
+                            div().child(inline_text(p, ("compare-fact", k * 4 + o), value)),
                             pick.as_ref() == Some(name),
                         )
                         .flex_basis(px(*width))
@@ -1003,7 +1028,7 @@ pub(super) fn compare(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vi
                         .map(|((o, (name, _, note, _)), width)| {
                             row_cell(
                                 p,
-                                muted_copy(p, ("compare-note", o), note.clone().unwrap_or_default()),
+                                div().children(note.clone().map(|note| muted_inline(p, ("compare-note", o), note))),
                                 pick.as_ref() == Some(name),
                             )
                             .flex_basis(px(*width))
@@ -1080,31 +1105,49 @@ pub(super) fn kv(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &VisualD
         return diagnostic.checked(None, format_args!("items: Expected at least one fact"));
     }
     let p = ctx.palette;
+    let scale = ctx.text_scale.multiplier();
+    // The key column fits the longest key, as the web's `fit-content(42%)`; glyph widths are estimated.
+    let longest = groups.iter().flat_map(|(_, rows)| rows.iter().map(|(key, ..)| key.chars().count())).max().unwrap_or(0);
+    let key_width = px((longest as f32 * 10.5 + 12.).clamp(64., 240.) * scale);
     let body = div()
         .px(px(16.))
         .py(px(6.))
         .children(groups.into_iter().enumerate().map(|(g, (name, rows))| {
+            // Short pairs fill two columns on a wide card, with the web's limits (kv.tsx `paired`).
+            let pair = rows.len() >= 4
+                && rows.iter().all(|(key, value, hint)| {
+                    key.chars().count() <= 24
+                        && value.chars().count() <= 32
+                        && hint.as_ref().map_or(0, |hint| hint.chars().count()) <= 40
+                });
             div()
+                .when(g > 0, |group| group.mt(px(6.)))
                 .children(name.map(|name| {
-                    muted_copy(p, ("kv-group", g), name).font_weight(FontWeight::SEMIBOLD).mt(px(7.))
+                    muted_copy(p, ("kv-group", g), name).font_weight(FontWeight::SEMIBOLD).pt(px(10.)).pb(px(2.))
                 }))
-                .children(rows.into_iter().enumerate().map(move |(r, (key, value, hint))| {
-                    let at = g * 1000 + r;
-                    div()
-                        .flex()
-                        .gap(px(20.))
-                        .border_b_1()
-                        .border_color(p.soft)
-                        .py(px(7.))
-                        .child(muted_copy(p, ("kv-key", at), key).w(relative(0.37)).flex_shrink_0())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(SelectableText::new(("kv-value", at), value))
-                                .children(hint.map(|hint| muted_copy(p, ("kv-hint", at), hint))),
-                        )
-                }))
+                // Rows keep the bottom rule of the one-column layout, so either column can end a group.
+                .child(two_columns(
+                    rows.into_iter().enumerate().map(|(r, (key, value, hint))| {
+                        let at = g * 1000 + r;
+                        div()
+                            .flex()
+                            .gap(px(20.))
+                            .border_b_1()
+                            .border_color(p.soft)
+                            .py(px(7.))
+                            .child(muted_copy(p, ("kv-key", at), key).w(key_width).max_w(relative(0.42)).flex_shrink_0())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(inline_text(p, ("kv-value", at), value))
+                                    .children(hint.map(|hint| muted_inline(p, ("kv-hint", at), hint))),
+                            )
+                            .into_any_element()
+                    }).collect(),
+                    pair.then_some(px(608.)),
+                    px(20.),
+                ))
         }));
     Some(card(data, ctx, tr("Facts"), 560., body))
 }
@@ -1157,7 +1200,7 @@ pub(super) fn proscons(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &V
                             .gap(px(6.))
                             .py(px(3.))
                             .child(tag(p, mark, kind))
-                            .child(div().min_w_0().child(SelectableText::new((title, option * 100 + i), value)))
+                            .child(div().min_w_0().child(inline_text(p, (title, option * 100 + i), value)))
                     }),
             )
         };
@@ -1195,7 +1238,7 @@ pub(super) fn proscons(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &V
                             .child(columns(tr("Pros"), "+", "good", points(item, "pros", index)?, index))
                             .child(columns(tr("Cons"), "−", "bad", points(item, "cons", index)?, index)),
                     )
-                    .children(note.map(|note| muted_copy(p, ("proscons-verdict", index), note).mt(px(7.)))),
+                    .children(note.map(|note| muted_inline(p, ("proscons-verdict", index), note).mt(px(7.)))),
             )
         })
         .collect::<Option<Vec<_>>>()?;
@@ -1206,7 +1249,7 @@ pub(super) fn proscons(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &V
         640.,
         div()
             .children(options)
-            .children(verdict.map(|value| muted_copy(p, "proscons-final", trf("Verdict · {value}", &[("value", &value)])).p(px(14.)))),
+            .children(verdict.map(|value| muted_inline(p, "proscons-final", trf("Verdict · {value}", &[("value", &value)])).p(px(14.)))),
     ))
 }
 
@@ -1388,6 +1431,7 @@ pub(super) fn matrix(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vis
         scroll: scroll.clone(),
         cell: row_cell(p, content.text_size(label_size), false)
             .flex_basis(px(label_width)).min_w(px(110.)).max_w(px(190.))
+            .flex().flex_col().justify_center()
             .bg(p.surface).into_any_element(),
     };
     let score_cell = |label: String, n: f64, lead| {
@@ -1470,9 +1514,13 @@ pub(super) fn matrix(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vis
                         }
                         Score::Mark(value, label, kind) => {
                             let (ink, fill) = tone(p, kind);
+                            let label = *label;
                             div()
                                 .id(("score-mark", i * options.len() + j))
-                                .aria_label(*label)
+                                .aria_label(label)
+                                .tooltip(move |window, cx| {
+                                    crate::theme::Tip::new(label).build(window, cx)
+                                })
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1490,12 +1538,17 @@ pub(super) fn matrix(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Vis
                                 .into_any_element()
                         }
                         Score::Text(value) => div()
-                            .child(SelectableText::new(("matrix-text", i * options.len() + j), value.clone()))
+                            .child(inline_text(p, ("matrix-text", i * options.len() + j), value.clone()))
                             .into_any_element(),
                     },
                     best == Some(j),
-                ).min_w(px(124.))
-            })).child(label_cell(muted_copy(p, ("matrix-key", i), if weighted { format!("{name} ×{weight}") } else { name.clone() })))
+                ).min_w(px(124.)).flex().flex_col().justify_center()
+            })).child(label_cell(div().flex().items_center().gap(px(6.))
+                .child(muted_copy(p, ("matrix-key", i), name.clone()).min_w_0().whitespace_normal())
+                .when(weighted, |el| el.child(muted(p, format!("×{weight}"))
+                    .flex_shrink_0()
+                    .id(("matrix-weight", i))
+                    .tooltip(|window, cx| crate::theme::Tip::new(tr("Weight")).build(window, cx))))))
     });
     let body = div().child(header).children(rows).when(show_total, |el| {
         el.child(
@@ -1589,6 +1642,12 @@ pub(super) fn files(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Visu
         add += plus;
         del += minus;
         let (path, inline_line) = crate::conversation::file_location(&path);
+        let video = std::path::Path::new(&path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            // Videos and images open in the system's default player or viewer.
+            .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(),
+                "mp4" | "webm" | "mov" | "mkv" | "png" | "jpg" | "jpeg" | "gif" | "webp"));
         let line = count(&["line"]).map(|n| n as usize).or(inline_line);
         let status = file_status(status);
         let deleted = status.is_some_and(|(_, label, _)| label == "Deleted");
@@ -1620,7 +1679,7 @@ pub(super) fn files(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Visu
                 .focusable()
                 .tab_stop(true)
                 .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(path_tip.clone()).build(window, cx)
+                    crate::theme::Tip::new(path_tip.clone()).build(window, cx)
                 })
                 .py(px(5.))
                 .when(!deleted, |el| {
@@ -1629,11 +1688,20 @@ pub(super) fn files(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Visu
                         .hover(|el| el.bg(p.hover))
                         .on_click(move |_, window, cx| {
                             let _ = desktop.update(cx, |app, cx| {
-                                if app.is_selected(&session_id)
-                                    && !(changed && app.open_latest_file_diff(&path, window, cx))
-                                    && !app.open_file_view(&path, line, window, cx)
-                                {
-                                    app.store.notice = Some("Not in this session's folder".into());
+                                if !app.is_selected(&session_id) {
+                                    return;
+                                }
+                                if video {
+                                    if !app.request(crate::protocol::ClientMessage::OpenLocal {
+                                        session_id: session_id.clone(),
+                                        path: path.clone(),
+                                    }) {
+                                        app.store.notice = Some(tr("Could not open the file").into());
+                                        cx.notify();
+                                    }
+                                } else if !(changed && app.open_latest_file_diff(&path, window, cx))
+                                    && !app.open_file_view(&path, line, window, cx) {
+                                    app.store.notice = Some(tr("Not in this session's folder").into());
                                     cx.notify();
                                 }
                             });
@@ -1655,7 +1723,7 @@ pub(super) fn files(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic: &Visu
                             div()
                                 .w(px(14.))
                                 .text_center()
-                                .text_size(px(11.))
+                                .text_size(ctx.text_scale.reading_size(TypeRole::Caption))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(tone(p, kind).0)
                                 .child(mark)
@@ -1719,7 +1787,7 @@ impl RenderOnce for FilePath {
             name,
             is_dir,
             false,
-            p.appearance != crate::theme::Appearance::Light,
+            !p.appearance.is_light(),
         );
         div()
             .flex_1()
@@ -1736,9 +1804,11 @@ impl RenderOnce for FilePath {
                         .child(format!("{directory}/")),
                 )
             })
+            // The directory gives way first, so the file name stays whole, as on the web.
             .child(
                 div()
-                    .min_w_0()
+                    .flex_shrink_0()
+                    .max_w(gpui::relative(0.85))
                     .truncate()
                     .when(self.deleted, |el| el.line_through())
                     .child(if is_dir {
@@ -1854,7 +1924,7 @@ pub(super) fn beforeafter(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic:
                         muted(p, label.unwrap_or_else(|| fallback.into()))
                             .font_weight(FontWeight::SEMIBOLD),
                     )
-                    .children(lang.map(|lang| muted(p, lang).text_size(px(12.))))
+                    .children(lang.map(|lang| muted(p, lang).text_size(ctx.text_scale.reading_size(TypeRole::Caption))))
             };
             let height = ((a.len().max(b.len()) + 2) as f32 * 20.).clamp(64., 480.);
             return Some(card(
@@ -1872,7 +1942,7 @@ pub(super) fn beforeafter(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic:
                             .child(heading(after_label, tr("After"), after_lang)),
                     )
                     .child(CodeDiff { files, height })
-                    .children(note.map(|note| muted(p, note).p(px(12.)))),
+                    .children(note.map(|note| muted_inline(p, "beforeafter-note", note).p(px(12.)))),
             ));
         }
     }
@@ -1898,7 +1968,7 @@ pub(super) fn beforeafter(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic:
                 div()
                     .flex()
                     .items_start()
-                    .when(code, |el| el.font_family(CODE_FONT).text_size(px(12.)))
+                    .when(code, |el| el.font_family(CODE_FONT).text_size(ctx.text_scale.reading_size(TypeRole::Meta)))
                     .when(changed, |el| el.bg(bg))
                     .child(
                         div()
@@ -1941,7 +2011,7 @@ pub(super) fn beforeafter(data: &Value, ctx: &VisualContext<'_, '_>, diagnostic:
                         true,
                     )),
             )
-            .children(note.map(|note| muted(p, note).p(px(12.)))),
+            .children(note.map(|note| muted_inline(p, "beforeafter-note", note).p(px(12.)))),
     ))
 }
 
@@ -2140,7 +2210,7 @@ impl Node {
             &name,
             self.directory,
             expanded && branch,
-            p.appearance != crate::theme::Appearance::Light,
+            !p.appearance.is_light(),
         );
         let label = format!(
             "{}{name}",
@@ -2173,7 +2243,7 @@ impl Node {
             .when(branch || status_name.is_some(), |row| row.focusable().tab_stop(true))
             .when_some(status_name, |row, status| {
                 row.tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(status).build(window, cx)
+                    crate::theme::Tip::new(status).build(window, cx)
                 })
             })
             .relative()

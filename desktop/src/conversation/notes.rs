@@ -32,17 +32,6 @@ impl Desktop {
         (summary.is_some() || cleanup.is_some()).then_some((selected, group, summary, cleanup))
     }
 
-    /// A group note or handoff card ends the conversation; the shell keeps the heads-up row clear of it.
-    pub(crate) fn has_footer_card(&self) -> bool {
-        self.group_note_parts().is_some()
-            || self
-                .store
-                .current
-                .as_ref()
-                .and_then(|id| self.store.notifications.get(id))
-                .is_some_and(|notices| notices.handoff.is_some())
-    }
-
     pub(super) fn render_group_notes(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
         let (selected, group, summary, cleanup) = self.group_note_parts()?;
         let palette = self.palette;
@@ -53,7 +42,6 @@ impl Desktop {
                 .role(Role::Note)
                 .aria_label(heading)
                 .mx(px(16.))
-                .my(px(4.))
                 .px(px(12.))
                 .py(px(6.))
                 .max_w(px(720.))
@@ -282,7 +270,7 @@ impl Desktop {
                                 .line_height(caption_size * 1.4)
                                 .child(path.clone())
                                 .tooltip(move |window, cx| {
-                                    gpui_component::tooltip::Tooltip::new(path.clone()).build(window, cx)
+                                    crate::theme::Tip::new(path.clone()).build(window, cx)
                                 })
                         })),
                 )

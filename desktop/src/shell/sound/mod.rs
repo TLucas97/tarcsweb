@@ -927,7 +927,26 @@ impl Audio {
     }
 }
 
+thread_local! {
+    // The media review player's own stream: alive while any review sink holds it, reopened on the next play.
+    static REVIEW_STREAM: std::cell::RefCell<std::sync::Weak<OutputStream>> = std::cell::RefCell::new(std::sync::Weak::new());
+}
+
 impl Desktop {
+    pub(crate) fn review_audio_sink(&mut self) -> Option<(Sink, Arc<OutputStream>)> {
+        let stream = REVIEW_STREAM.with(|slot| {
+            if let Some(stream) = slot.borrow().upgrade() {
+                return Some(stream);
+            }
+            let mut stream = OutputStreamBuilder::open_default_stream().ok()?;
+            stream.log_on_drop(false);
+            let stream = Arc::new(stream);
+            *slot.borrow_mut() = Arc::downgrade(&stream);
+            Some(stream)
+        })?;
+        Some((Sink::connect_new(stream.mixer()), stream))
+    }
+
     pub(crate) fn reply_listen(&self, session: &str, reply: &str) -> ReplyListen {
         let Some(recap) = self.audio.recap.as_ref()
             .filter(|recap| recap.session == session && recap.reply == reply)

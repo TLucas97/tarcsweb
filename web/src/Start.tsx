@@ -1,9 +1,11 @@
 import { tr } from './i18n.ts';
 import { Suspense, lazy, useEffect, useState, type KeyboardEvent } from 'react';
 import { folderTabs, setPalette, useStore } from './store.ts';
+import { useAccountPast } from './historyAccount.ts';
 import { openSession, send } from './socket.ts';
 import { newKey, openNew, resumeKey, resumeSession } from './actions.ts';
 import { ProviderTag, GLYPH, Glyph, ago, baseName, tilde } from './bits.tsx';
+import { atBackground, backgroundTitle } from './bgWork.ts';
 import { HistIcon } from './SessionMenu.tsx';
 import { Robot } from './robot.tsx';
 import { HeroRobot } from './robotHero.tsx';
@@ -44,7 +46,7 @@ const ListIcon = () => (
 
 type Kind = 'need' | 'finished' | 'working' | 'agents' | 'idle';
 const kindOf = (r: SessionSummary): Kind =>
-  r.needsYou || r.state === 'waiting' ? 'need' : r.state === 'done' ? 'finished' : r.state === 'working' ? 'working' : r.background ? 'agents' : 'idle';
+  r.needsYou || r.state === 'waiting' ? 'need' : r.state === 'done' ? 'finished' : r.state === 'working' ? 'working' : atBackground(r) ? 'agents' : 'idle';
 // What needs a decision comes first, then fresh results, then running work.
 const RANK: Record<Kind, number> = { need: 0, finished: 1, working: 2, agents: 3, idle: 4 };
 
@@ -56,7 +58,7 @@ function since(ms: number) {
 function stateLabel(r: SessionSummary, k: Kind) {
   if (k === 'need') return tr('Needs you');
   if (k === 'working') return tr('Working');
-  if (k === 'agents') return tr('Agents running');
+  if (k === 'agents') return r.background ? tr('Agents running') : tr('In the background');
   if (k === 'finished') return tr('Finished {time}', { time: since(r.doneAt || r.lastActive) });
   return tr('Idle · {time}', { time: since(r.doneAt || r.lastActive) });
 }
@@ -79,7 +81,7 @@ function Status({ open, connected }: { open: SessionSummary[]; connected: boolea
     <p className="st-status">
       {n.need > 0 && <span className="st-seg need"><Glyph state="waiting" />{tr(n.need === 1 ? '{n} needs you' : '{n} need you', { n: n.need })}</span>}
       {n.working > 0 && <span className="st-seg"><Robot size={GLYPH} state="calm" />{tr('{n} working', { n: n.working })}</span>}
-      {n.agents > 0 && <span className="st-seg"><Robot size={GLYPH} state="calm" />{tr('{n} with agents running', { n: n.agents })}</span>}
+      {n.agents > 0 && <span className="st-seg"><Robot size={GLYPH} state="calm" />{tr('{n} running in the background', { n: n.agents })}</span>}
       {n.finished > 0 && <span className="st-seg"><span className="g dot d"></span>{tr('{n} finished', { n: n.finished })}</span>}
       {n.idle > 0 && <span className="st-seg"><span className="g dot"></span>{tr('{n} idle', { n: n.idle })}</span>}
     </p>
@@ -89,7 +91,7 @@ function Status({ open, connected }: { open: SessionSummary[]; connected: boolea
 // Shown when no session is open: what runs now, where to start, and what to pick up again.
 export function Start() {
   const roster = useStore(folderTabs);
-  const past = useStore((s) => s.past);
+  const past = useAccountPast();
   const pastLoaded = useStore((s) => s.pastLoaded);
   const home = useStore((s) => s.home);
   const connected = useStore((s) => s.connected);
@@ -168,8 +170,8 @@ export function Start() {
               const k = kindOf(r);
               return (
                 <button key={r.id} type="button" className="st-row" data-k={k} title={`${r.name}\n${tilde(r.cwd, home)}`} onClick={() => openSession(r.id)}>
-                  <span className="st-ic"><Glyph state={r.state} background={r.background} /></span>
-                  <span className="st-n"><ProviderTag p={r.provider} />{r.kind === 'commander' ? tr(r.name) : r.name}</span>
+                  <span className="st-ic"><Glyph state={r.state} background={atBackground(r)} bgTitle={backgroundTitle(r)} /></span>
+                  <span className="st-n"><ProviderTag p={r.provider} />{r.name}</span>
                   <span className="st-meta">
                     <span className="st-f">{where(r.cwd)}</span>
                     <span className="st-st">{stateLabel(r, k)}</span>

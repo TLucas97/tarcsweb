@@ -162,9 +162,9 @@ struct Diagram {
 
 impl RenderOnce for Diagram {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let measured = window.use_keyed_state(("diagram-width", self.key), cx, |window, _| {
-            f32::from(window.viewport_size().width).clamp(1., 880.)
-        });
+        let fallback = f32::from(window.viewport_size().width).clamp(1., 880.);
+        let occurrence = self.motion.as_ref().map(|motion| motion.key.clone());
+        let measured = occurrence_state(window, cx, "diagram-width", occurrence, || fallback);
         let width = self.stage.map_or(*measured.read(cx), |stage| f32::from(stage.size.width) - 2.);
         let scale = self.text_scale.multiplier() * self.stage.map_or(1., |stage| stage.scale);
         let label_font = px(12. * scale);
@@ -257,6 +257,25 @@ impl RenderOnce for Diagram {
             scale,
             self.motion.as_ref().map(|motion| motion.progress.clone()).unwrap_or_default(),
         );
+        let outline = window.is_a11y_active().then(|| {
+            div().id("diagram-outline").role(Role::List).aria_label(tr("Diagram outline"))
+                .absolute().size(px(0.)).overflow_hidden()
+                .children(self.graph.iter().enumerate().map(|(i, node)| {
+                    div().id(("outline-node", i)).role(Role::ListItem)
+                        .aria_label(node.name.clone())
+                }))
+                .children(self.links.iter().enumerate().map(|(i, edge)| {
+                    let label = trf("{from} to {to}", &[
+                        ("from", &self.graph[edge.source].name),
+                        ("to", &self.graph[edge.destination].name),
+                    ]);
+                    let label = edge.label.as_ref().map_or_else(
+                        || label.clone(),
+                        |name| format!("{label}{}", trf(" via {label}", &[("label", name)])),
+                    );
+                    div().id(("outline-edge", i)).role(Role::ListItem).aria_label(label)
+                }))
+        });
         let context = BlockContext {
             session_id: &self.session_id,
             desktop: self.desktop,
@@ -273,8 +292,7 @@ impl RenderOnce for Diagram {
                 if next != *measured.read(cx) {
                     let measured = measured.clone();
                     window.on_next_frame(move |window, cx| {
-                        measured.update(cx, |width, _| *width = next);
-                        window.refresh();
+                        update_measurement(&measured, next, window, cx);
                     });
                 }
             })
@@ -283,7 +301,7 @@ impl RenderOnce for Diagram {
                 &VisualContext { block: &context, stage: self.stage, motion: self.motion },
                 tr("Diagram"),
                 f32::from(layout.size.width).max(220.) + 2.,
-                body,
+                div().relative().child(body).children(outline),
             )))
     }
 }

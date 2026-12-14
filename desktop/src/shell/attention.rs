@@ -1,19 +1,19 @@
 use super::Desktop;
-use crate::i18n::trf;
+use crate::i18n::{tr, trf};
 use crate::protocol::{AgentRow, AgentState, SessionSummary};
 use gpui::{Context, Window};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-use notify_rust::{Notification, NotificationResponse};
 use std::collections::{HashMap, HashSet};
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod freedesktop;
+mod jobs;
+pub(super) use jobs::Jobs;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod wayland;
 
+#[cfg(all(unix, not(target_os = "macos")))]
 enum Activation {
     Default,
-    #[cfg(all(unix, not(target_os = "macos")))]
     WithToken(String),
 }
 
@@ -23,6 +23,73 @@ pub(super) enum NoticeTag {
     Batch,
     Link,
     Agent(String),
+    Job(String),
+}
+
+pub(super) const ICON: &[u8] = include_bytes!("../../../src-tauri/icons/32x32.png");
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(super) fn init(_: &Window, cx: &Context<Desktop>) {
+    cx.spawn(async move |_, _| {
+        let result = freedesktop::probe()
+            .await
+            .map_err(|error| error.to_string());
+        super::platform::record("notifications", result);
+    })
+    .detach();
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+struct Pending {
+    id: String,
+    session: String,
+    tag: NoticeTag,
+    row: Option<String>,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn init(window: &Window, cx: &Context<Desktop>) {
+    let desktop = cx.weak_entity();
+    let handle = window.window_handle();
+    cx.on_system_notification_response(move |response, cx| {
+        let _ = handle.update(cx, |_, window, cx| {
+            let _ = desktop.update(cx, |app, cx| {
+                let pending = &mut app.desktop_notices.pending;
+                let Some(index) = pending.iter().position(|p| p.id == response.tag.as_str()) else {
+                    return;
+                };
+                let Some(notice) = pending.remove(index) else {
+                    return;
+                };
+                cx.dismiss_system_notification(&notice.id);
+                raise(window, cx, None);
+                if let Some(row) = notice.row {
+                    app.open_shell_target(notice.session, row, window, cx);
+                } else if !notice.session.is_empty() {
+                    app.open_session(notice.session, window, cx);
+                }
+                cx.notify();
+            });
+        });
+    });
+    #[cfg(target_os = "macos")]
+    let result = objc2_foundation::NSBundle::mainBundle()
+        .bundleIdentifier()
+        .map(|_| ())
+        .ok_or_else(|| "missing app bundle identifier".to_owned());
+    #[cfg(target_os = "macos")]
+    super::platform::record("notifications", result);
+}
+
+pub(super) fn raise(window: &Window, cx: &mut gpui::App, token: Option<String>) {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if token.is_some_and(|token| wayland::activate(window, token).is_some()) {
+        return;
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let _ = token;
+    cx.activate(true);
+    window.activate_window();
 }
 
 #[derive(Default)]
@@ -33,7 +100,11 @@ struct AgentWatch {
 
 #[derive(Default)]
 pub(super) struct DesktopNotices {
+    #[cfg(any(windows, target_os = "macos"))]
+    pending: std::collections::VecDeque<Pending>,
+    #[cfg(all(unix, not(target_os = "macos")))]
     sequence: u64,
+    #[cfg(all(unix, not(target_os = "macos")))]
     open: HashMap<(String, NoticeTag), (u64, async_channel::Sender<()>)>,
     agents: HashMap<String, AgentWatch>,
 }
@@ -41,7 +112,8 @@ pub(super) struct DesktopNotices {
 impl DesktopNotices {
     pub(super) fn clear(&mut self) {
         #[cfg(all(unix, not(target_os = "macos")))]
-        self.open.clear();
+        // Plasma may focus the window before delivering a notification's action.
+        self.open.retain(|(_, tag), _| matches!(tag, NoticeTag::Job(_)));
     }
 
     pub(super) fn retain_sessions(&mut self, roster: &[SessionSummary]) {
@@ -104,74 +176,94 @@ impl DesktopNotices {
         window: &Window,
         cx: &Context<Desktop>,
     ) {
-        self.sequence = self.sequence.wrapping_add(1);
-        let sequence = self.sequence;
-        let (cancel, cancelled) = async_channel::bounded(1);
-        let key = (session.id.clone(), tag);
-        let title = session.name.clone();
-        self.open.insert(key.clone(), (sequence, cancel));
-        cx.spawn_in(window, async move |weak, cx| {
-            #[cfg(all(unix, not(target_os = "macos")))]
-            let activation = freedesktop::show(&title, &body, cancelled)
-                .await
-                .ok()
-                .flatten();
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            let activation = wait_for_notice(&title, &body, cancelled).await;
-            let _ = weak.update_in(cx, |app, window, cx| {
-                if !app
-                    .desktop_notices
-                    .open
-                    .get(&key)
-                    .is_some_and(|(id, _)| *id == sequence)
-                {
-                    return;
-                }
-                app.desktop_notices.open.remove(&key);
-                if let Some(activation) = activation {
-                    let activated = match activation {
-                        Activation::Default => false,
-                        #[cfg(all(unix, not(target_os = "macos")))]
-                        Activation::WithToken(token) => wayland::activate(window, token).is_some(),
-                    };
-                    if !activated {
-                        cx.activate(true);
-                        window.activate_window();
-                    }
-                    app.open_session(key.0, window, cx);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.post(session.id.clone(), session.name.clone(), tag, body, None, window, cx);
     }
-}
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-async fn wait_for_notice(
-    title: &str,
-    body: &str,
-    cancelled: async_channel::Receiver<()>,
-) -> Option<Activation> {
-    let mut notice = Notification::new();
-    notice
-        .appname("tarcsweb")
-        .summary(title)
-        .body(body)
-        .timeout(6000);
-    #[cfg(target_os = "macos")]
-    notice.action("open", crate::i18n::tr("Open session"));
-    let (send, response) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        if let Ok(handle) = notice.show() {
-            let _ = handle.wait_for_response(|reply: &NotificationResponse| {
-                let _ = send.try_send(matches!(
-                    reply,
-                    NotificationResponse::Default | NotificationResponse::Action(_)
-                ));
+    pub(super) fn post(
+        &mut self,
+        session: String,
+        title: String,
+        tag: NoticeTag,
+        body: String,
+        row: Option<String>,
+        window: &Window,
+        cx: &Context<Desktop>,
+    ) {
+        let key = (session, tag);
+        let action = if row.is_some() {
+            tr("Open result")
+        } else if key.0.is_empty() {
+            tr("Show window")
+        } else {
+            tr("Open session")
+        };
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let _ = window;
+            // Native centers report clicks but may never report dismissal.
+            let previous = self
+                .pending
+                .iter()
+                .position(|p| p.session == key.0 && p.tag == key.1);
+            if let Some(index) = previous.or_else(|| (self.pending.len() >= 128).then_some(0))
+                && let Some(old) = self.pending.remove(index)
+            {
+                cx.dismiss_system_notification(&old.id);
+            }
+            let id = format!("gpui-{:016x}", rand::random::<u64>());
+            self.pending.push_back(Pending {
+                id: id.clone(),
+                session: key.0,
+                tag: key.1,
+                row,
+            });
+            cx.show_system_notification(gpui::SystemNotification {
+                tag: id.into(),
+                title: title.into(),
+                body: body.into(),
+                actions: vec![gpui::SystemNotificationAction {
+                    id: "open".into(),
+                    label: action.into(),
+                }],
             });
         }
-    });
-    (response.recv().await.unwrap_or(false) && !cancelled.is_closed())
-        .then_some(Activation::Default)
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            self.sequence = self.sequence.wrapping_add(1);
+            let sequence = self.sequence;
+            let (cancel, cancelled) = async_channel::bounded(1);
+            self.open.insert(key.clone(), (sequence, cancel));
+            cx.spawn_in(window, async move |weak, cx| {
+                let activation = freedesktop::show(&title, &body, action, cancelled)
+                    .await
+                    .ok()
+                    .flatten();
+                let _ = weak.update_in(cx, |app, window, cx| {
+                    if !app
+                        .desktop_notices
+                        .open
+                        .get(&key)
+                        .is_some_and(|(id, _)| *id == sequence)
+                    {
+                        return;
+                    }
+                    app.desktop_notices.open.remove(&key);
+                    if let Some(activation) = activation {
+                        let token = match activation {
+                            Activation::Default => None,
+                            Activation::WithToken(token) => Some(token),
+                        };
+                        raise(window, cx, token);
+                        if let Some(row) = row {
+                            app.open_shell_target(key.0, row, window, cx);
+                        } else if !key.0.is_empty() {
+                            app.open_session(key.0, window, cx);
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
 }

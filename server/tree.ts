@@ -118,6 +118,14 @@ export async function findTree(cwd: string, query: string): Promise<{ paths: str
   }
 }
 const MENTION_MAX = 50;
+const MENTION_VIDEO = /\.(?:mp4|webm|mov|m4v)$/i;
+
+async function withVideoMtime(entry: MentionEntry, full: string): Promise<MentionEntry> {
+  if (entry.dir || !MENTION_VIDEO.test(entry.name)) return entry;
+  const info = await stat(full).catch(() => null);
+  return info?.isFile() ? { ...entry, mtime: info.mtimeMs } : entry;
+}
+
 // Outside git the walk has no .gitignore to drop build output, so these names are left out.
 const BUILD = new Set(['dist', 'build', 'target', 'out', 'coverage', '__pycache__', 'venv']);
 // Folders are not in the file list; derived once per cached list.
@@ -140,7 +148,8 @@ function foldersOf(f: Files) {
 // The @ menu: files and folders of the session folder matching query, ranked like Go to file.
 export async function findMentions(cwd: string, query: string): Promise<{ entries: MentionEntry[]; more: boolean } | { error: string }> {
   try {
-    const f = await filesOf(await realpath(cwd), true);
+    const root = await realpath(cwd);
+    const f = await filesOf(root, true);
     const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
     if (!terms.length) return { entries: [], more: false };
     const built = (p: string) => !f.git && p.split('/').some((s) => BUILD.has(s));
@@ -152,7 +161,9 @@ export async function findMentions(cwd: string, query: string): Promise<{ entrie
       }
     }
     hits.sort((a, b) => a[0] - b[0]);
-    const entries = hits.slice(0, MENTION_MAX).map(([, p, dir]) => ({ name: p.slice(p.lastIndexOf('/') + 1), path: dir ? `${p}/` : p, dir }));
+    const entries = await Promise.all(hits.slice(0, MENTION_MAX).map(([, p, dir]) =>
+      withVideoMtime({ name: p.slice(p.lastIndexOf('/') + 1), path: dir ? p + '/' : p, dir }, join(root, p)),
+    ));
     return { entries, more: hits.length > MENTION_MAX || !f.full };
   } catch (err) {
     return { error: why(err) };
@@ -173,7 +184,7 @@ function mentionBase(root: string, abs: string) {
   return abs.endsWith('/') ? abs : `${abs}/`;
 }
 
-// The @ menu's path mode and the file picker: one folder anywhere, files and folders, names only.
+// The @ menu's path mode and the file picker: one folder anywhere.
 export async function listMentions(cwd: string, input: string): Promise<{ entries: MentionEntry[]; more: boolean; abs: string; base: string } | { error: string }> {
   try {
     const root = await realpath(cwd);
@@ -182,13 +193,20 @@ export async function listMentions(cwd: string, input: string): Promise<{ entrie
     const ents = await readdir(abs, { withFileTypes: true });
     const base = mentionBase(root, abs);
     const entries = await Promise.all(
-      ents.map(async (d): Promise<MentionEntry> => {
-        const dir = d.isSymbolicLink() ? await stat(join(abs, d.name)).then((s) => s.isDirectory(), () => false) : d.isDirectory();
-        return { name: d.name, path: base + d.name + (dir ? '/' : ''), dir };
+      ents.map(async (d) => {
+        const link = d.isSymbolicLink();
+        const target = link ? await stat(join(abs, d.name)).catch(() => null) : null;
+        const dir = target ? target.isDirectory() : d.isDirectory();
+        const entry: MentionEntry = { name: d.name, path: base + d.name + (dir ? '/' : ''), dir };
+        if (target?.isFile() && MENTION_VIDEO.test(d.name)) entry.mtime = target.mtimeMs;
+        return { entry, link };
       }),
     );
-    entries.sort((a, b) => (a.dir === b.dir ? byName(a.name, b.name) : a.dir ? -1 : 1));
-    return { entries: entries.slice(0, LIST_MAX), more: entries.length > LIST_MAX, abs, base };
+    entries.sort(({ entry: a }, { entry: b }) => (a.dir === b.dir ? byName(a.name, b.name) : a.dir ? -1 : 1));
+    const visible = await Promise.all(entries.slice(0, LIST_MAX).map(({ entry, link }) =>
+      link ? entry : withVideoMtime(entry, join(abs, entry.name)),
+    ));
+    return { entries: visible, more: entries.length > LIST_MAX, abs, base };
   } catch (err) {
     return { error: why(err) };
   }

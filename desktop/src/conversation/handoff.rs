@@ -14,6 +14,11 @@ use gpui::{
 use gpui_component::{Disableable as _, Icon};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+thread_local! {
+    // When each handoff card first mounted, keyed by its start; entries older than ten minutes are dropped.
+    static FIRST_SEEN: std::cell::RefCell<std::collections::HashMap<u64, std::time::Instant>> = Default::default();
+}
+
 const STEPS: [(HandoffPhase, &str); 3] = [
     (HandoffPhase::Writing, "Writing handoff"),
     (HandoffPhase::Compacting, "Compacting"),
@@ -27,6 +32,11 @@ impl Desktop {
         let session = self.store.current.as_ref()?;
         let handoff = self.store.notifications.get(session)?.handoff.as_ref()?;
         let live = is_live(handoff);
+        // A finished card past its linger takes no slot, so the footer's gaps never frame an empty box.
+        let linger = if handoff.phase == HandoffPhase::Failed { 20_000. } else { 8_000. };
+        if !live && handoff.ended_at.is_none_or(|end| end + linger <= now_ms()) {
+            return None;
+        }
         Some(HandoffCard {
             session: session.clone(),
             desktop: cx.weak_entity(),
@@ -50,7 +60,7 @@ fn now_ms() -> f64 {
 }
 
 /// Same output as the web's `dur` (Working.tsx): 5s, 2m 05s, 1h 02m.
-fn dur(ms: f64) -> String {
+pub(super) fn dur(ms: f64) -> String {
     let s = (ms / 1000.).floor().max(0.) as u64;
     let m = s / 60;
     if s < 60 {
@@ -435,9 +445,14 @@ impl RenderOnce for HandoffCard {
             .role(Role::Status)
             .aria_label(trf("Context handoff: {phase_name}", &[("phase_name", &phase_name)]))
             .mx(px(16.))
-            .my(px(4.))
             .max_w(px(560.));
-        if cx.reduce_motion() {
+        // The entrance plays once per handoff: a card that remounts after scrolling back appears in place.
+        let first_seen = FIRST_SEEN.with(|seen| {
+            let mut seen = seen.borrow_mut();
+            seen.retain(|_, at: &mut std::time::Instant| at.elapsed() < Duration::from_secs(600));
+            *seen.entry(h.started_at.to_bits()).or_insert_with(std::time::Instant::now)
+        });
+        if cx.reduce_motion() || first_seen.elapsed() > Duration::from_millis(260) {
             outer.child(card).into_any_element()
         } else {
             outer.child(card.with_animation(

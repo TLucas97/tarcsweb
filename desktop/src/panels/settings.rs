@@ -1,11 +1,11 @@
 use crate::i18n::{tr, trf};
 use crate::{
     protocol::{
-        ClientMessage, ConfigLanguage, DockState, LimitKey, PerfProfile, ReplyStyle, SettingsPatch,
+        ClientMessage, ConfigLanguage, DockState, LimitKey, ReplyStyle, SettingsPatch,
         SettingsView,
     },
     shell::{Desktop, SoundBus, WorkSound},
-    theme::{Appearance, CODE_FONT, FONT_CHOICES, FontChoice, Palette, TextScale, TypeRole},
+    theme::{Appearance, backdrop::Backdrop, CODE_FONT, FONT_CHOICES, FontChoice, Palette, TextScale, TypeRole},
 };
 use gpui::{
     AnyElement, AppContext, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement,
@@ -22,9 +22,10 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{cell::Cell, env, fs, path::PathBuf, rc::Rc, time::Instant};
+use std::{cell::Cell, env, fs, path::PathBuf, rc::Rc};
 
 pub(super) mod panes;
+use panes::{Field, Help, caption, list};
 pub(super) mod rebuild;
 
 #[derive(Deserialize, Serialize)]
@@ -34,8 +35,12 @@ pub(crate) struct NativePreferences {
     font: Option<String>,
     message_font: Option<String>,
     size: Option<String>,
-    pub(crate) plain_background: bool,
+    #[serde(alias = "plain_background", deserialize_with = "Backdrop::read")]
+    pub(crate) backdrop: Backdrop,
+    pub(crate) voice_input: bool,
     pub(super) disable_click_ripple: bool,
+    // Swaps the robot above the composer for a trail of the last steps; its sounds keep their own switches.
+    pub(crate) hide_robot: bool,
     reply_style: Option<ReplyStyle>,
     pub(crate) last_session: Option<String>,
     pub(crate) desktop_notifications: bool,
@@ -77,8 +82,10 @@ impl Default for NativePreferences {
             font: None,
             message_font: None,
             size: None,
-            plain_background: false,
+            backdrop: Backdrop::Grid,
+            voice_input: true,
             disable_click_ripple: false,
+            hide_robot: false,
             reply_style: None,
             last_session: None,
             desktop_notifications: true,
@@ -153,6 +160,14 @@ impl NativePreferences {
             Some("light") => Appearance::Light,
             Some("dark") => Appearance::Dark,
             Some("carbon") => Appearance::Carbon,
+            Some("forest") => Appearance::Forest,
+            Some("kanagawa") => Appearance::Kanagawa,
+            Some("flexoki") => Appearance::Flexoki,
+            Some("gruvbox") => Appearance::Gruvbox,
+            Some("nord") => Appearance::Nord,
+            // Retired themes load as Dark.
+            Some("midnight" | "ember") => Appearance::Dark,
+            Some("mist") => Appearance::Mist,
             Some("system") => match window.appearance() {
                 WindowAppearance::Dark | WindowAppearance::VibrantDark => Appearance::Dark,
                 WindowAppearance::Light | WindowAppearance::VibrantLight => Appearance::Light,
@@ -195,63 +210,76 @@ impl NativePreferences {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Pane {
     General,
+    Integrations,
     #[default]
     Appearance,
-    Account,
-    Language,
+    Text,
+    Details,
     NewSessions,
     Context,
-    Notifications,
-    Terminal,
-    FolderMenu,
-    Tour,
+    Helpers,
+    Alerts,
+    Sounds,
+    Voice,
+    Account,
     Usage,
+    Tour,
 }
 
-const PANES: &[(Pane, &str)] = &[
-    (Pane::General, "General"),
-    (Pane::Appearance, "Appearance"),
-    (Pane::Account, "Account"),
-    (Pane::Usage, "Usage"),
-    (Pane::Language, "Language & voice"),
-    (Pane::NewSessions, "New sessions"),
-    (Pane::Context, "Context"),
-    (Pane::Notifications, "Notifications"),
-    (Pane::Terminal, "Terminal sessions"),
-    (Pane::FolderMenu, "Folder menu"),
-    (Pane::Tour, "Tour"),
+struct Section {
+    title: &'static str,
+    tabs: &'static [(Pane, &'static str)],
+}
+
+const PANES: &[Section] = &[
+    Section { title: "General", tabs: &[(Pane::General, "System"), (Pane::Integrations, "Integrations")] },
+    Section { title: "Appearance", tabs: &[(Pane::Appearance, "Theme"), (Pane::Text, "Text"), (Pane::Details, "Details")] },
+    Section { title: "Sessions", tabs: &[(Pane::NewSessions, "New##tab"), (Pane::Context, "Context"), (Pane::Helpers, "Helpers")] },
+    Section { title: "Sound & voice", tabs: &[(Pane::Alerts, "Alerts"), (Pane::Sounds, "Sounds"), (Pane::Voice, "Voice")] },
+    Section { title: "Account", tabs: &[(Pane::Account, "Accounts"), (Pane::Usage, "Usage")] },
+    Section { title: "Tour", tabs: &[(Pane::Tour, "Tour")] },
 ];
 
 impl Pane {
+    fn section(self) -> usize {
+        PANES.iter().position(|s| s.tabs.iter().any(|(tab, _)| *tab == self)).unwrap()
+    }
+
+    pub(super) fn title(self) -> &'static str {
+        tr(PANES[self.section()].title)
+    }
+
+    pub(super) fn tab_title(self) -> &'static str {
+        tr(PANES[self.section()].tabs.iter().find(|(tab, _)| *tab == self).unwrap().1)
+    }
+
     pub(super) fn capture(name: &str) -> Option<Self> {
         Some(match name {
-            "general" => Self::General,
-            "appearance" | "controls" => Self::Appearance,
-            "account" | "account:open" | "account:add" => Self::Account,
-            "language" => Self::Language,
-            "sessions" => Self::NewSessions,
-            "context" => Self::Context,
-            "notifications" | "notifications:phone" => Self::Notifications,
-            "terminal" => Self::Terminal,
-            "folders" => Self::FolderMenu,
+            "general" | "language" | "system" | "general:system" => Self::General,
+            "desktop" | "terminal" | "folders" | "integrations" | "general:integrations" => Self::Integrations,
+            "appearance" | "controls" | "theme" | "appearance:theme" => Self::Appearance,
+            "text" | "appearance:text" => Self::Text,
+            "details" | "appearance:details" => Self::Details,
+            "sessions" | "new" | "sessions:new" => Self::NewSessions,
+            "context" | "sessions:context" => Self::Context,
+            "helpers" | "sessions:helpers" => Self::Helpers,
+            "sound" | "notifications" | "notifications:phone" | "alerts" | "sound:alerts" => Self::Alerts,
+            "sounds" | "sound:sounds" => Self::Sounds,
+            "voice" | "sound:voice" => Self::Voice,
+            "account" | "account:open" | "account:add" | "accounts" | "account:accounts" => Self::Account,
+            "usage" | "account:usage" => Self::Usage,
             "tour" => Self::Tour,
-            "usage" => Self::Usage,
             _ => return None,
         })
     }
 
     fn icon(self) -> gpui_component::Icon {
         let path = match self {
-            Self::General => "M3.8 2.4h6.4a2 2 0 0 1 2 2v5.2a2 2 0 0 1-2 2H3.8a2 2 0 0 1-2-2V4.4a2 2 0 0 1 2-2zM1.8 5h10.4",
-            Self::Usage => "M2.4 11.6h9.2M4.2 9.4V7M7 9.4V3.6M9.8 9.4V5.6",
-            Self::Account => "M7 6.6a2.4 2.4 0 1 0 0-4.8 2.4 2.4 0 0 0 0 4.8zM2.6 12.2c.5-2.4 2.2-3.8 4.4-3.8s3.9 1.4 4.4 3.8",
-            Self::Language => "M7 1.8a5.2 5.2 0 1 0 0 10.4A5.2 5.2 0 0 0 7 1.8zM1.8 7h10.4M7 1.8c1.4 1.5 2.1 3.2 2.1 5.2S8.4 10.7 7 12.2M7 1.8C5.6 3.3 4.9 5 4.9 7s.7 3.7 2.1 5.2",
-            Self::NewSessions => "M4.2 1.8h5.6a2.4 2.4 0 0 1 2.4 2.4v5.6a2.4 2.4 0 0 1-2.4 2.4H4.2a2.4 2.4 0 0 1-2.4-2.4V4.2a2.4 2.4 0 0 1 2.4-2.4zM7 4.6v4.8M4.6 7h4.8",
-            Self::Context => "M7 1.8v3.6M5.2 3.6 7 5.4l1.8-1.8M7 12.2V8.6M5.2 10.4 7 8.6l1.8 1.8M2.4 7h9.2",
-            Self::Notifications => "M3.5 9.6V6.4a3.5 3.5 0 0 1 7 0v3.2l1.1 1.3H2.4zM5.8 12.4h2.4",
-            Self::Terminal => "M3.8 2.4h6.4a2 2 0 0 1 2 2v5.2a2 2 0 0 1-2 2H3.8a2 2 0 0 1-2-2V4.4a2 2 0 0 1 2-2zM4.2 5.6 5.8 7 4.2 8.4M7.4 8.6h2.4",
-            Self::FolderMenu => "M1.8 4.2c0-.8.6-1.4 1.4-1.4h2.4l1.2 1.4h4c.8 0 1.4.6 1.4 1.4v4.8c0 .8-.6 1.4-1.4 1.4H3.2c-.8 0-1.4-.6-1.4-1.4zM5.4 8h3.2M7 6.4v3.2",
-            Self::Appearance => return gpui_component::Icon::empty().data(
+            Self::General | Self::Integrations => "M3.8 2.4h6.4a2 2 0 0 1 2 2v5.2a2 2 0 0 1-2 2H3.8a2 2 0 0 1-2-2V4.4a2 2 0 0 1 2-2zM1.8 5h10.4",
+            Self::Account | Self::Usage => "M7 6.6a2.4 2.4 0 1 0 0-4.8 2.4 2.4 0 0 0 0 4.8zM2.6 12.2c.5-2.4 2.2-3.8 4.4-3.8s3.9 1.4 4.4 3.8",
+            Self::NewSessions | Self::Context | Self::Helpers => "M4.2 1.8h5.6a2.4 2.4 0 0 1 2.4 2.4v5.6a2.4 2.4 0 0 1-2.4 2.4H4.2a2.4 2.4 0 0 1-2.4-2.4V4.2a2.4 2.4 0 0 1 2.4-2.4zM7 4.6v4.8M4.6 7h4.8",
+            Self::Alerts | Self::Sounds | Self::Voice => "M3.5 9.6V6.4a3.5 3.5 0 0 1 7 0v3.2l1.1 1.3H2.4zM5.8 12.4h2.4",
+            Self::Appearance | Self::Text | Self::Details => return gpui_component::Icon::empty().data(
                 br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M7 1.8a5.2 5.2 0 0 1 0 10.4z" fill="currentColor"/></svg>"#),
             Self::Tour => return gpui_component::Icon::empty().data(
                 br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M5.9 4.9v4.2L9.3 7z" fill="currentColor"/></svg>"#),
@@ -266,9 +294,13 @@ pub(super) struct SettingsDialog {
     pub(super) accounts_ui: super::claude_accounts::AccountsUi,
     pane: Pane,
     pane_focus: Vec<FocusHandle>,
+    active_tabs: Vec<Pane>,
+    tab_focus: [FocusHandle; 3],
+    target: Option<Field>,
+    revealed: Rc<Cell<bool>>,
     tour_focus: [FocusHandle; 13],
-    // Theme 0..4, text size 4..8, background 8..10, reply style 10..12: one tab stop per group.
-    tile_focus: [FocusHandle; 12],
+    // Theme, text size, background and reply style each have one tab stop.
+    tile_focus: [FocusHandle; 14 + Backdrop::OPTIONS.len() + 2],
     scrolled_to: Rc<std::cell::RefCell<Option<FocusHandle>>>,
     pane_scroll: gpui::ScrollHandle,
     pane_changed: Option<std::time::Instant>,
@@ -276,27 +308,10 @@ pub(super) struct SettingsDialog {
     pub(super) folder_wanted: Option<bool>,
     pub(super) sign_out_account: Option<&'static str>,
     pub(super) sign_out_cancel: FocusHandle,
-    opened: Rc<Cell<Option<Instant>>>,
     work_volume: Entity<SliderState>,
     voice_volume: Entity<SliderState>,
     desktop_updates: rebuild::DesktopUpdates,
 }
-
-pub(super) struct SettingsScrim {
-    opened: Rc<Cell<Option<Instant>>>,
-    closing: Option<Instant>,
-    strength: f32,
-}
-
-pub(super) fn start_dialog_clock(opened: Rc<Cell<Option<Instant>>>, window: &Window) {
-    window.on_next_frame(move |window, _| {
-        opened.set(Some(Instant::now()));
-        window.refresh();
-    });
-}
-
-const SETTINGS_MOTION_MS: f32 = 240.;
-const SETTINGS_SCRIM_MS: f32 = 180.;
 
 fn setting_meta_size() -> gpui::Pixels {
     px(13.)
@@ -304,6 +319,13 @@ fn setting_meta_size() -> gpui::Pixels {
 
 impl Desktop {
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_at(None, window, cx);
+    }
+
+    pub(super) fn open_settings_at(&mut self, field: Option<Field>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = field {
+            self.panel_ui.settings_pane.set(field.pane);
+        }
         #[cfg(target_os = "linux")]
         self.refresh_rebuild_info(cx);
         self.close_chrome_menu(window, cx);
@@ -337,10 +359,10 @@ impl Desktop {
         });
         let capture_phone =
             env::var("TARCSWEB_GPUI_OPEN").as_deref() == Ok("settings:notifications:phone");
-        let opened = self.begin_dialog_scrim(0.14, cx);
+        self.begin_dialog_scrim(0.14, cx);
         let view = cx.new(|cx: &mut Context<SettingsDialog>| {
             cx.observe(&desktop, move |view, desktop, cx| {
-                if capture_phone && view.pane == Pane::Notifications {
+                if capture_phone && view.pane == Pane::Alerts {
                     view.pane_scroll.scroll_to_bottom();
                 }
                 if view.folder_wanted.is_some()
@@ -348,7 +370,7 @@ impl Desktop {
                 {
                     view.folder_wanted = None;
                 }
-                if view.pane == Pane::General {
+                if view.pane == Pane::Integrations {
                     view.connect_desktop_updates(cx);
                 }
                 cx.notify();
@@ -404,22 +426,38 @@ impl Desktop {
             ) {
                 pane_scroll.scroll_to_bottom();
             }
+            if field.is_some() {
+                cx.spawn(async move |view, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(1600)).await;
+                    let _ = view.update(cx, |view, cx| {
+                        view.target = None;
+                        cx.notify();
+                    });
+                }).detach();
+            }
             SettingsDialog {
                 desktop,
                 login_code,
                 accounts_ui: super::claude_accounts::AccountsUi::new(self.panel_ui.account_wanted.take(), window, cx),
                 pane: self.panel_ui.settings_pane.get(),
+                active_tabs: PANES.iter().map(|s| s.tabs[0].0).collect(),
+                tab_focus: std::array::from_fn(|_| cx.focus_handle()),
+                target: field,
+                revealed: Rc::default(),
                 pane_focus,
                 tour_focus: std::array::from_fn(|_| cx.focus_handle()),
                 tile_focus: std::array::from_fn(|_| cx.focus_handle()),
                 scrolled_to: Rc::default(),
                 pane_scroll,
                 pane_changed: None,
-                provider: crate::protocol::Provider::Claude,
+                provider: if field == Some(Field::SPEED) {
+                    crate::protocol::Provider::Codex
+                } else {
+                    crate::protocol::Provider::Claude
+                },
                 folder_wanted: None,
                 sign_out_account: None,
                 sign_out_cancel: cx.focus_handle(),
-                opened: opened.clone(),
                 work_volume,
                 voice_volume,
                 desktop_updates: rebuild::DesktopUpdates::default(),
@@ -435,7 +473,7 @@ impl Desktop {
                 window.defer(cx, move |_, cx| {
                     let _ = capture.update(cx, |view, cx| {
                         if hook == "settings:pane-switch" {
-                            view.switch_pane(Pane::Language, cx);
+                            view.switch_pane(Pane::General, cx);
                         } else {
                             view.desktop.update(cx, |app, cx| {
                                 app.panel_ui.preferences.disable_click_ripple = !app.panel_ui.preferences.disable_click_ripple;
@@ -446,10 +484,7 @@ impl Desktop {
                 });
             });
         }
-        if matches!(
-            self.panel_ui.settings_pane.get(),
-            Pane::General | Pane::Account | Pane::Language | Pane::NewSessions | Pane::Context | Pane::Terminal | Pane::FolderMenu | Pane::Usage
-        ) {
+        if !matches!(self.panel_ui.settings_pane.get(), Pane::Appearance | Pane::Text | Pane::Details | Pane::Tour | Pane::Alerts | Pane::Sounds) {
             let view = view.clone();
             window.defer(cx, move |_, cx| {
                 view.update(cx, |view, cx| view.request_pane_data(cx))
@@ -457,69 +492,28 @@ impl Desktop {
         }
         window.open_dialog(cx, move |dialog, window, cx| {
             if first_render.replace(false) {
-                start_dialog_clock(opened.clone(), window);
                 let pane = view.read(cx);
-                if let Some(index) = PANES.iter().position(|(id, _)| *id == pane.pane) {
-                    pane.pane_focus[index].clone().focus(window, cx);
-                }
+                pane.pane_focus[pane.pane.section()].clone().focus(window, cx);
             }
-            let expansion = settings_overshoot(opened.get(), cx);
-            if expansion > 0. {
-                window.request_animation_frame();
-            }
-            dialog
-                .entrance(gpui_component::dialog::DialogEntrance::None)
+            crate::theme::dialog::present(dialog, window, cx)
                 .close_button(false)
                 .p(px(0.))
                 .rounded(px(16.))
                 .border_color(view.read(cx).desktop.read(cx).palette.line)
-                .centered()
-                .width(px(800. + 50. * expansion).min(window.viewport_size().width - px(32.)))
+                .width(px(1040.).min(window.viewport_size().width - px(32.)))
                 .child(view.clone())
         });
         cx.notify();
     }
 
-    pub(crate) fn begin_dialog_scrim(&mut self, strength: f32, cx: &mut Context<Self>) -> Rc<Cell<Option<Instant>>> {
-        let opened = Rc::new(Cell::new(None));
-        self.panel_ui.settings_scrim = Some(SettingsScrim { opened: opened.clone(), closing: None, strength });
-        Theme::update(cx, |theme| {
-            theme.colors.overlay = gpui::black().opacity(0.);
-        });
-        opened
+    pub(crate) fn begin_dialog_scrim(&mut self, strength: f32, cx: &mut Context<Self>) {
+        crate::theme::dialog::scrim_strength(strength, cx);
     }
 
     pub(crate) fn render_settings_scrim(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let still_open = self.panel_ui.settings_scrim.is_some() && window.has_active_dialog(cx);
-        let motion = self.panel_ui.settings_scrim.as_mut()?;
-        let reduced = cx.reduce_motion();
-        let duration = if motion.strength == 0.10 { 0. } else { SETTINGS_SCRIM_MS };
-        let opening = |ms: f32| {
-            if duration == 0. { 1. } else { crate::dock::css_out((ms / duration).min(1.)) }
-        };
-        let opened = motion.opened.get()?;
-        let elapsed = opened.elapsed().as_secs_f32() * 1000.;
-        let progress = if still_open {
-            if reduced { 1. } else { opening(elapsed) }
-        } else {
-            let now = std::time::Instant::now();
-            let closing = *motion.closing.get_or_insert(now);
-            let elapsed = closing.elapsed().as_secs_f32() * 1000.;
-            if reduced || elapsed >= duration {
-                self.panel_ui.settings_scrim = None;
-                let color = self.chrome_scrim(0.14);
-                cx.defer(move |cx| Theme::update(cx, |theme| {
-                    if theme.colors.overlay.a == 0. { theme.colors.overlay = color; }
-                }));
-                return None;
-            }
-            let from = opening(closing.duration_since(opened).as_secs_f32() * 1000.);
-            from * (1. - crate::dock::css_ease((elapsed / duration).min(1.)))
-        };
-        if !still_open || !reduced && elapsed < duration {
-            window.request_animation_frame();
-        }
-        let strength = motion.strength;
+        let open = window.has_active_dialog(cx);
+        let rest = self.chrome_scrim(0.14);
+        let (progress, strength) = crate::theme::dialog::scrim_frame(open, rest, window, cx)?;
         let color = if self.palette.appearance == Appearance::Dark {
             gpui::black().opacity(0.375)
         } else {
@@ -535,9 +529,10 @@ impl Desktop {
         self.palette.install(window, cx);
         let font = prefs.app_font();
         let overlay = self.chrome_scrim(0.14);
+        let resting = !crate::theme::dialog::scrim_active(cx);
         Theme::update(cx, |theme| {
             theme.font_family = font;
-            if self.panel_ui.settings_scrim.is_none() {
+            if resting {
                 theme.colors.overlay = overlay;
             }
         });
@@ -612,19 +607,16 @@ impl Desktop {
         let enabled = settings.is_some_and(|s| !s.link_relay_forced.unwrap_or(false))
             && self.store.connected() && self.stress.is_none() && self.panel_ui.settings_request.is_none();
         Some(div().flex().flex_col().gap(px(8.))
-            .child(div().text_size(self.text_scale.size(TypeRole::Body)).child(tr("Link relay")))
+            .child(div().text_size(self.text_scale.size(TypeRole::Body)).child(tr(Field::RELAY.label)))
             .child(div().flex().items_center().gap(px(8.))
-                .child(div().flex_1().min_w_0().child(Input::new(input).w_full().readonly(!enabled).aria_label(tr("Link relay"))))
+                .child(div().flex_1().min_w_0().child(Input::new(input).w_full().readonly(!enabled).aria_label(tr(Field::RELAY.label))))
                 .child(Button::new("save-link-relay").primary().child(tr("Save"))
                     .disabled(!enabled || input.read(cx).value().trim() == relay)
                     .on_click(save))))
     }
 
     // Saves the view engine and opens it; the server answers with engine-switch-result.
-    fn switch_engine(&mut self, value: Value, cx: &mut Context<Self>) {
-        let Ok(mode) = serde_json::from_value::<crate::protocol::OpenMode>(value) else {
-            return;
-        };
+    fn switch_engine(&mut self, mode: crate::protocol::OpenMode, cx: &mut Context<Self>) {
         if self.stress.is_some() || self.panel_ui.settings_request.is_some() {
             return;
         }
@@ -684,14 +676,6 @@ impl Desktop {
     }
 }
 
-fn settings_overshoot(opened: Option<Instant>, cx: &gpui::App) -> f32 {
-    if cx.reduce_motion() {
-        return 0.;
-    }
-    let elapsed = opened.map_or(0., |instant| instant.elapsed().as_secs_f32() * 1000.);
-    1. - crate::dock::css_out((elapsed / SETTINGS_MOTION_MS).min(1.))
-}
-
 impl Render for SettingsDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_accounts(window, cx);
@@ -705,16 +689,10 @@ impl Render for SettingsDialog {
             window.request_animation_frame();
         }
         let progress = crate::dock::css_out(progress);
-        let title = tr(PANES
-            .iter()
-            .find(|(pane, _)| *pane == self.pane)
-            .map_or("Settings", |(_, label)| *label));
-        // Narrow panes need more room for wrapped subtitles.
-        let compact_header = window.viewport_size().width >= px(800. + 32.)
-            && matches!(
-                self.pane,
-                Pane::Appearance | Pane::NewSessions | Pane::Context | Pane::Notifications
-            );
+        let title = self.pane.title();
+        let section = self.pane.section();
+        let tabs = PANES[section].tabs;
+        self.active_tabs[section] = self.pane;
         div()
             .id("settings")
             .role(Role::Group)
@@ -723,92 +701,80 @@ impl Render for SettingsDialog {
             .flex()
             .relative()
             // Follows the screen up to 900px, so tall screens show whole panes instead of a cut list.
-            .h(px(900. + 44. * settings_overshoot(self.opened.get(), cx)).min(window.viewport_size().height - px(96.)))
+            .h(px(900.).min(window.viewport_size().height - px(96.)))
             .font_family(app.panel_ui.preferences.app_font())
             .child(
                 div()
-                    .id("settings-panes")
-                    .role(Role::TabList)
-                    .aria_label(tr("Settings panes"))
-                    .w(px(212.))
+                    .w(px(200.))
                     .px(px(12.))
-                    .py(px(18.))
+                    .py(px(20.))
                     .bg(p.bg)
+                    .rounded_l(px(15.))
                     .border_r_1()
                     .border_color(p.line)
                     .flex_none()
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .overflow_y_scroll()
-                    .child(
-                        div()
-                            .px(px(10.))
-                            .mb(px(10.))
-                            .text_size(px(16.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(tr("Settings")),
-                    )
-                    .children(PANES.iter().enumerate().map(|(index, (pane, label))| {
-                        let pane = *pane;
-                        let selected = self.pane == pane;
-                        div()
-                            .id(*label)
-                            .role(Role::Tab)
-                            .aria_label(tr(label))
-                            .aria_selected(selected)
-                            .track_focus(&self.pane_focus[index])
-                            .tab_stop(true)
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(9.))
-                            .text_size(px(14.))
-                            .text_color(if selected { p.ink } else { p.muted })
-                            .px(px(8.))
-                            .h(px(36.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(if selected {
-                                p.line2
-                            } else {
-                                p.line.opacity(0.)
-                            })
-                            .when(selected, |row| row.bg(p.surface).shadow_sm())
-                            .hover(|row| row.bg(p.hover))
-                            .focus_visible(|row| row.border_1().border_color(p.accent))
-                            .child(
-                                div()
-                                    .text_color(if selected { p.accent } else { p.appearance.color("--decor").unwrap_or(p.muted) })
-                                    .child(
-                                        pane.icon().size(px(16.)),
-                                    ),
-                            )
-                            .child(tr(label))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.switch_pane(pane, cx);
-                            }))
-                            .on_action(cx.listener(move |view, _: &gpui_component::dialog::Confirm, _, cx| {
-                                view.switch_pane(pane, cx);
-                                cx.stop_propagation();
-                            }))
-                            .on_key_down(cx.listener(
-                                move |view, event: &gpui::KeyDownEvent, window, cx| {
-                                    let delta = match event.keystroke.key.as_str() {
-                                        "up" | "left" => -1,
-                                        "down" | "right" => 1,
-                                        _ => return,
-                                    };
-                                    let next = (index as isize + delta)
-                                        .rem_euclid(PANES.len() as isize)
-                                        as usize;
-                                    view.pane_focus[next].focus(window, cx);
-                                    view.switch_pane(PANES[next].0, cx);
+                    .child(div()
+                        .id("settings-panes")
+                        .role(Role::TabList)
+                        .aria_label(tr("Settings panes"))
+                        .flex().flex_col().flex_1().min_h_0().gap(px(2.))
+                        .overflow_y_scroll()
+                        .children(PANES.iter().enumerate().map(|(index, item)| {
+                            let pane = self.active_tabs[index];
+                            let selected = section == index;
+                            let label = tr(item.title);
+                            div()
+                                .id(item.title)
+                                .role(Role::Tab)
+                                .aria_label(label)
+                                .aria_selected(selected)
+                                .track_focus(&self.pane_focus[index].clone().tab_stop(selected))
+                                .cursor_pointer()
+                                .flex().items_center().flex_none().h(px(36.))
+                                .px(px(10.)).gap(px(10.)).rounded(px(9.))
+                                .text_size(px(14.)).text_color(if selected { p.ink } else { p.muted })
+                                .when(selected, |row| row.bg(p.soft))
+                                .hover(|row| row.bg(p.hover))
+                                .focus_visible(|row| row.shadow(Self::focus_ring(p)))
+                                .child(pane.icon().size(px(16.)))
+                                .child(label)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.pane_focus[index].focus(window, cx);
+                                    view.switch_pane(pane, cx);
+                                }))
+                                .on_action(cx.listener(move |view, _: &gpui_component::dialog::Confirm, _, cx| {
+                                    view.switch_pane(pane, cx);
                                     cx.stop_propagation();
-                                    cx.notify();
-                                },
-                            ))
-                    })),
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |view, event: &gpui::KeyDownEvent, window, cx| {
+                                        let next = match event.keystroke.key.as_str() {
+                                            "up" | "left" => (index + PANES.len() - 1) % PANES.len(),
+                                            "down" | "right" => (index + 1) % PANES.len(),
+                                            "home" => 0,
+                                            "end" => PANES.len() - 1,
+                                            _ => return,
+                                        };
+                                        view.pane_focus[next].focus(window, cx);
+                                        view.switch_pane(view.active_tabs[next], cx);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    },
+                                ))
+                        })))
+                    .child(div().my(px(6.)).h(px(1.)).bg(p.line))
+                    .child(Button::new("settings-quit").cursor_pointer()
+                        .ghost().w_full().h(px(36.)).rounded(px(9.)).px(px(10.)).justify_start().gap(px(10.)).text_color(p.muted)
+                        .child(crate::dock::path_icon(14, "M7 1.8v4.7M4.3 3.4a4.4 4.4 0 1 0 5.4 0").size(px(16.)))
+                        .child(div().flex_1().min_w_0().text_size(px(14.)).child(tr("Quit tarcsweb…")))
+                        .tooltip(tr("Quit tarcsweb…")).accessibility_label(tr("Quit tarcsweb…"))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            window.close_dialog(cx);
+                            view.desktop.update(cx, |app, cx| app.confirm_quit(window, cx));
+                        }))),
             )
             .child(
                 div()
@@ -816,95 +782,69 @@ impl Render for SettingsDialog {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
+                    // GPUI clips children to a rectangle, so each filled layer follows the dialog's 16px corner inside its 1px border.
                     .bg(p.surface)
+                    .rounded_r(px(15.))
+                    .child(div().flex_none().px(px(34.)).pt(px(28.)).relative()
+                        .child(div().absolute().bottom_0().left_0().right_0().h(px(1.)).bg(p.line))
+                        .child(div().flex().items_center().min_h(px(30.)).gap(px(12.)).pr(px(36.)).mb(px(16.))
+                            .child(div().flex_1().min_w_0().flex().child(match self.where_saved(app) {
+                                Some(saved) => Help { palette: p, label: title, hint: saved.into(), heading: Some(22.) }.into_any_element(),
+                                None => div().text_size(px(22.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title).into_any_element(),
+                            }))
+                            .children(app.panel_ui.settings_request.is_some().then(|| tr("Saving…").to_owned())
+                                .or_else(|| app.panel_ui.settings_result.clone()).map(|text| {
+                                    div().id("settings-status").role(Role::Status).text_size(px(13.)).text_color(p.muted).child(text)
+                                }))
+                            .when(self.pane == Pane::Tour, |head| head.child(self.start_tour(app))))
+                        .when(tabs.len() > 1, |head| head.child(
+                            div().id("settings-tabs").role(Role::TabList).aria_label(title)
+                                .flex().gap(px(22.)).children(tabs.iter().enumerate().map(|(index, &(pane, name))| {
+                                    let selected = pane == self.pane;
+                                    div().id(("settings-tab", index)).role(Role::Tab)
+                                        .aria_label(tr(name)).aria_selected(selected)
+                                        .track_focus(&self.tab_focus[index].clone().tab_stop(selected))
+                                        .cursor_pointer().px(px(2.)).pb(px(11.)).text_size(px(14.)).line_height(px(20.))
+                                        .text_color(if selected { p.ink } else { p.muted })
+                                        .border_b_2().border_color(if selected { p.accent } else { p.line.opacity(0.) })
+                                        .hover(|tab| tab.text_color(p.ink))
+                                        .focus_visible(|tab| tab.shadow(Self::focus_ring(p)))
+                                        .child(tr(name))
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.tab_focus[index].focus(window, cx);
+                                            view.switch_pane(pane, cx);
+                                        }))
+                                        .on_key_down(cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                                            let next = match event.keystroke.key.as_str() {
+                                                "left" => (index + tabs.len() - 1) % tabs.len(),
+                                                "right" => (index + 1) % tabs.len(),
+                                                "home" => 0,
+                                                "end" => tabs.len() - 1,
+                                                _ => return,
+                                            };
+                                            view.tab_focus[next].focus(window, cx);
+                                            view.switch_pane(tabs[next].0, cx);
+                                            cx.stop_propagation();
+                                        }))
+                                }))
+                        )))
                     .child(div().relative().flex().flex_col().flex_1().min_h_0().child(
                         div()
                             .id("settings-main")
                             .role(Role::TabPanel)
-                            .aria_label(title)
+                            .aria_label(self.pane.tab_title())
                             .flex_1()
                             .min_h_0()
                             .min_w_0()
                             .bg(p.surface)
+                            .rounded_r(px(15.))
                             .relative().top(px(3. * (1. - progress))).opacity(progress)
                             .track_scroll(&self.pane_scroll)
                             .overflow_y_scroll()
-                            .px(px(27.))
-                            .pt(px(20.))
-                            .pb(px(22.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .when(compact_header, |head| head.h(px(38.)))
-                                    .gap(px(12.))
-                                    .pr(px(36.))
-                                    .mb(px(18.))
-                                    .child(
-                                        div()
-                                            .size(px(38.))
-                                            .flex_none()
-                                            .rounded(px(10.))
-                                            .bg(p.accent.opacity(0.12))
-                                            .text_color(p.accent_text)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                self.pane.icon().size(px(16.)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .max_w(px(560.))
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .id("settings-heading")
-                                                    .role(Role::Heading)
-                                                    .aria_label(title)
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_size(
-                                                        app.text_scale.size(TypeRole::Heading) / 0.9,
-                                                    )
-                                                    .line_height(px(22.))
-                                                    .child(title),
-                                            )
-                                            .children(self.pane.subtitle().map(|subtitle| {
-                                                    div()
-                                                        .mt(px(1.))
-                                                        .text_size(
-                                                            setting_meta_size(),
-                                                        )
-                                                        .line_height(px(19.))
-                                                        .whitespace_normal()
-                                                        .text_color(p.muted)
-                                                        .child(subtitle)
-                                            })),
-                                    )
-                                    .children(
-                                        app.panel_ui
-                                            .settings_request
-                                            .is_some()
-                                            .then(|| tr("Saving…").to_owned())
-                                            .or_else(|| app.panel_ui.settings_result.clone())
-                                            .map(|text| {
-                                                div()
-                                                    .id("settings-status")
-                                                    .role(Role::Status)
-                                                    .text_size(app.text_scale.size(TypeRole::Meta))
-                                                    .text_color(p.muted)
-                                                    .child(text)
-                                            }),
-                                    )
-                                    .when(self.pane == Pane::Tour, |head| head.child(self.start_tour(app))),
-                            )
+                            .px(px(34.)).py(px(24.))
                             .child(self.render_pane(app, window, cx)),
-                    ).child(crate::dock::menu_bottom_fade(self.pane_scroll.clone(), p.surface, 32.)))
-                    .child(self.footer(app)),
+                    ).child(div().absolute().bottom_0().left_0().right(px(16.)).h(px(32.))
+                        .child(crate::dock::menu_bottom_fade(self.pane_scroll.clone(), p.surface, 32.)))),
             )
             .child(Button::new("close-settings").cursor_pointer()
                 .ghost().size(px(30.)).absolute().top(px(14.)).right(px(14.))
@@ -920,19 +860,20 @@ impl SettingsDialog {
         if self.pane == pane {
             return;
         }
-        if self.pane == Pane::Notifications {
+        if self.pane == Pane::Sounds {
             self.desktop
                 .update(cx, |app, cx| app.stop_sound_preview(cx));
         }
-        if self.pane == Pane::Language {
+        if self.pane == Pane::Voice {
             self.desktop.update(cx, |app, cx| app.cancel_call_voice_preview(cx));
         }
-        if matches!(self.pane, Pane::Terminal | Pane::FolderMenu) {
+        if self.pane == Pane::Integrations {
             self.folder_wanted = None;
             self.desktop.update(cx, |app, _| app.panel_ui.integrations.clear_preview());
         }
         self.sign_out_account = None;
         self.accounts_ui.reset();
+        self.target = None;
         self.pane = pane;
         self.pane_changed = Some(std::time::Instant::now());
         self.pane_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -943,8 +884,8 @@ impl SettingsDialog {
     fn sound_volume(&self, bus: SoundBus, app: &Desktop, cx: &Context<Self>) -> impl IntoElement {
         let enabled = app.stress.is_none() && !app.lite_mode();
         let (label, slider, id) = match bus {
-            SoundBus::Work => (tr("Work sound volume"), &self.work_volume, "work-sound-preview"),
-            SoundBus::Voice => (tr("Voice volume"), &self.voice_volume, "voice-sound-preview"),
+            SoundBus::Work => (tr(Field::WORK_VOLUME.label), &self.work_volume, "work-sound-preview"),
+            SoundBus::Voice => (tr(Field::VOICE_VOLUME.label), &self.voice_volume, "voice-sound-preview"),
         };
         let SliderValue::Single(volume) = slider.read(cx).value() else {
             unreachable!()
@@ -952,17 +893,7 @@ impl SettingsDialog {
         let playing = app.previewing_sound(bus, None);
         div()
             .flex()
-            .flex_col()
-            .gap(px(9.))
-            .child(self.field(
-                app,
-                label,
-                if bus == SoundBus::Voice {
-                    tr("Also sets voice recaps and sound effects.")
-                } else {
-                    ""
-                },
-            ))
+            .items_center()
             .child(
                 div()
                     .flex()
@@ -973,6 +904,9 @@ impl SettingsDialog {
                             .id((id, 0usize))
                             .role(Role::Group)
                             .aria_label(trf("Adjust {label}", &[("label", &label)]))
+                            .when(bus == SoundBus::Voice, |row| row
+                                .aria_description(tr("Also sets voice recaps and sound effects."))
+                                .tooltip(|window, cx| crate::theme::Tip::new(tr("Also sets voice recaps and sound effects.")).build(window, cx)))
                             .rounded(px(5.))
                             .when(enabled, |row| {
                                 let slider = slider.clone();
@@ -1046,62 +980,29 @@ impl SettingsDialog {
             )
     }
 
-    fn field(&self, app: &Desktop, label: &'static str, hint: &'static str) -> gpui::Div {
-        div()
-            .flex()
-            .flex_wrap()
-            .items_baseline()
-            .gap_x(px(10.))
-            .gap_y(px(2.))
-            .child(
-                div()
-                    .text_size(app.text_scale.size(TypeRole::Body) / 0.9)
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child(label),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .max_w_full()
-                    .text_size(app.text_scale.size(TypeRole::Meta))
-                    .text_color(app.palette.muted)
-                    .child(hint),
-            )
-    }
-
-    fn background_tiles(&self, app: &Desktop, lite: bool) -> impl IntoElement {
+    fn background_tiles(&self, app: &Desktop) -> impl IntoElement {
         let p = app.palette;
-        let plain = app.panel_ui.preferences.plain_background;
-        let enabled = app.stress.is_none() && !lite;
+        let carbon = p.appearance == Appearance::Carbon;
+        let base = app.stress.is_none();
+        let allowed = move |kind: Backdrop| base && !(carbon && kind == Backdrop::Grid);
         let desktop = self.desktop.downgrade();
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(self.field(
-                app,
-                tr("Background"),
-                match (lite, plain) {
-                    (true, true) => tr("Off in Lite"),
-                    (true, false) => tr("A still grid in Lite."),
-                    (_, true) => tr("Just the theme color. Nothing runs behind the app."),
-                    _ => tr("A faint grid that lights up under the mouse."),
-                },
-            ))
             .child(
-                div().flex().gap(px(10.)).children(
-                    [("Animated grid", false), ("Plain", true)]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (name, plain))| {
+                div().grid().grid_cols(3).gap(px(10.)).children(
+                    Backdrop::OPTIONS.into_iter().enumerate().map(|(index, (kind, name, tip))| {
                             let desktop = desktop.clone();
-                            let selected = app.panel_ui.preferences.plain_background == plain;
-                            let handles = self.tile_focus[8..10].to_vec();
+                            let enabled = allowed(kind);
+                            let selected = app.panel_ui.preferences.backdrop == kind;
+                            let help = tr(tip);
+                            let handles = self.tile_focus[14..14 + Backdrop::OPTIONS.len()].to_vec();
                             let focus = handles[index].clone().tab_stop(selected);
                             let pick: Rc<dyn Fn(usize, &mut Window, &mut gpui::App)> = Rc::new(move |index, _, cx| {
-                                if enabled {
+                                if allowed(Backdrop::OPTIONS[index].0) {
                                     let _ = desktop.update(cx, |app, cx| {
-                                        app.panel_ui.preferences.plain_background = index == 1;
+                                        app.panel_ui.preferences.backdrop = Backdrop::OPTIONS[index].0;
                                         app.save_native_preferences();
                                         cx.notify();
                                     });
@@ -1110,6 +1011,8 @@ impl SettingsDialog {
                             div()
                                 .id(name)
                                 .role(Role::RadioButton)
+                                .aria_description(help)
+                                .tooltip(move |window, cx| crate::theme::Tip::new(help).build(window, cx))
                                 .aria_toggled(if selected {
                                     gpui::Toggled::True
                                 } else {
@@ -1123,7 +1026,7 @@ impl SettingsDialog {
                                 .relative()
                                 .child(self.in_view(&focus))
                                 .aria_label(trf("{name} background", &[("name", &tr(name))]))
-                                .flex_1()
+                                .min_w_0()
                                 .border_1()
                                 .border_color(if selected { p.accent } else { p.line })
                                 .when(selected, |tile| {
@@ -1132,8 +1035,8 @@ impl SettingsDialog {
                                 })
                                 .when(!enabled, |tile| tile.opacity(0.45))
                                 .rounded(px(12.))
-                                .bg(p.surface)
-                                .p(px(5.))
+                                .bg(p.soft)
+                                .p(px(5.)).pb(px(9.))
                                 .when(enabled, |tile| tile.cursor_pointer())
                                 .child(
                                     div()
@@ -1142,18 +1045,16 @@ impl SettingsDialog {
                                         .h(px(54.))
                                         .rounded(px(8.))
                                         .bg(p.bg)
-                                        .when(!plain, |preview| {
-                                            preview.child(background_grid(p, 12))
-                                        }),
+                                        .child(BackdropPreview { kind, palette: p }),
                                 )
                                 .child(
                                     div()
                                         .flex()
                                         .justify_between()
-                                        .px(px(4.))
-                                        .py(px(5.))
-                                        .text_size(app.text_scale.size(TypeRole::Body) / 0.9)
-                                        .text_color(if selected { p.ink } else { p.muted })
+                                        .px(px(6.))
+                                        .pt(px(8.)).items_center()
+                                        .text_size(px(13.5)).line_height(px(18.))
+                                        .text_color(p.ink)
                                         .child(tr(name))
                                         .child(Self::tile_badge(p, selected)),
                                 )
@@ -1196,8 +1097,6 @@ impl SettingsDialog {
             on,
             enabled,
             palette: app.palette,
-            body: app.text_scale.size(TypeRole::Body) / 0.9,
-            meta: setting_meta_size(),
             flip: Rc::new(flip),
             scroll: self.pane_scroll.clone(),
             scrolled_to: self.scrolled_to.clone(),
@@ -1244,14 +1143,7 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .gap(px(9.))
-            .child(self.field(
-                app,
-                tr("Replies"),
-                match style {
-                    ReplyStyle::Summary => tr("Full answers, with a TL;DR on top of long ones."),
-                    _ => tr("Short answers. Click an underlined phrase to grow it in place."),
-                },
-            ))
+
             .child(
                 div()
                     .id("reply-style")
@@ -1261,7 +1153,7 @@ impl SettingsDialog {
                     .gap(px(2.))
                     .p(px(3.))
                     .rounded(px(10.))
-                    .bg(p.soft)
+                    .bg(p.hover)
                     .self_start()
                     .children(
                         [
@@ -1272,8 +1164,12 @@ impl SettingsDialog {
                         .enumerate()
                         .map(|(index, (option, label))| {
                             let selected = style == option;
+                            let help = match option {
+                                ReplyStyle::Summary => tr("Full answers, with a TL;DR on top of long ones."),
+                                _ => tr("Short answers. Click an underlined phrase to grow it in place."),
+                            };
                             let desktop = desktop.clone();
-                            let handles = self.tile_focus[10..12].to_vec();
+                            let handles = self.tile_focus[14 + Backdrop::OPTIONS.len()..].to_vec();
                             let focus = handles[index].clone().tab_stop(selected);
                             let current = style.clone();
                             let pick: Rc<dyn Fn(usize, &mut Window, &mut gpui::App)> = Rc::new(move |index, _, cx| {
@@ -1310,6 +1206,8 @@ impl SettingsDialog {
                                 .id(label)
                                 .role(Role::RadioButton)
                                 .aria_label(tr(label))
+                                .aria_description(help)
+                                .tooltip(move |window, cx| crate::theme::Tip::new(help).build(window, cx))
                                 .aria_toggled(if selected {
                                     gpui::accesskit::Toggled::True
                                 } else {
@@ -1325,10 +1223,10 @@ impl SettingsDialog {
                                 .child(self.in_view(&focus))
                                 .flex()
                                 .items_center()
-                                .h(px(30.))
+                                .h(px(28.))
                                 .px(px(12.))
                                 .rounded(px(7.))
-                                .text_size(app.text_scale.size(TypeRole::Ui))
+                                .text_size(px(13.))
                                 .text_color(if selected { p.ink } else { p.muted })
                                 .when(selected, |button| {
                                     button.bg(p.surface).border_1().border_color(p.line)
@@ -1343,7 +1241,7 @@ impl SettingsDialog {
 
     fn request_pane_data(&mut self, cx: &mut Context<Self>) {
         self.pane_scroll.set_offset(gpui::point(px(0.), px(0.)));
-        if self.pane == Pane::General {
+        if self.pane == Pane::Integrations {
             self.connect_desktop_updates(cx);
         } else {
             self.desktop_updates = rebuild::DesktopUpdates::default();
@@ -1367,23 +1265,24 @@ impl SettingsDialog {
                 Pane::Usage => {
                     app.request(ClientMessage::CodexCheck);
                 }
-                Pane::Language => {
+                Pane::Voice => {
                     app.request(ClientMessage::CallVoicesLoad);
                 }
                 Pane::NewSessions => {
-                    app.request(ClientMessage::ClaudeModels);
+                    app.request(ClientMessage::ClaudeModels { account_id: None });
+                    if self.provider == crate::protocol::Provider::Codex {
+                        app.request(ClientMessage::CodexModels);
+                    }
                     app.request(ClientMessage::CodexCheck);
                     app.request(ClientMessage::CodexAgentFast { session_id: None });
                 }
-                Pane::Context => {
-                    app.request(ClientMessage::ClaudeModels);
+                Pane::Context | Pane::Helpers => {
+                    app.request(ClientMessage::ClaudeModels { account_id: None });
                     app.request(ClientMessage::CodexModels);
                 }
-                Pane::Terminal => {
+                Pane::Integrations => {
                     app.panel_ui.integrations.clear_preview();
                     app.request(ClientMessage::TerminalHooksLoad);
-                }
-                Pane::FolderMenu => {
                     app.request(ClientMessage::FolderMenuLoad);
                 }
                 _ => return,
@@ -1399,105 +1298,114 @@ impl SettingsDialog {
             && app.store.connected()
             && app.stress.is_none()
             && app.panel_ui.settings_request.is_none();
-        let mut content = div().flex().flex_col().gap(px(12.));
-        content = match self.pane {
+        let p = app.palette;
+        let lite = app.lite_mode();
+        let content = match self.pane {
             Pane::Appearance => {
-                let theme = if prefs.follows_system() {
-                    "System"
-                } else {
-                    app.palette.appearance.label()
-                };
-                let size = prefs.size.as_deref().unwrap_or("Medium");
-                let lite = settings.and_then(|s| s.perf.as_ref()) == Some(&PerfProfile::Lite);
-                content
-                    .child(
-                        div()
-                            .py(px(14.))
-                            .px(px(16.))
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(app.palette.line)
-                            .child(self.appearance_switch(
-                                app,
-                                "Lite mode",
-                                if settings.is_some_and(|s| s.perf_forced) {
-                                    tr("Set by CW_PROFILE when the server started.")
-                                } else {
-                                    tr("Turns off extras so the app stays fast on slower machines. Applies to every window.")
-                                },
-                                lite,
-                                enabled && !settings.is_some_and(|s| s.perf_forced),
-                                |app, on, cx| app.set_server_setting("perf", json!(if on { "lite" } else { "standard" }), cx),
-                            )),
-                    )
-                    .child(self.appearance_tiles(app, theme, true))
-                    .child(div().flex().flex_col().gap(px(2.))
-                        .child(div().font_weight(gpui::FontWeight::MEDIUM).text_size(px(15.)).child(tr("Font")))
-                        .child(panes::hint(app, tr("Messages covers replies, your messages and the composer. Code stays monospace."))))
-                    .child(div().flex().gap(px(10.)).text_size(app.text_scale.size(TypeRole::Meta)).text_color(app.palette.muted).child(self.font_options(
-                        "App",
-                        prefs.app_font_choice().label,
-                        false,
-                        app.stress.is_none(),
-                    ))
-                    .child(self.font_options(
-                        "Messages",
-                        FontChoice::find(prefs.message_font.as_deref())
-                            .map_or(tr("Same as app"), |choice| choice.label),
-                        true,
-                        app.stress.is_none(),
-                    )))
-                    .child(self.appearance_tiles(app, size, false))
-                    .child(self.background_tiles(app, lite))
-                    .child(self.reply_options(app))
-                    .child(
-                        div().flex().flex_col().gap(px(12.)).px(px(16.)).py(px(14.)).rounded(px(12.))
-                            .border_1().border_color(app.palette.line)
-                            .child(self.appearance_switch(
-                                app,
-                                "Click ripple",
-                                if lite { tr("Off in Lite") } else { tr("A faint ring where you click. Buttons and links get a warmer one, and close buttons a ring that shrinks.") },
-                                app.click_ripples_enabled(),
-                                app.stress.is_none() && !lite,
-                                |app, on, cx| {
-                                    app.panel_ui.preferences.disable_click_ripple = !on;
-                                    app.save_native_preferences();
-                                    cx.notify();
-                                },
-                            )),
-                    )
+                let theme = if prefs.follows_system() { tr("System") } else { p.appearance.label() };
+                self.grid()
+                    .child(self.highlight(app, Field::THEME, self.group(app, "Theme")
+                        .child(self.appearance_tiles(app, theme, true))))
+                    .child(self.highlight(app, Field::BACKGROUND, self.group(app, "Background")
+                        .child(self.background_tiles(app))))
             }
-            Pane::General => content
-                .children(app.link_relay_field(cx.listener(|view, _, _, cx| {
-                    view.desktop.update(cx, |app, cx| app.save_link_relay(cx));
-                }), cx))
-                .child(panes::card(app).child(self.appearance_switch(
-                    app,
-                    "Keep the computer awake while agents work",
-                    tr("While a session or its agents are working, tarcsweb keeps the screen on and stops the computer from sleeping. Normal power settings return once everything is idle."),
-                    settings.and_then(|s| s.keep_awake).unwrap_or(true),
-                    enabled,
-                    |app, on, cx| app.set_server_setting("keepAwake", json!(on), cx),
-                )))
+            Pane::Text => self.grid()
+                .child(self.group(app, "Fonts").child(list(app)
+                    .child(self.labeled(app, Field::FONT).child(self.font_options(
+                        "App", prefs.app_font_choice().label, false, app.stress.is_none())))
+                    .child(self.labeled(app, Field::MESSAGES).child(self.font_options(
+                        "Messages", FontChoice::find(prefs.message_font.as_deref())
+                            .map_or(tr("Same as app"), |choice| choice.label), true, app.stress.is_none())))))
+                .child(self.group(app, "Reading").child(list(app)
+                    .child(self.labeled(app, Field::SIZE).child(self.appearance_tiles(
+                        app, prefs.size.as_deref().unwrap_or("Medium"), false)))
+                    .child(self.labeled(app, Field::REPLIES).child(self.reply_options(app))))),
+            Pane::Details => self.group(app, "Details").child(list(app)
+                    .child(self.setting(app, Field::ROBOT).child(self.appearance_switch(
+                        app, Field::ROBOT.label,
+                        tr("Off shows a trail of the last steps instead. Robot sounds have their own switches."),
+                        !prefs.hide_robot, app.stress.is_none(),
+                        |app, on, cx| {
+                            app.panel_ui.preferences.hide_robot = !on;
+                            app.save_native_preferences();
+                            cx.notify();
+                        },
+                    )))
+                    .child(self.setting(app, Field::RIPPLE)
+                        .child(self.appearance_switch(
+                            app,
+                            Field::RIPPLE.label,
+                            if lite { tr("Off in Lite") } else { tr("A faint ring where you click. Buttons and links get a warmer one, and close buttons a ring that shrinks.") },
+                            app.click_ripples_enabled(),
+                            app.stress.is_none() && !lite,
+                            |app, on, cx| {
+                                app.panel_ui.preferences.disable_click_ripple = !on;
+                                app.save_native_preferences();
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(self.setting(app, Field::CURSOR).child(self.appearance_switch(
+                        app, Field::CURSOR.label, tr("Available only on the web."), false, false, |_, _, _| {},
+                    )))),
+            Pane::General => self.grid()
+                .child(self.languages(app, enabled))
+                .child(self.group(app, "This computer").child(list(app)
+                    .child(self.setting(app, Field::RELAY).children(app.link_relay_field(cx.listener(|view, _, _, cx| {
+                        view.desktop.update(cx, |app, cx| app.save_link_relay(cx));
+                    }), cx)))
+                    .child(self.setting(app, Field::AWAKE).child(self.appearance_switch(
+                        app,
+                        Field::AWAKE.label,
+                        tr("While a session or its agents are working, tarcsweb keeps the screen on and stops the computer from sleeping. Normal power settings return once everything is idle."),
+                        settings.and_then(|s| s.keep_awake).unwrap_or(true),
+                        enabled,
+                        |app, on, cx| app.set_server_setting("keepAwake", json!(on), cx),
+                    )))
+                    .child(self.setting(app, Field::LITE)
+                        .child(self.appearance_switch(
+                            app,
+                            Field::LITE.label,
+                            if settings.is_some_and(|s| s.perf_forced) {
+                                tr("Set by CW_PROFILE when the server started.")
+                            } else {
+                                tr("Turns off extras so the app stays fast on slower machines. Applies to every window.")
+                            },
+                            lite,
+                            enabled && !settings.is_some_and(|s| s.perf_forced),
+                            |app, on, cx| app.set_server_setting("perf", json!(if on { "lite" } else { "standard" }), cx),
+                        )),
+                    )))
                 .when_some(settings.and_then(|s| s.engines.as_ref()), |content, engines| {
-                    let current = settings
-                        .and_then(|s| s.open_mode.as_ref())
-                        .map_or(tr("Not chosen"), crate::engine::label);
-                    let options = engines
-                        .iter()
-                        .filter(|engine| engine.available)
-                        .map(|engine| (crate::engine::label(&engine.mode).to_owned(), json!(engine.mode)))
-                        .collect();
-                    // Picking one opens it now; this window closes when it is not native.
-                    content
-                        .child(picker(
-                            "View engine",
-                            current,
-                            options,
-                            enabled,
-                            self.desktop.downgrade(),
-                            |app, value, _, cx| app.switch_engine(value, cx),
-                        ))
+                    let current = settings.and_then(|s| s.open_mode.as_ref());
+                    let here = current == Some(&crate::protocol::OpenMode::Native);
+                    let open = current.filter(|mode| engines.iter().any(|e| e.available && e.mode == **mode)).cloned();
+                    let tiles = div().grid().grid_cols(2).gap(px(12.))
+                        .children(engines.iter().enumerate().map(|(i, engine)| {
+                            let mode = engine.mode.clone();
+                            let selected = current == Some(&mode);
+                            Button::new(("view-engine", i)).outline().cursor_pointer()
+                                .w_full().h(px(54.)).rounded(px(10.)).justify_between()
+                                .bg(p.surface).border_color(if selected { p.accent } else { p.line })
+                                .disabled(!enabled || !engine.available)
+                                .accessibility_label(crate::engine::label(&mode))
+                                .child(div().text_size(px(13.5)).child(crate::engine::label(&mode)))
+                                .child(Self::tile_badge(p, selected))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.desktop.update(cx, |app, cx| app.switch_engine(mode.clone(), cx));
+                                }))
+                        }));
+                    content.child(self.group(app, "View engine").child(list(app)
+                        .child(self.setting(app, Field::ENGINE).child(tiles)
+                            .child(div().flex().items_center().gap(px(12.))
+                                .child(Button::new("open-engine").primary()
+                                    .cursor_pointer().h(px(34.)).label(tr("Open now")).disabled(!enabled || here || open.is_none())
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        if let Some(mode) = &open {
+                                            view.desktop.update(cx, |app, cx| app.switch_engine(mode.clone(), cx));
+                                        }
+                                    })))
+                                .when(here, |row| row.child(panes::hint(app, tr("Already open here")))))
                         .children(engines.iter().filter(|engine| !engine.available).map(|engine| {
                             panes::hint(
                                 app,
@@ -1507,18 +1415,32 @@ impl SettingsDialog {
                                     engine.reason.as_deref().unwrap_or(tr("Not available here."))
                                 ),
                             )
-                        }))
-                        .child(panes::card(app).child(self.appearance_switch(
+                        })))
+                        .child(self.setting(app, Field::ASK_ENGINE).child(self.appearance_switch(
                             app,
-                            "Ask which engine to use at startup",
+                            Field::ASK_ENGINE.label,
                             tr("The desktop app shows the engine chooser each time it starts, instead of opening the saved engine."),
                             settings.and_then(|s| s.ask_engine).unwrap_or(false),
                             enabled,
                             |app, on, cx| app.set_server_setting("askEngine", json!(on), cx),
-                        )))
-                })
-                .child(self.desktop_updates_section(app, cx)),
-            Pane::Account => content.child(self.accounts(app, window, cx)),
+                        )))))
+                }),
+            // The two single-toggle groups share a row when the pane is wide enough for both.
+            Pane::Integrations => self.grid()
+                .child(div().flex().flex_wrap().items_start().gap_x(px(16.)).gap_y(px(28.))
+                    .child(self.group(app, "Terminal sessions").flex_1().min_w(px(280.))
+                        .child(self.highlight(app, Field::TERMINAL, div().child(self.terminal_integration(app)))))
+                    .child(self.group(app, "Folder menu").flex_1().min_w(px(280.))
+                        .child(self.highlight(app, Field::FOLDER, self.folder_integration(app, cx)))))
+                .child(self.group(app, "Content providers").child(crate::content::ProvidersSection {
+                    desktop: self.desktop.downgrade(),
+                    palette: app.palette,
+                    enabled: app.store.connected() && app.stress.is_none(),
+                    scale: app.text_scale,
+                }))
+                .child(self.group(app, "Desktop app").child(self.highlight(app, Field::DESKTOP,
+                    self.desktop_updates_section(app, cx)))),
+            Pane::Account => div().child(self.accounts(app, window, cx)),
             Pane::Usage => {
                 let usage = app
                     .panel_ui
@@ -1527,21 +1449,21 @@ impl SettingsDialog {
                     .filter(|(id, _)| app.is_selected(id))
                     .map(|(_, usage)| usage);
                 let context = usage.and_then(|usage| usage.ctx.as_ref());
-                let mut usage_rows = content
-                    .children(line(tr("Context used"), context.map(|ctx| {
+                let mut usage_rows = list(app)
+                    .children(line(app, tr("Context used"), context.map(|ctx| {
                         trf("{pct}% · {used} / {max} tokens", &[
                             ("pct", &format!("{:.0}", ctx.pct)),
                             ("used", &format!("{:.0}", ctx.used)),
                             ("max", &format!("{:.0}", ctx.max)),
                         ])
                     })))
-                    .children(line(
+                    .children(line(app,
                         tr("API-equivalent cost"),
                         usage
                             .and_then(|usage| usage.cost)
                             .map(|cost| format!("${cost:.2}")),
                     ))
-                    .children(line(
+                    .children(line(app,
                         tr("Session tokens"),
                         usage
                             .and_then(|usage| usage.tokens)
@@ -1557,7 +1479,7 @@ impl SettingsDialog {
                             _ => continue,
                         };
                         usage_rows = usage_rows
-                                    .children(line(tr(label), window.pct.map(|pct| trf("{pct}% used", &[("pct", &format!("{pct:.0}"))]))));
+                                    .children(line(app, tr(label), window.pct.map(|pct| trf("{pct}% used", &[("pct", &format!("{pct:.0}"))]))));
                     }
                 }
                 if let Some(limits) = app
@@ -1575,55 +1497,34 @@ impl SettingsDialog {
                                 trf("Codex · {n} hours", &[("n", &format!("{:.0}", minutes / 60.))])
                             },
                         );
-                        usage_rows = usage_rows.children(line(
+                        usage_rows = usage_rows.children(line(app,
                             label,
                             Some(trf("{pct}% used", &[("pct", &format!("{:.0}", window.used_percent))])),
                         ));
                     }
                 }
-                let empty = usage.is_none()
-                    && app.current_limits().is_none()
-                    && app.panel_ui.codex.as_ref().and_then(|status| status.limits.as_ref()).is_none();
-                usage_rows.when(empty, |rows| {
-                    rows.child(panes::hint(app, tr("No usage yet. Numbers show up once the open session has run.")))
-                })
+                let empty = usage_rows.is_empty();
+                self.group(app, "Usage").child(usage_rows.when(empty, |rows| {
+                    rows.child(panes::row().child(panes::hint(app, tr("No usage yet. Numbers show up once the open session has run."))))
+                }))
             }
-            Pane::Language => content.child(self.language(app, enabled)),
-            Pane::Context => content.child(self.context_settings(app, enabled)),
-            Pane::Notifications => {
-                let p = app.palette;
-                let lite = app.lite_mode();
+            Pane::Voice => self.voice(app, enabled),
+            Pane::Context | Pane::Helpers => self.context_settings(app, enabled),
+            Pane::Sounds => {
                 let sounds = app.stress.is_none() && !lite;
                 let work = prefs.work_sound();
                 let desktop = self.desktop.downgrade();
-                let card = || {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .px(px(16.))
-                        .py(px(14.))
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(p.line)
-                };
-                let hint = |text: &'static str| {
-                    div()
-                        .text_size(app.text_scale.size(TypeRole::Meta))
-                        .text_color(p.muted)
-                        .child(text)
-                };
                 let playing = app.previewing_sound(SoundBus::Work, Some(work));
-                content = content
-                    .gap(px(18.))
-                    .child(div().flex().flex_col().gap(px(9.))
-                        .child(self.field(app, tr("While agents work"), if lite { tr("Off in Lite") } else { work.hint() }))
+                self.grid()
+                    .child(self.group(app, "While agents work").child(list(app)
+                    .child(self.setting(app, Field::WORK)
                         .child(div().flex().items_center().gap(px(8.))
                             .child(Button::new("working-sound").cursor_pointer()
                                 .outline()
+                                .tooltip(if lite { tr("Off in Lite") } else { work.hint() })
                                 .bg(p.surface).rounded(px(10.))
-                                .w(px(260.)).h(px(38.))
-                                .text_size(app.text_scale.size(TypeRole::Body) / 0.9)
+                                .w(px(220.)).h(px(34.))
+                                .text_size(px(13.5))
                                 .justify_between()
                                 .dropdown_caret(true)
                                 .label(tr(work.label()))
@@ -1639,6 +1540,9 @@ impl SettingsDialog {
                                             });
                                             let preview = preview.clone();
                                             div().flex().items_center().justify_between().gap(px(8.))
+                                                .id(("sound-option", choice as usize))
+                                                .aria_description(choice.hint())
+                                                .tooltip(move |window, cx| crate::theme::Tip::new(choice.hint()).build(window, cx))
                                                 .child(tr(choice.label()))
                                                 .when(choice == WorkSound::Classic || choice.is_soundscape(), |row| {
                                                     row.child(Button::new(("work-menu-preview", choice as usize)).cursor_pointer()
@@ -1662,16 +1566,17 @@ impl SettingsDialog {
                                     })
                                 }))
                             .when(!lite && work.is_soundscape(), |row| {
-                                row.child(Button::new("preview-work-choice").cursor_pointer().outline().h(px(38.))
+                                row.child(Button::new("preview-work-choice").cursor_pointer().outline().h(px(34.))
                                     .label(if playing { tr("Stop") } else { tr("Preview") })
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.desktop.update(cx, |app, cx| app.preview_sound(SoundBus::Work, Some(work), cx));
                                     })))
                             })))
-                    .when(!lite, |pane| pane.child(self.sound_volume(SoundBus::Work, app, cx)))
-                    .child(card().child(self.appearance_switch(
+                    .when(!lite, |pane| pane.child(self.labeled(app, Field::WORK_VOLUME).child(self.sound_volume(SoundBus::Work, app, cx))))))
+                    .child(self.group(app, "Robot").child(list(app)
+                    .child(self.setting(app, Field::VOICE).child(self.appearance_switch(
                     app,
-                    "Robot voice",
+                    Field::VOICE.label,
                     if lite { tr("Off in Lite") } else { tr("A short spoken line when work finishes or needs you.") },
                     prefs.sound_voice,
                     sounds,
@@ -1681,11 +1586,11 @@ impl SettingsDialog {
                         app.claim_audio_speaker();
                         cx.notify();
                     },
-                ))
-                .when(!lite, |card| card.child(self.sound_volume(SoundBus::Voice, app, cx)))
-                .child(self.appearance_switch(
+                )))
+                .when(!lite, |pane| pane.child(self.labeled(app, Field::VOICE_VOLUME).child(self.sound_volume(SoundBus::Voice, app, cx))))
+                .child(self.setting(app, Field::EFFECTS).child(self.appearance_switch(
                     app,
-                    "Other sound effects",
+                    Field::EFFECTS.label,
                     if lite { tr("Off in Lite") } else { tr("Message sent and the needs-you chime.") },
                     prefs.sound_effects,
                     sounds,
@@ -1696,10 +1601,13 @@ impl SettingsDialog {
                         cx.notify();
                     },
                 )))
-                .child(card().child(self.appearance_switch(
+                ))
+            }
+            Pane::Alerts => self.group(app, "Alerts").child(list(app)
+                .child(self.setting(app, Field::NOTICES).child(self.appearance_switch(
                     app,
-                    "Desktop notifications",
-                    tr("While this window is in the background: a session finishes or needs you, an agent fails, or all of a session's agents end."),
+                    Field::NOTICES.label,
+                    format!("{} {}", tr("While this window is in the background: a session finishes or needs you, an agent fails, or all of a session's agents end."), tr("Manage tarcsweb notification permissions in your system settings.")),
                     prefs.desktop_notifications,
                     app.stress.is_none(),
                     |app, on, cx| {
@@ -1707,11 +1615,11 @@ impl SettingsDialog {
                         app.save_native_preferences();
                         cx.notify();
                     },
-                )).child(hint(tr("Manage tarcsweb notification permissions in your system settings."))))
-                .child(card().child(self.appearance_switch(
+                )))
+                .child(self.setting(app, Field::PHONE).child(self.appearance_switch(
                     app,
-                    "Push to my phone",
-                    tr("When a session waits for you, or a long turn ends."),
+                    Field::PHONE.label,
+                    format!("{} {}", tr("When a session waits for you, or a long turn ends."), tr("Install the ntfy app on your phone and subscribe to this topic:")),
                     settings.is_some_and(|s| s.ntfy.is_some()),
                     enabled,
                     |app, on, cx| app.set_server_setting("ntfy", json!(on), cx),
@@ -1721,7 +1629,6 @@ impl SettingsDialog {
                     let url = format!("{}/{}", ntfy.server.trim_end_matches('/'), topic);
                     div()
                         .flex().flex_col().items_start().gap(px(8.))
-                        .child(hint(tr("Install the ntfy app on your phone and subscribe to this topic:")))
                         .child(div().flex().items_center().gap(px(6.))
                             .rounded(px(8.)).bg(p.soft).pl(px(10.)).pr(px(3.)).py(px(3.))
                             .child(div().font_family(CODE_FONT).text_size(px(14.)).truncate().child(topic.clone()))
@@ -1735,13 +1642,9 @@ impl SettingsDialog {
                             .small().link().label(tr("Open on your phone ↗"))
                             .text_color(p.ink)
                             .on_click(move |_, _, cx| cx.open_url(&url)))
-                })));
-                content
-            }
-            Pane::NewSessions => content.child(self.new_sessions(app, enabled, cx)),
-            Pane::Terminal => content.child(self.terminal_integration(app)),
-            Pane::FolderMenu => content.child(self.folder_integration(app, cx)),
-            Pane::Tour => content.child(self.tour(app)),
+                })))),
+            Pane::NewSessions => self.new_sessions(app, enabled, cx),
+            Pane::Tour => self.tour(app),
         };
         content.into_any_element()
     }
@@ -1755,6 +1658,12 @@ impl SettingsDialog {
                 ("Light", 0., Some(Appearance::Light)),
                 ("Dark", 0., Some(Appearance::Dark)),
                 ("Carbon", 0., Some(Appearance::Carbon)),
+                ("Forest", 0., Some(Appearance::Forest)),
+                ("Kanagawa", 0., Some(Appearance::Kanagawa)),
+                ("Flexoki", 0., Some(Appearance::Flexoki)),
+                ("Gruvbox", 0., Some(Appearance::Gruvbox)),
+                ("Nord", 0., Some(Appearance::Nord)),
+                ("Mist", 0., Some(Appearance::Mist)),
             ]
         } else {
             &[
@@ -1768,29 +1677,30 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(self.field(
-                app,
-                if themes { tr("Theme") } else { tr("Text size") },
-                if themes {
-                    match current {
-                        "Light" => tr("Warm paper"),
-                        "Dark" => tr("Matte dark"),
-                        "Carbon" => tr("Cool, near-black"),
-                        _ => tr("Follows this device"),
-                    }
-                } else {
-                    tr("Conversation, composer and reader.")
-                },
-            ))
             .child(
-                div()
-                    .flex()
-                    .gap(px(10.))
+                div().grid().grid_cols(4).gap(px(12.))
                     .children(options.iter().enumerate().map(|(index, (name, size, theme))| {
-                        let any_selected = options.iter().any(|(name, _, _)| *name == current);
+                        let matches = |name: &'static str| if themes { tr(name) == current } else { name == current };
+                        let any_selected = options.iter().any(|(name, _, _)| matches(name));
                         let name = *name;
-                        let selected = current == name;
-                        let handles = self.tile_focus[if themes { 0..4 } else { 4..8 }].to_vec();
+                        let selected = matches(name);
+                        let help = if themes {
+                            match name {
+                                "Light" => tr("Warm paper"),
+                                "Dark" => tr("Matte dark"),
+                                "Carbon" => tr("Cool, near-black"),
+                                "Forest" => tr("Deep green with a lime accent"),
+                                "Kanagawa" => tr("Warm ink with a muted red accent"),
+                                "Flexoki" => tr("Inky black with an orange accent"),
+                                "Gruvbox" => tr("Soft retro brown with an orange accent"),
+                                "Nord" => tr("Arctic slate with a frost accent"),
+                                "Mist" => tr("Cool grey with a teal accent"),
+                                _ => tr("Follows this device"),
+                            }
+                        } else {
+                            tr("Conversation, composer and reader.")
+                        };
+                        let handles = self.tile_focus[if themes { 0..10 } else { 10..14 }].to_vec();
                         let focus = handles[index].clone().tab_stop(selected || (index == 0 && !any_selected));
                         let names: Vec<&'static str> = options.iter().map(|(name, _, _)| *name).collect();
                         let pick: Rc<dyn Fn(usize, &mut Window, &mut gpui::App)> = Rc::new({
@@ -1813,7 +1723,7 @@ impl SettingsDialog {
                         });
                         let preview = div()
                             .rounded(px(8.))
-                            .h(px(54.))
+                            .h(px(if themes { 54. } else { 62. }))
                             .w_full()
                             .flex()
                             .items_center()
@@ -1823,56 +1733,23 @@ impl SettingsDialog {
                             .overflow_hidden();
                         let preview = if let Some(theme) = theme {
                             let palette = Palette::new(*theme);
-                            preview.child(
-                                div()
-                                    .absolute()
-                                    .top(px(10.))
-                                    .left(px(16.))
-                                    .right(px(16.))
-                                    .h(px(55.))
-                                    .rounded(px(7.))
-                                    .bg(palette.bg)
-                                    .border_1()
-                                    .border_color(palette.line)
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
-                                    .p(px(6.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(5.))
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .size(px(5.))
-                                                    .rounded_full()
-                                                    .bg(palette.accent),
-                                            )
-                                            .child(
-                                                div()
-                                                    .h(px(3.))
-                                                    .w(px(23.))
-                                                    .rounded_full()
-                                                    .bg(palette.ink),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .ml(px(10.))
-                                            .h(px(3.))
-                                            .w(px(38.))
-                                            .rounded_full()
-                                            .bg(palette.line2),
-                                    )
-                                    .child(
-                                        div()
-                                            .ml(px(10.))
-                                            .h(px(3.))
-                                            .w(px(30.))
-                                            .rounded_full()
-                                            .bg(palette.line2),
-                                    ),
+                            let bg = if name == "System" {
+                                gpui::linear_gradient(115.,
+                                    gpui::linear_color_stop(palette.bg, 0.499),
+                                    gpui::linear_color_stop(Palette::new(Appearance::Dark).bg, 0.501))
+                            } else {
+                                palette.bg.into()
+                            };
+                            preview.items_start().pt(px(8.)).child(
+                                div().relative().w_full().mx(px(12.)).h(px(60.)).rounded(px(8.))
+                                    .bg(bg).border_1().border_color(palette.line)
+                                    .pl(px(22.)).pt(px(10.)).flex().flex_col().gap(px(5.))
+                                    .child(div().absolute().left(px(9.)).top(px(9.)).size(px(6.)).rounded_full().bg(palette.accent))
+                                    .child(div().w(px(54.)).h(px(4.)).rounded_full().bg(palette.ink))
+                                    .children([82., 65.].map(|w| div().w(px(w)).max_w_full().h(px(3.)).rounded_full().bg(palette.line2)))
+                                    .when(name != "System", |tile| tile.child(
+                                        div().h(px(12.)).rounded(px(4.)).bg(palette.surface).border_1().border_color(palette.line)
+                                    ))
                             )
                         } else {
                             preview.text_size(px(*size)).child("Aa")
@@ -1881,6 +1758,8 @@ impl SettingsDialog {
                             .id(name)
                             .role(Role::RadioButton)
                             .aria_label(tr(name))
+                                .aria_description(help)
+                                .tooltip(move |window, cx| crate::theme::Tip::new(help).build(window, cx))
                             .aria_toggled(if selected {
                                 gpui::Toggled::True
                             } else {
@@ -1891,15 +1770,13 @@ impl SettingsDialog {
                             .relative()
                             .child(self.in_view(&focus))
                             .cursor_pointer()
-                            .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(5.))
-                            .p(px(5.))
-                            .pb(px(8.))
-                            .rounded(px(11.))
-                            .bg(p.surface)
+                            .p(px(5.)).pb(px(9.))
+                            .rounded(px(12.))
+                            .bg(p.soft)
                             .border_1()
                             .border_color(if selected { p.accent } else { p.line })
                             .when(selected, |tile| {
@@ -1907,21 +1784,17 @@ impl SettingsDialog {
                                     .shadow(vec![crate::dock::coral_halo(p)])
                             })
                             .focus_visible(|tile| tile.shadow(Self::focus_ring(p)))
-                            .child(
-                                preview.when(name == "System", |preview| {
-                                    preview.child(system_preview())
-                                }),
-                            )
+                            .child(preview)
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
                                     .gap(px(3.))
-                                    .px(px(4.))
-                                    .py(px(3.))
-                                    .text_size(app.text_scale.size(TypeRole::Body) / 0.9)
-                                    .text_color(if selected { p.ink } else { p.muted })
+                                    .px(px(6.))
+                                    .pt(px(3.))
+                                    .text_size(px(13.5)).line_height(px(18.))
+                                    .text_color(p.ink)
                                     .child(tr(name))
                                     .child(Self::tile_badge(p, selected)),
                             )
@@ -2013,8 +1886,6 @@ struct SettingsSwitch {
     on: bool,
     enabled: bool,
     palette: Palette,
-    body: gpui::Pixels,
-    meta: gpui::Pixels,
     flip: Rc<dyn Fn(&mut Desktop, bool, &mut Context<Desktop>)>,
     scroll: gpui::ScrollHandle,
     scrolled_to: Rc<std::cell::RefCell<Option<FocusHandle>>>,
@@ -2039,34 +1910,24 @@ impl RenderOnce for SettingsSwitch {
             } else {
                 gpui::accesskit::Toggled::False
             })
-            .when(!enabled, |row| row.aria_description(tr("Unavailable")))
+            .aria_description(if enabled {
+                self.hint.clone()
+            } else {
+                format!("{} {}", tr("Unavailable"), self.hint).into()
+            })
             .when(enabled, |row| row.track_focus(&focus))
             .relative()
             .flex()
             .items_center()
             .gap(px(16.))
             .when(enabled, |row| row.cursor_pointer())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_baseline()
-                    .gap_x(px(10.))
-                    .gap_y(px(2.))
-                    .child(div().text_size(self.body).line_height(px(22.)).child(tr(self.label)))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .max_w_full()
-                            .whitespace_normal()
-                            .text_size(self.meta)
-                            .line_height(px(19.))
-                            .text_color(p.muted)
-                            .child(self.hint),
-                    ),
-            )
+            .child(caption(p, tr(self.label), self.hint, match self.label {
+                "Lite mode" => tr("Fewer animations, sounds and effects."),
+                "Robot" => tr("Off shows the last steps instead."),
+                "Click ripple" => tr("A faint ring where you click."),
+                "App cursor" => tr("Cursors in the app's colors."),
+                _ => "",
+            }))
             .child(SettingsSwitchTrack { label: self.label, palette: p, on, enabled, ring })
             .child(keep_in_view(focus, self.scroll, self.scrolled_to))
             .on_click(move |_, _, cx| {
@@ -2126,13 +1987,13 @@ impl RenderOnce for SettingsSwitchTrack {
             motion.from + (target - motion.from) * crate::dock::css_ease(progress)
         };
         let track = p.appearance.color("--track").unwrap_or(p.soft);
-        div().relative().flex_none().w(px(34.)).h(px(20.)).rounded_full()
+        div().relative().flex_none().w(px(38.)).h(px(22.)).rounded_full()
             .bg(track.blend(p.accent.opacity(amount)))
             .border_1().border_color(p.muted.opacity(1. - amount))
             .opacity(if self.enabled { 1. } else { 0.45 })
             .when(self.ring, |track| track.shadow(SettingsDialog::focus_ring(p)))
-            .child(div().absolute().top(px(1.)).left(px(1. + 14. * knob))
-                .size(px(16.)).rounded_full().bg(p.surface).shadow_sm())
+            .child(div().absolute().top(px(2.)).left(px(2. + 16. * knob))
+                .size(px(16.)).rounded_full().bg(if self.on { p.surface } else { p.ink }).shadow_sm())
     }
 }
 
@@ -2145,126 +2006,76 @@ fn picker(
     apply: impl Fn(&mut Desktop, Value, &mut Window, &mut Context<Desktop>) + Copy + 'static,
 ) -> AnyElement {
     let current = current.to_owned();
-    let font = matches!(label, "App" | "Messages");
-    div()
-        .flex()
-        .when(font, |row| row.flex_col().flex_1().min_w_0().gap(px(6.)))
-        .when(!font, |row| row.items_center().gap(px(12.)))
-        .justify_between()
-        .child(tr(label))
-        .child(
-            Button::new(label).cursor_pointer()
-                .small()
-                .outline()
-                .when(font, |button| {
-                    button.w_full().h(px(40.)).dropdown_caret(true)
-                })
-                .label(current.clone())
-                .accessibility_label(format!("{}, {current}", tr(label)))
-                .disabled(!enabled)
-                .dropdown_menu(move |menu, _, _| {
-                    options.iter().fold(menu, |menu, (name, value)| {
-                        let desktop = desktop.clone();
-                        let value = value.clone();
-                        let label = if name == &current {
-                            format!("✓ {name}")
-                        } else {
-                            name.clone()
-                        };
-                        menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                            let _ =
-                                desktop.update(cx, |app, cx| apply(app, value.clone(), window, cx));
-                        }))
-                    })
-                }),
-        )
+    Button::new(label).cursor_pointer()
+        .small()
+        .outline()
+        .w(px(220.)).h(px(34.)).rounded(px(8.)).justify_between().dropdown_caret(true)
+        .label(current.clone())
+        .accessibility_label(format!("{}, {current}", tr(label)))
+        .disabled(!enabled)
+        .dropdown_menu(move |menu, _, cx| {
+            let families = FONT_CHOICES.map(|choice| choice.family);
+            crate::theme::load_font_families(&families, cx);
+            let menu = menu.min_w(px(275.)).max_h(px(550.)).scrollable(true);
+            options.iter().fold(menu, |menu, (name, value)| {
+                let desktop = desktop.clone();
+                let value = value.clone();
+                let family = FontChoice::find(value.as_str()).map(|choice| choice.family);
+                let selected = name == &current;
+                let name = name.clone();
+                menu.item(PopupMenuItem::element(move |_, _| {
+                    div().when_some(family, |item, face| item.font_family(face)).child(name.clone())
+                }).checked(selected).on_click(move |_, window, cx| {
+                    let _ =
+                        desktop.update(cx, |app, cx| apply(app, value.clone(), window, cx));
+                }))
+            })
+        })
         .into_any_element()
 }
 
-fn system_preview() -> impl IntoElement {
-    gpui::canvas(
-        |_, _, _| (),
-        |bounds, (), window, _| {
-            let origin = bounds.origin + gpui::point(px(16.), px(10.));
-            let width = (bounds.size.width - px(32.)).max(px(0.));
-            let height = px(54.);
-            let dark = Palette::new(Appearance::Dark);
-            let mut side = gpui::PathBuilder::fill();
-            side.move_to(origin + gpui::point(width * 0.62, px(0.)));
-            side.line_to(origin + gpui::point(width, px(0.)));
-            side.line_to(origin + gpui::point(width, height));
-            side.line_to(origin + gpui::point(width * 0.38, height));
-            side.close();
-            if let Ok(shape) = side.build() {
-                window.paint_path(shape, dark.bg);
-            }
-            for (top, len, color) in [
-                (10., 0.23, dark.ink),
-                (22., 0.30, dark.line2),
-                (31., 0.21, dark.line2),
-            ] {
-                window.paint_quad(gpui::fill(
-                    gpui::Bounds::new(
-                        origin + gpui::point(width * 0.65, px(top)),
-                        gpui::size(width * len, px(3.)),
-                    ),
-                    color,
-                ));
-            }
-        },
-    )
-    .absolute()
-    .size_full()
-    .top_0()
-    .left_0()
+#[derive(IntoElement)]
+struct BackdropPreview {
+    kind: Backdrop,
+    palette: Palette,
 }
 
-pub(crate) fn background_grid(p: Palette, spacing: usize) -> impl IntoElement {
-    gpui::canvas(
-        |_, _, _| (),
-        move |bounds, (), window, _| {
-            let color = if p.appearance == Appearance::Light {
-                p.ink.opacity(0.045)
-            } else {
-                gpui::Hsla {
-                    h: 0.,
-                    s: 0.,
-                    l: 1.,
-                    a: 0.02,
-                }
-            };
-            let width = f32::from(bounds.size.width);
-            let height = f32::from(bounds.size.height);
-            for x in (0..width as usize).step_by(spacing) {
-                window.paint_quad(gpui::fill(
-                    gpui::Bounds::new(
-                        bounds.origin + gpui::point(px(x as f32), px(0.)),
-                        gpui::size(px(1.), bounds.size.height),
-                    ),
-                    color,
-                ));
+impl RenderOnce for BackdropPreview {
+    fn render(self, _: &mut Window, _: &mut gpui::App) -> impl IntoElement {
+        if self.kind != Backdrop::Grid {
+            return self.kind.layer(self.palette, 12);
+        }
+        // Web `.pv-grid`: 12 px cells in ink at 10%, plus the lit run at rest where Lite parks it (110 px, top 36 px).
+        use gpui::{Bounds, point, size};
+        let p = self.palette;
+        gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+            let line = p.ink.opacity(0.1);
+            let mut x = 0.;
+            while x < f32::from(bounds.size.width) {
+                window.paint_quad(gpui::fill(Bounds::new(bounds.origin + point(px(x), px(0.)), size(px(1.), bounds.size.height)), line));
+                x += 12.;
             }
-            for y in (0..height as usize).step_by(spacing) {
-                window.paint_quad(gpui::fill(
-                    gpui::Bounds::new(
-                        bounds.origin + gpui::point(px(0.), px(y as f32)),
-                        gpui::size(bounds.size.width, px(1.)),
-                    ),
-                    color,
-                ));
+            let mut y = 0.;
+            while y < f32::from(bounds.size.height) {
+                window.paint_quad(gpui::fill(Bounds::new(bounds.origin + point(px(0.), px(y)), size(bounds.size.width, px(1.))), line));
+                y += 12.;
             }
-        },
-    )
-    .absolute()
-    .size_full()
-    .top_0()
-    .left_0()
+            let run = Bounds::new(bounds.origin + point(px(110.), px(36.)), size(px(30.), px(1.)));
+            let coral = p.appearance.color("--coral").unwrap_or(p.accent);
+            window.paint_quad(gpui::fill(run, gpui::linear_gradient(
+                90., gpui::linear_color_stop(coral.opacity(0.), 0.), gpui::linear_color_stop(coral.opacity(0.95), 1.),
+            )));
+        })
+        .absolute()
+        .inset_0()
+        .into_any_element()
+    }
 }
 
-fn choices(values: &[(&str, &str)]) -> Vec<(String, Value)> {
+fn choices(values: &[(&str, &str, &str)]) -> Vec<(String, Value, String)> {
     values
         .iter()
-        .map(|(label, value)| ((*label).to_owned(), json!(value)))
+        .map(|(label, value, help)| ((*label).to_owned(), json!(value), (*help).to_owned()))
         .collect()
 }
 
@@ -2301,11 +2112,11 @@ fn voice_label(value: &str) -> String {
 }
 
 // Rows without data stay out, instead of showing a dash.
-fn line(label: impl Into<SharedString>, value: Option<String>) -> Option<impl IntoElement> {
+fn line(_app: &Desktop, label: impl Into<SharedString>, value: Option<String>) -> Option<impl IntoElement> {
     let label = label.into();
     value.map(|value| {
-        div()
-            .flex()
+        panes::row()
+            .flex_row()
             .items_center()
             .justify_between()
             .gap(px(8.))

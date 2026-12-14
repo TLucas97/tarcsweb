@@ -3,10 +3,10 @@ import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type CSSP
 import { streamline } from '../board/geom.ts';
 import { pushEscape } from '../escape.ts';
 
-type Tool = 'pencil' | 'arrow' | 'rect' | 'text';
+type Tool = 'pencil' | 'arrow' | 'curve' | 'rect' | 'text';
 // Points are in the image's own pixels, so a resize only changes the scale they are drawn at.
-// Pencil: the polyline; arrow and rectangle: [x1, y1, x2, y2]; text: its top-left [x, y].
-type Stroke = { tool: 'pencil' | 'arrow' | 'rect'; color: string; w: number; pts: number[] };
+// Pencil and freehand arrow (curve): the polyline; arrow and rectangle: [x1, y1, x2, y2]; text: its top-left [x, y].
+type Stroke = { tool: 'pencil' | 'arrow' | 'curve' | 'rect'; color: string; w: number; pts: number[] };
 type TextMark = { tool: 'text'; color: string; w: number; pts: number[]; text: string; fs: number };
 type Mark = Stroke | TextMark;
 
@@ -31,6 +31,7 @@ const icon = (d: string) => () => (
 );
 const PencilIcon = icon('M10.6 2.6l2.8 2.8-7.9 7.9H2.7v-2.8zM9 4.2l2.8 2.8');
 const ArrowIcon = icon('M3.5 12.5l8.5-8.5M6.5 3.5H12v5.5');
+const CurveIcon = icon('M2.5 13C4 9 7 12.5 8.5 9S11 5 12.5 3.5M8.5 3.5h4v4');
 const RectIcon = icon('M3 4h10v8H3z');
 const TextIcon = icon('M3.5 4V3h9v1M8 3v10M6.2 13h3.6');
 const UndoIcon = icon('M5.5 3.5 2.5 6.5l3 3M2.5 6.5h7a4 4 0 0 1 0 8H7');
@@ -39,6 +40,7 @@ const ClearIcon = icon('M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.7 8.3c0 .4.4.7.8.7h5c.4
 const TOOLS: { id: Tool; label: string; key: string; Icon: () => React.JSX.Element }[] = [
   { id: 'pencil', label: tr("Pencil"), key: 'P', Icon: PencilIcon },
   { id: 'arrow', label: tr("Arrow"), key: 'A', Icon: ArrowIcon },
+  { id: 'curve', label: tr("Freehand arrow"), key: 'F', Icon: CurveIcon },
   { id: 'rect', label: tr("Rectangle"), key: 'R', Icon: RectIcon },
   { id: 'text', label: tr("Text"), key: 'T', Icon: TextIcon },
 ];
@@ -95,6 +97,47 @@ const textWidth = (text: string, fs: number) => {
   return Math.max(...text.split('\n').map((l) => meter!.measureText(l).width));
 };
 
+// Quadratic curves through the midpoints keep corners round between samples.
+function polyline(g: CanvasRenderingContext2D, p: readonly number[]) {
+  g.moveTo(p[0], p[1]);
+  for (let i = 2; i < p.length - 2; i += 2) g.quadraticCurveTo(p[i], p[i + 1], (p[i] + p[i + 2]) / 2, (p[i + 1] + p[i + 3]) / 2);
+  g.lineTo(p[p.length - 2], p[p.length - 1]);
+  g.stroke();
+}
+
+const pathLen = (p: readonly number[]) => {
+  let n = 0;
+  for (let i = 2; i < p.length; i += 2) n += Math.hypot(p[i] - p[i - 2], p[i + 1] - p[i - 1]);
+  return n;
+};
+
+// The head of a freehand arrow aims from the last sample at least `reach` back from the tip, so a jittery
+// final point cannot twist it. The shaft drops the samples under the head and ends inside it.
+function curveArrow(p: readonly number[], w: number) {
+  const n = p.length;
+  const tx = p[n - 2], ty = p[n - 1];
+  const head = Math.min(w * 4.5, pathLen(p) * 0.6);
+  const far = (i: number, d: number) => Math.hypot(p[i] - tx, p[i + 1] - ty) >= d;
+  let i = n - 4;
+  while (i > 0 && !far(i, Math.max(head, w * 2))) i -= 2;
+  const a = Math.atan2(ty - p[i + 1], tx - p[i]);
+  const cut = head * 0.6;
+  let j = n - 2;
+  while (j > 0 && !far(j, cut)) j -= 2;
+  const shaft = [...p.slice(0, j + 2), tx - Math.cos(a) * cut, ty - Math.sin(a) * cut];
+  return { shaft, a, head, tx, ty };
+}
+
+function paintHead(g: CanvasRenderingContext2D, x: number, y: number, a: number, head: number) {
+  g.beginPath();
+  g.moveTo(x, y);
+  g.lineTo(x - head * Math.cos(a - 0.45), y - head * Math.sin(a - 0.45));
+  g.lineTo(x - head * Math.cos(a + 0.45), y - head * Math.sin(a + 0.45));
+  g.closePath();
+  g.fill();
+  g.stroke();
+}
+
 function paint(g: CanvasRenderingContext2D, m: Mark) {
   if (m.tool === 'text') return paintText(g, m);
   const p = m.pts;
@@ -109,11 +152,13 @@ function paint(g: CanvasRenderingContext2D, m: Mark) {
       g.fill();
       return;
     }
-    // Quadratic curves through the midpoints keep corners round between samples.
-    g.moveTo(p[0], p[1]);
-    for (let i = 2; i < p.length - 2; i += 2) g.quadraticCurveTo(p[i], p[i + 1], (p[i] + p[i + 2]) / 2, (p[i + 1] + p[i + 3]) / 2);
-    g.lineTo(p[p.length - 2], p[p.length - 1]);
-    g.stroke();
+    polyline(g, p);
+  } else if (m.tool === 'curve') {
+    // A press without a drag has no direction yet.
+    if (p.length < 4) return;
+    const { shaft, a, head, tx, ty } = curveArrow(p, m.w);
+    polyline(g, shaft);
+    paintHead(g, tx, ty, a, head);
   } else if (m.tool === 'rect') {
     g.strokeRect(Math.min(p[0], p[2]), Math.min(p[1], p[3]), Math.abs(p[2] - p[0]), Math.abs(p[3] - p[1]));
   } else {
@@ -124,13 +169,7 @@ function paint(g: CanvasRenderingContext2D, m: Mark) {
     g.moveTo(x1, y1);
     g.lineTo(x2 - Math.cos(a) * head * 0.6, y2 - Math.sin(a) * head * 0.6);
     g.stroke();
-    g.beginPath();
-    g.moveTo(x2, y2);
-    g.lineTo(x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
-    g.lineTo(x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
-    g.closePath();
-    g.fill();
-    g.stroke();
+    paintHead(g, x2, y2, a, head);
   }
 }
 
@@ -437,7 +476,7 @@ export default function Annotator({ src, name, onSave, onClose }: {
     e.currentTarget.setPointerCapture(e.pointerId);
     const rect = frameRef.current!.getBoundingClientRect();
     const [x, y] = toImage(e, rect);
-    const mark: Stroke = { tool, color, w: thick, pts: tool === 'pencil' ? [x, y] : [x, y, x, y] };
+    const mark: Stroke = { tool, color, w: thick, pts: tool === 'pencil' || tool === 'curve' ? [x, y] : [x, y, x, y] };
     live.current = { id: e.pointerId, mark, rect };
     schedule();
   };
@@ -448,7 +487,7 @@ export default function Annotator({ src, name, onSave, onClose }: {
     const ev = e.nativeEvent;
     const list = ev.getCoalescedEvents?.() ?? [];
     const pts = l.mark.pts;
-    if (l.mark.tool === 'pencil') {
+    if (l.mark.tool === 'pencil' || l.mark.tool === 'curve') {
       // Samples closer than half a screen pixel add nothing visible.
       const min = 0.5 / fit.current.k;
       for (const p of list.length ? list : [ev]) {
@@ -474,9 +513,10 @@ export default function Annotator({ src, name, onSave, onClose }: {
     const m = l.mark;
     const k = fit.current.k;
     let keep = true;
-    if (m.tool === 'pencil') m.pts = streamline(m.pts, 0.5, 1 / k);
-    // A click with the arrow or rectangle draws nothing.
-    else keep = Math.hypot(m.pts[2] - m.pts[0], m.pts[3] - m.pts[1]) * k >= 4;
+    if (m.tool === 'pencil' || m.tool === 'curve') m.pts = streamline(m.pts, 0.5, 1 / k);
+    // A click with either arrow or the rectangle draws nothing.
+    if (m.tool === 'curve') keep = pathLen(m.pts) * k >= 4;
+    else if (m.tool !== 'pencil') keep = Math.hypot(m.pts[2] - m.pts[0], m.pts[3] - m.pts[1]) * k >= 4;
     if (keep) {
       // Onto the base canvas now, so the stroke never blinks out between this frame and React's redraw.
       const g = baseRef.current!.getContext('2d')!;

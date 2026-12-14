@@ -157,7 +157,8 @@ impl SettingsDialog {
             if let Some(source) = self.rebuild_section(app) {
                 return source;
             }
-            return panes::hint(app, trf("Version {version}", &[("version", &env!("CARGO_PKG_VERSION"))]));
+            return panes::card(app)
+                .child(trf("Version {version}", &[("version", &env!("CARGO_PKG_VERSION"))]));
         };
         let source = matches!(build.kind, BuildKind::Source);
         let (label, pending, feedback) = match status {
@@ -191,14 +192,16 @@ impl SettingsDialog {
         let disconnected = updates.disconnected && !matches!(status, DesktopStatus::Restarting);
         let feedback = if disconnected { Some(tr("Disconnected").into()) } else { feedback };
         let view = cx.weak_entity();
-        let version = if build.version.is_empty() { tr("Desktop app").into() } else { trf("Version {version}", &[("version", &build.version)]) };
         panes::card(app)
-            .child(panes::hint(app, version))
-            .when(!source || build.can_rebuild, |card| {
-                card.child(
+            .when(!build.version.is_empty(), |card| card.child(
+                trf("Version {version}", &[("version", &build.version)]),
+            ))
+            .when(!source || (cfg!(target_os = "linux") && build.can_rebuild), |card| {
+                // The row keeps the button at its content width; the default size keeps it from looking squashed.
+                card.child(div().flex().child(
                     Button::new("desktop-update")
-                        .small()
                         .outline()
+                        .px(px(14.))
                         .label(label)
                         .disabled(pending || disconnected)
                         .when(!pending && !disconnected, |button| button.cursor_pointer())
@@ -209,7 +212,7 @@ impl SettingsDialog {
                                 }
                             });
                         }),
-                )
+                ))
             })
             .children(feedback.map(|message| {
                 panes::hint(app, message)
@@ -257,7 +260,7 @@ impl DesktopBuild {
                 };
                 let mut commit: String = part.commit.chars().take(12).collect();
                 if part.dirty {
-                    commit.push_str(" · Modified");
+                    commit.push_str(tr(" · Modified"));
                 }
                 let date: String = part.built_at.chars().take(16).collect();
                 row(name, commit, date.replace('T', " "))
@@ -441,10 +444,7 @@ impl SettingsDialog {
         let desktop = self.desktop.downgrade();
         Some(
             panes::card(app)
-                .child(panes::hint(
-                    app,
-                    trf("Version {version}", &[("version", &env!("CARGO_PKG_VERSION"))]),
-                ))
+                .child(trf("Version {version}", &[("version", &env!("CARGO_PKG_VERSION"))]))
                 .child(
                     div()
                         .flex()
@@ -453,8 +453,8 @@ impl SettingsDialog {
                         .gap(px(8.))
                         .child(
                             Button::new("rebuild-desktop")
-                                .small()
                                 .outline()
+                                .px(px(14.))
                                 .label(label)
                                 .disabled(pending)
                                 .when(!pending, |button| button.cursor_pointer())

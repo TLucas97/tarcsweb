@@ -320,7 +320,7 @@ impl SkillsView {
                     Button::new("suggest-skills").cursor_pointer()
                         .outline()
                         .small()
-                        .h(px(30.))
+                        .h(px(34.))
                         .rounded(px(8.))
                         .icon(crate::dock::chrome_icon(IconName::Sparkles).text_color(p.accent_text))
                         .label(
@@ -339,7 +339,7 @@ impl SkillsView {
                     Button::new("deep-skills").cursor_pointer()
                         .outline()
                         .small()
-                        .h(px(30.))
+                        .h(px(34.))
                         .rounded(px(8.))
                         .icon(gpui_component::Icon::empty()
                             .data(br#"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h6M2.5 12h4"/><circle cx="11.75" cy="10.75" r="2.25"/><path d="m13.4 12.4 1.35 1.35"/></svg>"#)
@@ -420,7 +420,6 @@ impl SkillsView {
                             .child(
                                 Button::new("run-deep-skills").cursor_pointer()
                                     .primary()
-                                    .small()
                                     .label(tr("Search deeper"))
                                     .disabled(!can_search)
                                     .on_click(cx.listener(|view, _, _, cx| {
@@ -1333,7 +1332,6 @@ impl SkillsView {
                     .child(
                         Button::new("skill-attach").cursor_pointer()
                             .primary()
-                            .small()
                             .label(tr("Add to message"))
                             .disabled(app.store.selected().is_none())
                             .on_click(cx.listener(move |view, _, window, cx| {

@@ -8,6 +8,7 @@ pub(crate) static FRAME_PROBE: std::sync::Mutex<Option<Vec<serde_json::Value>>> 
 pub(crate) use attachments::{AttachmentIssue, image_format, prepare_upload_image};
 mod drafts;
 mod focus;
+mod linked_session;
 pub(crate) mod outbox;
 mod pickers;
 mod queue;
@@ -70,6 +71,8 @@ pub(crate) struct ComposerTriggers {
 #[derive(Default)]
 struct Anchors {
     composer: Cell<Option<Bounds<Pixels>>>,
+    // The height outside focus mode; the layout around the composer reads this one.
+    resting_height: Cell<Option<Pixels>>,
     painted_height: Cell<Option<Pixels>>,
     painted_prompt: Cell<Option<gpui::Point<Pixels>>>,
     text_height: Cell<Option<Pixels>>,
@@ -108,6 +111,11 @@ fn probe_frame(composer: Bounds<Pixels>, editor: &TextareaState) -> serde_json::
 impl ComposerTriggers {
     pub(crate) fn composer_height(&self) -> Pixels {
         self.anchors.composer.get().map_or(px(54.), |bounds| bounds.size.height)
+    }
+
+    /// The height the panels, list and notices leave room for: focus mode floats above and never pushes them.
+    pub(crate) fn layout_height(&self) -> Pixels {
+        self.anchors.resting_height.get().unwrap_or_else(|| self.composer_height())
     }
 
     pub(crate) fn new(cx: &Context<Desktop>) -> Self {
@@ -319,6 +327,8 @@ impl Desktop {
         cx.observe_window_activation(window, |app, window, cx| {
             if !window.is_window_active() {
                 app.end_dictation_hold(false, cx);
+            } else {
+                app.check_mcp_sign_ins(cx);
             }
         })
         .detach();
@@ -387,7 +397,10 @@ impl Desktop {
                     && !mention_marks_changed
                     && app.composer_ui.draft.tray.is_empty();
                 app.composer_ui.fixed_draft_layout = fixed;
-                if !editor_only {
+                if editor_only {
+                    // The editor paints live. Let the other parts reuse their last frame.
+                    crate::shell::part::mark_ambient_frame(window, cx);
+                } else {
                     cx.notify();
                 }
             }
@@ -736,7 +749,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.observe_explain(message, window, cx) || self.observe_dictation(message, window, cx) {
+        if self.observe_explain(message, window, cx)
+            || self.observe_dictation(message, window, cx)
+            || crate::media::captions::observe(message, window, cx)
+        {
             return true;
         }
         self.observe_composer_settings(message);
@@ -744,7 +760,7 @@ impl Desktop {
         if self.observe_composer_outbox(message, window, cx) {
             return true;
         }
-        self.observe_composer_widgets(message);
+        self.observe_composer_widgets(message, cx);
         if let ServerMessage::Notice { message, .. } = message {
             crate::blocks::observe_upload_notice(message, cx);
         }
@@ -1182,10 +1198,12 @@ impl Desktop {
                 .when(mic_pressed, |el| el.bg(palette.appearance.color("--coral-wash").unwrap_or(palette.selection)))
                 .when(mic_enabled, |el| el.cursor_pointer().hover(|style| style.bg(palette.soft)))
                 .when(!mic_enabled, |el| el.opacity(0.35))
-                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(mic_title.clone()).build(window, cx))
+                .tooltip(move |window, cx| crate::theme::Tip::new(mic_title.clone()).build(window, cx))
                 .child(Self::mic_icon().size(px(15.)))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                .on_click(cx.listener(|app, _, window, cx| app.toggle_dictation(window, cx)))
+                .on_click(|_, window, cx| {
+                    crate::media::transcribe::dictation_toggle(window, cx);
+                })
         });
         let (send_scale, send_animating) = self.composer_ui.send_press.sample(
             0.16, SEND_EASE, !send_disabled && self.window_visible && !cx.reduce_motion() && !self.lite_mode(),
@@ -1260,7 +1278,8 @@ impl Desktop {
             .flex_none()
             .child(add)
             .child(anchor_probe(&self.composer_triggers.anchors, |a| &a.add));
-        let footer = div().flex().w_full().items_center().gap(px(4.)).child(add);
+        let footer = div().flex().w_full().items_center().gap(px(4.)).child(add)
+            .children(self.composer_linked_session(cx));
         let layout = if compact {
             footer.child(text).child(controls)
         } else {
@@ -1306,8 +1325,8 @@ impl Desktop {
         };
         let shadows = {
             let shadow = match palette.appearance {
-                crate::theme::Appearance::Light => gpui::Hsla::from(gpui::rgb(0x3c321e)).opacity(0.25),
-                crate::theme::Appearance::Dark => gpui::black().opacity(0.40),
+                crate::theme::Appearance::Light | crate::theme::Appearance::Mist => gpui::Hsla::from(gpui::rgb(0x3c321e)).opacity(0.25),
+                crate::theme::Appearance::Dark | crate::theme::Appearance::Forest | crate::theme::Appearance::Kanagawa | crate::theme::Appearance::Flexoki | crate::theme::Appearance::Gruvbox | crate::theme::Appearance::Nord => gpui::black().opacity(0.40),
                 crate::theme::Appearance::Carbon => gpui::black().opacity(0.50),
             };
             let base = gpui::BoxShadow::new(px(0.), px(8.), shadow)
@@ -1321,7 +1340,8 @@ impl Desktop {
                 shadows.push(gpui::BoxShadow::new(px(0.), px(0.), palette.accent.opacity(0.14))
                     .spread_radius(px(5.)));
             } else if !external_file_drag && focused {
-                shadows.push(gpui::BoxShadow::new(px(0.), px(0.), palette.accent.opacity(0.10))
+                // Focus stays quiet; the accent is kept for dictation and file drops.
+                shadows.push(gpui::BoxShadow::new(px(0.), px(0.), palette.ink.opacity(0.06))
                     .spread_radius(px(4.)));
             }
             shadows.push(base);
@@ -1399,7 +1419,7 @@ impl Desktop {
             }))
             .when(show_toggle, |composer| {
                 composer.child(
-                    div().absolute().top(px(5.)).right(px(8.))
+                    div().absolute().top(px(focus::TOGGLE_INSET)).right(px(focus::TOGGLE_INSET))
                         .when_some(shape, |toggle, (_, progress)| toggle.opacity(progress))
                         .child(self.render_composer_focus_toggle(cx)),
                 )
@@ -1414,6 +1434,9 @@ impl Desktop {
                         anchors.painted_height.set(Some(bounds.size.height));
                     }
                     anchors.text_height.set(Some(px(text_height)));
+                    if !layered {
+                        anchors.resting_height.set(Some(bounds.size.height));
+                    }
                     if compact {
                         let text_width = editor.input_bounds().size.width;
                         if text_width > px(0.) {
@@ -1449,12 +1472,22 @@ impl Desktop {
             .flex_col()
             .gap(px(6.))
             .children(self.render_composer_focus_scrim(window, cx))
-            .child(if expanded {
-                gpui::deferred(composer.focus_trap("composer", &self.composer_triggers.focus_panel))
-                    .with_priority(focus::PANEL_LAYER)
+            .child(if layered {
+                let composer = if expanded {
+                    composer.focus_trap("composer", &self.composer_triggers.focus_panel).into_any_element()
+                } else {
+                    composer.into_any_element()
+                };
+                // Focus mode grows up over the transcript from a box of the resting height, so nothing around it moves.
+                div()
+                    .relative()
+                    .w_full()
+                    .h(self.composer_triggers.layout_height())
+                    .child(
+                        div().absolute().left_0().right_0().bottom_0()
+                            .child(gpui::deferred(composer).with_priority(focus::PANEL_LAYER)),
+                    )
                     .into_any_element()
-            } else if layered {
-                gpui::deferred(composer).with_priority(focus::PANEL_LAYER).into_any_element()
             } else {
                 composer.into_any_element()
             })

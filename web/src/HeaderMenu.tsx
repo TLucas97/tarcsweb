@@ -1,23 +1,68 @@
 import { tr } from './i18n.ts';
 import { Suspense, lazy, useEffect, useRef, useState, type MouseEvent } from 'react';
 import { currentSummary, useStore } from './store.ts';
-import { showStart } from './socket.ts';
-import { CallIcon, Chev, HomeIcon, LogIcon, PowerIcon } from './bits.tsx';
-import { roveMenu } from './Menus.tsx';
+import { CallIcon } from './bits.tsx';
 import { FindIcon, openFind } from './Find.tsx';
 import { FolderIcon, openFiles, prefetchFiles } from './FileTree.tsx';
 import { BrowserIcon, toggleBrowser, useBrowserState } from './browser/Entry.tsx';
 import { WatchIcon, setWatch, useWatchable } from './watch/Entry.tsx';
 import { GearIcon, SettingsHost, openSettings, warmSettings } from './SettingsEntry.tsx';
-import { useSetup } from './setup.ts';
+import { herePath, openSurface, useSetup } from './setup.ts';
 import { setCallFull, startCall, useCallActive, warmCall } from './call.ts';
 
 const QuitDialog = lazy(() => import('./QuitDialog.tsx'));
 
-// The reader's code lives in the commander's chunk, which its tab has already loaded.
-const openCommanderLog = (from: HTMLElement) => void import('./Commander.tsx').then((m) => m.readCommanderLog(from));
-// The header's tools as one menu beside the session name. Rows close it first, so panels and dialogs grow out of its button.
-// The tools used mid-task, as icons at the top right.
+let quitOpener: (() => void) | null = null;
+export const askQuit = () => quitOpener?.();
+
+function QuitHost() {
+  const [quitting, setQuitting] = useState(false);
+  const stopped = useStore((s) => s.quit !== null);
+  useEffect(() => {
+    quitOpener = () => setQuitting(true);
+    return () => {
+      quitOpener = null;
+    };
+  }, []);
+  return quitting && !stopped && <Suspense fallback={null}><QuitDialog onClose={() => setQuitting(false)} /></Suspense>;
+}
+
+// The Settings gear ends the header tools, set off by a line; one click opens Settings, which grows out of it.
+function SettingsGear() {
+  const btn = useRef<HTMLButtonElement>(null);
+  return (
+    <>
+      <i className="hdr-sep" aria-hidden="true" />
+      <button ref={btn} type="button" className="hdr-gear" aria-label={tr('Settings')} title={tr('Settings')} onPointerEnter={warmSettings} onFocus={warmSettings} onClick={() => openSettings()}>
+        <GearIcon />
+      </button>
+      <SettingsHost origin={btn} />
+      <QuitHost />
+    </>
+  );
+}
+
+// Opens this session in the native (Rust) client without changing the saved engine; shown only where it is installed.
+function RustAppOpen() {
+  const native = useSetup((s) => !!s.settings?.engines?.some((e) => e.mode === 'native' && e.available));
+  const [busy, setBusy] = useState(false);
+  if (!native) return null;
+  const open = async () => {
+    setBusy(true);
+    const error = await openSurface('native', herePath());
+    setBusy(false);
+    if (error) useStore.setState({ notice: error, noticeInfo: false });
+  };
+  return (
+    <button type="button" aria-label={tr('Open in the Rust app')} title={tr('Open in the Rust app')} disabled={busy} aria-busy={busy || undefined} onClick={() => void open()}>
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2" /><path d="M1.75 5.75h12.5M6.5 8.25l-1.5 1.5 1.5 1.5M9.5 8.25l1.5 1.5-1.5 1.5" />
+      </svg>
+    </button>
+  );
+}
+
+// The tools used mid-task, as icons at the top right, then Settings.
 export function HeaderActions() {
   const summary = useStore(currentSummary);
   const watchable = useWatchable();
@@ -31,8 +76,7 @@ export function HeaderActions() {
       {summary && (
         <>
           <button type="button" aria-label={tr("Find in conversation")} title={tr("Find in conversation (Ctrl F)")} onClick={openFind}><FindIcon /></button>
-          {/* The commander's folder belongs to the app, not to a project. */}
-          {summary.kind !== 'commander' && <button type="button" aria-label={tr("Browse files")} title={tr("Browse files")} onPointerEnter={prefetchFiles} onClick={run(openFiles)}><FolderIcon /></button>}
+          <button type="button" aria-label={tr("Browse files")} title={tr("Browse files")} onPointerEnter={prefetchFiles} onClick={run(openFiles)}><FolderIcon /></button>
         </>
       )}
       {/* During a call it brings the call back full screen, whichever session is open. */}
@@ -50,58 +94,9 @@ export function HeaderActions() {
       <button type="button" aria-label={tr("Browser")} title={brw.title} aria-pressed={brw.going} onClick={run(toggleBrowser)}>
         <BrowserIcon />{brw.going && <i className={`mcp-dot${brw.live ? '' : ' wait'}`} aria-label={tr(brw.live ? 'running' : 'starting')} />}
       </button>
+      <RustAppOpen />
       {summary && watchable && <button type="button" aria-label={tr("Watch")} title={tr("Watch")} onClick={run((from) => setWatch(true, from))}><WatchIcon /></button>}
+      <SettingsGear />
     </div>
-  );
-}
-
-export function HeaderMenu() {
-  const summary = useStore(currentSummary);
-  const btn = useRef<HTMLButtonElement>(null);
-  const pop = useRef<HTMLDivElement>(null);
-  const [open, setOpen] = useState(false);
-  const [quitting, setQuitting] = useState(false);
-  const stopped = useStore((s) => s.quit !== null);
-
-  useEffect(() => {
-    const p = pop.current!;
-    const place = (e: Event) => {
-      if ((e as ToggleEvent).newState !== 'open') return;
-      const r = btn.current!.getBoundingClientRect();
-      // 240px menu centred under the button, kept 12px inside the window.
-      p.style.left = Math.max(12, Math.min(r.left + r.width / 2 - 120, innerWidth - 252)) + 'px';
-      p.style.top = r.bottom + 8 + 'px';
-    };
-    const toggled = (e: Event) => setOpen((e as ToggleEvent).newState === 'open');
-    p.addEventListener('beforetoggle', place);
-    p.addEventListener('toggle', toggled);
-    return () => {
-      p.removeEventListener('beforetoggle', place);
-      p.removeEventListener('toggle', toggled);
-    };
-  }, []);
-
-  const act = (fn: (from: HTMLElement) => void) => () => {
-    pop.current!.hidePopover();
-    fn(btn.current!);
-  };
-
-  return (
-    <>
-      <button
-        ref={btn} type="button" className="fnd-open hm-open" popoverTarget="hdrPop" aria-haspopup="menu" aria-expanded={open} aria-label={tr("Session tools")} title={tr("Tools")}
-        onPointerEnter={warmSettings}
-      >
-        <Chev />
-      </button>
-      <div className="pop mpop ctx hm-pop" id="hdrPop" popover="auto" ref={pop} role="menu" aria-label={tr("Session tools")} onKeyDown={roveMenu}>
-        {summary && <button className="mi" role="menuitem" onClick={act(showStart)}><span className="nm2"><HomeIcon />{tr("Back to Start")}</span><i className="hm-dot" /></button>}
-        {summary?.kind === 'commander' && <button className="mi" role="menuitem" onClick={act(openCommanderLog)}><span className="nm2"><LogIcon />{tr("Commander log")}</span><i className="hm-dot" /></button>}
-        <button className="mi" role="menuitem" onClick={act(openSettings)}><span className="nm2"><GearIcon />{tr("Settings")}</span><i className="hm-dot" /></button>
-        <button className="mi hm-quit" role="menuitem" onClick={act(() => setQuitting(true))}><span className="nm2"><PowerIcon />{tr("Quit tarcsweb…")}</span><i className="hm-dot" /></button>
-      </div>
-      <SettingsHost origin={btn} />
-      {quitting && !stopped && <Suspense fallback={null}><QuitDialog onClose={() => setQuitting(false)} /></Suspense>}
-    </>
   );
 }

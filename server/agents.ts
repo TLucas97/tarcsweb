@@ -1,14 +1,17 @@
 import { open, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import type { AgentLive, AgentRow, AgentState, AgentText, CmdrTasks, FileTouch, Panel, ProcRow, ProcState, Steps, Wake, WatchSub } from './protocol.ts';
+import type { AgentLive, AgentRow, AgentState, AgentText, CmdrTasks, EarlyExit, FileTouch, Panel, ProcRow, ProcState, Steps, Wake, WatchSub } from './protocol.ts';
 import { tuning } from './profile.ts';
 import { displayPath, failBrief, oneLine } from './text.ts';
 import { LOG_TAIL } from './procLog.ts';
+import { countEdits } from './changes/diff.ts';
 import { PLUMBING, describeTool } from './tools.ts';
 import type { SubRecord } from './watch.ts';
 
 const AGENT_TOOLS = new Set(['Agent', 'Task']);
+// Commands that run until stopped (dev servers, watchers); they never count as work at the turn's end.
+const SERVICE = /(?:--watch\b|\s-w(?:\s|$)|\bcargo\s+watch\b|\b(?:nodemon|http-server)\b|\bvite(?:\s+(?:--|preview\b)|\s*$)|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start|serve)\b|\bpython\S*\s+-m\s+http\.server\b)/;
 const PROGRESS_TOOL = 'mcp__agents-panel__progress';
 const TEXT_MAX = 6000;
 const TASK_MAX = 4000;
@@ -122,7 +125,13 @@ type Agent = {
   filed: Set<string> | null;
 };
 
-type Proc = ProcRow & { outputFile: string | null; inRoster: boolean; external?: { cwd: string; output: string; bytes: number } };
+type Proc = ProcRow & {
+  outputFile: string | null; inRoster: boolean; external?: { cwd: string; output: string; bytes: number };
+  // A Code Mode command: its output tail, and how to kill just it.
+  code?: { cwd: string; output: string; bytes: number; stop: () => void };
+};
+export type CodeCommand = { command: string; label: string | null; cwd: string; callId?: string; stop: () => void };
+export type CodeExit = { exit: number; interrupted: boolean; error?: string };
 type ExternalCommand = {
   owner: { kind: 'codex' | 'opencode'; id: string; label: string };
   tool: string; command: string; label?: string; cwd: string; startedAt: number;
@@ -140,7 +149,10 @@ export type ExternalAgents = {
 export type Ctx = {
   model: () => string; effort: () => string; changed: () => void;
   textChanged: (id: string) => void;
-  edited?: (path: string, add: number, rm: number) => void; read?: (path: string) => void;
+  launched?: (id: string, parent?: string) => void;
+  check?: (id: string, command: string, exit: number | null) => void;
+  earlyExit?: (exit: EarlyExit, path: string | null) => void;
+  edited?: (path: string, add: number, rm: number, owner?: string) => void; read?: (path: string) => void;
   recover?: (taskId: string) => Promise<SubRecord | null>;
 };
 
@@ -169,13 +181,25 @@ const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0
 export { displayPath };
 
 // What a successful file tool call did to its file, or null for other tools.
-export function fileDelta(name: string, input: Record<string, unknown>): { path: string; mode: FileTouch['mode']; add: number; rm: number } | null {
+export function fileDelta(name: string, input: Record<string, unknown>, response?: unknown): { path: string; mode: FileTouch['mode']; add: number; rm: number } | null {
   const path = str(input.file_path) || str(input.notebook_path);
   if (!path) return null;
   let add = 0;
   let rm = 0;
   if (name === 'Read') return { path, mode: 'read', add, rm };
-  if (name === 'Edit') [add, rm] = lineDelta(str(input.old_string), str(input.new_string));
+  const result = response as { staged?: boolean; type?: string; originalFile?: string | null; content?: string; structuredPatch?: { lines: string[] }[] } | undefined;
+  if (result?.staged) return null;
+  if (result?.structuredPatch?.length && (name === 'Edit' || name === 'Write' || name === 'MultiEdit')) {
+    for (const h of result.structuredPatch) for (const line of h.lines) {
+      if (line.startsWith('+')) add++;
+      if (line.startsWith('-')) rm++;
+    }
+  } else if (name === 'Write' && typeof result?.originalFile === 'string') {
+    [add, rm] = countEdits(result.originalFile, result.content ?? str(input.content));
+  } else if (name === 'Edit' && input.replace_all && typeof result?.originalFile === 'string' && str(input.old_string)) {
+    const before = result.originalFile;
+    [add, rm] = countEdits(before, before.split(str(input.old_string)).join(str(input.new_string)));
+  } else if (name === 'Edit') [add, rm] = lineDelta(str(input.old_string), str(input.new_string));
   else if (name === 'MultiEdit' && Array.isArray(input.edits)) {
     for (const e of input.edits as Record<string, unknown>[]) {
       const [x, y] = lineDelta(str(e.old_string), str(e.new_string));
@@ -330,13 +354,23 @@ export class AgentTracker {
     return this.workState().pending;
   }
 
+  // Background commands still running, known services left out; shown as work for as long as they run.
+  backgroundProcs(): { count: number; name: string; since: number } | null {
+    const now = Date.now();
+    const long = [...this.foreground.values()].filter((p) => now - p.startedAt >= FG_SHOW_MS);
+    const live = [...this.procs.values(), ...long].filter((p) => !p.external && p.state === 'running' && !SERVICE.test(p.command));
+    if (!live.length) return null;
+    const first = live.reduce((a, b) => (b.startedAt < a.startedAt ? b : a));
+    return { count: live.length, name: oneLine(first.label || first.command, 80), since: first.startedAt };
+  }
+
   workState() {
     let pending = this.agentsRunning();
     let deadline = Infinity;
     const now = Date.now();
     for (const p of this.procs.values()) {
       if (p.external || p.state !== 'running') continue;
-      if (/(?:--watch\b|\s-w(?:\s|$)|\bcargo\s+watch\b|\b(?:nodemon|http-server)\b|\bvite(?:\s+(?:--|preview\b)|\s*$)|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start|serve)\b|\bpython\S*\s+-m\s+http\.server\b)/.test(p.command)) continue;
+      if (SERVICE.test(p.command)) continue;
       if (/\b(?:build|test|check|tsc|pytest|jest|vitest|make|cargo)\b/.test(p.command)) pending = true;
       else if (p.startedAt + 60_000 > now) {
         pending = true;
@@ -368,6 +402,10 @@ export class AgentTracker {
     return this.procs.get(id) ?? this.foreground.get(id) ?? null;
   }
 
+  processes() {
+    return this.procs.values();
+  }
+
   externalCommand(cmd: ExternalCommand) {
     const id = `${cmd.owner.kind}:${cmd.owner.id}:${cmd.tool}`;
     const previous = this.procs.get(id);
@@ -389,6 +427,43 @@ export class AgentTracker {
       startedAt: previous?.startedAt ?? cmd.startedAt, endedAt: cmd.endedAt ?? null, exit: cmd.exit ?? null,
       summary, ...(cmd.ms !== undefined ? { ms: cmd.ms } : {}), external, outputFile: null, inRoster: false,
     });
+  }
+
+  // A Code Mode shell command the turn waits on; like a foreground Bash, it joins Processes once it runs long.
+  codeStart(id: string, cmd: CodeCommand) {
+    const p: Proc = {
+      id, command: cmd.command, label: cmd.label, state: 'running', startedAt: Date.now(), endedAt: null, summary: null, exit: null,
+      outputFile: null, inRoster: false, turn: 'code', code: { cwd: cmd.cwd, output: '', bytes: 0, stop: cmd.stop }, ...(cmd.callId ? { tool: cmd.callId } : {}),
+    };
+    const owner = this.procOwner(cmd.callId);
+    if (owner) p.owner = owner;
+    this.foreground.set(id, p);
+    setTimeout(() => this.foreground.get(id) === p && this.ctx.changed(), FG_SHOW_MS).unref();
+  }
+
+  codeOutput(id: string, chunk: string) {
+    const code = this.foreground.get(id)?.code;
+    if (!code) return;
+    code.output = (code.output + chunk).slice(-LOG_TAIL);
+    code.bytes += Buffer.byteLength(chunk);
+  }
+
+  // A short command leaves no row; a long one stays as done or failed, like a background one.
+  codeEnd(id: string, r: CodeExit) {
+    const p = this.foreground.get(id);
+    if (!p?.code) return;
+    this.foreground.delete(id);
+    if (Date.now() - p.startedAt < FG_SHOW_MS) return;
+    const failed = r.interrupted || r.exit !== 0;
+    const output = p.code.output;
+    // A killed command has no exit code of its own.
+    p.exit = r.interrupted ? null : r.exit;
+    p.ms = Date.now() - p.startedAt;
+    p.summary = failed
+      ? (r.interrupted ? 'Stopped' : oneLine(r.error ?? '', 300) || failBrief(output, 300) || `Exit code ${r.exit}`)
+      : oneLine(output.trimEnd().split('\n').at(-1) ?? '', 300) || null;
+    this.addProc(p);
+    this.end(p, failed ? 'failed' : 'done');
   }
 
   externalOutput(kind: 'codex' | 'opencode', owner: string, tool: string, delta: string) {
@@ -593,6 +668,7 @@ export class AgentTracker {
       capIds(this.bash);
     }
     if (AGENT_TOOLS.has(name)) {
+      if (!dup) this.ctx.launched?.(id, a.main ? undefined : a.id);
       const sub = this.newAgent(id, false, oneLine(str(input.description) || str(input.subagent_type) || 'agent', 80));
       sub.alias = str(input.model) || null;
       sub.effort = str(input.effort) || null;
@@ -622,12 +698,12 @@ export class AgentTracker {
     if (!a.filed?.has(id) && (str(input.file_path) || str(input.notebook_path))) this.fileCalls.set(id, { agent: a, name, input });
   }
 
-  private touchFiles(a: Agent, name: string, input: Record<string, unknown>) {
-    const d = fileDelta(name, input);
+  private touchFiles(a: Agent, name: string, input: Record<string, unknown>, response: unknown) {
+    const d = fileDelta(name, input, response);
     if (!d) return;
     const path = this.display(d.path);
     if (d.mode === 'read') this.ctx.read?.(path);
-    else this.ctx.edited?.(path, d.add, d.rm);
+    else this.ctx.edited?.(path, d.add, d.rm, a.main ? undefined : a.id);
     this.addFile(a, d.path, d.mode, d.add, d.rm);
   }
 
@@ -651,7 +727,17 @@ export class AgentTracker {
     for (const b of content as Block[]) {
       if (b.type !== 'tool_result' || !b.tool_use_id) continue;
       // A background command's task_started can trail its result, so that entry waits for it (or the cap).
-      if (this.bash.get(b.tool_use_id)?.bg === false) this.bash.delete(b.tool_use_id);
+      const shell = this.bash.get(b.tool_use_id);
+      if (shell && !shell.bg) {
+        this.bash.delete(b.tool_use_id);
+        if (this.owner.get(b.tool_use_id) === 'main') {
+          const out = toolUseResult as { exitCode?: number; interrupted?: boolean; backgroundTaskId?: string; returnCodeInterpretation?: string } | null;
+          const code = /^Exit code (\d+)\b/i.exec(str(b.content));
+          const exit = out?.backgroundTaskId || out?.interrupted ? null : out?.exitCode ??
+            (b.is_error ? code ? Number(code[1]) : null : out?.interrupted === false && !out.returnCodeInterpretation ? 0 : null);
+          this.ctx.check?.(b.tool_use_id, shell.command, exit);
+        }
+      }
       this.workflowLaunched(toolUseResult, b.content);
       const told = this.telling.get(b.tool_use_id);
       if (told !== undefined) {
@@ -667,7 +753,7 @@ export class AgentTracker {
       const call = this.fileCalls.get(b.tool_use_id);
       if (call) {
         this.fileCalls.delete(b.tool_use_id);
-        if (!b.is_error) this.touchFiles(call.agent, call.name, call.input);
+        if (!b.is_error) this.touchFiles(call.agent, call.name, call.input, toolUseResult);
         this.ctx.changed();
       }
       const a = this.agentById(b.tool_use_id);
@@ -746,6 +832,7 @@ export class AgentTracker {
           if (toolId) p.tool = toolId;
           if (bash) Object.assign(p, { command: bash.command, label: bash.label });
           if (m.is_backgrounded === false && !existing) {
+            p.turn = 'bash';
             this.foreground.set(p.id, p);
             // The panel only refreshes on events, so the row is announced when it becomes long.
             setTimeout(() => this.foreground.get(p.id) === p && this.ctx.changed(), FG_SHOW_MS).unref();
@@ -759,6 +846,7 @@ export class AgentTracker {
         const fg = this.foreground.get(m.task_id);
         if (fg && patch.is_backgrounded) {
           this.foreground.delete(m.task_id);
+          delete fg.turn;
           this.addProc(fg);
         }
         const a = this.agentByTask(m.task_id);
@@ -775,7 +863,10 @@ export class AgentTracker {
         return;
       }
       case 'task_notification': {
+        const fg = this.foreground.get(m.task_id);
         this.foreground.delete(m.task_id);
+        // A long foreground command keeps its row once it ends, as a background one does.
+        if (fg && !fg.code && Date.now() - fg.startedAt >= FG_SHOW_MS) this.addProc(fg);
         const st = m.status === 'completed' ? 'done' : m.status;
         const a = this.agentByTask(m.task_id);
         if (a && !this.late(a, m.run_id)) {
@@ -794,8 +885,14 @@ export class AgentTracker {
           p.outputFile = m.output_file || null;
           if (typeof m.duration_ms === 'number') p.ms = m.duration_ms;
           if (m.summary) p.summary = oneLine(m.summary, 300);
-          const code = /exit code (\d+)/.exec(m.summary ?? '');
-          if (code) p.exit = Number(code[1]);
+          const code = /exit(?:ed with)? code[: ]+(\d+)/i.exec(m.summary ?? '');
+          const ms = p.ms ?? (p.endedAt ?? Date.now()) - p.startedAt;
+          if (code && p.exit == null) {
+            p.exit = Number(code[1]);
+            if (!fg && !p.turn && p.state !== 'stopped' && st !== 'stopped' && p.exit && ms < 15_000) {
+              this.ctx.earlyExit?.({ name: oneLine(p.command, 80), code: p.exit, ms, at: p.endedAt ?? Date.now(), taskId: p.id }, p.outputFile);
+            }
+          }
         }
         this.ctx.changed();
         return;
@@ -828,7 +925,10 @@ export class AgentTracker {
             p.inRoster = true;
             p.owner ??= owner;
           } else this.addProc({ id: t.task_id, command: t.description, label: null, state: 'running', startedAt: Date.now(), endedAt: null, summary: null, exit: null, outputFile: null, inRoster: true, ...(owner ? { owner } : {}) });
-          if (fg) this.addProc(fg);
+          if (fg) {
+            delete fg.turn;
+            this.addProc(fg);
+          }
         }
         // A missed end event must not leave a process "running" forever.
         for (const p of this.procs.values()) if (p.inRoster && !live.has(p.id)) this.end(p, 'done');
@@ -1066,7 +1166,7 @@ export class AgentTracker {
         const owner = this.procOwner(p.tool);
         if (owner) p.owner = owner;
       }
-      const { outputFile: _o, inRoster: _r, external: _e, ...row } = p;
+      const { outputFile: _o, inRoster: _r, external: _e, code: _c, ...row } = p;
       return row;
     });
     procs.sort((x, y) => Number(y.state === 'running') - Number(x.state === 'running') || y.startedAt - x.startedAt);
@@ -1074,11 +1174,11 @@ export class AgentTracker {
   }
 
   // Running agents lead the commander's capped list so waiting agents can't hide their activity.
-  brief(): { id: string; name: string; state: AgentState; endedAt: number | null }[] {
+  brief(): { id: string; name: string; state: AgentState; now: string; endedAt: number | null }[] {
     const live = (s: string) => s === 'running' || s === 'waiting';
     const subs = [
-      ...[...this.agents.values()].map((a) => ({ id: a.id, name: a.name, state: a.state === 'running' && a.pending > 0 ? 'waiting' as const : a.state, endedAt: a.endedAt })),
-      ...this.external.flatMap(e => e.rows()).map((a) => ({ id: a.id, name: a.name, state: a.state, endedAt: a.endedAt })),
+      ...[...this.agents.values()].map((a) => ({ id: a.id, name: a.name, state: a.state === 'running' && a.pending > 0 ? 'waiting' as const : a.state, now: a.progress?.step || a.summary || a.activity || a.lastTool || '', endedAt: a.endedAt })),
+      ...this.external.flatMap(e => e.rows()).map((a) => ({ id: a.id, name: a.name, state: a.state, now: a.now, endedAt: a.endedAt })),
     ];
     return [...subs.filter((a) => a.state === 'running'), ...subs.filter((a) => a.state === 'waiting'), ...subs.filter((a) => !live(a.state)).sort((x, y) => (y.endedAt ?? 0) - (x.endedAt ?? 0))];
   }

@@ -9,6 +9,15 @@ const { parse } = await import(pathToFileURL(resolve(packages, babel, 'node_modu
 const aliases = new Map();
 const constants = new Map();
 const output = new Map();
+// Pairing's Rust payloads also own the defaults used by the UI.
+const handwrittenPairTypes = new Set(['PairBrief', 'PairDraft', 'PairOpen', 'PairQuestion', 'PairRow']);
+const pairFields = new Map([
+  ['SessionSummaryPair', 'Pair'],
+  ['ClientMessageOpenAccount', 'OpenAccount'],
+  ['ClientMessagePairOpenRequestOpen', 'PairOpenOptions'],
+  ['ClientMessagePairRetargetOpen', 'PairOpenOptions'],
+]);
+const pairEvents = new Set(['PairDraft', 'PairResult']);
 const rustKeywords = new Set(['type', 'ref', 'where', 'move', 'loop', 'use', 'match', 'async', 'await', 'box', 'mod', 'struct', 'enum', 'fn', 'impl', 'in', 'as', 'for', 'return', 'final', 'try', 'gen', 'yield']);
 
 for (const path of ['server/protocol.ts', 'server/runbar/types.ts', 'server/opencode/types.ts']) {
@@ -62,8 +71,10 @@ function shapes(node, context) {
         const source = shapes(args[0], context);
         if (name === 'Partial') return source.map((item) => object(item.members.map((member) => ({ ...member, optional: true }))));
         if (name === 'Omit') return source.map((item) => object(item.members.filter((member) => !literals(args[1]).includes(nameOf(member)))));
+        // The tag is whatever key Extract names: `type` for events, `kind` for tool details.
+        const tag = nameOf(args[1].members[0]);
         const tags = literals(args[1].members[0].typeAnnotation.typeAnnotation);
-        return source.filter((item) => literals(item.members.find((member) => nameOf(member) === 'type').typeAnnotation.typeAnnotation).some((tag) => tags.includes(tag)));
+        return source.filter((item) => literals(item.members.find((member) => nameOf(member) === tag).typeAnnotation.typeAnnotation).some((value) => tags.includes(value)));
       }
       if (aliases.has(name)) return shapes(deref(node), context);
       break;
@@ -89,6 +100,7 @@ function rustType(node, context, key = '') {
     case 'TSTypeReference': {
       const name = node.typeName.name;
       const args = node.typeArguments?.params ?? [];
+      if (handwrittenPairTypes.has(name)) return `pairing::${name}`;
       if (name === 'Record') return `BTreeMap<${rustType(args[0], context + 'Key')}, ${rustType(args[1], context + 'Value')}>`;
       if (name === 'Partial' && deref(args[0]).typeName?.name === 'Record') return rustType(deref(args[0]), context, key);
       if (['Partial', 'Omit', 'Extract'].includes(name)) return emit(context, union(shapes(node, context)));
@@ -123,7 +135,10 @@ function fields(node, context, visibility) {
     const name = nameOf(member);
     const id = field(name);
     const node = member.typeAnnotation.typeAnnotation;
-    const rust = rustType(node, context + variant(name), name);
+    const fieldContext = context + variant(name);
+    const pairType = pairFields.get(fieldContext);
+    const typeName = fieldContext === 'ClientMessageClaudeAccountEditPatch' ? 'ClaudeAccountPatch' : fieldContext;
+    const rust = pairType ? `pairing::${pairType}` : rustType(node, typeName, name);
     const nullable = rust.startsWith('Option<');
     const attrs = [`rename = ${quote(name)}`];
     if (member.optional) {
@@ -139,17 +154,22 @@ function fields(node, context, visibility) {
 function emit(name, node, parameters = '') {
   if (output.has(name)) return name;
   output.set(name, '');
-  const typed = '#[derive(Clone, Debug, Deserialize, Serialize)]';
+  const defaults = name === 'ClaudeAccountPatch' ? ', Default' : '';
+  const typed = `#[derive(Clone, Debug${defaults}, Deserialize, Serialize)]`;
   const body = (kind, parts) => `pub ${kind} ${name}${parameters} {\n${parts.join('\n')}\n}`;
   let code;
   const values = literals(node);
   if (values.every((value) => typeof value === 'string')) {
     const variants = values.map((value) => `#[serde(rename = ${quote(value)})]\n${variant(value)},`);
+    const names = new Set(values.map(variant));
+    let fallback = 'Unknown';
+    while (names.has(fallback)) fallback += 'Value';
+    const unknown = `#[serde(untagged)]\n${fallback}(String),`;
     if (name === 'Status') {
-      code = `#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]\n${body('enum', [...variants.map((item) => item.endsWith('Idle,') ? '#[default]\n' + item : item), '#[serde(untagged)]\nUnknown(String),'])}`;
+      code = `#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]\n${body('enum', [...variants.map((item) => item.endsWith('Idle,') ? '#[default]\n' + item : item), unknown])}`;
     } else {
-      const order = ['Provider', 'HandoffPhase', 'LimitKey', 'BrowserTool', 'DesktopPart'].includes(name) ? ', PartialOrd, Ord' : '';
-      code = `#[derive(Clone, Debug, PartialEq, Eq${order}, Deserialize, Serialize)]\n${body('enum', [...variants, '#[serde(untagged)]\nUnknown(String),'])}`;
+      const order = ['Provider', 'HandoffPhase', 'LimitKey', 'BrowserTool', 'DesktopPart', 'ToolCategory'].includes(name) ? ', PartialOrd, Ord' : '';
+      code = `#[derive(Clone, Debug, PartialEq, Eq${order}, Deserialize, Serialize)]\n${body('enum', [...variants, unknown])}`;
     }
   } else if (node.type === 'TSUnionType' || node.type === 'TSIntersectionType' || node.type === 'TSTypeLiteral') {
     const seqEvent = node.type === 'TSUnionType' && node.types.some((item) => item.typeName?.name === 'SeqEvent');
@@ -176,6 +196,7 @@ function emit(name, node, parameters = '') {
         const entries = [...variants].map(([tag, entries]) => {
           const id = variant(tag);
           const prefix = `#[serde(rename = ${quote(tag)})]\n${id}`;
+          if (key === 'type' && pairEvents.has(id)) return `${prefix}(pairing::${id}),`;
           return entries.length > 1 ? `${prefix}(${emit(name + id, union(entries))}),`
             : entries[0].members.length ? `${prefix} {\n${fields(entries[0], name + id, '')}\n},` : prefix + ',';
         });
@@ -201,7 +222,7 @@ function emit(name, node, parameters = '') {
 }
 
 for (const [name, alias] of aliases) {
-  if (['SeqEvent', 'TimedEvent'].includes(name)) continue;
+  if (handwrittenPairTypes.has(name) || ['SeqEvent', 'TimedEvent'].includes(name)) continue;
   let node = alias.typeAnnotation;
   if (node.type === 'TSIndexedAccessType' && node.objectType.type === 'TSTypeQuery') {
     node = union(constants.get(node.objectType.exprName.name).map((literal) => ({ type: 'TSLiteralType', literal })));
@@ -220,7 +241,7 @@ for (const [name, alias] of aliases) {
 }
 
 console.log('// Generated from server/protocol.ts and its wire imports by desktop/scripts/generate-protocol.mjs.');
-console.log('use super::{LiteralBool, LiteralInt, RTCPeerConnectionState, SeqEvent};');
+console.log('use super::{LiteralBool, LiteralInt, RTCPeerConnectionState, SeqEvent, pairing};');
 console.log('use serde::{Deserialize, Serialize};');
 console.log('use serde_json::Value;');
 console.log('use std::collections::BTreeMap;\n');

@@ -56,7 +56,7 @@ impl Desktop {
                     }))
                     .child(div().border_t_1().border_color(p.soft).child(self.connect_step(2, tr("Sign in"), false,
                         if installed {
-                            Button::new((ElementId::from("provider-sign-in"), gpui::SharedString::from(title))).cursor_pointer().small().primary()
+                            Button::new((ElementId::from("provider-sign-in"), gpui::SharedString::from(title))).cursor_pointer().primary()
                                 .label(tr("Sign in")).disabled(!connected)
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     if app.store.connected() {
@@ -83,7 +83,7 @@ impl Desktop {
                 .child(provider("Codex", tr("Install the codex CLI"), codex.installed,
                     "npm install -g @openai/codex", ClientMessage::CodexLoginStart { flow: CodexLoginFlow::Browser }))
                 .child(div().flex().flex_wrap().items_center().gap(px(12.))
-                    .child(Button::new("check-accounts").cursor_pointer().small().outline().h(px(30.))
+                    .child(Button::new("check-accounts").cursor_pointer().outline().h(px(34.))
                         .loading(checking).disabled(checking || !connected)
                         .label(if checking { tr("Checking…") } else { tr("Check again") })
                         .on_click(cx.listener(|app, _, _, cx| {
@@ -200,7 +200,6 @@ impl SettingsDialog {
                             .child(div().flex_1().min_w_0().font_family(CODE_FONT).child(input))
                             .child(
                                 Button::new("submit-claude-code").cursor_pointer()
-                                    .small()
                                     .primary()
                                     .label(if verifying { tr("Checking…") } else { tr("Continue") })
                                     .disabled(!enabled || verifying)
@@ -477,7 +476,7 @@ impl SettingsDialog {
         if let Some(accounts) = app.panel_ui.accounts.as_ref() {
             claude_card = self.claude_accounts(app, accounts, window, cx);
         }
-        div().flex().flex_col().gap(px(18.)).children(
+        self.grid().children(
             [
                 ("Claude", claude_card),
                 ("Codex", codex_card),
@@ -485,7 +484,7 @@ impl SettingsDialog {
             ]
             .into_iter()
             .map(|(label, card)| {
-                div()
+                div().min_w_0().when(label == "Claude", |card| card.col_span_full())
                     .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -561,7 +560,7 @@ impl SettingsDialog {
             .child(
                 Button::new("confirm-sign-out").cursor_pointer()
                     .danger()
-                    .h(px(30.))
+                    .h(px(34.))
                     .label(tr("Sign out"))
                     .on_click(move |_, _, cx| {
                         let _ = view.update(cx, |view, cx| {
@@ -582,7 +581,7 @@ impl SettingsDialog {
                     .child(
                         Button::new("cancel-sign-out").cursor_pointer()
                             .ghost()
-                            .h(px(30.))
+                            .h(px(34.))
                             .label(tr("Cancel"))
                             .on_click(move |_, _, cx| {
                                 let _ = cancel.update(cx, |view, cx| {
@@ -736,7 +735,6 @@ fn account_action(
     enabled: bool,
 ) -> Button {
     Button::new(label).cursor_pointer()
-        .small()
         .outline()
         .label(label)
         .disabled(!enabled)

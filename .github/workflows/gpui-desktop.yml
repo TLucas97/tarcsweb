@@ -1,9 +1,15 @@
 name: GPUI desktop sidecars
 
 on:
+  pull_request:
+    paths:
+      - 'desktop/browser-host/**'
+      - 'scripts/tauri/cef.mjs'
+      - '.github/actions/browser-panel/**'
+      - '.github/workflows/gpui-desktop.yml'
   workflow_dispatch:
   push:
-    branches: [gpui-desktop]
+    branches: [gpui-desktop, 'ci/**']
 
 permissions:
   contents: read
@@ -17,18 +23,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-latest
-            binary: tarcsweb-desktop
-          - runner: windows-latest
-            binary: tarcsweb-desktop.exe
-          - runner: macos-latest
-            binary: tarcsweb-desktop
+        runner: [ubuntu-latest, windows-latest, macos-latest]
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '11'
 
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install "$RUST_VERSION" --profile minimal
@@ -38,7 +44,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config clang libclang-dev \
+            pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libasound2-dev libfontconfig-dev libfreetype-dev \
             libwayland-dev wayland-protocols libx11-xcb-dev libxcb1-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev mesa-vulkan-drivers
@@ -51,7 +57,8 @@ jobs:
             xcrun metal --version
           fi
 
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: cache
         with:
           path: |
             ~/.cargo/registry
@@ -61,15 +68,176 @@ jobs:
           restore-keys: gpui-${{ matrix.runner }}-${{ runner.arch }}-rust-${{ env.RUST_VERSION }}-
 
       - name: Build the release binary
-        run: cargo +"$RUST_VERSION" build --release --locked -j 4 --manifest-path desktop/Cargo.toml --target-dir desktop/target
+        working-directory: desktop
+        run: cargo +"$RUST_VERSION" build --release --locked -j 4
+
+      # Saved right after the build, so a failing smoke still keeps the next run's compile short.
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git/db
+            desktop/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
       # The Tauri installer ships Node and the server resources used by this sidecar.
+      - name: Stage the release sidecar and PDFium
+        id: native
+        run: |
+          mkdir -p sidecar
+          node --input-type=module -e "import { installNative } from './scripts/tauri/native.mjs'; await installNative('desktop/target/release', 'sidecar', { requirePdfium: true })"
+
+      - name: Build the browser host with the release runtime
+        run: |
+          pnpm install --frozen-lockfile
+          export RUSTUP_TOOLCHAIN="$RUST_VERSION"
+          target=$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')
+          node scripts/tauri/cef.mjs . "$target"
+      - uses: ./.github/actions/browser-panel
+        timeout-minutes: 5
+        with:
+          app: .
+          artifact: browser-source-${{ runner.os }}-${{ runner.arch }}
+
+      - uses: actions/setup-python@v5
+        if: runner.os != 'Linux'
+        with:
+          python-version: '3.12'
+      - name: Prepare the smoke samples
+        if: runner.os != 'Linux'
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            case "$RUNNER_OS" in
+              macOS) brew install ffmpeg ;;
+              Windows) choco install ffmpeg --yes ;;
+            esac
+          fi
+          python desktop/tests/smoke/fixtures.py smoke
+      - name: Run and capture Windows smoke
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./desktop/tests/smoke/windows.ps1
+      - name: Run and capture macOS smoke
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          app="$PWD/tarcsweb.app/Contents"
+          # Same layout as the Tauri bundle: libraries in Frameworks, PDFium's lib/ in Resources.
+          mkdir -p "$app/MacOS" "$app/Frameworks" "$app/Resources/pdfium"
+          cp sidecar/tarcsweb-desktop "$app/MacOS/"
+          shopt -s nullglob
+          for dylib in sidecar/*.dylib; do cp "$dylib" "$app/Frameworks/"; done
+          if [[ -d sidecar/lib ]]; then cp -R sidecar/lib "$app/Resources/pdfium/"; fi
+          cat >"$app/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>dev.tarcsweb.gpui</string>
+            <key>CFBundleName</key><string>tarcsweb</string>
+            <key>CFBundleExecutable</key><string>tarcsweb-desktop</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+          </dict></plist>
+          PLIST
+          export TARCSWEB_SMOKE_DIR="$PWD/smoke"
+          "$app/MacOS/tarcsweb-desktop" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          deadline=$((SECONDS + 62))
+          while [[ ! -f smoke/smoke.json && $SECONDS -lt $deadline ]] && kill -0 "$pid" 2>/dev/null; do
+            sleep .1
+          done
+          kill -0 "$pid"
+          screencapture -x smoke/screenshot.png
+          test -s smoke/smoke.json
+          test -s smoke/screenshot.png
+          wait "$pid"
+          trap - EXIT
+      - name: Validate the smoke report
+        if: runner.os != 'Linux'
+        run: python desktop/tests/smoke/fixtures.py --check smoke
+
+      - name: Print Windows smoke results
+        if: always() && runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          if (Test-Path smoke/smoke.json) {
+            Write-Output '=====SMOKE_JSON_BEGIN====='
+            Write-Output ([System.IO.File]::ReadAllText((Resolve-Path smoke/smoke.json).Path))
+            Write-Output '=====SMOKE_JSON_END====='
+          }
+          if (Test-Path smoke/toast.jpg) {
+            $toast = [System.IO.File]::ReadAllBytes((Resolve-Path smoke/toast.jpg).Path)
+            Write-Output '=====TOAST_JPEG_BASE64_BEGIN====='
+            Write-Output ([Convert]::ToBase64String($toast, 'InsertLineBreaks'))
+            Write-Output '=====TOAST_JPEG_BASE64_END====='
+          }
+          if (Test-Path smoke/screenshot.png) {
+            Add-Type -AssemblyName System.Drawing
+            $image = [System.Drawing.Image]::FromFile((Resolve-Path smoke/screenshot.png).Path)
+            try {
+              $width = [Math]::Min(1280, $image.Width)
+              $height = [int][Math]::Round($image.Height * $width / $image.Width)
+              $resized = [System.Drawing.Bitmap]::new($image, $width, $height)
+              $encoder = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() |
+                Where-Object { $_.MimeType -eq 'image/jpeg' }
+              $parameters = [System.Drawing.Imaging.EncoderParameters]::new(1)
+              $parameters.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new(
+                [System.Drawing.Imaging.Encoder]::Quality, [long]70)
+              $jpeg = [System.IO.MemoryStream]::new()
+              try {
+                $resized.Save($jpeg, $encoder, $parameters)
+                Write-Output '=====SCREENSHOT_JPEG_BASE64_BEGIN====='
+                Write-Output ([Convert]::ToBase64String($jpeg.ToArray(), 'InsertLineBreaks'))
+                Write-Output '=====SCREENSHOT_JPEG_BASE64_END====='
+              } finally {
+                $jpeg.Dispose()
+                $parameters.Dispose()
+                $resized.Dispose()
+              }
+            } finally {
+              $image.Dispose()
+            }
+          }
+
+      - name: Print macOS smoke results
+        if: always() && runner.os == 'macOS'
+        run: |
+          if [[ -f smoke/smoke.json ]]; then
+            printf '%s\n' '=====SMOKE_JSON_BEGIN====='
+            cat smoke/smoke.json
+            printf '\n%s\n' '=====SMOKE_JSON_END====='
+          fi
+          if [[ -f smoke/screenshot.png ]]; then
+            sips -Z 1280 -s format jpeg -s formatOptions 70 smoke/screenshot.png --out smoke/screenshot.jpg
+            jpeg=$(base64 < smoke/screenshot.jpg | fold -w 1024)
+            printf '%s\n' '=====SCREENSHOT_JPEG_BASE64_BEGIN====='
+            printf '%s\n' "$jpeg"
+            printf '%s\n' '=====SCREENSHOT_JPEG_BASE64_END====='
+          fi
+
       - name: Archive the sidecar with its executable permissions
-        run: tar -czf tarcsweb-desktop.tar.gz -C desktop/target/release '${{ matrix.binary }}'
+        id: archive
+        if: "!cancelled() && steps.native.outcome == 'success'"
+        run: tar -czf tarcsweb-desktop.tar.gz -C sidecar .
 
       - uses: actions/upload-artifact@v4
+        if: "!cancelled() && steps.archive.outcome == 'success'"
+        continue-on-error: true
         with:
           name: tarcsweb-gpui-sidecar-${{ runner.os }}-${{ runner.arch }}
           path: tarcsweb-desktop.tar.gz
           if-no-files-found: error
           compression-level: 0
+
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os != 'Linux'
+        with:
+          name: tarcsweb-gpui-smoke-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            smoke/screenshot.png
+            smoke/smoke.json
+            smoke/toast.jpg
+          if-no-files-found: error

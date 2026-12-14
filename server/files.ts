@@ -1,16 +1,24 @@
 import { execFile } from 'node:child_process';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { accessSync, constants, createReadStream } from 'node:fs';
-import { mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { accessSync, constants, createReadStream, createWriteStream } from 'node:fs';
+import { link, mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { delimiter, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { THUMB_SIDE, type AskedFile, type ReplayInfo, type ReplayPage, type Upload } from './protocol.ts';
 import { CACHE_DIR } from './config.ts';
+import { contentRoot } from './content/paths.ts';
 import { tuning } from './profile.ts';
 
 const MANIFEST_MAX = 1 << 20;
 const FILE_MAX = 32 << 20;
+const SHOWN_VIDEO_MAX = 64 << 20;
+const SHOWN_PDF_MAX = 32 << 20;
+const SHOWN_AUDIO_MAX = 16 << 20;
+const SESSION_MEDIA_MAX = 1 << 30;
+const SESSION_FILES = resolve(CACHE_DIR, 'session-files');
 const PAGES_MAX = 60;
 const CANVAS = { width: 880, height: 800 };
 const TITLE_MAX = 120;
@@ -32,17 +40,41 @@ const TYPES: Record<string, string> = {
   '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.json': 'application/json',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
   '.webp': 'image/webp', '.avif': 'image/avif', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf',
-  '.mp4': 'video/mp4', '.webm': 'video/webm', '.txt': 'text/plain; charset=utf-8',
+  '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.txt': 'text/plain; charset=utf-8',
+  '.pdf': 'application/pdf',
+  '.mp3': 'audio/mpeg', '.wav': 'audio/wav',
 };
 
 // Media, stylesheets, scripts and iframe pages a render_ui or replay page may pull from disk by file:// URL.
 // The replay mod's check mirrors this list to flag what the viewer cannot load.
-export const MEDIA = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.svg', '.mp4', '.webm', '.woff', '.woff2', '.ttf', '.css', '.js', '.mjs', '.html', '.htm']);
+export const MEDIA = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.svg', '.mp4', '.webm', '.mov', '.woff', '.woff2', '.ttf', '.css', '.js', '.mjs', '.html', '.htm']);
 // Served text whose own file:// links are rewritten too, so a shared CSS or JS file can name fonts and images.
 const REWRITTEN = new Set(['.html', '.htm', '.css', '.js', '.mjs']);
 const FONTS = new Set(['.woff', '.woff2', '.ttf']);
+const STATIC_ASSETS = new Map([
+  ['/pdfjs/pdf.mjs', 'pdfjs-dist/build/pdf.mjs'],
+  ['/pdfjs/pdf.worker.mjs', 'pdfjs-dist/build/pdf.worker.mjs'],
+  ['/figure-assets/pele.mjs', 'pele'],
+  ['/figure-assets/purify.mjs', 'dompurify'],
+  ['/figure-assets/katex.mjs', 'katex/dist/katex.mjs'],
+  ['/figure-assets/katex.min.css', 'katex/dist/katex.min.css'],
+]);
+for (const face of [
+  'AMS-Regular', 'Caligraphic-Bold', 'Caligraphic-Regular', 'Fraktur-Bold', 'Fraktur-Regular',
+  'Main-Bold', 'Main-BoldItalic', 'Main-Italic', 'Main-Regular', 'Math-BoldItalic', 'Math-Italic',
+  'SansSerif-Bold', 'SansSerif-Italic', 'SansSerif-Regular', 'Script-Regular',
+  'Size1-Regular', 'Size2-Regular', 'Size3-Regular', 'Size4-Regular', 'Typewriter-Regular',
+]) {
+  const font = `KaTeX_${face}.woff2`;
+  STATIC_ASSETS.set(`/figure-assets/fonts/${font}`, `katex/dist/fonts/${font}`);
+}
+const PDF_CORS = {
+  'access-control-allow-origin': '*',
+  'access-control-expose-headers': 'Accept-Ranges, Content-Range, Content-Length',
+};
 // Local videos (the Browser panel's recordings) may pass FILE_MAX; they stream in ranges.
-const VIDEO = new Set(['.mp4', '.webm']);
+const VIDEO = new Set(['.mp4', '.webm', '.mov']);
+const AUDIO = new Set(['.mp3', '.wav']);
 const VIDEO_MAX = 2 * 2 ** 30;
 
 // One "bytes=a-b" range: null for none or one this server ignores (several), false when it lies past the end.
@@ -321,6 +353,13 @@ export async function readReplayText(manifest: string): Promise<{ title: string;
 }
 
 const RASTER = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
+
+export function contentMedia(ext: string) {
+  if (VIDEO.has(ext)) return { kind: 'video' as const, max: VIDEO_MAX };
+  if (AUDIO.has(ext)) return { kind: 'audio' as const, max: SHOWN_AUDIO_MAX };
+  if (RASTER.has(ext) || ext === '.avif') return { kind: 'image' as const, max: FILE_MAX };
+  return null;
+}
 const isImage = (h: Buffer) =>
   (h[0] === 0x89 && h.toString('latin1', 1, 4) === 'PNG') || (h[0] === 0xff && h[1] === 0xd8) || h.toString('latin1', 0, 3) === 'GIF' ||
   (h.toString('latin1', 0, 4) === 'RIFF' && h.toString('latin1', 8, 12) === 'WEBP');
@@ -361,7 +400,8 @@ export const readImage = (path: string, max: number) => imageHead(path, max);
 // The first bytes of a local raster image, or why the path cannot show as one; the rules /files/sign applies.
 // whole: every byte instead, read from the handle its size is taken from, refused past that many.
 async function imageHead(path: string, whole?: number): Promise<Buffer | string> {
-  if (!isAbsolute(path) || /[\0\n\r]/.test(path)) return 'The path is not an absolute file path.';
+  // U+2028/2029 end a line for the result parser too, so a name holding one could smuggle in a second path.
+  if (!isAbsolute(path) || /[\0\n\r]/.test(path) || /\p{Zl}|\p{Zp}/u.test(path)) return 'The path is not an absolute file path.';
   if (!RASTER.has(extname(path).toLowerCase())) return 'Only png, jpg, jpeg, gif and webp files can be shown.';
   try {
     const real = await realpath(path);
@@ -390,6 +430,92 @@ async function imageHead(path: string, whole?: number): Promise<Buffer | string>
 export async function checkImage(path: string): Promise<{ w: number; h: number } | string> {
   const head = await imageHead(path);
   return typeof head === 'string' ? head : imageSize(head) ?? { w: 0, h: 0 };
+}
+
+export const sessionFileDir = (id: string) => /^[\w-]+$/.test(id) ? resolve(SESSION_FILES, id) : null;
+
+export async function removeSessionFiles(id: string) {
+  const dir = sessionFileDir(id);
+  if (dir) await rm(dir, { recursive: true, force: true });
+}
+
+export function isSessionMedia(path: string) {
+  const parts = relative(SESSION_FILES, path).split(sep);
+  return parts.length === 2 && /^[\w-]+$/.test(parts[0])
+    && /^[a-f0-9]{64}\.(?:png|jpg|gif|webp|mp4|webm|mov|pdf|mp3|wav)$/.test(parts[1]);
+}
+
+// The PDF header may follow a little junk; readers accept it anywhere in the first KiB.
+async function isPdf(path: string) {
+  const fh = await open(path, 'r');
+  try {
+    const buf = Buffer.alloc(1024);
+    const { bytesRead } = await fh.read(buf, 0, 1024, 0);
+    return buf.subarray(0, bytesRead).includes('%PDF-');
+  } finally {
+    await fh.close();
+  }
+}
+
+export type SessionMedia = { copy: string; kind: 'image' | 'video' | 'pdf' | 'audio'; w: number; h: number };
+
+export async function keepSessionMedia(id: string, path: string, signal?: AbortSignal): Promise<SessionMedia | string> {
+  const dir = sessionFileDir(id);
+  if (!dir) return 'The session does not have a file folder.';
+  if (!isAbsolute(path) || /[\0\n\r]|\p{Zl}|\p{Zp}/u.test(path)) return 'The path is not an absolute file path.';
+  const requestedExt = extname(path).toLowerCase();
+  const kind = VIDEO.has(requestedExt) ? 'video' : requestedExt === '.pdf' ? 'pdf' : AUDIO.has(requestedExt) ? 'audio' : RASTER.has(requestedExt) ? 'image' : null;
+  if (!kind) return 'Only png, jpg, gif, webp, mp4, webm, mov, pdf, mp3 and wav files can be shown.';
+  const allowed = (ext: string) => (kind === 'video' ? VIDEO.has(ext) : kind === 'pdf' ? ext === '.pdf' : kind === 'audio' ? AUDIO.has(ext) : RASTER.has(ext));
+  const max = kind === 'video' ? SHOWN_VIDEO_MAX : kind === 'pdf' ? SHOWN_PDF_MAX : kind === 'audio' ? SHOWN_AUDIO_MAX : FILE_MAX;
+  const tooLarge = 'The file is larger than ' + (max >> 20) + ' MiB, the most that can be shown.';
+  let temp: string | undefined;
+  try {
+    const real = await realpath(path);
+    const realExt = extname(real).toLowerCase();
+    if (!allowed(realExt)) return 'The path links to an unsupported file type.';
+    const st = await stat(real);
+    if (!st.isFile() || st.size === 0) return 'The path is not a non-empty file.';
+    if (st.size > max) return tooLarge;
+    signal?.throwIfAborted();
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    // A cap per session, so a long one cannot fill the disk; dot names are hard links or temp files.
+    const names = (await readdir(dir)).filter((n) => !n.startsWith('.'));
+    const used = (await Promise.all(names.map((n) => stat(resolve(dir, n)).then((s) => s.size, () => 0)))).reduce((a, b) => a + b, 0);
+    if (used + st.size > SESSION_MEDIA_MAX) return `The session's file folder is full (${SESSION_MEDIA_MAX >> 30} GiB).`;
+    const ext = realExt === '.jpeg' ? '.jpg' : realExt;
+    temp = resolve(dir, '.' + randomUUID() + ext);
+    const hash = createHash('sha256');
+    let bytes = 0;
+    await pipeline(createReadStream(real), new Transform({
+      transform(chunk: Buffer, _encoding, done) {
+        bytes += chunk.length;
+        if (bytes > max) return done(new Error(tooLarge));
+        hash.update(chunk);
+        done(null, chunk);
+      },
+    }), createWriteStream(temp, { flags: 'wx', mode: 0o600 }), { signal });
+    if (!bytes) return 'The file is empty.';
+    if (kind === 'pdf' && !(await isPdf(temp))) return 'The file is not a PDF.';
+    const size = kind === 'image' ? await checkImage(temp) : { w: 0, h: 0 };
+    if (typeof size === 'string') return size;
+    const digest = hash.digest('hex');
+    const content = resolve(dir, '.' + digest);
+    const copy = resolve(dir, digest + ext);
+    const publish = (source: string, target: string) => link(source, target).catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== 'EEXIST') throw err;
+    });
+    // Extension-specific names share the same stored bytes even when calls overlap.
+    await publish(temp, content);
+    await publish(content, copy);
+    return { copy, kind, ...size };
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException;
+    if (e.message === tooLarge) return tooLarge;
+    return e.code === 'ENOENT' ? 'No such file.' : 'The file could not be copied into the session.';
+  } finally {
+    if (temp) await rm(temp, { force: true });
+  }
 }
 
 // Files the user gave ask_upload, one folder per ask; the oldest asks go once the folder passes ASKED_BYTES.
@@ -580,13 +706,31 @@ function darkPage(html: string) {
   return html.slice(0, end) + tag + html.slice(end);
 }
 
-// GET /files/<token>/<path>: a read-only file from a granted folder; false when the URL is not ours.
+// Serves read-only files and allowlisted package assets; false when the URL is not ours.
 export async function serveFile(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
   const url = new URL(req.url ?? '/', 'http://local');
-  if (!url.pathname.startsWith('/files/')) return false;
+  const packageAsset = url.pathname.startsWith('/pdfjs/') || url.pathname.startsWith('/figure-assets/');
+  if (!packageAsset && !url.pathname.startsWith('/files/')) return false;
   if (url.pathname === '/files/sign') return await signImage(req, res), true;
   const end = (code: number) => void res.writeHead(code, { 'content-type': 'text/plain' }).end(String(code));
   if (req.method !== 'GET' && req.method !== 'HEAD') return end(405), true;
+  if (packageAsset) {
+    const asset = STATIC_ASSETS.get(url.pathname);
+    if (!asset) return end(404), true;
+    try {
+      const body = await readFile(new URL(import.meta.resolve(asset)));
+      res.writeHead(200, {
+        'content-type': TYPES[extname(url.pathname)],
+        'content-length': body.length,
+        'access-control-allow-origin': '*',
+        'cache-control': 'no-cache',
+        'x-content-type-options': 'nosniff',
+      }).end(req.method === 'HEAD' ? undefined : body);
+    } catch {
+      end(404);
+    }
+    return true;
+  }
   const [token, ...rest] = url.pathname.slice('/files/'.length).split('/');
   let rel: string;
   try {
@@ -599,7 +743,11 @@ export async function serveFile(req: IncomingMessage, res: ServerResponse): Prom
   const local = token === 'local' ? { sig: rest[0], path: (process.platform === 'win32' ? '' : '/') + rel.split('/').slice(1).join('/') } : null;
   const g = local ? null : grants.get(token);
   if (!local && !g) return end(404), true;
-  if (local && (local.sig !== sign(local.path) || !MEDIA.has(extname(local.path).toLowerCase()))) return end(404), true;
+  // Audio may also be a signed content revision.
+  const localExt = local ? extname(local.path).toLowerCase() : '';
+  const pdf = localExt === '.pdf';
+  const audio = AUDIO.has(localExt);
+  if (local && (local.sig !== sign(local.path) || !(pdf || audio || MEDIA.has(localExt)))) return end(404), true;
   const full = local ? local.path : resolve(g!.dir, rel);
   if (g && !inside(g.dir, full)) return end(403), true;
   try {
@@ -608,11 +756,15 @@ export async function serveFile(req: IncomingMessage, res: ServerResponse): Prom
     // Symlinks must not lead out of the folder either.
     const real = await realpath(full);
     if (g && !inside(g.dir, real)) return end(403), true;
-    if (local && !MEDIA.has(extname(real).toLowerCase())) return end(403), true;
+    const ext = extname(real).toLowerCase();
+    const content = local && inside(contentRoot, full);
+    if (content && !inside(await realpath(contentRoot), real)) return end(403), true;
+    if ((pdf || audio) && (ext !== localExt || !(audio && content) && !isSessionMedia(real))) return end(404), true;
+    if (local && !pdf && !audio && !MEDIA.has(ext)) return end(403), true;
     const st = await stat(real);
     if (!st.isFile()) return end(404), true;
-    const ext = extname(real).toLowerCase();
-    if (st.size > (local && VIDEO.has(ext) ? VIDEO_MAX : FILE_MAX)) return end(413), true;
+    const limit = local && VIDEO.has(ext) ? (isSessionMedia(real) ? SHOWN_VIDEO_MAX : VIDEO_MAX) : pdf ? SHOWN_PDF_MAX : audio ? SHOWN_AUDIO_MAX : FILE_MAX;
+    if (st.size > limit) return end(413), true;
     const thumb = local && Number(url.searchParams.get('w')) === THUMB_SIDE && THUMB_EXT.has(ext)
       ? await thumbOf(real, st.mtimeMs, st.size, THUMB_SIDE)
       : null;
@@ -621,18 +773,22 @@ export async function serveFile(req: IncomingMessage, res: ServerResponse): Prom
     // Only a page of an opted-in replay's folder; a signed local file or an old replay stays as written.
     const dark = !!g?.themed && text !== null && (ext === '.html' || ext === '.htm') && url.searchParams.get('theme') === 'dark';
     const body = text === null ? null : Buffer.from(dark ? darkPage(text) : text);
-    // A video seeks with Range requests; without them the player can only play from the start.
-    const range = VIDEO.has(ext) ? byteRange(req.headers.range, st.size) : null;
-    if (range === false) return void res.writeHead(416, { 'content-range': `bytes */${st.size}` }).end(), true;
+    const ranged = VIDEO.has(ext) || pdf || audio || (!!content && !thumb && contentMedia(ext)?.kind === 'image');
+    const range = ranged ? byteRange(req.headers.range, st.size) : null;
+    if (range === false) return void res.writeHead(416, {
+      'content-range': `bytes */${st.size}`,
+      ...(pdf ? PDF_CORS : {}),
+    }).end(), true;
     res.writeHead(range ? 206 : 200, {
       'content-type': thumb ? 'image/webp' : TYPES[ext] ?? 'application/octet-stream',
       'content-length': body?.length ?? thumb?.size ?? (range ? range.end - range.start + 1 : st.size),
-      ...(VIDEO.has(ext) ? { 'accept-ranges': 'bytes' } : {}),
+      ...(ranged ? { 'accept-ranges': 'bytes' } : {}),
       ...(range ? { 'content-range': `bytes ${range.start}-${range.end}/${st.size}` } : {}),
       // A sandboxed frame has an opaque origin, and fonts load only with CORS.
       ...(FONTS.has(ext) ? { 'access-control-allow-origin': '*' } : {}),
-      // Sandboxed even when opened directly, and never sniffed into another type.
-      'content-security-policy': 'sandbox allow-scripts',
+      ...(pdf ? PDF_CORS : {}),
+      // Sandboxed even when opened directly, and never sniffed into another type. The browser's PDF viewer refuses a sandboxed page.
+      ...(pdf ? {} : { 'content-security-policy': 'sandbox allow-scripts' }),
       'x-content-type-options': 'nosniff',
       'cache-control': 'no-store',
     });

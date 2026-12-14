@@ -7,6 +7,8 @@ import { SendTextBtn } from './SendToChat.tsx';
 import { autosizeRef } from './autosize.ts';
 import { compose, useFit, useStartTheme } from './frameDoc.ts';
 import { watchFar, watchNear } from './near.ts';
+import { XIcon } from './bits.tsx';
+import './ui/card-reading.css';
 
 const EMPTY: RoundPick = { option: null, note: '' };
 const HINT: Record<Exclude<RoundKind, 'choice'>, string> = { text: tr('Type your answer'), number: tr('A number'), path: tr('A path') };
@@ -86,7 +88,7 @@ function RoundDone({ id, spec, picks, extra, fresh, error }: { id: string; spec:
         );
       })}
       {extra && <div className="rnd-ex">{extra}</div>}
-      {picks && <SendTextBtn text={() => roundText(spec, picks, extra)} what={tr('the questions and your answers')} />}
+      {picks && <SendTextBtn icon text={() => roundText(spec, picks, extra)} what={tr('the questions and your answers')} />}
     </div>
   );
 }
@@ -162,9 +164,9 @@ export function Round({ item }: { item: RichItem }) {
                 <span className="aqh">{i + 1}</span>
                 <b id={head}>{q.title}</b>
                 {/* Kept in the layout while hidden, so picking an option never shifts the header. */}
-                {kind === 'choice'
-                  ? <button type="button" className="opt rnd-clr" disabled={p.option === null} onClick={() => setAt(i, { option: null })}>{tr('Clear')}</button>
-                  : <button type="button" className="opt rnd-clr" disabled={!p.note} onClick={() => setAt(i, { note: '' })}>{tr('Clear')}</button>}
+                <button type="button" className="opt rnd-clr" title={tr('Clear')} aria-label={tr('Clear')}
+                  disabled={kind === 'choice' ? p.option === null : !p.note}
+                  onClick={() => setAt(i, kind === 'choice' ? { option: null } : { note: '' })}><XIcon /></button>
               </div>
               {q.setup && <p className="rnd-setup">{q.setup}</p>}
               {/* A typed question is one value; the answer travels in the note. */}

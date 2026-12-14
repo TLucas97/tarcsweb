@@ -20,6 +20,8 @@ import { parkBrowserWatch } from './browser/activity.ts';
 import { onTheme } from './theme.ts';
 import { pageTheme } from './frameDoc.ts';
 import { applyLinkReply } from './linkReplies.ts';
+import { applyMetrics } from './metrics/state.ts';
+import { applyContent } from './content/state.ts';
 
 let ws: WebSocket | null = null;
 let retry = 0;
@@ -96,6 +98,10 @@ export const onContextDetail = (fn: (m: ContextDetailMessage) => void) => void (
 type RunMessage = Extract<ServerMessage, { type: 'run-folder' | 'run-stats' | 'run-log' | 'run-full-log' }>;
 let runHandler: ((m: RunMessage) => void) | null = null;
 export const onRun = (fn: (m: RunMessage) => void) => void (runHandler = fn);
+// pairing.ts registers here, so this module never imports it (no cycle).
+type PairSet = Extract<ServerMessage, { type: 'pair-set' }>;
+let pairSetHandler: ((m: PairSet) => void) | null = null;
+export const onPairSet = (fn: (m: PairSet) => void) => void (pairSetHandler = fn);
 // The quit dialog registers here while it is open.
 type QuitCheck = Extract<ServerMessage, { type: 'quit-check' }>;
 let quitHandler: ((m: QuitCheck) => void) | null = null;
@@ -210,6 +216,13 @@ export function connect() {
     if (msg.type === 'context-detail') return contextDetailHandler?.(msg);
     if (msg.type === 'terminal' || msg.type === 'terminal-hooks' || msg.type === 'terminal-hooks-preview') return applyTerminal(msg);
     if (msg.type === 'folder-menu' || msg.type === 'open-folder') return folderHandler?.(msg);
+    if (msg.type === 'pair-set') return pairSetHandler?.(msg);
+    if (msg.type === 'metrics-turns' || msg.type === 'incidents' || msg.type === 'metrics-compare' || msg.type === 'incident-filed') return applyMetrics(msg);
+    if (msg.type === 'content-job') {
+      applyContent(msg);
+      return void applyMessage(msg);
+    }
+    if (msg.type === 'content-providers' || msg.type === 'content-assets' || msg.type === 'content-asset') return applyContent(msg);
     if (msg.type === 'run-folder' || msg.type === 'run-stats' || msg.type === 'run-log' || msg.type === 'run-full-log') return runHandler?.(msg);
     if (msg.type === 'stt') return sttHandler?.(msg);
     if (msg.type === 'call') return callHandler?.(msg);

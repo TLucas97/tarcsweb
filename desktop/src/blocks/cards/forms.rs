@@ -6,12 +6,13 @@ use crate::protocol::{
 };
 use gpui::{AnimationExt as _, AppContext, Entity, Focusable as _, HighlightStyle, RenderOnce, StyledText, Window};
 use gpui_component::{
-    Disableable,
+    Disableable, Size,
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     radio::Radio,
     text::TextView,
 };
+use gpui_kit_assets::IconName;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 type Notes = Entity<TextareaState>;
@@ -76,10 +77,6 @@ fn entry(
     input
 }
 
-fn form_button(id: impl Into<ElementId>, label: &'static str, enabled: bool) -> Button {
-    Button::new(id).cursor_pointer().label(tr(label)).small().disabled(!enabled)
-}
-
 fn section(p: Palette) -> Div {
     div()
         .flex()
@@ -127,6 +124,7 @@ struct UnderlinedNote {
     note: Notes,
     label: SharedString,
     enabled: bool,
+    scale: TextScale,
 }
 
 impl RenderOnce for UnderlinedNote {
@@ -134,15 +132,16 @@ impl RenderOnce for UnderlinedNote {
         let p = self.palette;
         let focused = self.note.read(cx).focus_handle(cx).is_focused(window);
         let input = Textarea::new(&self.note).aria_label(self.label).disabled(!self.enabled);
-    let size = TextScale::default().size(crate::theme::TypeRole::Ui);
+    let size = px(18. * self.scale.multiplier());
     div()
         .w_full()
         .border_b_1()
         .border_color(if focused { p.ink } else { p.line })
         .text_size(size)
+        // With Kit's own 2 px this matches the web's 6 px under `.rnd-n .aqo`, so the caret clears the line.
+        .pb(px(4.))
         .child(
-            // Kit pads a sized input by 8 px and sets its text to 0.875 of the size.
-            // The web's `.aqo` textarea keeps a 1.45 line height; Kit's 2 px padding stands in for its 1 px.
+            // Kit pads a sized input by 8 px and sets its text to 0.875 of the size; the web's `.aqo` keeps a 1.45 line height.
             div().mx(px(-8.)).child(
                 gpui_component::Sizable::with_size(
                     input.appearance(false),
@@ -156,9 +155,9 @@ impl RenderOnce for UnderlinedNote {
     }
 }
 
-fn recommendation_badge(p: Palette) -> Div {
-    div().flex_none().h(px(18.)).px(px(6.)).rounded(px(5.))
-        .flex().items_center().text_size(px(12.)).font_weight(FontWeight::NORMAL)
+fn recommendation_badge(p: Palette, scale: TextScale) -> Div {
+    div().flex_none().px(px(6.)).rounded(px(5.))
+        .flex().items_center().text_size(scale.reading_size(TypeRole::Caption)).font_weight(FontWeight::NORMAL)
         .text_color(p.accent_text).bg(color(p, "--coral-wash", p.soft))
         .child(tr("recommended"))
 }
@@ -424,16 +423,13 @@ pub(super) fn round(
         partial,
         target,
         p,
+        scale: ctx.text_scale,
     };
     frame(
         p,
         ctx.text_scale,
         title,
-        if spec.questions.len() > 1 {
-            1080.
-        } else {
-            560.
-        },
+        FILL,
         div()
             .flex()
             .flex_col()
@@ -599,12 +595,13 @@ pub(super) fn checklist(
         p,
         ctx.text_scale,
         title,
-        580.,
+        FILL,
         Form {
             kind: FormKind::Checklist(spec.clone()),
             partial,
             target,
             p,
+            scale: ctx.text_scale,
         },
         None,
     )
@@ -636,6 +633,46 @@ fn checklist_text(spec: &ChecklistSpec, answer: &ChecklistAnswer) -> String {
         format!("\n\nNote: {}", answer.note)
     };
     format!("Checklist \"{}\", my picks:\n{rows}{note}", spec.title)
+}
+
+pub(crate) fn render_pair_question(
+    question: &crate::protocol::pairing::PairQuestion,
+    ctx: &BlockContext<'_>,
+) -> Option<AnyElement> {
+    use crate::protocol::pairing::PairQuestionDetail;
+    let mut target = Target::new(&question.id, ctx);
+    target.peer = true;
+    Some(match question.detail.as_ref()? {
+        PairQuestionDetail::Round { round: spec } => round(spec, None, false, target, ctx),
+        PairQuestionDetail::Checklist { checklist: spec } => checklist(spec, None, false, target, ctx),
+        PairQuestionDetail::Question { questions } => Form {
+            kind: FormKind::Questions(questions.clone()),
+            partial: false,
+            target,
+            p: ctx.palette,
+            scale: ctx.text_scale,
+        }.into_any_element(),
+    })
+}
+
+pub(crate) fn render_peer_permission(ask: &crate::protocol::PeerAsk, ctx: &BlockContext<'_>) -> AnyElement {
+    let mut target = Target::new(&ask.id, ctx);
+    target.peer = true;
+    Form {
+        kind: FormKind::Permission {
+            tool: ask.tool.clone().into(),
+            title: ask.title.clone().map(Into::into),
+            prompt: ask.command.as_ref().unwrap_or(&ask.summary).clone(),
+            fit: ask.detail.is_some(),
+            always: false,
+            default_to_no: false,
+            can_explain: !ask.id.starts_with("codex:"),
+        },
+        partial: false,
+        target,
+        p: ctx.palette,
+        scale: ctx.text_scale,
+    }.into_any_element()
 }
 
 pub(crate) fn render_permission_card(
@@ -708,7 +745,7 @@ pub(crate) fn render_permission_card(
                     .and_then(|mode| PLAN_MODES.iter().find(|(item, _)| item == mode));
                 mode.map_or_else(
                     || tr("Approved").into(),
-                    |(_, label)| trf("Approved · {label}", &[("label", label)]).into(),
+                    |(_, label)| trf("Approved · {label}", &[("label", &tr(label))]).into(),
                 )
             } else if reply.is_some_and(|reply| reply.feedback.is_some()) {
                 tr("Sent back with notes").into()
@@ -779,6 +816,7 @@ pub(crate) fn render_permission_card(
             partial: false,
             target: Target::new(id, ctx),
             p,
+            scale: ctx.text_scale,
         }
         .into_any_element()
     };
@@ -832,7 +870,7 @@ pub(super) fn visual_mode(
                 .into_any_element()
         }
         _ if partial => message(p, tr("Preparing visual options…"), false).into_any_element(),
-        _ => Form { kind: FormKind::VisualMode(mode.clone()), target, p, partial }
+        _ => Form { kind: FormKind::VisualMode(mode.clone()), target, p, partial, scale: ctx.text_scale }
             .into_any_element(),
     };
     frame(p, ctx.text_scale, title(&mode.title, tr("Build a visual")), 620., body, None)
@@ -879,6 +917,7 @@ struct Form {
     target: Target,
     p: Palette,
     partial: bool,
+    scale: TextScale,
 }
 
 impl RenderOnce for Form {
@@ -890,6 +929,7 @@ impl RenderOnce for Form {
         }
         hook_key_zones(cx);
         let key = format!("card-form:{}:{}", self.target.session, self.target.id);
+        let occurrence = ElementId::Name(key.clone().into());
         let build = |window: &mut Window, cx: &mut gpui::Context<FormState>| {
             let mut state = FormState { pt_br: crate::i18n::pt_br(), ..FormState::default() };
             match &self.kind {
@@ -985,7 +1025,14 @@ impl RenderOnce for Form {
                 .target
                 .desktop
                 .upgrade()
-                .is_some_and(|app| app.read(cx).inline_permission_pending(&self.target.id));
+                .is_some_and(|app| {
+                    let app = app.read(cx);
+                    if self.target.peer {
+                        app.permission_reply_pending(&self.target.session, &self.target.id)
+                    } else {
+                        app.inline_permission_pending(&self.target.id)
+                    }
+                });
         if state.read(cx).sent {
             if let FormKind::Round(spec) = &self.kind
                 && let Some((picks, extra)) = &state.read(cx).round_answer
@@ -993,7 +1040,7 @@ impl RenderOnce for Form {
                 let ctx = BlockContext {
                     session_id: &self.target.session,
                     palette: p,
-                    text_scale: TextScale::default(),
+                    text_scale: self.scale,
                     desktop: self.target.desktop.clone(),
                     find: None,
                 };
@@ -1049,7 +1096,7 @@ impl RenderOnce for Form {
         let enabled = !self.partial && !permission_pending && self.target.available(cx);
         match &self.kind {
             FormKind::Round(spec) => {
-                let layout = window.use_keyed_state("round-layout", cx, |_, _| false);
+                let layout = occurrence_state(window, cx, "round-layout", Some(occurrence), || false);
                 self.round_body(spec, enabled, &state, layout, cx)
             }
             FormKind::Checklist(spec) => self.checklist_body(spec, enabled, &state, cx),
@@ -1067,14 +1114,14 @@ impl RenderOnce for Form {
                         .ghost()
                         .small()
                         .disabled(!enabled)
-                        .accessibility_label(label)
-                        .h(px(24.))
-                        .px(px(6.))
+                        .accessibility_label(tr(label))
+                        .h(px(32.))
+                        .px(px(10.))
                         .gap(px(5.))
                         .rounded(px(7.))
                         .font_weight(if primary { FontWeight::BOLD } else { FontWeight::NORMAL })
                         .when(primary, |button| button.text_color(p.accent_text))
-                        .children(key.map(|key| {
+                        .children(key.filter(|_| !self.target.peer).map(|key| {
                             div()
                                 .px(px(5.))
                                 .border_1()
@@ -1090,10 +1137,10 @@ impl RenderOnce for Form {
                         .child(tr(label))
                 };
                 let deny = option("deny", "Deny", *default_to_no, Some("n"))
-                    .tooltip(tr("Deny (N when the conversation has focus)"))
+                    .when(!self.target.peer, |b| b.tooltip(tr("Deny (N when the conversation has focus)")))
                     .on_click(permission(&self.target, &state, false, None));
                 let allow = option("allow", "Allow", !*default_to_no, (!*default_to_no).then_some("↵"))
-                    .when(!*default_to_no, |b| b.tooltip(tr("Allow (Enter)")))
+                    .when(!*default_to_no && !self.target.peer, |b| b.tooltip(tr("Allow (Enter)")))
                     .on_click(permission(&self.target, &state, true, None));
                 let always_reply = AskReply {
                     always: Some(LiteralBool),
@@ -1106,7 +1153,7 @@ impl RenderOnce for Form {
                 };
                 let expanded = bash && form.command_expanded;
                 let feedback = form.feedback;
-                let clip = window.use_keyed_state("permission-command-clipped", cx, |_, _| false);
+                let clip = occurrence_state(window, cx, "permission-command-clipped", Some(occurrence), || false);
                 let clipped = *clip.read(cx);
                 let command = div()
                     .min_w_0()
@@ -1139,11 +1186,8 @@ impl RenderOnce for Form {
                                         .shape_text(prompt.into(), px(13.), &[run], Some(bounds.size.width), None)
                                         .is_ok_and(|lines| lines.iter().map(|line| line.size(px(1.)).height).sum::<Pixels>() > px(3.));
                                     if clipped != *clip.read(cx) {
-                                        window.defer(cx, move |_, cx| {
-                                            clip.update(cx, |was_clipped, cx| {
-                                                *was_clipped = clipped;
-                                                cx.notify();
-                                            });
+                                        window.defer(cx, move |window, cx| {
+                                            update_measurement(&clip, clipped, window, cx);
                                         });
                                     }
                                 }, |_, _, _, _| {}).absolute().inset_0().size_full())
@@ -1166,7 +1210,7 @@ impl RenderOnce for Form {
                         (bash && (expanded || clipped))
                             .then(|| {
                                 let state = state.clone();
-                                form_button(
+                                self.button(
                                     "expand-command",
                                     if expanded {
                                         tr("Show less")
@@ -1175,6 +1219,7 @@ impl RenderOnce for Form {
                                     },
                                     true,
                                 )
+                                .small()
                                 .ghost()
                                 .on_click(move |_, _, cx| {
                                     state.update(cx, |state, cx| {
@@ -1231,6 +1276,11 @@ impl RenderOnce for Form {
                         )
                     })
                     .child(allow);
+                if self.target.peer {
+                    return body.w_full().child(div().flex().flex_col().gap(px(2.))
+                        .child(command).child(div().flex().justify_end().child(actions)))
+                        .into_any_element();
+                }
                 if *fit {
                     // The web's `.askd` card shrinks to its content. A copy under its 160 px flex basis
                     // wraps the actions onto a second line that ends where one line would have.
@@ -1369,6 +1419,13 @@ fn toggle_feedback(state: &Entity<FormState>, show: bool) -> Click {
 }
 
 impl Form {
+    fn button(&self, id: impl Into<ElementId>, label: &'static str, enabled: bool) -> Button {
+        let label = tr(label);
+        Button::new(id).cursor_pointer().disabled(!enabled)
+            .accessibility_label(label)
+            .child(div().text_size(self.scale.reading_size(TypeRole::Ui)).child(label))
+    }
+
     fn visual_mode_body(
         &self,
         mode: &VisualModeSpec,
@@ -1425,26 +1482,27 @@ impl Form {
             })
         };
         let mut actions = footer(p)
-            .flex_wrap()
-            .child(form_button("skip-visual-mode", tr("Reply in chat"), enabled).ghost().on_click(
+            .justify_end()
+            .child(self.button("skip-visual-mode", "Reply in chat", enabled).ghost().on_click(
                 pick(mode.fixed.clone().unwrap_or(VisualWhere::Here), None, true),
             ));
         if let Some(where_) = &mode.fixed {
             actions = actions
-                .child(form_button("visual-without-figure", tr("Without figure"), enabled)
+                .child(self.button("visual-without-figure", "Without figure", enabled)
                     .on_click(pick(where_.clone(), Some(false), false)))
-                .child(form_button("visual-with-figure", tr("With 3D figure"), enabled).primary()
+                .child(self.button("visual-with-figure", "With 3D figure", enabled).primary()
                     .on_click(pick(where_.clone(), Some(true), false)));
         } else {
             let figure = figure_available.then_some(form.visual_figure);
             actions = actions
-                .child(form_button("visual-here", tr("Build it here"), enabled)
+                .child(self.button("visual-here", "Build it here", enabled)
                     .on_click(pick(VisualWhere::Here, figure, false)))
-                .child(form_button("visual-background", tr("Build in background"), enabled).primary()
+                .child(self.button("visual-background", "Build in background", enabled).primary()
                     .on_click(pick(VisualWhere::Background, figure, false)));
         }
 
         div()
+            .text_size(px(18. * self.scale.multiplier()))
             .child(section(p)
                 .child(question)
                 .child(muted(p, description))
@@ -1544,6 +1602,7 @@ impl Form {
                 })
                 .child(
                     Textarea::new(note)
+                        .with_size(Size::Size(px(18. * self.scale.multiplier() / 0.875)))
                         .aria_label(if denying {
                             tr("Reason for denying")
                         } else {
@@ -1556,12 +1615,12 @@ impl Form {
             footer(p)
                 .justify_end()
                 .child(
-                    form_button("cancel-feedback", "Cancel", enabled)
+                    self.button("cancel-feedback", "Cancel", enabled)
                         .ghost()
                         .on_click(toggle_feedback(state, false)),
                 )
                 .child(
-                    form_button("send-feedback", label, enabled)
+                    self.button("send-feedback", label, enabled)
                         .primary()
                         .on_click(permission(&self.target, state, false, reply)),
                 ),
@@ -1638,8 +1697,7 @@ impl Form {
                             } else {
                                 !note.is_empty()
                             };
-                        let body = TextScale::default().size(crate::theme::TypeRole::Body);
-                        // The web's `.rnd-h`: bold question, and Clear keeps its room but hides while disabled.
+                        let body = px(18. * self.scale.multiplier());
                         let heading = div()
                             .flex()
                             .items_center()
@@ -1655,10 +1713,12 @@ impl Form {
                                     .min_w_0()
                                     .text_size(body)
                                     .font_weight(FontWeight::BOLD)
-                                    .child(q.title.clone()),
+                                    .child(gpui_base::SelectableText::new(("round-title", i), q.title.clone())),
                             )
                             .child(
-                                form_button(("clear", i), "Clear", clearable)
+                                Button::new(("clear", i)).small().cursor_pointer()
+                                .icon(IconName::Close).accessibility_label(tr("Clear")).tooltip(tr("Clear"))
+                                .disabled(!clearable)
                                 .when(!clearable, |button| button.opacity(0.))
                                 .ghost()
                                 .on_click(move |_, window, cx| {
@@ -1685,7 +1745,8 @@ impl Form {
                             })
                             .child(heading)
                             .when(!q.setup.is_empty(), |el| {
-                                el.child(muted(p, q.setup.clone()).px(px(14.)).pb(px(6.)))
+                                el.child(muted(p, q.setup.clone())
+                                    .text_size(self.scale.reading_size(TypeRole::Ui)).px(px(14.)).pb(px(6.)))
                             })
                             .when(choice, |el| {
                                 el.children(q.options.iter().enumerate().map(|(j, option_spec)| {
@@ -1705,6 +1766,7 @@ impl Form {
                                     let radio_pick = pick.clone();
                                     let radio = Radio::new(("round-option", j))
                                         .label(option_spec.label.clone())
+                                        .text_size(body)
                                         .checked(selected)
                                         .disabled(!enabled)
                                         .on_change(move |_, _, cx| {
@@ -1732,7 +1794,7 @@ impl Form {
                                         ))
                                         .child(div().flex().items_center().flex_wrap().gap(px(8.))
                                             .child(radio)
-                                            .when(recommended, |el| el.child(recommendation_badge(p))))
+                                            .when(recommended, |el| el.child(recommendation_badge(p, self.scale))))
                                         .when(
                                             (recommended && !q.why.is_empty()) || !option_spec.description.is_empty(),
                                             |el| {
@@ -1748,7 +1810,7 @@ impl Form {
                                                                 el.child(muted(
                                                                     p,
                                                                     option_spec.description.clone(),
-                                                                ))
+                                                                ).text_size(self.scale.reading_size(TypeRole::Ui)))
                                                             },
                                                         )
                                                         .when(
@@ -1756,6 +1818,7 @@ impl Form {
                                                             |el| {
                                                                 el.child(
                                                                     muted(p, q.why.clone())
+                                                                        .text_size(self.scale.reading_size(TypeRole::Ui))
                                                                         .text_color(p.accent_text),
                                                                 )
                                                             },
@@ -1768,7 +1831,7 @@ impl Form {
                                     div().pt(px(2.)).pr(px(14.)).pb(px(12.)).pl(px(39.)).child(
                                         UnderlinedNote {
                                             palette: p, note: form.notes[i].clone(),
-                                            label: trf("Note for {name}", &[("name", &q.title)]).into(), enabled,
+                                            label: trf("Note for {name}", &[("name", &q.title)]).into(), enabled, scale: self.scale,
                                         },
                                     ),
                                 )
@@ -1778,6 +1841,7 @@ impl Form {
                                 el.child(div().flex().flex_col().pt(px(6.)).pr(px(14.)).pb(px(12.)).pl(px(39.))
                                 .child(
                                     Input::new(&form.entries[i])
+                                        .with_size(Size::Size(body / 0.875))
                                         .aria_label(q.title.clone())
                                         .when(q.kind == Some(RoundKind::Path), |input| {
                                             input.font_family(crate::theme::CODE_FONT)
@@ -1800,11 +1864,12 @@ impl Form {
                                             .gap_x(px(8.))
                                             .gap_y(px(2.))
                                             .child(
-                                                form_button(
+                                                self.button(
                                                     ("suggestion", i),
-                                                    tr("Use suggestion"),
+                                                    "Use suggestion",
                                                     enabled && note != suggested,
                                                 )
+                                                .small()
                                                 .ghost()
                                                 .on_click(move |_, window, cx| {
                                                     state.update(cx, |state, cx| {
@@ -1879,13 +1944,14 @@ impl Form {
             .map(|notes| notes.read(cx).focus_handle(cx))
             .collect();
         let actions = footer(p)
+            .justify_end()
             .pl(px(14.))
             .pr(px(10.))
             .py(px(8.))
-            .text_size(TextScale::default().size(crate::theme::TypeRole::Meta))
-            .child(muted(p, trf("{answered} of {total} answered", &[("answered", &answered), ("total", &total)])).mr_auto())
+            .text_size(self.scale.reading_size(TypeRole::Meta))
+            .child(div().text_color(p.muted).child(trf("{answered} of {total} answered", &[("answered", &answered), ("total", &total)])).mr_auto())
             .child(
-                form_button("skip-round", tr("Reply in chat"), enabled)
+                self.button("skip-round", "Reply in chat", enabled)
                     .ghost()
                     .text_color(p.muted)
                     .on_click(submit(&self.target, state, move |session_id, id| {
@@ -1906,12 +1972,12 @@ impl Form {
             .when(!recommendations.is_empty(), |el| {
                 let state = state.clone();
                 el.child(
-                    form_button(
+                    self.button(
                         "all-recommendations",
                         if all {
-                            tr("Recommendations accepted")
+                            "Recommendations accepted"
                         } else {
-                            tr("Accept all recommendations")
+                            "Accept all recommendations"
                         },
                         enabled && !all,
                     )
@@ -1934,7 +2000,7 @@ impl Form {
                 )
             })
             .child(
-                form_button("send-round", tr("Send round"), can_send)
+                self.button("send-round", "Send round", can_send)
                     // The web's `.go2`: `--fill` with `--on-fill` text, beige in the dark theme.
                     .custom(
                         gpui_component::button::ButtonCustomVariant::new(cx)
@@ -1947,7 +2013,6 @@ impl Form {
                     .bg(p.fill)
                     .text_color(p.on_fill)
                     .when(!can_send, |button| button.opacity(0.5))
-                    .text_size(TextScale::default().size(crate::theme::TypeRole::Ui))
                     .child(
                         div()
                             .px(px(5.))
@@ -1955,7 +2020,7 @@ impl Form {
                             .border_1()
                             .border_color(p.on_fill.opacity(0.3))
                             .font_family(CODE_FONT)
-                            .text_size(px(12.))
+                            .text_size(self.scale.reading_size(TypeRole::Caption))
                             .child("Ctrl ↵"),
                     )
                     .on_click(submit(&self.target, state, answer)),
@@ -1969,12 +2034,7 @@ impl Form {
                         .is_some_and(|bounds| bounds.size.width >= px(860.));
                 if next != *layout.read(cx) {
                     let layout = layout.clone();
-                    window.on_next_frame(move |_, cx| {
-                        layout.update(cx, |current, cx| {
-                            *current = next;
-                            cx.notify();
-                        });
-                    });
+                    window.on_next_frame(move |window, cx| update_measurement(&layout, next, window, cx));
                 }
             })
             .id("round-body")
@@ -1995,7 +2055,7 @@ impl Form {
             .child(questions)
             .children(form.extra.as_ref().map(|extra| {
                 section(p).px(px(14.)).py(px(10.)).child(UnderlinedNote {
-                    palette: p, note: extra.clone(), label: tr("Anything else").into(), enabled,
+                    palette: p, note: extra.clone(), label: tr("Anything else").into(), enabled, scale: self.scale,
                 })
             }))
             .child(actions)
@@ -2032,7 +2092,7 @@ impl Form {
             let context = BlockContext {
                 session_id: &self.target.session,
                 palette: p,
-                text_scale: TextScale::default(),
+                text_scale: self.scale,
                 desktop: self.target.desktop.clone(),
                 find: None,
             };
@@ -2063,6 +2123,7 @@ impl Form {
             });
         }
         let actions = footer(p)
+            .justify_end()
             .child(
                 muted(
                     p,
@@ -2071,7 +2132,7 @@ impl Form {
                 .mr_auto(),
             )
             .child(
-                form_button("skip-checklist", tr("Reply in chat"), enabled)
+                self.button("skip-checklist", "Reply in chat", enabled)
                     .ghost()
                     .on_click(submit(&self.target, state, |session_id, id| {
                         ClientMessage::ChecklistAnswer {
@@ -2085,12 +2146,12 @@ impl Form {
             .when(!recs.is_empty(), |el| {
                 let state = state.clone();
                 el.child(
-                    form_button(
+                    self.button(
                         "recommended",
                         if all {
-                            tr("Recommended ticked")
+                            "Recommended ticked"
                         } else {
-                            tr("Tick recommended")
+                            "Tick recommended"
                         },
                         enabled && !all,
                     )
@@ -2104,7 +2165,7 @@ impl Form {
                 )
             })
             .child(
-                form_button(
+                self.button(
                     "send-checklist",
                     "Send",
                     enabled && (!ticked.is_empty() || !note.is_empty()),
@@ -2146,6 +2207,7 @@ impl Form {
                     let box_tick = tick.clone();
                     let toggle = Checkbox::new(("check", i))
                         .label(it.label.clone())
+                        .text_size(px(18. * self.scale.multiplier()))
                         .checked(checked)
                         .disabled(!enabled)
                         .on_change(move |checked, _, cx| {
@@ -2166,19 +2228,19 @@ impl Form {
                         .rounded(px(7.))
                         .child(div().flex().items_center().flex_wrap().gap(px(8.))
                             .child(toggle)
-                            .when(it.recommended, |el| el.child(recommendation_badge(p))))
+                            .when(it.recommended, |el| el.child(recommendation_badge(p, self.scale))))
                         .when(!it.note.is_empty(), |el| {
                             el.child(
                                 div()
                                     .pl(px(24.))
-                                    .child(muted(p, it.note.clone())),
+                                    .child(muted(p, it.note.clone()).text_size(self.scale.reading_size(TypeRole::Ui))),
                             )
                         })
                 })),
             )
             .children(form.extra.as_ref().map(|extra| {
                 section(p).child(UnderlinedNote {
-                    palette: p, note: extra.clone(), label: "Note".into(), enabled,
+                    palette: p, note: extra.clone(), label: tr("Note").into(), enabled, scale: self.scale,
                 })
             }))
             .child(actions)
@@ -2195,7 +2257,8 @@ impl Form {
         let p = self.p;
         let form = state.read(cx);
         let mut values = BTreeMap::new();
-        let body = div().children(
+        let size = px(18. * self.scale.multiplier());
+        let body = div().text_size(size).children(
             questions
                 .iter()
                 .enumerate()
@@ -2218,20 +2281,21 @@ impl Form {
                         .p_0()
                         .gap_0()
                         .child(
+                            // Web `.aq .fh`: a long question wraps beside its chip instead of running off the card.
                             div()
                                 .flex()
-                                .items_center()
+                                .items_start()
                                 .gap(px(8.))
                                 .px(px(12.))
                                 .py(px(7.))
                                 .bg(color(p, "--surface2", p.soft))
                                 .when(!q.header.is_empty(), |el| {
-                                    el.child(div().flex_none().px(px(6.)).rounded(px(5.))
-                                        .bg(p.soft).text_color(p.muted).text_size(px(12.))
+                                    el.child(div().flex_none().mt(px(2.)).px(px(6.)).rounded(px(5.))
+                                        .bg(p.soft).text_color(p.muted).text_size(self.scale.reading_size(TypeRole::Caption))
                                         .child(q.header.clone()))
                                 })
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(q.question.clone()),
+                                .child(div().flex_1().min_w_0().child(q.question.clone())),
                         )
                         .children(q.options.iter().enumerate().map(|(j, option)| {
                             let nav = state.clone();
@@ -2265,6 +2329,7 @@ impl Form {
                             let control = if multi {
                                 Checkbox::new(("question-option", j))
                                     .label(option.label.clone())
+                                    .text_size(size)
                                     .checked(checked)
                                     .disabled(!enabled)
                                     .on_change(on_control)
@@ -2272,6 +2337,7 @@ impl Form {
                             } else {
                                 Radio::new(("question-option", j))
                                     .label(option.label.clone())
+                                    .text_size(size)
                                     .checked(checked)
                                     .disabled(!enabled)
                                     .on_change(on_control)
@@ -2317,11 +2383,13 @@ impl Form {
                                 })
                                 .child(control)
                                 .when(!option.description.is_empty(), |el| {
-                                    el.child(muted(p, option.description.clone()).pl(px(24.)))
+                                    el.child(muted(p, option.description.clone())
+                                        .text_size(self.scale.reading_size(TypeRole::Ui)).pl(px(24.)))
                                 })
                         }))
                         .child(div().px(px(14.)).py(px(7.)).child(
                             Input::new(&form.entries[i])
+                                .with_size(Size::Size(size / 0.875))
                                 .aria_label(trf("Other answer for {question}", &[("question", &q.question)]))
                                 .disabled(!enabled)
                                 .w_full(),
@@ -2333,7 +2401,7 @@ impl Form {
                                 .px(px(12.)).py(px(10.)).max_h(px(260.)).overflow_scroll()
                                 .rounded(px(8.)).border_1().border_color(p.soft)
                                 .bg(color(p, "--surface2", p.soft))
-                                .font_family(CODE_FONT).text_size(px(13.)).whitespace_nowrap()
+                                .font_family(CODE_FONT).text_size(self.scale.reading_size(TypeRole::Meta)).whitespace_nowrap()
                                 .child(preview.clone())
                         }))
                 })
@@ -2386,12 +2454,12 @@ impl Form {
                 footer(p)
                     .justify_end()
                     .child(
-                        form_button("skip", "Skip", enabled)
+                        self.button("skip", "Skip", enabled)
                             .ghost()
                             .on_click(permission(&self.target, state, false, None)),
                     )
                     .child(
-                        form_button("answer", "Send", enabled && ready)
+                        self.button("answer", "Send", enabled && ready)
                             .primary()
                             .on_click(permission(&self.target, state, true, Some(reply))),
                     ),
@@ -2408,10 +2476,10 @@ impl Form {
     ) -> AnyElement {
         let p = self.p;
         let form = state.read(cx);
-        let body = div().child(section(p).child(if plan.trim().is_empty() {
+        let body = div().text_size(px(18. * self.scale.multiplier())).child(section(p).child(if plan.trim().is_empty() {
             muted(p, tr("The plan text did not come through.")).into_any_element()
         } else {
-            TextView::markdown("plan-text", plan.to_owned()).into_any_element()
+            crate::conversation::markdown_view("plan-text", plan.to_owned(), p, self.scale.multiplier()).into_any_element()
         }));
         if form.feedback {
             self.feedback_body(body, enabled, state, cx, tr("Send back"))
@@ -2422,8 +2490,9 @@ impl Form {
             };
             body.child(
                 footer(p)
+                    .justify_end()
                     .child(
-                        form_button("plan-feedback", tr("Keep planning"), enabled)
+                        self.button("plan-feedback", "Keep planning", enabled)
                             .ghost()
                             .mr_auto()
                             .on_click(toggle_feedback(state, true)),
@@ -2435,7 +2504,7 @@ impl Form {
                             .enumerate()
                             .map(|(i, (mode, label))| {
                                 let state = state.clone();
-                                form_button(("plan-mode", i), label, enabled)
+                                self.button(("plan-mode", i), tr(label), enabled)
                                     .when(form.mode.as_ref() != Some(&mode), |b| b.ghost())
                                     .on_click(move |_, _, cx| {
                                         state.update(cx, |s, cx| {
@@ -2446,7 +2515,7 @@ impl Form {
                             }),
                     )
                     .child(
-                        form_button("approve", tr("Approve"), enabled)
+                        self.button("approve", "Approve", enabled)
                             .primary()
                             .on_click(permission(&self.target, state, true, Some(reply))),
                     ),

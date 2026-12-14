@@ -7,8 +7,9 @@ use crate::theme::Appearance;
 use crate::theme::focus_overlay::{FocusMode, FocusOverlay, open_focus};
 use gpui::{AppContext as _, Context, Entity, Render, RenderOnce, Subscription, Task, Window};
 use gpui_component::{
-    Disableable as _, Selectable as _,
+    Disableable as _, InteractiveElementExt as _, Selectable as _,
     input::{Input, InputState},
+    scroll::{Scrollbar, ScrollbarMode},
 };
 use serde_json::{Map, Value, json};
 use std::cell::Cell;
@@ -19,6 +20,7 @@ use std::rc::Rc;
 // Web PROTO_COMMENTS_MAX and the draft cap (Prototype.tsx DRAFTS_MAX).
 const COMMENTS_MAX: usize = 20;
 const DRAFTS_MAX: usize = 40;
+const MIN_INLINE_SCALE: f32 = 0.75;
 const FOCUS_WIDTHS: [(Option<f32>, &str, &str); 3] = [
     (Some(390.), "Phone", "Phone width, 390px"),
     (Some(768.), "Tablet", "Tablet width, 768px"),
@@ -37,11 +39,12 @@ pub(super) struct ProtoArgs {
     pub height: f32,
     pub placeholders: Option<String>,
     pub theme: Option<Appearance>,
-    pub still: Option<PathBuf>,
+    pub pictures: Vec<Option<PathBuf>>,
     pub answered: Option<Option<ProtoAnswer>>,
     pub error: Option<String>,
     pub target: Target,
     pub p: Palette,
+    pub scale: TextScale,
     // Filled at render, where the app is reachable; see live_frame::origin.
     pub origin: Option<String>,
 }
@@ -126,10 +129,13 @@ pub(super) struct ProtoCard {
     // The answer sent from this card, shown until the server's result replaces it (web pickChoiceLocal).
     sent: Option<ProtoAnswer>,
     full_open: bool,
-    focus_width: Option<f32>,
+    preset_width: Option<f32>,
+    inline_width: Option<gpui::Pixels>,
     inline_height: Rc<Cell<gpui::Pixels>>,
+    inline_scroll: gpui::ScrollHandle,
     // The note form's focus, where Ctrl/Cmd+Enter sends (see key_zone).
     zone: gpui::FocusHandle,
+    tabs_focus: gpui::FocusHandle,
     _subs: Vec<Subscription>,
     _send: Option<Task<()>>,
 }
@@ -171,9 +177,12 @@ impl ProtoCard {
             busy: false,
             sent: None,
             full_open: false,
-            focus_width: None,
+            preset_width: None,
+            inline_width: None,
             inline_height: Rc::default(),
+            inline_scroll: gpui::ScrollHandle::new(),
             zone: cx.focus_handle(),
+            tabs_focus: cx.focus_handle().tab_stop(true),
             _subs: subs,
             _send: None,
             args,
@@ -182,7 +191,11 @@ impl ProtoCard {
 
     fn sync(&mut self, args: ProtoArgs, cx: &mut Context<Self>) {
         let theme_changed = args.theme != self.args.theme;
+        let scale_changed = args.scale.multiplier() != self.args.scale.multiplier();
         self.args = args;
+        if scale_changed {
+            cx.notify();
+        }
         if theme_changed {
             // The pages follow a theme toggle by message, like the web, instead of reloading.
             let specs: Vec<_> = (0..self.pages.len()).map(|i| self.spec(i)).collect();
@@ -205,6 +218,10 @@ impl ProtoCard {
         }
     }
 
+    fn inline_page_width(&self) -> f32 {
+        self.preset_width.filter(|width| *width < self.args.width).unwrap_or(self.args.width)
+    }
+
     fn spec(&self, i: usize) -> PageSpec {
         let (label, html) = &self.args.pages[i];
         PageSpec {
@@ -216,7 +233,7 @@ impl ProtoCard {
             .into(),
             html: html.as_str().into(),
             title: if label.is_empty() { self.args.title.clone() } else { label.clone() },
-            width: self.args.width,
+            width: self.inline_page_width(),
             height: self.args.height,
             interactive: true,
             theme: self.args.theme,
@@ -228,9 +245,12 @@ impl ProtoCard {
     }
 
     // The page for a tab, started on first show; visited pages stay live so their state survives (web: ticks).
-    fn page(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) -> Entity<LivePage> {
+    fn page(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<LivePage>> {
+        if self.args.pages[i].1.trim().is_empty() {
+            return None;
+        }
         if let Some(page) = &self.pages[i] {
-            return page.clone();
+            return Some(page.clone());
         }
         let page = live_frame::page_for(self.spec(i), cx);
         self._subs.push(cx.subscribe_in(&page, window, move |card, _, event: &PageEvent, window, cx| {
@@ -239,7 +259,7 @@ impl ProtoCard {
             }
         }));
         self.pages[i] = Some(page.clone());
-        page
+        Some(page)
     }
 
     fn bridge(&mut self, i: usize, message: &Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -492,10 +512,12 @@ impl ProtoCard {
         let redraw = window.observe(&card, cx, |_, window, _| window.refresh());
         let overlay = FocusOverlay::new(self.args.title.clone(), self.args.p, FocusMode::Fill, move |stage, window, cx| {
             card.update(cx, |card, cx| {
-                let page = card.page(card.tab.min(card.pages.len() - 1), window, cx);
+                let Some(page) = card.page(card.tab, window, cx) else {
+                    return message(card.args.p, tr("The page's file is missing."), true);
+                };
                 let available = f32::from(stage.size.width);
                 // The Focus frame already supplies 13 px of the web's 24 px inset.
-                let width = card.focus_width.map_or_else(
+                let width = card.preset_width.map_or_else(
                     || (available - 22.).max(1.),
                     |width| width.min(available),
                 );
@@ -509,13 +531,14 @@ impl ProtoCard {
         })
         .reveal_when(move |cx| {
             let card = reveal.read(cx);
-            card.pages[card.tab].as_ref().is_some_and(|page| page.read(cx).full_frame_ready())
+            card.args.pages[card.tab].1.trim().is_empty()
+                || card.pages[card.tab].as_ref().is_some_and(|page| page.read(cx).full_frame_ready())
         })
         .actions(move |window, cx| {
             chrome.update(cx, |card, cx| {
                 div().flex().flex_wrap().items_center().gap(px(6.))
                     .children(card.tabs(true, window, cx))
-                    .child(card.width_controls(cx))
+                    .child(card.width_controls(true, cx))
             })
         })
         .footer(move |_, cx| {
@@ -538,8 +561,9 @@ impl ProtoCard {
         cx.notify();
     }
 
-    fn width_controls(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn width_controls(&self, full: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let p = self.args.p;
+        let preset = self.preset_width.filter(|width| full || *width < self.args.width);
         div()
             .id("proto-widths")
             .role(Role::Group)
@@ -551,8 +575,10 @@ impl ProtoCard {
             .p(px(3.))
             .rounded(px(10.))
             .bg(p.soft)
-            .children(FOCUS_WIDTHS.into_iter().enumerate().map(|(i, (width, label, title))| {
-                let selected = self.focus_width == width;
+            .children(FOCUS_WIDTHS.into_iter().enumerate().filter(|(_, (width, _, _))| {
+                full || width.is_none_or(|width| width < self.args.width)
+            }).map(|(i, (width, label, title))| {
+                let selected = preset == width;
                 Button::new(("proto-width", i))
                     .ghost()
                     .small()
@@ -562,15 +588,21 @@ impl ProtoCard {
                     .rounded(px(7.))
                     .border_1()
                     .border_color(if selected { p.line } else { gpui::transparent_black() })
-                    .text_size(px(13.))
+                    .text_size(self.args.scale.reading_size(TypeRole::Meta))
                     .text_color(if selected { p.ink } else { p.muted })
                     .when(selected, |button| button.bg(p.surface))
                     .cursor_pointer()
                     .toggled(selected)
                     .label(tr(label))
-                    .tooltip(tr(title))
+                    .tooltip(if !full && width.is_none() { tr("Canvas width") } else { tr(title) })
                     .on_click(cx.listener(move |card, _, _, cx| {
-                        card.focus_width = width;
+                        card.preset_width = width;
+                        card.inline_scroll.set_offset(gpui::Point::default());
+                        for (i, page) in card.pages.iter().enumerate() {
+                            if let Some(page) = page {
+                                page.update(cx, |page, cx| page.sync(card.spec(i), cx));
+                            }
+                        }
                         cx.notify();
                     }))
             }))
@@ -580,8 +612,8 @@ impl ProtoCard {
         div().when(!self.args.question.is_empty(), |el| {
             el.child(
                 div()
-                    .text_size(px(14.))
-                    .line_height(px(20.))
+                    .text_size(px(18. * self.args.scale.multiplier()))
+                    .line_height(px(24. * self.args.scale.multiplier()))
                     .text_color(p.muted)
                     .child(self.args.question.clone()),
             )
@@ -589,7 +621,7 @@ impl ProtoCard {
     }
 
     // Web .pro-tg (Prototype.tsx:460-481, styles.css:2486-2497): tabs with the shown one underlined, the picked one checked, then Pick.
-    fn tabs(&mut self, full: bool, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn tabs(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.args.many {
             return None;
         }
@@ -617,6 +649,26 @@ impl ProtoCard {
                         .gap(px(2.))
                         .role(Role::TabList)
                         .aria_label(tr("Variants"))
+                        .track_focus(&self.tabs_focus)
+                        .on_key_down(cx.listener(move |card, event: &gpui::KeyDownEvent, window, cx| {
+                            let key = &event.keystroke;
+                            if key.modifiers.control || key.modifiers.platform || key.modifiers.alt {
+                                return;
+                            }
+                            let count = card.args.pages.len();
+                            let next = match key.key.as_str() {
+                                "left" => (card.tab + count - 1) % count,
+                                "right" => (card.tab + 1) % count,
+                                "home" => 0,
+                                "end" => count - 1,
+                                key => match key.parse::<usize>() {
+                                    Ok(n) if (1..=count).contains(&n) => n - 1,
+                                    _ => return,
+                                },
+                            };
+                            cx.stop_propagation();
+                            card.show_tab(next, full, window, cx);
+                        }))
                         .children(self.args.pages.iter().enumerate().map(|(i, (label, _))| {
                             let picked = shown_variant.as_ref() == Some(label);
                             div()
@@ -631,7 +683,7 @@ impl ProtoCard {
                                 .px(px(if full { 12. } else { 9. }))
                                 .rounded(px(6.))
                                 .cursor_pointer()
-                                .text_size(px(if full { 14. } else { 13. }))
+                                .text_size(self.args.scale.reading_size(if full { TypeRole::Ui } else { TypeRole::Meta }))
                                 .text_color(if i == cur { p.ink } else { p.muted })
                                 .hover(|el| el.bg(p.soft).text_color(p.ink))
                                 .when(picked, |el| {
@@ -643,7 +695,7 @@ impl ProtoCard {
                                 })
                                 .child(div().max_w(px(220.)).truncate().child(label.clone()))
                                 .when(i == cur, |el| {
-                                    el.child(
+                                    el.when(self.tabs_focus.is_focused(window), |el| el.bg(p.soft)).child(
                                         div()
                                             .absolute()
                                             .left(px(9.))
@@ -655,17 +707,15 @@ impl ProtoCard {
                                     )
                                 })
                                 .on_click(cx.listener(move |card, _, window, cx| {
-                                    card.tab = i;
-                                    card.page(i, window, cx);
-                                    cx.notify();
+                                    card.tabs_focus.focus(window, cx);
+                                    card.show_tab(i, full, window, cx);
                                 }))
                         })),
                 )
-                .when(!self.frozen(), |el| {
+                .when(!self.frozen() && !self.args.pages[cur].1.trim().is_empty(), |el| {
                     let label = shown_label.clone();
                     el.child(
                         Button::new("proto-pick")
-                            .small()
                             .cursor_pointer()
                             .when(!picked_shown, |button| button.outline())
                             .when(picked_shown, |button| button.ghost().bg(color(p, "--coralT", p.soft)).text_color(p.accent_text))
@@ -677,6 +727,17 @@ impl ProtoCard {
                 })
                 .into_any_element(),
         )
+    }
+
+    fn show_tab(&mut self, index: usize, full: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab != index {
+            self.inline_scroll.set_offset(gpui::Point::default());
+        }
+        self.tab = index;
+        if full {
+            self.page(index, window, cx);
+        }
+        cx.notify();
     }
 
     // Web form('cf pro-cf') (Prototype.tsx:508-520, styles.css:1274,2513-2524): question, note, Reply in chat, Send.
@@ -704,7 +765,7 @@ impl ProtoCard {
                     .border_color(p.line)
                     .bg(color(p, "--surface2", p.soft))
             })
-            .text_size(px(13.))
+            .text_size(self.args.scale.reading_size(TypeRole::Ui))
             .capture_key_down(cx.listener(|card, event: &gpui::KeyDownEvent, _, cx| {
                 let m = event.keystroke.modifiers;
                 if event.keystroke.key == "enter" && (m.control || m.platform) {
@@ -719,17 +780,20 @@ impl ProtoCard {
                 div()
                     .flex_1()
                     .min_w(px(140.))
-                    .child(Input::new(&self.note).appearance(false).aria_label(tr("Note")).w_full()),
+                    .child(Input::new(&self.note)
+                        .with_size(gpui_component::Size::Size(px(18. * self.args.scale.multiplier() / 0.875)))
+                        .appearance(false).aria_label(tr("Note")).w_full()),
             )
             .child(
                 div()
                     .flex()
-                    .flex_none()
+                    .flex_wrap()
+                    .ml_auto()
+                    .justify_end()
                     .items_center()
                     .gap(px(8.))
                     .child(
                         Button::new("proto-skip")
-                            .small()
                             .ghost()
                             .cursor_pointer()
                             .label(tr("Reply in chat"))
@@ -738,7 +802,6 @@ impl ProtoCard {
                     )
                     .child(
                         Button::new("proto-send")
-                            .small()
                             .cursor_pointer()
                             .label(tr("Send"))
                             .disabled(busy || !live)
@@ -759,7 +822,7 @@ impl ProtoCard {
                                     .border_1()
                                     .border_color(p.on_fill.opacity(0.3))
                                     .font_family(CODE_FONT)
-                                    .text_size(px(12.))
+                                    .text_size(self.args.scale.reading_size(TypeRole::Caption))
                                     .child("Ctrl ↵"),
                             )
                             .on_click(cx.listener(|card, _, _, cx| card.submit(false, cx))),
@@ -777,7 +840,7 @@ impl ProtoCard {
                 .flex()
                 .items_start()
                 .gap(px(8.))
-                .text_size(px(13.))
+                .text_size(self.args.scale.reading_size(TypeRole::Meta))
                 .child(
                     div()
                         .flex_none()
@@ -787,7 +850,7 @@ impl ProtoCard {
                         .rounded(px(9.))
                         .bg(color(p, "--coral-deep", p.accent))
                         .text_color(p.on_fill)
-                        .text_size(px(11.))
+                        .text_size(self.args.scale.reading_size(TypeRole::Caption))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -829,7 +892,8 @@ impl ProtoCard {
     // Web Sent (Prototype.tsx:178-196): the pick, each value sent, the comments and the note, or why nothing was.
     fn sent_list(&self, cx: &mut Context<Self>) -> Div {
         let p = self.args.p;
-        let body = div().px(px(14.)).pt(px(8.)).pb(px(10.)).border_t_1().border_color(p.line).text_size(px(13.));
+        let body = div().px(px(14.)).pt(px(8.)).pb(px(10.)).border_t_1().border_color(p.line)
+            .text_size(px(18. * self.args.scale.multiplier()));
         if let Some(error) = &self.args.error {
             let cancelled = error.to_ascii_lowercase().contains("interrupt") || error.contains("cancel");
             return body.child(
@@ -893,9 +957,9 @@ impl Render for ProtoCard {
         let p = self.args.p;
         let frozen = self.frozen();
         let cur = self.tab.min(self.args.pages.len().saturating_sub(1));
-        // Pending cards go live as they show (web: near the viewport); an answered one shows its picture if it has one.
-        let live_page = (!frozen || self.args.still.is_none() || self.pages[cur].is_some())
-            .then(|| self.page(cur, window, cx));
+        let still = self.args.pictures.get(cur).and_then(Clone::clone);
+        let unavailable = self.args.pages[cur].1.trim().is_empty();
+        let live_page = self.page(cur, window, cx);
         let live = live_page.is_some();
         let tabs = if self.full_open { None } else { self.tabs(false, window, cx) };
         let header = div()
@@ -907,7 +971,7 @@ impl Render for ProtoCard {
             .border_b_1()
             .border_color(p.line)
             .bg(color(p, "--surface2", p.soft))
-            .text_size(px(13.))
+            .text_size(self.args.scale.reading_size(TypeRole::Meta))
             .text_color(p.muted)
             .child(
                 div()
@@ -923,7 +987,7 @@ impl Render for ProtoCard {
                             .px(px(6.))
                             .rounded(px(5.))
                             .bg(p.soft)
-                            .text_size(px(12.))
+                            .text_size(self.args.scale.reading_size(TypeRole::Caption))
                             .font_family(CODE_FONT)
                             .child("prototype"),
                     )
@@ -940,14 +1004,17 @@ impl Render for ProtoCard {
                             .rounded(px(6.))
                             .bg(color(p, "--coralT", p.soft))
                             .text_color(p.accent_text)
-                            .text_size(px(12.))
+                            .text_size(self.args.scale.reading_size(TypeRole::Caption))
                             .cursor_pointer()
                             .child(tr("Draft"))
                             .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(trf("Not final. {text}", &[("text", &text)])).build(window, cx)
+                                crate::theme::Tip::new(trf("Not final. {text}", &[("text", &text)])).build(window, cx)
                             })
                     }))
-                    .children(tabs),
+                    .children(tabs)
+                    .when(live && !self.full_open && self.args.width > 390., |el| {
+                        el.child(self.width_controls(false, cx))
+                    }),
             )
             .child(
                 div()
@@ -956,6 +1023,10 @@ impl Render for ProtoCard {
                     .items_center()
                     .gap(px(4.))
                     .min_h(px(26.))
+                    .children(still.clone().map(|path| {
+                        crate::conversation::images::ConversationImage::Local(path)
+                            .copy_button(self.args.target.desktop.clone())
+                    }))
                     .when(live && !frozen, |el| {
                         el.child(
                             Button::new("proto-comment")
@@ -1001,35 +1072,61 @@ impl Render for ProtoCard {
                         )
                     }),
             );
-        let width = self.args.width;
+        let page_width = self.inline_page_width();
         let height = self.args.height;
-        // Web .vbox.pro-box (Prototype.tsx:548, styles.css:2458-2460): the column's width up to the canvas, at its height.
-        let stage = match (live_page, self.args.still.clone()) {
-            (Some(page), _) => live_frame::surface(page, SurfaceMode::Card, Fit::Reflow)
-                .inert(frozen)
-                .into_any_element(),
-            (None, Some(still)) => div()
-                .w_full()
-                .max_w(px(width))
-                .h(px(height))
-                .child(img(still).size_full().object_fit(ObjectFit::Contain))
-                .into_any_element(),
-            (None, None) => message(p, tr("Loading…"), false).into_any_element(),
+        let available = self.inline_width.map_or(page_width, f32::from).max(1.);
+        let fit = (available / page_width).min(1.);
+        let scrolls = fit < MIN_INLINE_SCALE;
+        let scale = if scrolls { 1. } else { fit };
+        let (display_width, display_height) = (page_width * scale, height * scale);
+        let stage = if unavailable {
+            message(p, tr("The page's file is missing."), true).into_any_element()
+        } else {
+            let page = match live_page {
+                Some(page) => live_frame::surface(page, SurfaceMode::Card, Fit::Scale)
+                    .staged(Staged { width: display_width, height: display_height, radius: 0. })
+                    .when(!scrolls, |surface| surface.page_wheel())
+                    .inert(frozen)
+                    .into_any_element(),
+                None => message(p, tr("Loading…"), false).into_any_element(),
+            };
+            div().id("proto-stage").w(px(display_width)).max_w_full().relative()
+                .when(scrolls, |el| {
+                    el.overflow_x_scroll()
+                        .lock_scroll_axis()
+                        .track_scroll(&self.inline_scroll)
+                        .pb(Scrollbar::width())
+                })
+                .child(page)
+                .when(scrolls, |el| el.child(Scrollbar::horizontal(&self.inline_scroll).mode(ScrollbarMode::Always)))
+                .into_any_element()
         };
         let pins = self.pins.clone();
         let inline_height = self.inline_height.clone();
+        let inline_width = self.inline_width;
+        let card = cx.weak_entity();
         div()
             .id("proto-frame")
             .role(Role::Group)
             .aria_label(trf("prototype · {title}", &[("title", &self.args.title)]))
-            .w(px((width + 2.).max(440.)))
+            .w(px((self.args.width + 2.).max(440.)))
             .max_w_full()
             .min_w_0()
             .relative()
             .when(self.full_open, |el| el.min_h(inline_height.get()))
             .when(!self.full_open, |el| {
                 el.child(gpui::canvas(
-                    move |bounds, _, _| inline_height.set(bounds.size.height),
+                    move |bounds, window, cx| {
+                        inline_height.set(bounds.size.height);
+                        if inline_width != Some(bounds.size.width) {
+                            window.defer(cx, move |_, cx| {
+                                let _ = card.update(cx, |card, cx| {
+                                    card.inline_width = Some(bounds.size.width);
+                                    cx.notify();
+                                });
+                            });
+                        }
+                    },
                     |_, _, _, _| {},
                 ).absolute().inset_0())
             })
@@ -1049,12 +1146,11 @@ impl Render for ProtoCard {
                         .gap(px(8.))
                         .px(px(14.))
                         .py(px(6.))
-                        .text_size(px(13.))
+                        .text_size(self.args.scale.reading_size(TypeRole::Meta))
                         .text_color(p.muted)
                         .child(tr("Click a part of the prototype to comment on it."))
                         .child(
                             Button::new("proto-cancel-pick")
-                                .small()
                                 .ghost()
                                 .cursor_pointer()
                                 .label(tr("Cancel"))
@@ -1075,7 +1171,7 @@ impl Render for ProtoCard {
                     .py(px(8.))
                     .border_t_1()
                     .border_color(p.line)
-                    .text_size(px(13.))
+                    .text_size(self.args.scale.reading_size(TypeRole::Meta))
                     .capture_key_down(cx.listener(|card, event: &gpui::KeyDownEvent, window, cx| {
                         match event.keystroke.key.as_str() {
                             "enter" => card.add_pending(window, cx),
@@ -1096,10 +1192,11 @@ impl Render for ProtoCard {
                             .when(many, |el| el.child(tag(p, label, "neutral")))
                             .child(div().font_family(CODE_FONT).child(on)),
                     )
-                    .child(div().flex_1().min_w(px(140.)).child(Input::new(&self.comment).appearance(false).aria_label(tr("Comment")).w_full()))
+                    .child(div().flex_1().min_w(px(140.)).child(Input::new(&self.comment)
+                        .with_size(gpui_component::Size::Size(px(18. * self.args.scale.multiplier() / 0.875)))
+                        .appearance(false).aria_label(tr("Comment")).w_full()))
                     .child(
                         Button::new("proto-comment-cancel")
-                            .small()
                             .ghost()
                             .cursor_pointer()
                             .label(tr("Cancel"))
@@ -1110,7 +1207,6 @@ impl Render for ProtoCard {
                     )
                     .child(
                         Button::new("proto-comment-add")
-                            .small()
                             .primary()
                             .cursor_pointer()
                             .label(tr("Add"))

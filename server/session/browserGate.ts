@@ -1,10 +1,11 @@
 import type { AgentDefinition, HookCallback, HookInput, HookJSONOutput, Query } from '@anthropic-ai/claude-agent-sdk';
 import type { BrowserChoice, BrowserTool } from '../protocol.ts';
-import { PANEL_PACKS, PANEL_SERVERS, browserToolOf, panelServersFor, serversFor, type PanelTool } from '../mcp.ts';
+import { PANEL_PACKS, PANEL_SERVERS, bindPanelSession, browserToolOf, panelServersFor, serversFor, type PanelTool } from '../mcp.ts';
 import { browser } from '../browser.ts';
 import { BROWSER_RECORD } from '../tools.ts';
 import type { BrowserLayers } from '../prompt.ts';
 import { config } from '../config.ts';
+import { tr } from '../i18n.ts';
 import { say } from '../modelText.ts';
 import { oneLine } from '../text.ts';
 import { livePrompt } from './promptReload.ts';
@@ -58,8 +59,10 @@ const CHROME_SLOW = () => say('Claude in Chrome did not answer in time.', 'O Cla
 const CHOICE_REPLY = (choice: BrowserChoice) => (choice === 'background'
   ? say('Browser for this session: Background. Browser tools run in the Browser panel, without a window.',
     'Navegador desta sessão: Segundo plano. As ferramentas de navegador rodam no painel do navegador, sem janela.')
-  : say("Browser for this session: My Chrome. Claude in Chrome acts in the user's own Chrome; Playwright and DevTools still run in the Browser panel, without a window.",
-    'Navegador desta sessão: Meu Chrome. O Claude in Chrome age no Chrome do próprio usuário; o Playwright e o DevTools continuam rodando no painel do navegador, sem janela.'));
+  : say("Browser for this session: My Chrome. Use Claude in Chrome, which acts in the user's own Chrome; the Browser panel's tools are refused.",
+    'Navegador desta sessão: Meu Chrome. Use o Claude in Chrome, que age no Chrome do próprio usuário; as ferramentas do painel do navegador são recusadas.'));
+const NOT_PANEL = () => say("This session uses My Chrome, so the Browser panel's Chrome stays off. Use Claude in Chrome (mcp__claude-in-chrome__*). If this session does not have it, tell the user: they can turn it on in the MCP menu (Claude sessions only) or switch to Background. Do not switch on your own.",
+  'Esta sessão usa Meu Chrome, então o Chrome do painel do navegador fica de fora. Use o Claude in Chrome (mcp__claude-in-chrome__*). Se esta sessão não o tiver, avise o usuário: ele pode ligá-lo no menu MCP (só em sessões do Claude) ou trocar para Segundo plano. Não troque por conta própria.');
 // The card's inputs. adds: Background has nothing to run on the panel here, so picking it turns on Playwright (panel).
 export type BrowserCard = { limit: string | null; chrome: boolean; adds: boolean };
 // inUse marks the browser this CLI's calls go to, once that is settled.
@@ -67,6 +70,50 @@ type ChromeBrowser = { deviceId: string; inUse?: boolean };
 const deny = (why: string): HookJSONOutput => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } });
 const note = (text: string): HookJSONOutput => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: text } });
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+export function panelActivity(name: string, args: Record<string, unknown> = {}) {
+  const tool = name.replace(/^browser_/, '');
+  const action = tool === 'computer' && typeof args.action === 'string' ? args.action : tool;
+  const target = typeof args.element === 'string' ? args.element : typeof args.description === 'string' ? args.description : '';
+  const label = oneLine(target.replace(/[\u0000-\u001f]/g, ' '), 45).trim();
+  switch (action) {
+    case 'navigate': {
+      const url = typeof args.url === 'string' ? URL.parse(args.url) : null;
+      if (url && (url.protocol === 'http:' || url.protocol === 'https:')) {
+        const page = `${url.host}${url.pathname === '/' ? '' : url.pathname}`;
+        return tr('Opened {page}', { page: oneLine(page, 65) });
+      }
+      return tr('Opened a page');
+    }
+    case 'click':
+    case 'left_click':
+    case 'double_click':
+      return label ? tr('Clicked “{element}”', { element: label }) : tr('Clicked on the page');
+    case 'type':
+    case 'fill':
+      return label ? tr('Typed into “{element}”', { element: label }) : tr('Entered text');
+    case 'fill_form': return tr('Filled in a form');
+    case 'take_screenshot':
+    case 'screenshot': return tr('Took a screenshot');
+    case 'navigate_back': return tr('Went back');
+    case 'hover': return tr('Moved the pointer');
+    case 'scroll':
+    case 'scroll_to': return tr('Scrolled the page');
+    case 'snapshot':
+    case 'take_snapshot':
+    case 'read_page': return tr('Read the page');
+    case 'tabs':
+      if (args.action === 'select') return tr('Switched tabs');
+      if (args.action === 'new') return tr('Opened a tab');
+      if (args.action === 'close') return tr('Closed a tab');
+      return tr('Checked open tabs');
+    case 'new_page': return tr('Opened a tab');
+    case 'select_page': return tr('Switched tabs');
+    case 'close_page': return tr('Closed a tab');
+    case 'list_pages': return tr('Checked open tabs');
+    default: return tr('Used the browser');
+  }
+}
 
 export type BrowserHost = {
   id: string;
@@ -108,6 +155,7 @@ export class BrowserGate {
   // saved: a restored tab's choice, kept as is; undefined (a new session) takes the Settings default.
   constructor(host: BrowserHost, saved?: BrowserChoice | null) {
     this.host = host;
+    bindPanelSession(host.packs(), host.id);
     this.choice = saved !== undefined ? saved : config.browserDefault === 'ask' ? null : config.browserDefault;
   }
 
@@ -170,10 +218,15 @@ export class BrowserGate {
     return this.host.codex() ? PANEL_LATER_CODEX() : PANEL_LATER();
   }
 
+  // Why this session may not use the panel's Chrome, or null when it may.
+  panelRefusal() {
+    return this.choice === 'chrome' ? NOT_PANEL() : null;
+  }
+
   // The browser layers this session's running CLI has on the panel, so the panel keeps Chrome up and shows them.
   hold() {
     const tools: BrowserTool[] = [];
-    if (this.host.q()) {
+    if (this.host.q() && this.choice !== 'chrome') {
       const l = this.layers();
       if (this.host.cliChrome() && this.claudeOnPanel(l)) tools.push('claude');
       if (l.playwright) tools.push('playwright');
@@ -182,7 +235,7 @@ export class BrowserGate {
     browser.hold(this.host.id, tools);
   }
 
-  // Playwright and DevTools always drive the panel; Claude in Chrome follows the choice.
+  // Playwright and DevTools drive only the panel, so My Chrome refuses them; Claude in Chrome follows the choice.
   layers(): BrowserLayers {
     const packs = this.host.packs();
     return {
@@ -234,7 +287,7 @@ export class BrowserGate {
       return deny(message(err));
     }
     const until = Date.now() + BROWSER_CHECK_MS;
-    const args = (input.tool_input ?? {}) as { deviceId?: unknown };
+    const args = (input.tool_input ?? {}) as Record<string, unknown>;
     if (tool === 'claude' && this.choice === 'chrome') {
       try {
         return await this.ownChrome(name.slice(CHROME_TOOL.length), args.deviceId, until, signal);
@@ -242,6 +295,8 @@ export class BrowserGate {
         return deny(message(err));
       }
     }
+    const refused = this.panelRefusal();
+    if (refused) return deny(refused);
     if (tool === 'claude' && browser.claudeWhyNot) return deny([CLAUDE_NOT_HERE(browser.claudeWhyNot), this.laterNote()].filter(Boolean).join(' '));
     const id = this.host.id;
     const q = this.host.q();
@@ -260,7 +315,7 @@ export class BrowserGate {
     } finally {
       clearTimeout(late);
     }
-    if (on === 'panel') browser.activity(tool, id, this.host.turnNo());
+    if (on === 'panel') browser.activity(tool, id, this.host.turnNo(), input.tool_use_id, panelActivity(name.slice(name.lastIndexOf('__') + 2), args));
     // Its list names browsers "Browser 1, 2…", so the model cannot tell which one is the panel without the id.
     if (on === 'pick' && name === `${CHROME_TOOL}list_connected_browsers`) {
       const device = await browser.claudeDevice().catch(() => null);

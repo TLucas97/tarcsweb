@@ -1,9 +1,10 @@
 import { tr } from './i18n.ts';
 import { hello, openSession, send } from './socket.ts';
-import { commanderRow, dropOpen, patchPast, removePast, renameLocal, setDefaults, useStore } from './store.ts';
+import { dropOpen, patchPast, removePast, renameLocal, setDefaults, useStore } from './store.ts';
 import { fillComposer } from './PluginBand.tsx';
 import { getPins, setPins } from './prefs.ts';
-import type { ClientMessage, Settings } from '../../server/protocol.ts';
+import { loadAccounts, useSetup } from './setup.ts';
+import type { ClaudeAccountView, ClientMessage, Settings } from '../../server/protocol.ts';
 
 // Settings › New sessions saved in another window; this one opens new sessions with them too.
 addEventListener('storage', (e) => {
@@ -32,54 +33,44 @@ function guardedOpen(key: string, msg: ClientMessage) {
 }
 export const newKey = (cwd: string) => `new:${cwd}`;
 export const resumeKey = (id: string) => `resume:${id}`;
-export const openNew = (cwd: string) => guardedOpen(newKey(cwd), { type: 'open', cwd, ...useStore.getState().defaults });
+// In a folder an extra Claude account owns, the account is picked first (NewSessionAccount.tsx).
+export function openNew(cwd: string) {
+  const open = (account?: 'main') => void guardedOpen(newKey(cwd), { type: 'open', cwd, ...(account ? { account } : {}), ...useStore.getState().defaults });
+  withAccounts((accounts) => {
+    const owner = ownerOf(cwd, accounts);
+    if (owner) useStore.setState({ newIn: { cwd, owner, open } });
+    else open();
+  });
+}
+
+// Loaded on the first need, and only when some session shows there are extra accounts: the server checks each sign-in.
+const ACCOUNTS_WAIT_MS = 2000;
+function withAccounts(fn: (accounts: ClaudeAccountView[]) => void) {
+  const { accounts } = useSetup.getState();
+  const { roster, past } = useStore.getState();
+  const extra = roster.some((r) => r.accountId) || past.some((p) => p.accountId && p.accountId !== 'main');
+  if (accounts || !extra || !loadAccounts()) return fn(accounts ?? []);
+  const done = (list: ClaudeAccountView[]) => {
+    off();
+    clearTimeout(timer);
+    fn(list);
+  };
+  const off = useSetup.subscribe((s) => s.accounts && done(s.accounts));
+  const timer = setTimeout(() => done([]), ACCOUNTS_WAIT_MS);
+}
+
+// The extra account that owns a folder: the deepest folder listed, else the account of a session already there (a worktree).
+export function ownerOf(cwd: string, accounts: ClaudeAccountView[]) {
+  const { home, roster, past } = useStore.getState();
+  const path = cwd.replace(/^~(?=\/|$)/, home);
+  const [best] = accounts
+    .flatMap((a) => a.folders.map((folder) => ({ a, folder })))
+    .filter(({ folder }) => path === folder || path.startsWith(`${folder}/`))
+    .sort((x, y) => y.folder.length - x.folder.length);
+  const id = best?.a.id ?? [...roster, ...past].find((r) => r.cwd === path && r.accountId && r.accountId !== 'main')?.accountId;
+  return accounts.find((a) => a.id === id && a.id !== 'main');
+}
 export const resumeSession = (id: string) => guardedOpen(resumeKey(id), { type: 'resume', id });
-export const COMMANDER_KEY = 'commander';
-// Focuses the commander tab; the server makes it, or brings its saved conversation back, when none is open.
-// While it is off, the click asks to turn it on first.
-export function openCommander() {
-  const s = useStore.getState();
-  const open = commanderRow(s);
-  if (open) return void (open.id !== s.current && openSession(open.id));
-  if (!s.commanderOn) {
-    useStore.setState({ confirm: {
-      title: 'Turn on the Commander?', action: 'Turn on',
-      body: 'The Commander oversees your other sessions and gets reports from the work it hands out while it is on.',
-      run: () => {
-        if (!send({ type: 'commander-power', on: true })) return void useStore.setState({ notice: tr('Not connected'), noticeInfo: false });
-        useStore.setState({ commanderOn: true });
-        startCommander();
-      },
-    } });
-    return;
-  }
-  startCommander();
-}
-
-function startCommander() {
-  const { model, effort, speed, codexAgentSpeed } = useStore.getState().defaults;
-  guardedOpen(COMMANDER_KEY, { type: 'commander-open', model, effort, speed, codexAgentSpeed });
-}
-
-export function turnOffCommander() {
-  useStore.setState({ confirm: {
-    title: 'Turn off the Commander?', action: 'Turn off', danger: true,
-    body: 'This stops its current work and closes it. While it is off, reports from other sessions are ignored. Its conversation stays saved for when you turn it on again.',
-    run: () => {
-      if (!send({ type: 'commander-power', on: false })) return void useStore.setState({ notice: tr('Not connected'), noticeInfo: false });
-      useStore.setState({ commanderOn: false });
-      // The server closes its tab; this window moves off it now, like a close from the dock.
-      const open = commanderRow(useStore.getState());
-      if (open && dropOpen(open.id)) hello();
-    },
-  } });
-}
-
-// The new tab opens when the server answers; a worktree checkout can take a few seconds.
-export function branchFrom(sessionId: string, item: string, worktree: boolean) {
-  if (!guardedOpen(`branch:${item}`, { type: 'branch', sessionId, item, ...(worktree ? { worktree: true as const } : {}) })) return;
-  useStore.setState({ notice: tr(worktree ? 'Creating the worktree and the branch…' : 'Making the branch…'), noticeInfo: true });
-}
 
 export function togglePin(id: string) {
   const pins = getPins();
@@ -112,7 +103,19 @@ export function closeByKey(id: string) {
 
 // Every action updates the screen right away; the server's next list corrects it if the call failed.
 export function closeSession(id: string) {
-  if (!send({ type: 'close', sessionId: id })) return;
+  const pair = useStore.getState().roster.find((x) => x.id === id)?.pair;
+  if (pair && 'by' in pair) {
+    useStore.setState({ confirm: {
+      title: 'Close this paired session?', body: '', action: 'Keep pairing', run: () => closeNow(id, false),
+      alt: { action: 'Unpair', run: () => closeNow(id, true) },
+    } });
+    return;
+  }
+  closeNow(id, false);
+}
+
+function closeNow(id: string, unpair: boolean) {
+  if (!send({ type: 'close', sessionId: id, ...(unpair && { unpair }) })) return;
   if (dropOpen(id)) hello();
 }
 

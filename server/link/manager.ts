@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { tr } from '../i18n.ts';
 import { say } from '../modelText.ts';
+import { scrub } from '../untrusted.ts';
 import { createHmac, randomUUID } from 'node:crypto';
 import { lstat, open, readFile, rename, unlink } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
@@ -33,8 +34,6 @@ const LOADER_PREFIX = /^(?:LD_|DYLD_|GIT_|SSH_)/;
 const DRAFTS_MAX = 20;
 // At most one Wake on notes turn per link in this window; notes inside it get one wake at its end.
 const WAKE_COOLDOWN_MS = 3 * 60_000;
-// Format characters (bidi, zero-width, tags) and C0/C1 controls but \n and \t: the agent reads what the user saw.
-const scrub = (s: string) => s.replace(/[\p{Cf}\x00-\x08\x0B-\x1F\x7F-\x9F]/gu, '');
 const FILES_MAX = 50;
 const STATUS_MS = 2000;
 const BACKOFF_MS = [1000, 2000, 5000, 10_000, 30_000];

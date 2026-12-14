@@ -131,20 +131,8 @@ impl Desktop {
                 .w_full()
                 .min_w_0()
                 .when(in_panel, |el| el.pt(px(4.)).pb(px(2.)).px(px(12.)))
-                .when(!in_panel, |el| el
-                    .max_h(px(440.).min(window.viewport_size().height * 0.46))
-                    .overflow_y_scroll()
-                    .px(px(14.))
-                    .py(px(10.))
-                    .rounded(px(12.))
-                    .shadow(vec![gpui::BoxShadow {
-                        color: self.palette.line,
-                        blur_radius: px(0.),
-                        spread_radius: px(1.),
-                        offset: gpui::point(px(0.), px(0.)),
-                        inset: false,
-                    }])
-                    .bg(self.palette.surface))
+                // The heads-up card around it draws the one border and scrolls; a border here would be clipped to corners.
+                .when(!in_panel, |el| el.px(px(14.)).py(px(6.)))
                 .text_size(body_size)
                 .line_height(body_size * 1.5)
                 .child(self.render_plugin_node(id, tree, &[], button_focus, &mut action, false, cx))
@@ -229,7 +217,10 @@ impl Desktop {
                     .when_some(number("flexShrink"), |node, shrink| {
                         node.flex_shrink(shrink)
                     })
-                    .when(string("flexWrap") == Some("wrap"), |node| node.flex_wrap())
+                    // A row of only buttons wraps too, so a narrow column never pushes one past the edge (web: PluginBand.tsx).
+                    .when(string("flexWrap") == Some("wrap") || (!column && !nodes.is_empty() && nodes.iter().all(|node| matches!(
+                        node, UiNode::Element(child) if child.r#type == "Button"
+                    ))), |node| node.flex_wrap())
                     .when_some(
                         edge("marginTop", "marginY", margin.map(|n| n * 6.), 6.)
                             .filter(|_| !matches!(path, [] | [0.])),

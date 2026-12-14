@@ -1,37 +1,38 @@
 import { tr, locale } from '../i18n.ts';
 import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent } from 'react';
-import type { BrowserButton, BrowserClientMessage, BrowserRecording, BrowserServerMessage, BrowserState, BrowserTab, BrowserTool, BrowserVideo } from '../../../server/protocol.ts';
+import type { BrowserButton, BrowserChoice, BrowserClientMessage, BrowserRecording, BrowserServerMessage, BrowserState, BrowserTab, BrowserVideo } from '../../../server/protocol.ts';
 import { BROWSER_TEXT_MAX } from '../../../server/protocol.ts';
-import { useStore } from '../store.ts';
-import { useBrowserActivity } from './activity.ts';
+import { currentSummary, useStore } from '../store.ts';
 import { browserSocketUrl, onBrowserKey } from './key.ts';
-import { ChevLeft, ChevRight, ExpandIcon, FOSI, XIcon, morphBox, reduceMotion, tilde, useEscape } from '../bits.tsx';
+import { Check, ChevLeft, ChevRight, FOSI, XIcon, reduceMotion, useEscape } from '../bits.tsx';
 import { clock } from './Video.tsx';
 import { useLayoutVars } from '../layoutVars.ts';
 import { Led } from '../led.tsx';
-import { browserOrigin, closedBrowser, onCloseRequest } from './open.ts';
+import { closedBrowser, onCloseRequest } from './open.ts';
 import { AgentCursor } from './cursor.ts';
 import { ClaudeSetup, dismissStep, dismissedStep, setupStep } from './ClaudeSetup.tsx';
-import { QaMenu } from './QaMenu.tsx';
-import { ChoiceMenu } from './ChoiceMenu.tsx';
-import { FilmIcon, Library } from './Library.tsx';
+import { Library } from './Library.tsx';
+import { roveMenu } from '../Menus.tsx';
+import { onTheme } from '../theme.ts';
+import { putCommand } from '../SendToChat.tsx';
+import { send as sendApp } from '../socket.ts';
 import type { Capture } from './Feedback.tsx';
 
 const Editor = lazy(() => import('./Feedback.tsx'));
 const Frames = lazy(() => import('./Feedback.tsx').then((m) => ({ default: m.Frames })));
-const Tray = lazy(() => import('./Feedback.tsx').then((m) => ({ default: m.Tray })));
-// The tray's limit; a message takes 10 files, and frames can share one image.
-const CAPTURES_MAX = 12;
+const Marks = lazy(() => import('./Feedback.tsx').then((m) => ({ default: m.Marks })));
+// A message takes 10 files: one image per mark plus the text file.
+const CAPTURES_MAX = 9;
 const TRAY_FULL = tr("The tray is full. Attach or remove captures first.");
-// Closing the panel keeps its bounded draft; attaching or clearing removes it.
-let feedbackDraft: { owner: string | null; captures: Capture[]; sheet: boolean } = { owner: null, captures: [], sheet: false };
+// Closing the panel keeps its bounded draft; sending or removing the marks clears it.
+let feedbackDraft: { owner: string | null; captures: Capture[]; note: string } = { owner: null, captures: [], note: '' };
 
 type Meta = { w: number; h: number };
 type MouseMsg = Extract<BrowserClientMessage, { type: 'mouse' }>;
 type View = { open: boolean; visible: boolean; w: number; h: number; dpr: number };
 type Hooks = { state: (s: BrowserState) => void; linked: (on: boolean) => void; frame: () => void; recordings: (list: BrowserRecording[]) => void; feedback: (m: Extract<BrowserServerMessage, { type: 'feedback' }>) => void };
 
-// The panel's own socket: JSON state and input, binary JPEG frames painted straight onto the canvas.
+// The panel's own socket: JSON state and input, and binary JPEG or PNG frames.
 class Link {
   meta: Meta = { w: 0, h: 0 };
   canvas: HTMLCanvasElement | null = null;
@@ -43,7 +44,9 @@ class Link {
   private timer = 0;
   private closed = false;
   private busy = false;
-  private next: Blob | null = null;
+  private next: { image: Blob; socket: WebSocket } | null = null;
+  private decodeTask = new MessageChannel();
+  private scheduled = false;
   private ctx: CanvasRenderingContext2D | null = null;
   private ctxOf: HTMLCanvasElement | null = null;
 
@@ -51,6 +54,12 @@ class Link {
 
   constructor(hooks: Hooks) {
     this.hooks = hooks;
+    this.decodeTask.port1.onmessage = () => {
+      this.scheduled = false;
+      const next = this.next;
+      this.next = null;
+      if (next && this.view.visible) this.paint(next.image, next.socket);
+    };
     // A new key means a restarted server, so a pending retry goes now.
     this.offKey = onBrowserKey(() => {
       if (this.closed || this.ws?.readyState === WebSocket.OPEN) return;
@@ -74,11 +83,16 @@ class Link {
       this.retry = 0;
       this.hooks.linked(true);
       this.sendView();
-      // Asked on every connect: the header shows the count, and the server pushes later changes to this socket.
+      // Asked on every connect: the More menu shows the count, and the server pushes later changes to this socket.
       this.send({ type: 'record-list' });
     };
     ws.onmessage = (e) => {
-      if (typeof e.data !== 'string') return this.paint(e.data as Blob);
+      if (this.ws !== ws) return;
+      if (typeof e.data !== 'string') {
+        if (!this.view.visible) return;
+        this.next = { image: e.data as Blob, socket: ws };
+        return this.schedulePaint();
+      }
       const m = JSON.parse(e.data) as BrowserServerMessage;
       if (m.type === 'state') this.hooks.state(m.state);
       else if (m.type === 'feedback') this.hooks.feedback(m);
@@ -90,6 +104,7 @@ class Link {
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
+      this.next = null;
       this.ws = null;
       this.hooks.linked(false);
       if (!this.closed && !useStore.getState().quit) this.timer = window.setTimeout(() => this.connect(), Math.min(5000, 400 * 2 ** this.retry++));
@@ -122,14 +137,19 @@ class Link {
     this.send({ type: 'view', ...this.view, sw: screen.width, sh: screen.height });
   }
 
-  // Decoding runs off the main thread; while one frame decodes, only the newest waiting frame is kept.
-  private paint(b: Blob) {
-    if (this.busy) return void (this.next = b);
+  // Coalesce queued messages without waiting for the next display refresh.
+  private schedulePaint() {
+    if (this.busy || this.scheduled || !this.next) return;
+    this.scheduled = true;
+    this.decodeTask.port2.postMessage(null);
+  }
+
+  private paint(image: Blob, socket: WebSocket) {
     this.busy = true;
-    createImageBitmap(b)
+    createImageBitmap(image)
       .then((bmp) => {
         const c = this.canvas;
-        if (c) {
+        if (c && this.ws === socket && this.view.visible) {
           if (c.width !== bmp.width || c.height !== bmp.height) Object.assign(c, { width: bmp.width, height: bmp.height });
           if (this.ctxOf !== c) [this.ctx, this.ctxOf] = [c.getContext('2d', { alpha: false }), c];
           this.ctx?.drawImage(bmp, 0, 0);
@@ -139,14 +159,15 @@ class Link {
       }, () => {})
       .finally(() => {
         this.busy = false;
-        const n = this.next;
-        this.next = null;
-        if (n) this.paint(n);
+        this.schedulePaint();
       });
   }
 
   close() {
     this.closed = true;
+    this.decodeTask.port1.close();
+    this.decodeTask.port2.close();
+    this.next = null;
     this.offKey();
     clearTimeout(this.timer);
     this.ws?.close();
@@ -169,7 +190,9 @@ const mods = (e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey
   (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
 const BUTTONS: BrowserButton[] = ['left', 'middle', 'right'];
 
-const blank = (url: string) => url === 'about:blank' || url.startsWith('chrome://newtab') || url.startsWith('chrome://new-tab-page');
+const blank = (url: string) => !url || url === 'about:blank' || url.startsWith('chrome://newtab') || url.startsWith('chrome://new-tab-page');
+// How long a saved recording or a server notice stays in the dock's status.
+const FLASH_MS = 8000;
 
 // Typed text to a URL: schemes and hosts go as they are, anything else is a search.
 function toUrl(input: string) {
@@ -196,15 +219,36 @@ const ReloadIcon = () => (
     <path d="M11.6 6.9A4.6 4.6 0 1 1 10.2 3.6M11.4 1.8v2.4H9" />
   </svg>
 );
-const PowerIcon = () => (
-  <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden="true">
-    <path d="M7 1.8v4.6M4.2 3.6a4.6 4.6 0 1 0 5.6 0" />
-  </svg>
-);
 const RecIcon = () => (
-  <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true">
+  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true">
     <circle cx="7" cy="7" r="5.4" />
     <circle cx="7" cy="7" r="2.4" style={{ fill: 'currentColor', stroke: 'none' }} />
+  </svg>
+);
+const AreaIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeDasharray="2.2 2.2" aria-hidden="true">
+    <rect x="2" y="2.5" width="10" height="9" rx="1.5" />
+  </svg>
+);
+const MarkIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" aria-hidden="true">
+    <path d="M2.6 1.8 11.4 6l-3.7 1.2L6.4 11z" />
+  </svg>
+);
+const CameraIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M2 4.6c0-.4.3-.7.7-.7h1.8l1-1.4h3l1 1.4h1.8c.4 0 .7.3.7.7v6.2c0 .4-.3.7-.7.7H2.7a.7.7 0 0 1-.7-.7z" />
+    <circle cx="7" cy="7.6" r="2" />
+  </svg>
+);
+const PlusIcon = () => (
+  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden="true">
+    <path d="M6 1.5v9M1.5 6h9" />
+  </svg>
+);
+const DotsIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true">
+    <circle cx="3" cy="7" r="1.1" /><circle cx="7" cy="7" r="1.1" /><circle cx="11" cy="7" r="1.1" />
   </svg>
 );
 
@@ -218,51 +262,120 @@ function Elapsed({ since }: { since: number }) {
   return <>{clock(now - since)}</>;
 }
 
-const PickIcon = () => (
-  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d="M2 5V2.6c0-.3.3-.6.6-.6H5M9 2h2.4c.3 0 .6.3.6.6V5M2 9v2.4c0 .3.3.6.6.6H5M7.2 7.2l5 1.8-2.2.9-.9 2.2z" />
-  </svg>
-);
-const CameraIcon = () => (
-  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d="M2 4.6c0-.4.3-.7.7-.7h1.8l1-1.4h3l1 1.4h1.8c.4 0 .7.3.7.7v6.2c0 .4-.3.7-.7.7H2.7a.7.7 0 0 1-.7-.7z" />
-    <circle cx="7" cy="7.6" r="2" />
-  </svg>
-);
-
-const PlusIcon = () => (
-  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden="true">
-    <path d="M6 1.5v9M1.5 6h9" />
-  </svg>
-);
-
-// The layers that drive this Chrome. Claude in Chrome acts on the browser its session picked, which may be another one.
-const TOOLS = [['claude', 'Claude', 'Claude in Chrome'], ['playwright', 'Playwright', tr("Playwright (panel)")], ['devtools', 'DevTools', tr("Chrome DevTools (panel)")]] as const;
-const LIT_MS = 1800;
 const DRIVE_LINGER_MS = 1500;
-
 const ENTER = [{ opacity: 0, transform: 'translateY(8px) scale(.985)' }, { opacity: 1, transform: 'none' }];
 
-export default function BrowserPanel() {
-  // Captures go to the session shown when the first one was taken, until they are attached or cleared.
-  const [owner, setOwner] = useState<string | null>(() => feedbackDraft.owner);
-  const [picking, setPicking] = useState(false);
-  const [captures, setCaptures] = useState<Capture[]>(() => feedbackDraft.captures);
-  const [sheet, setSheet] = useState(() => feedbackDraft.sheet);
+const MORE_POP = 'brwMorePop';
+// null clears the pick, so the session's next browser call asks again.
+const CHOICES: [BrowserChoice | null, string][] = [[null, tr("Ask first")], ['background', tr("Background##browser")], ['chrome', tr("My Chrome")]];
+const SKILLS = [['tarcsweb:learn-app', tr("Learn this app")], ['tarcsweb:validate-pr', tr("Validate PR")]] as const;
+
+type MoreProps = { recs: number; running: boolean; linked: boolean; onRecordings: () => void; onPower: () => void; onSkill: (cmd: string) => void };
+
+// The bar's overflow menu: where agents browse, recordings, the QA skills and the power switch.
+function MoreMenu({ recs, running, linked, onRecordings, onPower, onSkill }: MoreProps) {
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const id = useStore((s) => currentSummary(s)?.id ?? null);
+  const choice = useStore((s) => currentSummary(s)?.browserChoice ?? null);
+  const skillWhy = useStore((s) => (!s.current ? tr("Open a Claude conversation first") : currentSummary(s)?.caps?.slash === false ? tr("Codex tabs don't load these skills") : null));
+
   useEffect(() => {
-    feedbackDraft = { owner, captures, sheet };
-  }, [owner, captures, sheet]);
+    const pop = popRef.current!;
+    const onToggle = (e: Event) => {
+      const next = (e as ToggleEvent).newState === 'open';
+      setOpen(next);
+      if (!next) return;
+      const r = btnRef.current!.getBoundingClientRect();
+      pop.style.top = `${Math.round(r.bottom + 6)}px`;
+      pop.style.right = `${Math.max(12, Math.round(innerWidth - r.right))}px`;
+    };
+    const onShown = (e: Event) => {
+      if ((e as ToggleEvent).newState === 'open') pop.querySelector<HTMLElement>('.mi:not(:disabled)')?.focus({ preventScroll: true });
+    };
+    pop.addEventListener('beforetoggle', onToggle);
+    pop.addEventListener('toggle', onShown);
+    return () => {
+      pop.removeEventListener('beforetoggle', onToggle);
+      pop.removeEventListener('toggle', onShown);
+    };
+  }, []);
+
+  const hide = () => popRef.current!.hidePopover();
+  const pick = (next: BrowserChoice | null) => {
+    hide();
+    if (!id || next === choice) return;
+    if (!sendApp({ type: 'set-browser', sessionId: id, choice: next })) useStore.setState({ notice: tr("Not connected to tarcsweb"), noticeInfo: false });
+  };
+
+  return (
+    <>
+      <button
+        type="button" ref={btnRef} className={`brw-nav${open ? ' open' : ''}`} popoverTarget={MORE_POP}
+        aria-haspopup="menu" aria-expanded={open} aria-label={tr("More")} title={tr("More")}
+      >
+        <DotsIcon />
+      </button>
+      <div className="pop ctx brw-more-pop" id={MORE_POP} popover="auto" ref={popRef} role="menu" aria-label={tr("More")} onKeyDown={roveMenu}>
+        <div className="pg"><span>{tr("Where this session's agents browse")}</span></div>
+        {CHOICES.map(([c, name]) => (
+          <button key={c ?? 'ask'} type="button" className="mi" role="menuitemradio" aria-checked={c === choice} disabled={!id} onClick={() => pick(c)}>
+            <span className="nm2">{name}</span>
+            <span className="side"><span className="ck"><Check /></span></span>
+          </button>
+        ))}
+        <div className="sep"></div>
+        <button type="button" className="mi" role="menuitem" onClick={() => (hide(), onRecordings())}>
+          <span className="nm2">{recs ? tr("Recordings ({n})", { n: recs }) : tr("Recordings")}</span>
+        </button>
+        <div className="sep"></div>
+        <div className="pg"><span>{tr("Fills in the composer")}</span></div>
+        {SKILLS.map(([cmd, name]) => (
+          <button key={cmd} type="button" className="mi" role="menuitem" disabled={!!skillWhy} title={skillWhy ?? `/${cmd}`} onClick={() => (hide(), onSkill(cmd))}>
+            <span className="nm2">{name}</span>
+          </button>
+        ))}
+        <div className="sep"></div>
+        <button type="button" className="mi" role="menuitem" disabled={!linked} onClick={() => (hide(), onPower())}>
+          <span className="nm2">{tr(running ? "Stop the browser" : "Start the browser")}</span>
+        </button>
+      </div>
+    </>
+  );
+}
+
+export default function BrowserPanel() {
+  // Captures go to the session shown when the first one was taken, until they are sent or removed.
+  const [owner, setOwner] = useState<string | null>(() => feedbackDraft.owner);
+  const [captures, setCaptures] = useState<Capture[]>(() => feedbackDraft.captures);
+  const [note, setNote] = useState(() => feedbackDraft.note);
+  useEffect(() => {
+    feedbackDraft = { owner, captures, note };
+  }, [owner, captures, note]);
+  // The mark whose comment takes focus when it lands.
+  const [fresh, setFresh] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
+  // Read by the unmount and key listeners, so leaving picking sends `off` exactly once.
+  const pickRef = useRef(false);
+  // Area mode: a drag on the page draws the rectangle to capture. The box is moved by style writes, not renders.
+  const [area, setArea] = useState(false);
+  const areaRef = useRef(false);
+  const drag = useRef<{ x: number; y: number; ox: number; oy: number } | null>(null);
+  const boxDrawRef = useRef<HTMLElement>(null);
+  const urlRef = useRef<HTMLInputElement>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [feedbackStatus, setFeedbackStatus] = useState('');
   const [capturing, setCapturing] = useState(false);
-  const hoverAt = useRef(0);
+  const hoverAt = useRef({ x: -1e9, y: -1e9 });
+  const hoverNext = useRef<{ x: number; y: number } | null>(null);
+  const hoverRaf = useRef(0);
   const boxRef = useRef<HTMLElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const keysRef = useRef<HTMLTextAreaElement>(null);
   const cursorRef = useRef<HTMLDivElement>(null);
   const linkRef = useRef<Link | null>(null);
-  const fromRef = useRef<DOMRect | null>(null);
   const closing = useRef(false);
   const framedRef = useRef(false);
   const last = useRef({ t: 0, x: 0, y: 0, b: -1, n: 1 });
@@ -271,43 +384,43 @@ export default function BrowserPanel() {
   const [st, setSt] = useState<BrowserState | null>(null);
   const [linked, setLinked] = useState(false);
   const [framed, setFramed] = useState(false);
-  // A click opens it full screen; an agent's browser work opens it docked, so the chat stays in view.
-  const [full, setFull] = useState(() => browserOrigin() !== null);
   const [focus, setFocus] = useState<'keys' | 'url' | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
-  const [lit, setLit] = useState<BrowserTool | null>(null);
-  // The recording open in the stage, and the saved one or error the owner dismissed.
+  // The recording open in the stage, and the recording error the owner dismissed.
   const [playing, setPlaying] = useState<BrowserVideo | null>(null);
   const [dismissed, setDismissed] = useState('');
-  // Only a recording the user stopped here opens its frames; an agent's recording waits in the saved row.
-  const stopped = useRef(false);
-  const recorded = useRef<string | null | undefined>(undefined);
+  // A recording saved while the panel is open shows in the dock's status for a while; one saved before it opened does not.
+  const [justSaved, setJustSaved] = useState<BrowserVideo | null>(null);
+  const savedSeen = useRef<string | null | undefined>(undefined);
+  const savedPath = st?.saved?.path ?? null;
   useEffect(() => {
-    if (st?.rec && recorded.current === undefined) recorded.current = st.saved?.path ?? null;
-    if (!st?.rec && recorded.current !== undefined) {
-      if (stopped.current && st?.saved && st.saved.path !== recorded.current) setPlaying(st.saved);
-      recorded.current = undefined;
-      stopped.current = false;
-    }
-  }, [st?.rec, st?.saved]);
+    if (!st) return;
+    const was = savedSeen.current;
+    savedSeen.current = savedPath;
+    if (!savedPath) return void setJustSaved(null);
+    if (was === undefined || savedPath === was) return;
+    setJustSaved(st.saved);
+    const t = setTimeout(() => setJustSaved(null), FLASH_MS);
+    return () => clearTimeout(t);
+  }, [savedPath, !!st]);
+  // A server notice (the browser restarted) shows once, for a while, from when it reaches this panel.
+  const [noticeText, setNoticeText] = useState<string | null>(null);
+  const noticeAt = st?.notice?.at ?? 0;
+  useEffect(() => {
+    const n = st?.notice;
+    if (!n || Date.now() - n.at > 60_000) return void setNoticeText(null);
+    setNoticeText(n.text);
+    const t = setTimeout(() => setNoticeText(null), FLASH_MS);
+    return () => clearTimeout(t);
+  }, [noticeAt]);
   // The recordings library: its list (null until the server answers), whether it covers the stage, and deletes in flight.
   const [recs, setRecs] = useState<BrowserRecording[] | null>(null);
   const [library, setLibrary] = useState(false);
   const [deleting, setDeleting] = useState<ReadonlySet<string>>(() => new Set());
   const [clearing, setClearing] = useState(false);
   const [setupOff, setSetupOff] = useState(dismissedStep);
-  const home = useStore((s) => s.home);
-  const acted = useBrowserActivity();
+  const roster = useStore((s) => s.roster);
   const boxEl = useLayoutVars(boxRef);
-
-  // The last layer that acted stays lit briefly, then fades.
-  useEffect(() => {
-    const left = acted ? acted.at + LIT_MS - Date.now() : 0;
-    if (!acted || left <= 0) return;
-    setLit(acted.tool);
-    const t = setTimeout(() => setLit(null), left);
-    return () => clearTimeout(t);
-  }, [acted]);
 
   const status = linked ? st?.status ?? 'stopped' : 'link';
   const live = status === 'live';
@@ -336,6 +449,7 @@ export default function BrowserPanel() {
   const addCapture = (c: Capture) => {
     setOwner((o) => o ?? useStore.getState().current);
     setCaptures((v) => [...v, c]);
+    setFresh(c.id);
   };
   useEffect(() => {
     const link = new Link({
@@ -367,7 +481,11 @@ export default function BrowserPanel() {
     linkRef.current = link;
     return () => {
       link.cursor?.hide();
-      link.send({ type: 'feedback', action: 'off' });
+      cancelAnimationFrame(hoverRaf.current);
+      if (pickRef.current) link.send({ type: 'feedback', action: 'off' });
+      // Pins stay out of the page while the panel is closed, so agents never see them; reopening sends them again.
+      link.send({ type: 'feedback', action: 'marks', ids: [] });
+      pickRef.current = false;
       link.close();
       linkRef.current = null;
     };
@@ -399,15 +517,96 @@ export default function BrowserPanel() {
     setFramed(false);
   }, [live]);
 
+  const trayFull = captures.length >= CAPTURES_MAX;
+  const canPick = live && !playing && !library && !editing && !capturing && !trayFull;
+  // Every way out of picking comes here; the page's highlight clears with one `off`.
+  const endPick = () => {
+    if (!pickRef.current) return;
+    pickRef.current = false;
+    setPicking(false);
+    hoverNext.current = null;
+    send({ type: 'feedback', action: 'off' });
+  };
+  const endArea = () => {
+    if (!areaRef.current) return;
+    areaRef.current = false;
+    drag.current = null;
+    setArea(false);
+  };
+  const startPick = () => {
+    endArea();
+    if (pickRef.current || !canPick) return void (trayFull && setFeedbackStatus(TRAY_FULL));
+    pickRef.current = true;
+    hoverAt.current = { x: -1e9, y: -1e9 };
+    setPicking(true);
+    setFeedbackStatus('');
+  };
+  const togglePick = () => (pickRef.current ? endPick() : startPick());
+  const toggleArea = () => {
+    if (areaRef.current) return endArea();
+    endPick();
+    if (!canPick) return void (trayFull && setFeedbackStatus(TRAY_FULL));
+    areaRef.current = true;
+    setArea(true);
+    setFeedbackStatus('');
+  };
+  const leaveModes = useEffectEvent(() => {
+    endPick();
+    endArea();
+  });
+
   // The agent cursor belongs to the tab it acted in.
   const tabId = st?.active;
   useEffect(() => linkRef.current?.cursor?.hide(), [live, tabId]);
+  useEffect(() => leaveModes(), [tabId, live]);
   useEffect(() => {
-    setPicking(false);
-    linkRef.current?.send({ type: 'feedback', action: 'off' });
-  }, [tabId]);
+    if (playing || library) leaveModes();
+  }, [playing, library]);
 
-  // Frames are sized to the stage in device px, so a docked panel does not pull full-size JPEGs.
+  // The page shows a numbered pin on each mark, in the dock's order; every change to the list resends it.
+  // Pins and the hover highlight take the dock badge's accent; it is read again on each theme or skin change.
+  const accent = useRef('');
+  const readAccent = () => {
+    accent.current = boxRef.current ? getComputedStyle(boxRef.current).getPropertyValue('--coral').trim() : '';
+    return accent.current ? { color: accent.current } : {};
+  };
+  const markIds = captures.map((c) => c.id).join('\n');
+  const sendMarks = useEffectEvent(() => {
+    if (linked && live) send({ type: 'feedback', action: 'marks', ids: markIds ? markIds.split('\n') : [], ...readAccent() });
+  });
+  useEffect(() => sendMarks(), [markIds, linked, live]);
+  useEffect(() => onTheme(() => {
+    if (markIds) sendMarks();
+    else readAccent();
+  }), [markIds]);
+
+  // A blank tab has no page to show, so the address field takes the keys.
+  const blankTab = live && !!active && blank(active.url);
+  useEffect(() => {
+    if (blankTab) urlRef.current?.focus({ preventScroll: true });
+  }, [blankTab, tabId]);
+
+  // Ctrl+Shift+D toggles picking from anywhere in the app, and Esc leaves picking or area mode even from a text field.
+  const onDocKey = useEffectEvent((e: globalThis.KeyboardEvent) => {
+    if (e.code === 'KeyD' && e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
+      if (e.repeat) return void e.preventDefault();
+      e.preventDefault();
+      e.stopPropagation();
+      togglePick();
+    } else if (e.key === 'Escape' && (pickRef.current || areaRef.current)) {
+      e.preventDefault();
+      e.stopPropagation();
+      endPick();
+      endArea();
+    }
+  });
+  useEffect(() => {
+    const fn = (e: globalThis.KeyboardEvent) => onDocKey(e);
+    document.addEventListener('keydown', fn, true);
+    return () => document.removeEventListener('keydown', fn, true);
+  }, []);
+
+  // Frames are sized to the stage in device px.
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
@@ -429,65 +628,41 @@ export default function BrowserPanel() {
     boxRef.current?.animate(reduceMotion() ? [{ opacity: 0 }, { opacity: 1 }] : ENTER, { duration: reduceMotion() ? 120 : 240, easing: 'cubic-bezier(.23,1,.32,1)' });
   }, []);
 
-  const close = () => {
+  // then runs after the panel is gone, so the focus closedBrowser returns does not take it back from the composer.
+  const close = (then?: () => void) => {
     if (closing.current) return;
     closing.current = true;
+    const done = () => {
+      closedBrowser();
+      then?.();
+    };
     const el = boxRef.current;
-    if (!el) return closedBrowser();
+    if (!el) return done();
     el.getAnimations().forEach((a) => a.cancel());
-    el.animate([...ENTER].reverse(), { duration: 160, easing: FOSI, fill: 'forwards' }).finished.then(closedBrowser, closedBrowser);
+    el.animate([...ENTER].reverse(), { duration: 160, easing: FOSI, fill: 'forwards' }).finished.then(done, done);
   };
-  const onClose = useEffectEvent(close);
+  const onClose = useEffectEvent(() => close());
   useEffect(() => {
     onCloseRequest(() => onClose());
     return () => onCloseRequest(null);
   }, []);
 
-  const fullscreen = (v: boolean) => {
-    fromRef.current = boxRef.current!.getBoundingClientRect();
-    setFull(v);
-  };
-  useLayoutEffect(() => {
-    const from = fromRef.current;
-    fromRef.current = null;
-    if (from) morphBox(boxRef.current!, from, full);
-  }, [full]);
   const removeCapture = (id: string) => {
     const next = captures.filter((c) => c.id !== id);
     setCaptures(next);
-    if (!next.length) {
-      setOwner(null);
-      setSheet(false);
-    }
-  };
-  const clearCaptures = () => {
-    setCaptures([]);
-    setOwner(null);
-    setSheet(false);
-  };
-  const exitPick = () => {
-    setPicking(false);
-    setFeedbackStatus('');
-    send({ type: 'feedback', action: 'off' });
+    if (!next.length) setOwner(null);
   };
   const editItem = editing ? captures.find((c) => c.id === editing) ?? null : null;
 
-  // While typing into the page or the address bar, Esc belongs to them. The open editor registers its own Esc, so
-  // nothing here may stack above it.
+  // While typing into the page or a field, Esc belongs to them. The open editor registers its own Esc, so nothing here
+  // may stack above it; picking has its own listener.
   useEscape(!focus && !editing, () => {
-    if (picking) exitPick();
+    if (pickRef.current) endPick();
+    else if (areaRef.current) endArea();
     else if (playing) setPlaying(null);
     else if (library) setLibrary(false);
-    else if (full) fullscreen(false);
     else close();
   });
-  useEffect(() => {
-    if (playing || library) {
-      setPicking(false);
-      setFeedbackStatus('');
-      send({ type: 'feedback', action: 'off' });
-    }
-  }, [playing, library]);
   const deleteRec = (path: string) => {
     send({ type: 'record-delete', path });
     setDeleting((d) => new Set(d).add(path));
@@ -509,10 +684,10 @@ export default function BrowserPanel() {
     const onWheel = (e: WheelEvent) => {
       const link = linkRef.current;
       const p = link && toPage(link.canvas, link.meta, e.clientX, e.clientY);
-      if (!link || !p?.inside) return;
+      if (!link || !p?.inside || (e.target as Element).closest('.brw-dock')) return;
       e.preventDefault();
       if (lockedRef.current) return;
-      const k =e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? link.meta.h : 1;
+      const k = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? link.meta.h : 1;
       dx += e.deltaX * k;
       dy += e.deltaY * k;
       at = { x: p.x, y: p.y, mods: mods(e) };
@@ -544,18 +719,6 @@ export default function BrowserPanel() {
   };
 
   const onPointerDown = (e: PointerEvent<HTMLCanvasElement>) => {
-    if (picking) {
-      if (e.button !== 0 || capturing) return;
-      const r = mouse(e, 'down', 1);
-      if (!r?.inside) return;
-      if (captures.length >= CAPTURES_MAX) return void setFeedbackStatus(TRAY_FULL);
-      // A plain click takes this element and leaves pick mode; Shift keeps picking. Both add to the tray.
-      if (!e.shiftKey) setPicking(false);
-      setFeedbackStatus('');
-      setCapturing(true);
-      send({ type: 'feedback', action: 'pick', x: r.msg.x, y: r.msg.y });
-      return;
-    }
     keysRef.current?.focus({ preventScroll: true });
     const now = performance.now();
     const r = mouse(e, 'down', 1);
@@ -574,17 +737,85 @@ export default function BrowserPanel() {
     if (r) send(r.msg);
   };
   const onPointerMove = (e: PointerEvent<HTMLCanvasElement>) => {
-    if (picking) {
-      if (capturing || performance.now() - hoverAt.current < 100) return;
-      const r = mouse(e, 'move', 0);
-      if (r?.inside) { hoverAt.current = performance.now(); send({ type: 'feedback', action: 'hover', x: r.msg.x, y: r.msg.y }); }
-      return;
-    }
     if (!live || locked) return;
     const r = mouse(e, 'move', 0);
     if (!r || (!r.inside && !e.buttons)) return;
     move.current = r.msg;
     raf.current ||= requestAnimationFrame(flushMove);
+  };
+
+  // The pick layer: the page never sees these events. Hovers under 4 page px are dropped and the rest go once per frame.
+  const flushHover = () => {
+    hoverRaf.current = 0;
+    const h = hoverNext.current;
+    hoverNext.current = null;
+    if (h && pickRef.current) send({ type: 'feedback', action: 'hover', x: h.x, y: h.y, ...(accent.current ? { color: accent.current } : readAccent()) });
+  };
+  const onPickMove = (e: PointerEvent<HTMLDivElement>) => {
+    if (capturing) return;
+    const r = mouse(e, 'move', 0);
+    if (!r?.inside) return;
+    const { x, y } = r.msg;
+    if (Math.abs(x - hoverAt.current.x) + Math.abs(y - hoverAt.current.y) < 4) return;
+    hoverAt.current = { x, y };
+    hoverNext.current = { x, y };
+    hoverRaf.current ||= requestAnimationFrame(flushHover);
+  };
+  const onPickDown = (e: PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    if (e.button !== 0 || capturing) return;
+    const r = mouse(e, 'down', 1);
+    if (!r?.inside) return;
+    if (trayFull) return void setFeedbackStatus(TRAY_FULL);
+    // The pick itself clears the highlight, so no `off` follows.
+    pickRef.current = false;
+    setPicking(false);
+    hoverNext.current = null;
+    setFeedbackStatus('');
+    setCapturing(true);
+    send({ type: 'feedback', action: 'pick', x: r.msg.x, y: r.msg.y, ...(accent.current ? { color: accent.current } : readAccent()) });
+  };
+
+  // Area mode: the rectangle is drawn in stage px and sent in page CSS px, clamped to the page.
+  const drawBox = (x0: number, y0: number, x1: number, y1: number) => {
+    const b = boxDrawRef.current;
+    if (!b) return;
+    b.style.transform = `translate(${Math.min(x0, x1)}px, ${Math.min(y0, y1)}px)`;
+    b.style.width = `${Math.abs(x1 - x0)}px`;
+    b.style.height = `${Math.abs(y1 - y0)}px`;
+    b.style.opacity = '1';
+  };
+  const onAreaDown = (e: PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    if (e.button !== 0 || capturing) return;
+    if (trayFull) return void setFeedbackStatus(TRAY_FULL);
+    const r = e.currentTarget.getBoundingClientRect();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    drag.current = { x: e.clientX, y: e.clientY, ox: r.left, oy: r.top };
+    drawBox(e.clientX - r.left, e.clientY - r.top, e.clientX - r.left, e.clientY - r.top);
+  };
+  const onAreaMove = (e: PointerEvent<HTMLDivElement>) => {
+    const d = drag.current;
+    if (d) drawBox(d.x - d.ox, d.y - d.oy, e.clientX - d.ox, e.clientY - d.oy);
+  };
+  const onAreaUp = (e: PointerEvent<HTMLDivElement>) => {
+    const d = drag.current;
+    drag.current = null;
+    if (boxDrawRef.current) boxDrawRef.current.style.opacity = '0';
+    const link = linkRef.current;
+    if (!d || !link) return;
+    const a = toPage(link.canvas, link.meta, d.x, d.y);
+    const b = toPage(link.canvas, link.meta, e.clientX, e.clientY);
+    if (!a || !b) return;
+    const clamp = (v: number, max: number) => Math.max(0, Math.min(max, v));
+    const x = clamp(Math.min(a.x, b.x), link.meta.w), y = clamp(Math.min(a.y, b.y), link.meta.h);
+    const w = clamp(Math.max(a.x, b.x), link.meta.w) - x, h = clamp(Math.max(a.y, b.y), link.meta.h) - y;
+    // A click or a tiny drag is no area; the mode stays on for another try.
+    if (w < 4 || h < 4) return;
+    endArea();
+    setFeedbackStatus('');
+    setCapturing(true);
+    send({ type: 'feedback', action: 'area', x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) });
   };
 
   // Keys go to the page; stopping propagation keeps the app's shortcuts (Esc stops a turn) out of it.
@@ -610,15 +841,12 @@ export default function BrowserPanel() {
   };
 
   const start = () => send({ type: 'start' });
-  const stop = () => send({ type: 'stop' });
   const running = status === 'live' || status === 'starting';
   // Stopped and not held means the server is about to start it for this open panel.
   const shown = status === 'stopped' && !st?.held ? 'starting' : status;
   // The profile is open as a window on the desktop (ClaudeSetup), so the panel has no Chrome of its own meanwhile.
   const desk = status !== 'link' && !!st?.setupWindow;
-  const sub = desk ? tr("Setup window open") : shown === 'link' ? tr("Connecting…") : shown === 'starting' ? tr("Starting…") : shown === 'stopped' ? tr("Stopped") : shown === 'error' ? tr("Could not start") : st?.engine ?? '';
   const rec = st?.rec ?? null;
-  const saved = st?.saved && st.saved.path !== dismissed ? st.saved : null;
   const recError = st?.recError && st.recError !== dismissed ? st.recError : null;
   // The setup card needs a panel that can host Claude in Chrome here.
   const step = !st?.unavailable?.claude && st?.claude ? setupStep(st.claude) : null;
@@ -627,160 +855,107 @@ export default function BrowserPanel() {
     dismissStep(on ? null : step);
     setSetupOff(on ? null : step);
   };
-  const trayFull = captures.length >= CAPTURES_MAX;
-  // Over the stage normally; inside the frames view it sits under the frames instead of covering them.
-  const tray = captures.length > 0 && (
+  const onEdit = (id: string) => {
+    endPick();
+    endArea();
+    setEditing(id);
+  };
+  const marks = captures.length > 0 && (
     <Suspense fallback={null}>
-      <Tray
-        captures={captures} owner={owner} sheet={sheet} onSheet={setSheet} onRemove={removeCapture} onClear={clearCaptures} onOwner={setOwner}
-        onEdit={(id) => {
-          if (picking) exitPick();
-          setEditing(id);
-        }}
+      <Marks
+        captures={captures} owner={owner} note={note} fresh={fresh} onFocused={() => setFresh(null)} onNote={setNote} onRemove={removeCapture} onOwner={setOwner} onEdit={onEdit}
+        onComment={(id, comment) => setCaptures((v) => v.map((c) => (c.id === id ? { ...c, comment } : c)))}
         onAttached={() => {
-          clearCaptures();
-          // Full screen covers the composer they went into.
-          if (full) fullscreen(false);
+          setCaptures([]);
+          setOwner(null);
+          setNote('');
           useStore.setState({ notice: tr("Captures added to your message."), noticeInfo: true });
+          close();
         }}
       />
     </Suspense>
   );
+  // The dock's status, most urgent first: what the agent is doing, the mode's hint, a capture in flight, an error, a
+  // recording that was just saved, then a server notice.
+  const acting = live && (driving || lingering);
+  const activity = acting && st?.activity?.text ? st.activity.text : '';
+  const error = feedbackStatus || (recError ? tr("Recording failed: {error}", { error: recError }) : '');
+  const status2: { text: string; kind: 'agent' | 'hint' | 'bad' | 'saved' | '' } = activity ? { text: activity, kind: 'agent' }
+    : picking ? { text: tr("Click an element to capture it."), kind: 'hint' }
+    : area ? { text: tr("Drag over the area to capture"), kind: 'hint' }
+    : capturing ? { text: tr("Capturing…"), kind: 'hint' }
+    : error ? { text: error, kind: 'bad' }
+    : justSaved && !rec ? { text: tr("Recording saved · {duration}", { duration: clock(justSaved.ms) }), kind: 'saved' }
+    : noticeText ? { text: noticeText, kind: 'hint' }
+    : { text: '', kind: '' };
+  const markTitle = trayFull ? TRAY_FULL : tr("Mark an element (Ctrl+Shift+D)");
+  const showDock = (running || captures.length > 0) && !library && !playing;
 
   return (
     <>
       <section
-        ref={boxEl} className={`brw${full ? ' full' : ''}`} aria-label={tr("Browser")}
-        onFocus={(e) => setFocus(e.target === keysRef.current ? 'keys' : e.target instanceof HTMLInputElement && e.target.type === 'text' ? 'url' : null)}
+        ref={boxEl} className="brw" aria-label={tr("Browser")}
+        onFocus={(e) => setFocus(e.target === keysRef.current ? 'keys' : (e.target instanceof HTMLInputElement && e.target.type === 'text') || e.target instanceof HTMLTextAreaElement ? 'url' : null)}
         onBlur={() => setFocus(null)}
       >
-        <div className="brw-top">
-          <b>{tr("Browser")}</b><small title={sub}>{sub}</small>
-          <span className="brw-tools" aria-label={tr("Tools on this browser")}>
-            {TOOLS.map(([key, short, name]) => {
-              const on = !!st?.tools.includes(key);
-              const na = st?.unavailable?.[key];
-              const unset = key === 'claude' && !!step;
-              const note = na ?? (tr(lit === key ? "acting now" : on ? "on in a running session" : unset ? "not set up in this browser" : "off"));
-              const cls = `brw-tool${on ? ' on' : ''}${lit === key ? ' lit' : ''}${na ? ' na' : ''}`;
-              // With the setup card dismissed, the badge brings it back.
-              if (unset && !setup) {
-                return <button key={key} type="button" className={`${cls} unset`} title={tr("{name} · {note} · show setup", { name, note })} onClick={() => showSetup(true)}><i aria-hidden="true"></i>{short}</button>;
-              }
-              return <span key={key} className={`${cls}${unset ? ' unset' : ''}`} title={`${name} · ${note}`}><i aria-hidden="true"></i>{short}</span>;
-            })}
-          </span>
-          <ChoiceMenu />
-          <button
-            type="button" className="min brw-lib-open" aria-pressed={library} aria-label={recs?.length ? tr("Recordings ({n})", { n: recs.length }) : tr("Recordings")}
-            title={library ? tr("Close recordings (esc)") : recs?.length ? tr("Recordings · {n}", { n: recs.length }) : tr("Recordings")} onClick={() => setLibrary(!library)}
-          >
-            <FilmIcon />
-            {!!recs?.length && <i aria-hidden="true">{recs.length > 99 ? '99+' : recs.length}</i>}
-          </button>
-          {rec ? (
-            <button
-              type="button" className={`brw-rec${rec.saving ? ' saving' : ''}`} disabled={rec.saving}
-              aria-label={tr(rec.saving ? "Saving the recording" : "Stop recording")} title={rec.saving ? tr("Saving the recording…") : rec.title ? tr("Stop recording · {title}", { title: rec.title }) : tr("Stop recording")}
-              onClick={() => {
-                stopped.current = true;
-                send({ type: 'record', on: false });
-              }}
-            >
-              <i aria-hidden="true"></i>{rec.saving ? tr("Saving…") : <Elapsed since={rec.since} />}
-            </button>
-          ) : (
-            <button className="min" aria-label={tr("Record a video of this tab")} title={st?.recWhy ?? tr("Record a video of this tab")} disabled={!live} onClick={() => send({ type: 'record', on: true })}>
-              <RecIcon />
-            </button>
-          )}
-          <button className="min" aria-label={tr(running ? "Stop the browser" : "Start the browser")} title={tr(running ? "Stop the browser" : "Start the browser")} onClick={running ? stop : start}>
-            <PowerIcon />
-          </button>
-          <button className="min expand" aria-pressed={full} aria-label={tr(full ? "Exit full screen" : "Full screen")} title={tr(full ? "Exit full screen (esc)" : "Full screen")} onClick={() => fullscreen(!full)}>
-            <ExpandIcon out={full} />
-          </button>
-          <button className="min" aria-label={tr("Collapse the browser")} title={tr("Collapse")} onClick={close}>
-            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" /></svg>
-          </button>
-        </div>
         <div className="brw-bar">
-          <button type="button" className="brw-nav" aria-label={tr("Back")} title={tr("Back")} disabled={!live || !st?.canBack} onClick={() => send({ type: 'back' })}><ChevLeft /></button>
-          <button type="button" className="brw-nav" aria-label={tr("Forward")} title={tr("Forward")} disabled={!live || !st?.canForward} onClick={() => send({ type: 'forward' })}><ChevRight /></button>
-          <button type="button" className={`brw-nav${st?.loading ? ' busy' : ''}`} aria-busy={!!st?.loading} aria-label={tr("Reload")} title={tr("Reload")} disabled={!live} onClick={() => send({ type: 'reload' })}><ReloadIcon /></button>
-          <form className="brw-url" onSubmit={go}>
-            <input
-              value={draft ?? (active && !blank(active.url) ? active.url : '')} placeholder={tr("Search or enter address")} aria-label={tr("Address")}
-              spellCheck={false} autoComplete="off" disabled={!live}
-              onChange={(e) => setDraft(e.target.value)}
-              onFocus={(e) => {
-                setDraft(e.currentTarget.value);
-                e.currentTarget.select();
-              }}
-              onBlur={() => setDraft(null)}
-              onKeyDown={(e) => {
-                e.stopPropagation();
-                if (e.key !== 'Escape') return;
-                setDraft(null);
-                e.currentTarget.blur();
-              }}
-            />
-          </form>
-          <button
-            type="button" className="brw-nav" aria-pressed={picking} aria-label={tr("Pick elements")} disabled={!live || !!playing || library || !!editing || (!picking && trayFull)}
-            title={editing ? tr("Close the editor to pick from the page") : playing || library ? tr("Close recordings to pick from the page") : picking ? tr("Stop picking (esc)") : trayFull ? TRAY_FULL : tr("Pick elements to attach")}
-            onClick={() => {
-              if (picking) return exitPick();
-              setFeedbackStatus('');
-              setPicking(true);
-            }}
-          >
-            <PickIcon />
-          </button>
-          <button
-            type="button" className="brw-nav" aria-label={tr("Screenshot the page")} disabled={!live || capturing || trayFull}
-            title={trayFull ? TRAY_FULL : tr("Screenshot the whole page to attach")}
-            onClick={() => {
-              if (picking) exitPick();
-              setFeedbackStatus('');
-              setCapturing(true);
-              send({ type: 'feedback', action: 'screenshot' });
-            }}
-          >
-            <CameraIcon />
-          </button>
-          {/* Full screen covers the composer the pick fills in. */}
-          <QaMenu onPick={() => full && fullscreen(false)} />
+          {running && (
+            <>
+              <button type="button" className="brw-nav" aria-label={tr("Back")} title={tr("Back")} disabled={!live || !st?.canBack} onClick={() => send({ type: 'back' })}><ChevLeft /></button>
+              <button type="button" className="brw-nav" aria-label={tr("Forward")} title={tr("Forward")} disabled={!live || !st?.canForward} onClick={() => send({ type: 'forward' })}><ChevRight /></button>
+              <button type="button" className={`brw-nav${st?.loading ? ' busy' : ''}`} aria-busy={!!st?.loading} aria-label={tr("Reload")} title={tr("Reload")} disabled={!live} onClick={() => send({ type: 'reload' })}><ReloadIcon /></button>
+              {live && (
+                <div className="brw-tabs" role="tablist" aria-label={tr("Tabs")}>
+                  {st!.tabs.map((t) => {
+                    const by = t.owner ? roster.find((r) => r.id === t.owner)?.name : null;
+                    const who = t.owner ? (by ? tr("Used by {name}", { name: by }) : tr("Used by an agent")) : null;
+                    return (
+                      <div key={t.id} className={`brw-tab${t.id === st!.active ? ' on' : ''}`} title={who ? `${who} · ${t.url}` : t.url}>
+                        <button type="button" role="tab" aria-selected={t.id === st!.active} aria-description={who ?? undefined} onClick={() => send({ type: 'tab-select', id: t.id })}>
+                          {who && <i className="brw-own" aria-hidden="true"></i>}
+                          <span>{tabLabel(t)}</span>
+                        </button>
+                        <button type="button" className="brw-x" aria-label={tr("Close {name}", { name: tabLabel(t) })} title={tr("Close tab")} onClick={() => send({ type: 'tab-close', id: t.id })}><XIcon /></button>
+                      </div>
+                    );
+                  })}
+                  <button type="button" className="brw-new" aria-label={tr("New tab")} title={tr("New tab")} onClick={() => send({ type: 'tab-new' })}><PlusIcon /></button>
+                </div>
+              )}
+              <form className="brw-url" onSubmit={go}>
+                <input
+                  ref={urlRef} value={draft ?? (active && !blank(active.url) ? active.url : '')} placeholder={tr("Search or enter address")} aria-label={tr("Address")}
+                  spellCheck={false} autoComplete="off" disabled={!live}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onFocus={(e) => {
+                    setDraft(e.currentTarget.value);
+                    e.currentTarget.select();
+                  }}
+                  onBlur={() => setDraft(null)}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (e.key !== 'Escape') return;
+                    setDraft(null);
+                    e.currentTarget.blur();
+                  }}
+                />
+              </form>
+            </>
+          )}
+          <span className="brw-gap"></span>
+          <MoreMenu
+            recs={recs?.length ?? 0} running={running} linked={linked}
+            onRecordings={() => setLibrary(true)} onPower={() => send({ type: running ? 'stop' : 'start' })}
+            onSkill={(cmd) => close(() => {
+              if (!putCommand(cmd)) useStore.setState({ notice: tr("No composer is open to put the command in"), noticeInfo: false });
+            })}
+          />
+          <button type="button" className="brw-nav" aria-label={tr("Close")} title={tr("Close")} onClick={() => close()}><XIcon /></button>
         </div>
-        {st?.unavailable?.claude && <p className="brw-note" title={st.unavailable.claude}>{st.unavailable.claude}</p>}
         {setup && st?.claude && <ClaudeSetup c={st.claude} step={setup} live={live} windowOpen={st.setupWindow} windowError={st.setupError} send={send} onDismiss={() => showSetup(false)} />}
-        {(saved || recError) && !rec && (
-          <div className={`brw-saved${recError ? ' bad' : ''}`}>
-            {recError ? (
-              <span title={recError}>{tr("Recording failed: {error}", { error: recError })}</span>
-            ) : saved && (
-              <>
-                <button type="button" className="brw-link" title={tr("Pick frames from the recording to attach")} onClick={() => setPlaying(saved)}>{tr("Review frames")}</button>
-                <span className="mono" title={saved.path}>{tilde(saved.path, home)} · {clock(saved.ms)}</span>
-              </>
-            )}
-            <button type="button" className="brw-x" aria-label={tr("Dismiss")} title={tr("Dismiss")} onClick={() => setDismissed(recError ?? saved?.path ?? '')}><XIcon /></button>
-          </div>
-        )}
-        {live && (
-          <div className="brw-tabs" role="tablist" aria-label={tr("Tabs")}>
-            {st!.tabs.map((t) => (
-              <div key={t.id} className={`brw-tab${t.id === st!.active ? ' on' : ''}`} title={t.url}>
-                <button type="button" role="tab" aria-selected={t.id === st!.active} onClick={() => send({ type: 'tab-select', id: t.id })}>{tabLabel(t)}</button>
-                <button type="button" className="brw-x" aria-label={tr("Close {name}", { name: tabLabel(t) })} title={tr("Close tab")} onClick={() => send({ type: 'tab-close', id: t.id })}><XIcon /></button>
-              </div>
-            ))}
-            <button type="button" className="brw-new" aria-label={tr("New tab")} title={tr("New tab")} onClick={() => send({ type: 'tab-new' })}><PlusIcon /></button>
-          </div>
-        )}
-        <div ref={stageRef} className={`brw-stage${focus === 'keys' ? ' typing' : ''}${picking ? ' picking' : ''}`}>
+        <div ref={stageRef} className={`brw-stage${focus === 'keys' ? ' typing' : ''}${blankTab ? ' blank' : ''}${locked && framed && !blankTab ? ' driving' : ''}`}>
           <canvas
-            ref={canvasRef} className={live && framed ? 'on' : ''}
+            ref={canvasRef} className={live && framed && !blankTab ? 'on' : ''}
             onPointerDown={onPointerDown} onPointerUp={onPointerUp} onPointerMove={onPointerMove}
             onMouseDown={(e) => e.preventDefault()} onContextMenu={(e) => e.preventDefault()}
           />
@@ -794,23 +969,79 @@ export default function BrowserPanel() {
             <svg className="text" width="20" height="20" viewBox="0 0 24 24"><path d="M8.8 4c1.8 0 3.2.6 3.2 2.2v11.6c0 1.6 1.4 2.2 3.2 2.2M15.2 4c-1.8 0-3.2.6-3.2 2.2M8.8 20c1.8 0 3.2-.6 3.2-2.2" /><path d="M8.8 4c1.8 0 3.2.6 3.2 2.2v11.6c0 1.6 1.4 2.2 3.2 2.2M15.2 4c-1.8 0-3.2.6-3.2 2.2M8.8 20c1.8 0 3.2-.6 3.2-2.2" /></svg>
             <b />
           </div>
-          {locked && framed && (
+          {/* Over the page while picking, so clicks pick instead of reaching it; the wheel still scrolls the page. */}
+          {picking && <div className="brw-pick" aria-hidden="true" onPointerDown={onPickDown} onPointerMove={onPickMove} onContextMenu={(e) => e.preventDefault()} />}
+          {area && (
+            <div className="brw-pick" aria-hidden="true" onPointerDown={onAreaDown} onPointerMove={onAreaMove} onPointerUp={onAreaUp} onPointerCancel={onAreaUp} onContextMenu={(e) => e.preventDefault()}>
+              <i ref={boxDrawRef} className="brw-area-box"></i>
+            </div>
+          )}
+          {locked && framed && !blankTab && (
             <div className="brw-drive" role="status">
               <i aria-hidden="true"></i>
               <span>{tr("Claude is using this tab")}</span>
-              <button type="button" className="brw-link" title={tr("Use the page yourself while Claude works")} onClick={() => setTook(true)}>{tr("Take over")}</button>
+              <button type="button" className="brw-take" title={tr("Use the page yourself while Claude works")} onClick={() => setTook(true)}>{tr("Take over")}</button>
             </div>
           )}
-          {/* Floats over the page, so starting to pick never moves what is about to be clicked. */}
-          {(picking || capturing || feedbackStatus) && (
-            <div className={`brw-hint${feedbackStatus ? ' bad' : ''}`} role="status">
-              <span>{capturing ? tr("Capturing…") : feedbackStatus || tr("Click an element to capture it. Shift+click to pick several.")}</span>
-              {feedbackStatus && !picking && (
-                <button type="button" className="brw-x" aria-label={tr("Dismiss")} title={tr("Dismiss")} onClick={() => setFeedbackStatus('')}><XIcon /></button>
-              )}
+          {showDock && (
+            <div className={`brw-dock${captures.length ? ' has' : ''}`}>
+              {marks}
+              <div className="brw-dock-tools">
+                <button
+                  type="button" className={`brw-mark${picking ? ' on' : ''}`} aria-pressed={picking} aria-label={tr("Pick elements")} title={markTitle}
+                  disabled={!picking && !canPick} onClick={togglePick}
+                >
+                  <MarkIcon /><span>{tr("Mark")}</span>
+                </button>
+                <button
+                  type="button" className={`brw-mark${area ? ' on' : ''}`} aria-pressed={area} title={trayFull ? TRAY_FULL : tr("Capture an area of the page")}
+                  disabled={!area && !canPick} onClick={toggleArea}
+                >
+                  <AreaIcon /><span>{tr("Area")}</span>
+                </button>
+                <button
+                  type="button" className="brw-nav" aria-label={tr("Screenshot the page")} title={trayFull ? TRAY_FULL : tr("Capture the whole page")} disabled={!live || capturing || trayFull}
+                  onClick={() => {
+                    endPick();
+                    endArea();
+                    setFeedbackStatus('');
+                    setCapturing(true);
+                    send({ type: 'feedback', action: 'screenshot' });
+                  }}
+                >
+                  <CameraIcon />
+                </button>
+                {rec ? (
+                  <button
+                    type="button" className={`brw-rec${rec.saving ? ' saving' : ''}`} disabled={rec.saving}
+                    aria-label={tr(rec.saving ? "Saving the recording" : "Stop recording")} title={rec.saving ? tr("Saving the recording…") : rec.title ? tr("Stop recording · {title}", { title: rec.title }) : tr("Stop recording")}
+                    onClick={() => send({ type: 'record', on: false })}
+                  >
+                    <i aria-hidden="true"></i>{rec.saving ? tr("Saving…") : <Elapsed since={rec.since} />}
+                  </button>
+                ) : (
+                  <button type="button" className="brw-nav" aria-label={tr("Record a video of this tab")} title={st?.recWhy ?? tr("Record a video of this tab")} disabled={!live} onClick={() => send({ type: 'record', on: true })}>
+                    <RecIcon />
+                  </button>
+                )}
+                {status2.text && (
+                  <span className={`brw-dock-status ${status2.kind}`} role="status" title={status2.text}>
+                    {status2.kind === 'agent' && <i aria-hidden="true"></i>}
+                    <span>{status2.text}</span>
+                  </span>
+                )}
+                {status2.kind === 'saved' && justSaved && (
+                  <button type="button" className="brw-lib-btn brw-dock-act" onClick={() => setPlaying(justSaved)}>{tr("Open##verb")}</button>
+                )}
+                {status2.kind === 'bad' && (
+                  <button
+                    type="button" className="brw-x" aria-label={tr("Dismiss")} title={tr("Dismiss")}
+                    onClick={() => (feedbackStatus ? setFeedbackStatus('') : setDismissed(recError ?? ''))}
+                  ><XIcon /></button>
+                )}
+              </div>
             </div>
           )}
-          {!playing && tray}
           <textarea
             ref={keysRef} className="brw-keys" aria-label={tr("Type into the page")} tabIndex={-1} autoCapitalize="off" autoCorrect="off" spellCheck={false}
             onKeyDown={(e) => onKey(e, 'down')} onKeyUp={(e) => onKey(e, 'up')}
@@ -859,10 +1090,10 @@ export default function BrowserPanel() {
               <Suspense fallback={<p className="brw-frames-note">{tr("Loading frames…")}</p>}>
                 <Frames key={playing.path} video={playing} picked={captures} full={trayFull} onAdd={addCapture} onRemove={removeCapture} />
               </Suspense>
-              {tray}
+              {marks && <div className="brw-dock has static">{marks}</div>}
             </div>
           )}
-          {!(live && framed) && (
+          {!(live && (framed || blankTab)) && (
             <div className="brw-state" role="status">
               {desk ? (
                 <>
@@ -872,7 +1103,7 @@ export default function BrowserPanel() {
                 </>
               ) : shown === 'error' ? (
                 <>
-                  <b>{tr("Chrome could not start")}</b>
+                  <b>{tr("The browser could not start")}</b>
                   {st?.error && <p>{st.error}</p>}
                   <button type="button" className="set-btn" onClick={start}>{tr("Try again")}</button>
                 </>
@@ -884,7 +1115,7 @@ export default function BrowserPanel() {
               ) : (
                 <>
                   <Led size="sm" pattern="calm" />
-                  <span>{tr(shown === 'link' ? "Connecting…" : shown === 'starting' ? "Starting Chrome…" : "Loading…")}</span>
+                  <span>{tr(shown === 'link' ? "Connecting…" : shown === 'starting' ? "Starting the browser…" : "Loading…")}</span>
                 </>
               )}
             </div>
@@ -906,7 +1137,7 @@ export default function BrowserPanel() {
           )}
         </div>
       </section>
-      <div className={`scrim${full ? ' on' : ''}`} aria-hidden="true" onClick={() => fullscreen(false)} />
+      <div className="scrim on" aria-hidden="true" onClick={() => close()} />
     </>
   );
 }

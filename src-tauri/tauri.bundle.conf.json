@@ -1,4 +1,7 @@
 {
+  "build": {
+    "beforeBuildCommand": "node scripts/tauri/native.mjs"
+  },
   "bundle": {
     "externalBin": ["binaries/tarcsweb-node"],
     "resources": { "resources/app/": "app/" }

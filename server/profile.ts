@@ -23,7 +23,12 @@ export const perfChosen = () => config.perf !== undefined || !offerable;
 // Deadline of one board AI job (high effort can take minutes); CW_BOARD_JOB_MS shortens it for test runs.
 const boardJobMs = Number(process.env.CW_BOARD_JOB_MS) || 300_000;
 
+const metrics = {
+  metricsTickMs: Number(process.env.CW_METRICS_LIMIT_MS) > 0 ? 100 : 10_000,
+  metricsRows: 300_000, metricsDays: 90, metricsOpen: 500, metricsIncidents: 500,
+};
 const standard = Object.freeze({
+  ...metrics, metricsFlushMs: 3000,
   helperStartMs: 15_000, helperHelloMs: 5000, helperCommandMs: 5000, helperCloseMs: 500, helperKillMs: 1500,
   helperLevelsMs: 50, helperMessagesPerSec: 80, helperPendingMax: 8, helperPayloadBytes: 128 << 10,
   idleClis: 1, cliIdleMs: 5 * 60_000, cliBootMs: 90_000, cliKillMs: 3000, sttPrewarm: true, sttIdleMs: 10 * 60_000,
@@ -52,6 +57,7 @@ const standard = Object.freeze({
   tabsKept: 20,
 });
 const lite = Object.freeze({
+  ...metrics, metricsFlushMs: 5000,
   helperStartMs: 15_000, helperHelloMs: 5000, helperCommandMs: 5000, helperCloseMs: 500, helperKillMs: 1500,
   helperLevelsMs: 50, helperMessagesPerSec: 80, helperPendingMax: 8, helperPayloadBytes: 128 << 10,
   idleClis: 0, cliIdleMs: 90_000, cliBootMs: 90_000, cliKillMs: 3000, sttPrewarm: false, sttIdleMs: 2 * 60_000,

@@ -24,6 +24,47 @@ fn engine_gen(argv: &[String]) -> Option<u64> {
     argv.get(at + 1)?.parse().ok()
 }
 
+// Built on the main thread, only while no native client runs (that client shows its own tray).
+pub(crate) fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open tarcsweb", true, None::<&str>)?;
+    let desktop = MenuItem::with_id(app, "desktop", "Open in Desktop window", true, None::<&str>)?;
+    let chrome = MenuItem::with_id(app, "chrome", "Open in Browser app window", true, None::<&str>)?;
+    let native = MenuItem::with_id(app, "native", "Open in Native (Rust)", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, Some("CmdOrCtrl+Q"))?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = vec![&open, &desktop, &chrome];
+    if engine::native_bin().is_some() {
+        items.push(&native);
+    }
+    items.extend([&separator as &dyn tauri::menu::IsMenuItem<tauri::Wry>, &quit]);
+    let menu = Menu::with_items(app, &items)?;
+    let mut tray = TrayIconBuilder::with_id(shell::TRAY_ID).tooltip("tarcsweb").menu(&menu);
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app).map(|_| ())
+}
+
+// Registered once: each tray build would otherwise add another listener.
+fn tray_menu(app: &tauri::AppHandle, id: &str) {
+    let app = app.clone();
+    match id {
+        "quit" => Shell::quit(app),
+        "open" | "desktop" | "chrome" | "native" => {
+            let mode = match id {
+                "desktop" => Some("desktop"),
+                "chrome" => Some("chrome-app"),
+                "native" => Some("native"),
+                _ => None,
+            };
+            std::thread::spawn(move || {
+                let _ = app.state::<Shell>().open(&app, mode, None, true);
+            });
+        }
+        _ => {}
+    }
+}
+
 fn main() {
     #[cfg(target_os = "linux")]
     if (std::env::var_os("WAYLAND_DISPLAY").is_some()
@@ -114,48 +155,12 @@ fn main() {
             if engine::saved().as_deref() == Some("desktop") || engine_gen(&std::env::args().collect::<Vec<_>>()).is_some() {
                 engine::window(app.handle(), "index.html")?;
             }
-            let open = MenuItem::with_id(app, "open", "Open tarcsweb", true, None::<&str>)?;
-            let desktop = MenuItem::with_id(app, "desktop", "Open in Desktop window", true, None::<&str>)?;
-            let chrome =
-                MenuItem::with_id(app, "chrome", "Open in Browser app window", true, None::<&str>)?;
-            let native = MenuItem::with_id(app, "native", "Open in Native (Rust)", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit", true, Some("CmdOrCtrl+Q"))?;
-            let separator = PredefinedMenuItem::separator(app)?;
-            let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = vec![&open, &desktop, &chrome];
-            if engine::native_bin().is_some() {
-                items.push(&native);
-            }
-            items.extend([&separator as &dyn tauri::menu::IsMenuItem<tauri::Wry>, &quit]);
-            let menu = Menu::with_items(app, &items)?;
-            let mut tray = TrayIconBuilder::new()
-                .tooltip("tarcsweb")
-                .menu(&menu)
-                .on_menu_event(|app, event| {
-                    let app = app.clone();
-                    match event.id.as_ref() {
-                        "quit" => Shell::quit(app),
-                        id => {
-                            let mode = match id {
-                                "desktop" => Some("desktop"),
-                                "chrome" => Some("chrome-app"),
-                                "native" => Some("native"),
-                                _ => None,
-                            };
-                            std::thread::spawn(move || {
-                                let _ = app.state::<Shell>().open(&app, mode, None, true);
-                            });
-                        }
-                    }
-                });
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
-            }
+            app.on_menu_event(|app, event| tray_menu(app, event.id.as_ref()));
             if Shell::tray_available() {
-                match tray.build(app) {
-                    Ok(_) => app.state::<Shell>().tray.store(true, Ordering::Release),
-                    Err(error) => app
-                        .state::<Shell>()
-                        .log(&format!("Tray unavailable: {error}")),
+                app.state::<Shell>().tray.store(true, Ordering::Release);
+                // A saved native engine shows its own tray; this one waits until Tauri needs it.
+                if engine::saved().is_some_and(|mode| mode != "native") {
+                    app.state::<Shell>().sync_tray(app.handle());
                 }
             } else {
                 app.state::<Shell>()
@@ -170,6 +175,7 @@ fn main() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 if window.state::<Shell>().tray.load(Ordering::Acquire) {
+                    window.state::<Shell>().sync_tray(window.app_handle());
                     let _ = window.hide();
                 } else {
                     Shell::quit(window.app_handle().clone());

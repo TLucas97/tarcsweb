@@ -20,9 +20,10 @@ export default function ConfirmDialog({ ask }: { ask: ConfirmAsk }) {
       ask.run();
     }}>
       <h2 id={title}>{tr(ask.title)}</h2>
-      <p className="set-hint">{tr(ask.body)}</p>
+      {ask.body && <p className="set-hint">{tr(ask.body)}</p>}
       <div className="qd-acts">
         <button type="button" className="set-clear" onClick={close} autoFocus>{tr('Cancel')}</button>
+        {ask.alt && <button type="button" className="set-clear qd-alt" onClick={() => { close(); ask.alt!.run(); }}>{tr(ask.alt.action)}</button>}
         <button type="submit" className={`set-btn${ask.danger ? ' danger' : ''}`}>{tr(ask.action)}</button>
       </div>
     </form>

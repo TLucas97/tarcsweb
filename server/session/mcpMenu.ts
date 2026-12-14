@@ -58,8 +58,11 @@ export class McpMenu {
   restarting = false;
   error: string | null = null;
   // Sign-ins started from the menu, until the server connects or the wait runs out.
-  private authUntil = new Map<string, number>();
+  // manual: a claude.ai connector, which the CLI only sees after a reconnect.
+  private authUntil = new Map<string, { until: number; manual: boolean }>();
   private authTimer: ReturnType<typeof setTimeout> | null = null;
+  private authTicks = 0;
+  private statusFailing = false;
 
   constructor(host: McpHost, packs: string[], choices?: Record<string, boolean>) {
     this.host = host;
@@ -267,10 +270,16 @@ export class McpMenu {
       const shared = this.live.map((s) => [s.name, groupOf(s.name, s.source)] as [string, McpGroup]).filter(([, g]) => g === 'claudeai' || g === 'plugin');
       rememberSeen(shared, new Set(this.off()));
       this.restarting = false;
-      for (const s of list) if (s.status === 'connected' || s.status === 'failed') this.authUntil.delete(s.name);
+      // A claude.ai connector can report failed until the user finishes there, so only connected ends its wait.
+      for (const s of list) if (s.status === 'connected' || (s.status === 'failed' && !this.authUntil.get(s.name)?.manual)) this.authUntil.delete(s.name);
       this.changed();
       if (packsMoved) this.host.onChange();
-    } catch {}
+      this.statusFailing = false;
+    } catch (err) {
+      // States stay as last seen; log once per failing streak, since polls repeat every few seconds.
+      if (!this.statusFailing) console.error(`session ${this.host.id}: MCP status failed:`, err);
+      this.statusFailing = true;
+    }
   }
 
   // Servers start as pending: ask at once, then every 1.5 s while one still connects (about 20 s at most).
@@ -291,10 +300,12 @@ export class McpMenu {
       const url = r?.authUrl && /^https?:\/\//.test(r.authUrl) ? r.authUrl : undefined;
       if (!url) {
         await this.refresh();
-        return {};
+        // Often already signed in; a row that still needs it gets a reason instead of a silent reset.
+        const status = this.live?.find((s) => s.name === name)?.status;
+        return status === 'needs-auth' ? { error: tr('Claude Code returned no sign-in link') } : {};
       }
-      // OAuth servers call back to the CLI, which reconnects them itself; keep it alive and watch for that.
-      this.authUntil.set(name, Date.now() + AUTH_WAIT_MS);
+      // OAuth servers call back to the CLI, which reconnects them itself; claude.ai connectors get reconnected by watchAuth.
+      this.authUntil.set(name, { until: Date.now() + AUTH_WAIT_MS, manual: !r?.callbackExpected });
       this.watchAuth(q);
       return { url, ...(r?.callbackExpected ? {} : { manual: true as const }) };
     } catch (err) {
@@ -306,22 +317,29 @@ export class McpMenu {
   async reconnect(name: string): Promise<McpAuthReply> {
     const q = this.host.q();
     if (!q) return { checked: true, error: tr('Claude Code isn\'t running for this session') };
+    let failed: string | undefined;
     try {
       await q.reconnectMcpServer(name);
-    } catch {}
+    } catch (err) {
+      failed = oneLine(err instanceof Error ? err.message : String(err), 200);
+    }
     await this.refresh();
-    return { checked: true };
+    const status = this.live?.find((s) => s.name === name)?.status;
+    if (status === 'connected') return { checked: true };
+    return { checked: true, error: status === 'needs-auth' || !failed ? tr('Not signed in yet') : failed };
   }
 
+  // Every 3 s while a sign-in is open; claude.ai connectors also get a reconnect every third tick (about 9 s).
   private watchAuth(q: Query) {
     if (this.authTimer) return;
     const tick = () => {
       this.authTimer = null;
       const now = Date.now();
-      for (const [n, until] of this.authUntil) if (until < now) this.authUntil.delete(n);
+      for (const [n, a] of this.authUntil) if (a.until < now) this.authUntil.delete(n);
       if (this.host.q() !== q || !this.authUntil.size) return;
       this.host.armIdle();
-      void this.refresh().finally(() => {
+      const manual = ++this.authTicks % 3 === 0 ? [...this.authUntil].filter(([, a]) => a.manual).map(([n]) => n) : [];
+      void Promise.all(manual.map((n) => q.reconnectMcpServer(n).catch(() => {}))).then(() => this.refresh()).finally(() => {
         if (this.host.q() === q && this.authUntil.size) this.authTimer = setTimeout(tick, 3000);
       });
     };

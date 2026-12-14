@@ -102,14 +102,21 @@ export function historyOf(messages: SessionMessage[], cwd: string, subChecks: Su
   const replay = replayKey ? replayOpen(replayKey) : null;
   const out: TimedEvent[] = [];
   let at: number | null = null;
-  const put = (e: ServerEvent) => out.push(at === null ? e : { ...e, at });
   const chapters = new Chapters();
+  const put = (e: ServerEvent) => {
+    chapters.observe(e);
+    out.push(at === null ? e : { ...e, at });
+  };
+  const finish = (time: number | null) => {
+    const receipt = chapters.receipt(time);
+    if (receipt && time !== null) out.push({ ...receipt, at: time });
+  };
   const tools = new ToolLog(cwd);
   for (const c of subChecks) {
     tools.subCall(c.id, c.name, c.input);
     tools.subResult(c.id, c.content);
   }
-  const fileCalls = new Map<string, { name: string; input: Record<string, unknown> }>();
+  const fileCalls = new Map<string, { name: string; input: Record<string, unknown>; owner?: string }>();
   let lastAt: number | null = null;
   // Notifications that started a turn; their header goes out before the turn's first visible row.
   let woke: { id: string; at: number | null; from: Wake[] } | null = null;
@@ -140,16 +147,22 @@ export function historyOf(messages: SessionMessage[], cwd: string, subChecks: Su
         if (b.type === 'tool_use' && b.id && !PLUMBING.has(b.name ?? '')) {
           chapters.tool();
           if (m.parent_tool_use_id) tools.subCall(b.id, b.name ?? '', b.input);
-          if (b.input && typeof b.input === 'object') fileCalls.set(b.id, { name: b.name ?? '', input: b.input as Record<string, unknown> });
+          const owner = m.parent_tool_use_id ?? undefined;
+          if (b.name === 'Agent' || b.name === 'Task') chapters.launched(b.id, owner);
+          if (b.input && typeof b.input === 'object') fileCalls.set(b.id, { name: b.name ?? '', input: b.input as Record<string, unknown>, owner });
         } else if (b.type === 'tool_result' && b.tool_use_id) {
           if (m.parent_tool_use_id) tools.subResult(b.tool_use_id, (b as { content?: unknown }).content);
           const res = m.parent_tool_use_id ? null : tools.result(b.tool_use_id, (b as { content?: unknown }).content, !!b.is_error);
           if (res) put(res);
           const call = fileCalls.get(b.tool_use_id);
           fileCalls.delete(b.tool_use_id);
-          const d = call && !b.is_error ? fileDelta(call.name, call.input) : null;
+          const d = call && !b.is_error ? (patchCounts.has(call.input) ? patchCounts.get(call.input) : fileDelta(call.name, call.input)) : null;
+          if (call?.name === 'Bash' && !call.owner && typeof call.input.command === 'string') {
+            const code = b.is_error && /^Exit code (\d+)\b/i.exec(resultText(b.content));
+            chapters.check(b.tool_use_id, call.input.command, code ? Number(code[1]) : null);
+          }
           if (d?.mode === 'read') chapters.read(displayPath(cwd, d.path));
-          else if (d) chapters.edited(displayPath(cwd, d.path), d.add, d.rm);
+          else if (d) chapters.edited(displayPath(cwd, d.path), d.add, d.rm, call?.owner);
         }
       }
     }
@@ -179,6 +192,7 @@ export function historyOf(messages: SessionMessage[], cwd: string, subChecks: Su
       if (late) put(late);
       // A notification after a reply started a turn; one read between tool results, or right after a prompt, joins that turn.
       if (NOTE_START.test(text) && !midTurn && last?.type !== 'user') {
+        finish(prevAt);
         const w = wakeOfNote(text);
         // A silent turn that showed rows ends here; one that showed none merges with this one under a single header.
         if (!woke) hush(prevAt);
@@ -189,15 +203,19 @@ export function historyOf(messages: SessionMessage[], cwd: string, subChecks: Su
       // A link's wake-on-notes prompt shows as the link row the live session pushed for it.
       const mark = linkWakeMark(text);
       if (mark) {
+        finish(prevAt);
         hush(prevAt);
         woke = null;
         put({ type: 'link-mark', id: `link:${m.uuid}`, text: mark, at: lastAt ?? 0 });
         if (chapters.size) chapters.end(prevAt);
         chapters.start(m.uuid, noteLabel(text) ?? text, at);
       } else if ((text.trim() || files.length) && !NOISE.test(text)) {
+        const steer = chapters.running && (m as { isQueuedCommand?: boolean }).isQueuedCommand;
+        if (!steer) finish(prevAt);
         hush(prevAt);
         woke = null;
         put({ type: 'user', id: m.uuid, ...decoded, ...(files.length ? { files } : {}), ...(linked?.pastes.length ? { pastes: linked.pastes } : {}), ...(linked?.links.length ? { links: linked.links } : {}) });
+        if (steer) continue;
         if (chapters.size) chapters.end(prevAt);
         const label = noteLabel(text) ?? text;
         chapters.start(m.uuid, text.trim() ? label : files.map((f) => f.name).join(', '), at);
@@ -211,7 +229,7 @@ export function historyOf(messages: SessionMessage[], cwd: string, subChecks: Su
           quiet = null;
           wake();
           put({ type: 'text', id: `${m.uuid}:${i}`, delta: b.text });
-          chapters.text(b.text + '\n');
+          chapters.text(b.text + '\n', `${m.uuid}:${i}`);
         }
         else if (b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) {
           wake();
@@ -227,18 +245,20 @@ export function historyOf(messages: SessionMessage[], cwd: string, subChecks: Su
     }
   }
   hush(lastAt);
+  finish(lastAt);
   chapters.end(lastAt);
   return { events: out, chapters, tools };
 }
 
 type Raw = {
+  toolUseResult?: unknown;
   type?: string; uuid?: string; parentUuid?: string | null; logicalParentUuid?: string | null; isSidechain?: boolean; isMeta?: boolean; teamName?: string;
   timestamp?: string; sessionId?: string; message?: unknown; attachment?: { type?: string; prompt?: unknown; isMeta?: boolean; source_uuid?: string };
 };
 const CHUNK = 1 << 20;
 
 // Each line of a transcript with the byte offset it starts at; reads in chunks, without sync fs.
-async function eachLine(path: string, fn: (line: string, at: number) => void) {
+async function eachLine(path: string, fn: (line: string, at: number) => false | void) {
   const fh = await open(path, 'r');
   try {
     const size = (await fh.stat()).size;
@@ -252,7 +272,7 @@ async function eachLine(path: string, fn: (line: string, at: number) => void) {
       let start = 0;
       for (let nl = buf.indexOf(10, 0); nl >= 0 && nl < bytesRead; nl = buf.indexOf(10, start)) {
         const part = buf.subarray(start, nl);
-        fn((restLen ? Buffer.concat([...rest, part]) : part).toString('utf8'), pos - restLen + (restLen ? 0 : start));
+        if (fn((restLen ? Buffer.concat([...rest, part]) : part).toString('utf8'), pos - restLen + (restLen ? 0 : start)) === false) return;
         rest = [];
         restLen = 0;
         start = nl + 1;
@@ -271,16 +291,23 @@ async function eachLine(path: string, fn: (line: string, at: number) => void) {
 export type SubCheck = { id: string; name: string; input: unknown; content: unknown };
 // Unanswered check calls held per subagent file while it is read.
 const SUB_CALLS_MAX = 50;
+// The SDK strips toolUseResult. Hold recovered counts only as long as their input objects live.
+const patchCounts = new WeakMap<object, ReturnType<typeof fileDelta>>();
 
 // The subagent checks behind the main's from_check shows. Subagent transcripts live apart, so they are read only when
 // a show names a check_id the main transcript never returned; path resolves the main transcript lazily.
 export async function subagentChecks(messages: SessionMessage[], path: () => Promise<string | null>): Promise<SubCheck[]> {
+  const patches = new Map<string, { name: string; input: Record<string, unknown> }>();
   const shown = new Set<string>();
   const have = new Set<string>();
   for (const m of messages) {
     const content = blocks(m.message);
     if (!content || typeof content === 'string') continue;
     for (const b of content) {
+      if (b.type === 'tool_use' && b.id && b.input && typeof b.input === 'object') {
+        const input = b.input as Record<string, unknown>;
+        if (b.name === 'Write' || (b.name === 'Edit' && input.replace_all)) patches.set(b.id, { name: b.name, input });
+      }
       const from = b.type === 'tool_use' && BUILDERS.has(b.name ?? '') ? (b.input as { from_check?: unknown } | null)?.from_check : undefined;
       if (typeof from === 'string') shown.add(from);
       const id = b.type === 'tool_result' ? checkIdOf(resultText((b as { content?: unknown }).content)) : undefined;
@@ -288,9 +315,22 @@ export async function subagentChecks(messages: SessionMessage[], path: () => Pro
     }
   }
   const want = new Set([...shown].filter((c) => !have.has(c)));
-  if (!want.size) return [];
+  if (!want.size && !patches.size) return [];
   const main = await path();
   if (!main) return [];
+  if (patches.size) await eachLine(main, line => {
+    if (!line.includes('"structuredPatch"') && !line.includes('"originalFile"')) return;
+    const id = /"tool_use_id"\s*:\s*"([^"]+)"/.exec(line)?.[1];
+    if (!id) return;
+    const call = patches.get(id);
+    if (!call) return;
+    let row: Raw;
+    try { row = JSON.parse(line); } catch { return; }
+    patchCounts.set(call.input, fileDelta(call.name, call.input, row.toolUseResult));
+    patches.delete(id);
+    if (!patches.size) return false;
+  }).catch(err => console.warn('[history] file counts unavailable', err));
+  if (!want.size) return [];
   const dir = join(main.replace(/\.jsonl$/, ''), 'subagents');
   const files = (await readdir(dir).catch(() => [] as string[])).filter((n) => n.startsWith('agent-') && n.endsWith('.jsonl'));
   const out: SubCheck[] = [];
@@ -362,7 +402,7 @@ export async function earlierMessages(path: string, firstUuid: string): Promise<
     const midNote = typeof a?.prompt === 'string' && NOTE_START.test(a.prompt);
     const midImage = midNote && IMAGE_NOTE.test(a.prompt as string);
     if (o.type === 'attachment' && a?.type === 'queued_command' && !a.isMeta && (!midNote || midImage) && (typeof a.prompt === 'string' || Array.isArray(a.prompt))) {
-      out.push({ ...base, type: 'user', uuid: a.source_uuid || o.uuid!, message: { role: 'user', content: a.prompt }, ...(midImage ? { midTurn: true } : {}) } as SessionMessage);
+      out.push({ ...base, type: 'user', uuid: a.source_uuid || o.uuid!, message: { role: 'user', content: a.prompt }, isQueuedCommand: true, ...(midImage ? { midTurn: true } : {}) } as SessionMessage);
     } else if ((o.type === 'user' || o.type === 'assistant') && !o.isMeta && !o.teamName) {
       out.push({ ...base, type: o.type, uuid: o.uuid!, message: o.message } as SessionMessage);
     }

@@ -48,20 +48,21 @@ function Grid({ b, w }: { b: Data; w: number }) {
   const L = PAD + labW + 10;
   const colLab = (c: number) => clip(b.cols[c], 120);
   const colW = Math.max(...range(nc).map((c) => textWidth(colLab(c))));
-  // Few columns stay compact, but wide enough for every column label.
-  const pitch = Math.max(6, Math.min(Math.max(56, colW + 16), (w - PAD - L) / nc));
+  // Columns share the card's width, up to 160px each (more for a wide label), and always fit it: no sideways scroll.
+  const pitch = Math.max(1, Math.min(Math.max(160, colW + 16), (w - PAD - L) / nc));
+  const gap = Math.min(GAP, pitch / 3);
   const rowH = Math.max(14, Math.min(30, pitch));
   const T = 22;
   const H = T + nr * rowH;
   const x = (c: number) => L + c * pitch;
   const y = (r: number) => T + r * rowH;
-  const cw = pitch - GAP;
+  const cw = pitch - gap;
   const chh = rowH - GAP;
   const widest = Math.max(...b.values.flat().map((v) => (typeof v === 'number' ? textWidth(val(v), 11) : 0)));
   // Numbers ride inside the cells only when every one fits and the grid is small enough to read them all.
   const inCell = nr * nc <= 60 && chh >= 18 && widest + 8 <= cw;
   const shown = thin(nc, pitch, colW - 6);
-  const gridR = x(nc) - GAP;
+  const gridR = x(nc) - gap;
 
   // The full-screen view scales the card, so map screen pixels back to SVG units.
   const pick = (e: PointerEvent<SVGRectElement>) => {

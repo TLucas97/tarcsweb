@@ -38,6 +38,7 @@ macro_rules! wire_enum {
 }
 
 pub mod gh;
+pub mod pairing;
 mod wire;
 pub use wire::*;
 
@@ -75,6 +76,7 @@ impl ServerEvent {
             queued: None,
             stopped: None,
             phone: None,
+            paired: None,
         }
     }
 }

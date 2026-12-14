@@ -7,6 +7,7 @@ import { Check, Chev, baseName, tilde } from './bits.tsx';
 import { FolderIcon } from './DockFolders.tsx';
 import { ModelMenu, roveMenu } from './Menus.tsx';
 import { searchPath } from './paths.ts';
+import { controllerOf } from './pairing.ts';
 
 const FOUND_MAX = 8;
 const isPath = (q: string) => q.startsWith('/') || q.startsWith('~');
@@ -118,7 +119,8 @@ export default function SubsessionDialog({ source, onClose }: { source: SessionS
   // The server always gives it its own worktree when an open session already uses the repository; the same folder is the case known here.
   const roster = useStore((s) => s.roster);
   const sharer = roster.find((r) => r.cwd === folder && r.branch !== null)?.name;
-  const child = source.group && source.group.mainId !== source.id;
+  // A paired target, an extra account or a group child cannot control sessions.
+  const child = !!controllerOf(source) || (source.accountId ?? 'main') !== 'main' || (!!source.group && source.group.mainId !== source.id);
   const ready = !child && !!instruction.trim();
   useEffect(() => { const node = dialog.current!; node.showModal(); return () => node.close(); }, []);
   // The new row shows the handoff being written; a failure comes back as the app's notice.
@@ -134,9 +136,9 @@ export default function SubsessionDialog({ source, onClose }: { source: SessionS
       }
       onClose();
     }}>
-      <h2 id={title}>{tr("New sub-session")}</h2>
+      <h2 id={title}>{tr("New paired session")}</h2>
       <p className="set-hint">
-        {tr(source.fresh ? "This session has no conversation yet, so it starts with your task and the group's shared summary." : "It starts with a handoff written from this session's conversation, your task and the group's shared summary.")} {tr('The main session merges the results.')}
+        {tr(source.fresh ? "This session has no conversation yet, so it starts with your task." : "It starts with a handoff written from this session's conversation and your task.")}
       </p>
       <fieldset className="ssd-fs">
         <div className="set-fl"><span id={folderLabel}>{tr("Folder")}</span><FolderPick labelledBy={folderLabel} value={folder} source={source.cwd} onPick={setFolder} /></div>
@@ -155,7 +157,7 @@ export default function SubsessionDialog({ source, onClose }: { source: SessionS
         <label className="set-fl">
           <span>{tr("Task")}</span>
           <textarea
-            className="set-in" value={instruction} onChange={(e) => setInstruction(e.target.value)} maxLength={16000} required autoFocus placeholder={tr("What should this sub-session do?")}
+            className="set-in" value={instruction} onChange={(e) => setInstruction(e.target.value)} maxLength={16000} required autoFocus placeholder={tr("What should this session do?")}
             onKeyDown={(e) => e.key === 'Enter' && (e.ctrlKey || e.metaKey) && e.currentTarget.form!.requestSubmit()}
           />
         </label>
@@ -166,11 +168,11 @@ export default function SubsessionDialog({ source, onClose }: { source: SessionS
           </div>
         </div>
       </fieldset>
-      {child && <p className="set-err" role="alert">{tr("Sub-sessions cannot create sub-sessions.")}</p>}
+      {child && <p className="set-err" role="alert">{tr("A paired target cannot control sessions.")}</p>}
       {error && <p className="set-err" role="alert">{error}</p>}
       <div className="ssd-acts">
         <button type="button" className="set-clear" onClick={onClose}>{tr("Cancel")}</button>
-        <button type="submit" className="set-btn" disabled={!ready}>{tr("Open sub-session")}</button>
+        <button type="submit" className="set-btn" disabled={!ready}>{tr("Open paired session")}</button>
       </div>
     </form>
   </dialog>;

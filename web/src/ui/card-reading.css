@@ -1,0 +1,35 @@
+:is(.aq, .ub, .pro, .pro-ff, .plc) {
+  --card-reading: calc(18px * var(--ts, 1));
+  font-size: var(--card-reading);
+}
+
+@media (max-width: 719px) {
+  :is(.aq, .ub, .pro, .pro-ff, .plc) { --card-reading: calc(15.5px * var(--ts, 1)); }
+}
+
+.aq :is(.co b, .aqo, .rnd-h, .fh .n, .vmd-q, .upl-drop),
+:is(.pro, .pro-ff) :is(.pro-q, .pro-nt, .pro-sent),
+.plc .plcn textarea {
+  font-size: var(--card-reading);
+}
+
+.aq :is(.co small, .rnd-setup, .rnd-sug) {
+  font-size: max(12px, calc(.86 * var(--card-reading)));
+}
+
+@media (pointer: coarse) {
+  .aq :is(.rnd-n, .rnd-x) .aqo { font-size: max(1rem, var(--card-reading)); }
+}
+
+:is(.aq, .plc) .cf {
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+:is(.aq, .plc) .cf > :is(.go2, .plct) { margin-left: auto; }
+.plct { flex-wrap: wrap; justify-content: flex-end; }
+:is(.aq, .pro, .pro-ff) .rnd-acts > button { white-space: normal; }
+:is(.pro, .pro-ff) .rnd-acts { min-width: 0; max-width: 100%; }
+.aq .rnd-clr { display: inline-grid; place-items: center; min-width: 28px; min-height: 28px; }
+
+.ub-body { --fs-ui: var(--card-reading); }

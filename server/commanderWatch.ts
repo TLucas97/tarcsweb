@@ -10,11 +10,11 @@ import { waitingText, type AskSettle } from './session/asks.ts';
 import { guard } from './session/util.ts';
 import { oneLine } from './text.ts';
 import { say } from './modelText.ts';
-import { APPROVAL_BATCH, APPROVAL_CHARS, approvalFits, approvalText, outcomeText, wakeText } from './commander.ts';
+import { APPROVAL_BATCH, APPROVAL_CHARS, approvalFits, approvalText, outcomeText, wakeText } from './sessionText.ts';
 import { destructive, type AskFacts } from './destructive.ts';
 import type { Session } from './session.ts';
 import type { GroupStore } from './groups.ts';
-import type { CmdrAgents, CmdrNote, CmdrRef, CmdrSide, CommanderRows, PinnedAsk, RelayEvent, RelayFrom, RelayedEvent, ServerEvent, SessionGroup, TimedEvent } from './protocol.ts';
+import type { CmdrAgents, CmdrNote, CmdrRef, PinnedAsk, RelayEvent, RelayFrom, RelayedEvent, ServerEvent, SessionGroup, TimedEvent } from './protocol.ts';
 import { mergeTimed } from './providerSwitch.ts';
 
 // Notes kept for the commander's conversation, oldest dropped first; a collapsed note names at most GROUP_MAX sessions.
@@ -22,13 +22,21 @@ const NOTES_MAX = 200;
 const GROUP_MAX = 50;
 // Pinned asks at most; past this, newer asks wait outside the stack until older ones are answered.
 const PINS_MAX = 100;
+
+export function pinPermissions(s: Session, pins: Map<string, PinnedAsk>, previous: Map<string, PinnedAsk>) {
+  for (const [id, a] of s.askCards) {
+    if (pins.size >= PINS_MAX) break;
+    if (!a.card) continue;
+    const key = s.id + ' ' + id;
+    const old = previous.get(key);
+    pins.set(key, old?.name === s.name ? old : { id: key, ask: { sessionId: s.id, id, ...a.card }, name: s.name, cwd: s.cwd, at: old?.at ?? Date.now() });
+  }
+}
 // Subagents per session row; the rest are only counted.
 const AGENTS_MAX = 12;
 // Relayed card events kept for the commander's conversation, the oldest of settled cards dropped first.
 const RELAYS_MAX = 100;
 const SAVE_MS = 2000;
-const NOTES_FILE = join(CACHE_DIR, 'commander-notes.json');
-const RELAYS_FILE = join(CACHE_DIR, 'commander-relays.json');
 const GROUP_RELAYS_FILE = join(CACHE_DIR, 'group-relays.json');
 const DELEGATIONS_FILE = join(CACHE_DIR, 'commander-delegations.json');
 // Bound startup allocation before JSON parsing, including all groups in one file.
@@ -144,17 +152,6 @@ function readDelegations(): Map<string, Map<string, Delegation>> {
   }
 }
 
-// Like the commander record, only the live server keeps notes on disk; test servers share the cache dir.
-function readNotes(): Stored[] {
-  if (!LIVE_SERVER) return [];
-  try {
-    const v = readStored(NOTES_FILE);
-    return Array.isArray(v) ? v.flatMap((x) => { const p = noteSchema.safeParse(x); return p.success ? [p.data] : []; }).slice(-NOTES_MAX) : [];
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') console.log('commander: unreadable notes; its conversation starts without them');
-    return [];
-  }
-}
 
 type Kept = RelayEvent & { at: number };
 
@@ -179,17 +176,6 @@ function restoreRelays(v: unknown): Kept[] {
   }
   const restored = [...list, ...[...open].map((id) => ({ type: 'cmdr-relay-end' as const, id, at: Date.now() }))];
   return Buffer.byteLength(JSON.stringify(restored)) > 60_000 ? restored.map((r) => boundedRelay(r, true)) : restored;
-}
-
-function readRelays(): Kept[] {
-  if (!LIVE_SERVER) return [];
-  try {
-    const v = readStored(RELAYS_FILE);
-    return restoreRelays(v);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') console.log('commander: unreadable relayed cards; its conversation starts without them');
-    return [];
-  }
 }
 
 function readGroupRelays(): Map<string, Kept[]> {
@@ -226,21 +212,18 @@ export type WatchHost = {
   parked: () => Iterable<Tab>;
   // The folders a session may write in: its own and its worktree.
   roots: (s: Session) => string[];
+  // Each pair as a scope like a group's (id "pair:<controller>"), and the one a session belongs to.
+  pairScopes?: () => Scope[];
+  pairScope?: (id: string) => Scope | undefined;
 };
+
+// What a group or a pair watch needs: who receives the cards and whose cards they are.
+export type Scope = { id: string; main: { id: string; savedId?: string | null }; children: { id: string }[] };
 
 // What the watch last saw of a session, so each change becomes one note.
 type Seen = { asks: Set<string>; ends: number; interrupted: boolean };
-// A pin under auto-approve: being checked, queued for the commander, with it since its turn-end count was turn (gen:
-// the switch's generation then), held by the checker, left by the commander, or returned when that turn ended without
-// an answer (it stays with the user, not sent again).
-type Review =
-  | { state: 'checking' | 'returned' } | { state: 'queued'; facts?: AskFacts } | { state: 'reviewing'; turn: number; gen: number }
-  | { state: 'held' | 'left'; why: string };
-export type CmdrDecision = 'allow' | 'deny' | 'leave';
-// The pins a voice call announces: under auto-approve only those back with the user.
-const withUser = (p: PinnedAsk) => !p.auto || p.auto === 'held' || p.auto === 'left';
-
-// Watches the other sessions for the commander: conversation notes, pinned asks, subagent rows and delegated work.
+// Relays the cards of group children and paired targets to their main or controller, with their delegated work.
+// The root watch keeps only the shared files; each group or pair scope gets a child watch.
 export class CommanderWatch {
   // One root per session manager, removed after its final write; groups share the root's files.
   private static roots = new Set<CommanderWatch>();
@@ -254,6 +237,8 @@ export class CommanderWatch {
   private relays: Kept[];
   // At most GroupStore's 500 groups; each keeps RELAYS_MAX settled events plus cards still waiting, like the commander.
   private groupWatches = new Map<string, CommanderWatch>();
+  // The latest scope per watch, one entry per entry of groupWatches.
+  private scopes = new Map<string, Scope>();
   private groupRelays: Map<string, Kept[]>;
   private group?: { rows: Kept[]; save: (rows: Kept[]) => void };
   // Relayed cards with no closing event yet, by "<sessionId>:<id>": an ask tool, an AskUserQuestion or plan card, or a visual.
@@ -275,19 +260,12 @@ export class CommanderWatch {
   private delegationScopes: Map<string, Map<string, Delegation>>; // Commander plus at most 500 groups.
   // Per open session: the panel revision last read, its row, and that row's JSON to tell a visible change from streaming.
   private agentRows = new Map<string, { rev: number; row: CmdrAgents | null; json: string }>();
-  // Auto-approve lives in memory only, so every start begins with it off. review has one entry per pin at most.
-  private auto = false;
-  private review = new Map<string, Review>();
-  // Bumped on every flip of the switch, so checks and answers begun before it are dropped.
-  private gen = 0;
-  // Set while a permission_answer call settles its ask, so settled() records the commander and its reason.
-  private answering: { key: string; reason: string } | null = null;
 
   constructor(host: WatchHost, group?: { rows: Kept[]; save: (rows: Kept[]) => void; delegated: Map<string, Delegation> }) {
     this.host = host;
     this.group = group;
-    this.notes = group ? [] : readNotes();
-    this.relays = group ? group.rows : readRelays();
+    this.notes = [];
+    this.relays = group?.rows ?? [];
     this.groupRelays = group ? new Map() : readGroupRelays();
     this.delegationScopes = group ? new Map() : readDelegations();
     this.delegated = group?.delegated ?? this.delegationScopes.get('commander') ?? new Map();
@@ -295,15 +273,18 @@ export class CommanderWatch {
     if (!group) CommanderWatch.roots.add(this);
   }
 
-  private forGroup(g: SessionGroup) {
+  private forGroup(g: Scope) {
+    this.scopes.set(g.id, g);
     let watch = this.groupWatches.get(g.id);
     if (!watch) {
       const delegated = this.delegationScopes.get(g.id) ?? new Map<string, Delegation>();
       this.delegationScopes.set(g.id, delegated);
+      // A pair's targets change over time, so the members are read from the latest scope.
+      const now = () => this.scopes.get(g.id) ?? g;
       watch = new CommanderWatch({
-        live: () => this.host.session?.(g.main.id), exists: () => true,
-        sessions: () => g.children.flatMap((m) => this.host.session?.(m.id) ?? []),
-        parked: () => g.children.flatMap((m) => this.host.parkedSession?.(m.id) ?? []), roots: this.host.roots, log: () => {},
+        live: () => this.host.session?.(now().main.id), exists: () => true,
+        sessions: () => now().children.flatMap((m) => this.host.session?.(m.id) ?? []),
+        parked: () => now().children.flatMap((m) => this.host.parkedSession?.(m.id) ?? []), roots: this.host.roots, log: () => {},
       }, { rows: this.groupRelays.get(g.id) ?? [], delegated, save: (rows) => { this.groupRelays.set(g.id, rows); this.save(); } });
       this.groupWatches.set(g.id, watch);
     }
@@ -316,12 +297,16 @@ export class CommanderWatch {
       const main = this.host.session?.(g.main.id) ?? this.host.parkedSession?.(g.main.id);
       const child = this.host.session?.(id) ?? this.host.parkedSession?.(id);
       if ((main?.accountId ?? 'main') !== (child?.accountId ?? 'main')) return undefined;
+      return g.main.id !== id && g.main.savedId !== id ? this.forGroup(g) : undefined;
     }
-    return g && g.main.id !== id && g.main.savedId !== id ? this.forGroup(g) : undefined;
+    // A pair relays its targets' cards to the controller, other accounts included.
+    const p = this.host.pairScope?.(id);
+    return p && p.main.id !== id ? this.forGroup(p) : undefined;
   }
 
   delegateGroup(target: Session) { this.parentOf(target.id)?.delegate(target); }
 
+  // Groups only: a pair's pins already show in its pair rows.
   groupPins(id: string): PinnedAsk[] {
     const g = this.host.groups?.of(id);
     return g && g.main.id === id ? [...this.forGroup(g).pins.values()] : [];
@@ -329,18 +314,21 @@ export class CommanderWatch {
 
   withGroupRelays(events: TimedEvent[], s: Session, savedId: string) {
     const g = this.host.groups?.of(s.id) ?? this.host.groups?.of(savedId);
-    return g && (g.main.id === s.id || g.main.savedId === savedId) ? this.forGroup(g).withNotes(events, s) : events;
+    if (g) return g.main.id === s.id || g.main.savedId === savedId ? this.forGroup(g).withNotes(events, s) : events;
+    const p = this.host.pairScope?.(s.id);
+    return p && p.main.id === s.id ? this.forGroup(p).withNotes(events, s) : events;
   }
 
   // Runs on every roster change; one pass over the sessions.
   tick() {
     if (this.stopped) return;
     if (this.host.groups) {
-      const groups = this.host.groups.list();
+      const groups: Scope[] = [...this.host.groups.list(), ...this.host.pairScopes?.() ?? []];
       const ids = new Set(groups.map((g) => g.id));
       for (const [id, watch] of this.groupWatches) if (!ids.has(id)) {
         if (watch.wakeTimer) clearTimeout(watch.wakeTimer);
         this.groupWatches.delete(id);
+        this.scopes.delete(id);
       }
       for (const id of this.groupRelays.keys()) if (!ids.has(id)) { this.groupRelays.delete(id); this.save(); }
       for (const id of this.delegationScopes.keys()) if (id !== 'commander' && !ids.has(id)) { this.delegationScopes.delete(id); this.save(); }
@@ -352,8 +340,6 @@ export class CommanderWatch {
       if (this.host.on?.() === false) this.dropPending();
       else this.wakes(new Map([...this.host.sessions()].map((s) => [s.id, s])));
       this.agentRows.clear();
-      this.auto = false;
-      this.review.clear();
       this.watching = false;
       return;
     }
@@ -381,12 +367,7 @@ export class CommanderWatch {
       }
       if (interrupted && !prev?.interrupted && (prev || !this.named(s.id, s.lastActive))) this.note('failed', ref(INTERRUPTED));
       this.seen.set(s.id, { asks: new Set(s.askCards.keys()), ends: s.ends, interrupted });
-      for (const [id, a] of s.askCards) {
-        if (!a.card || pins.size >= PINS_MAX) continue;
-        const key = `${s.id} ${id}`;
-        const old = this.pins.get(key);
-        pins.set(key, old?.name === s.name ? old : { id: key, ask: { sessionId: s.id, id, ...a.card }, name: s.name, cwd: s.cwd, at: old?.at ?? Date.now() });
-      }
+      pinPermissions(s, pins, this.pins);
     }
     for (const t of this.host.parked()) {
       ids.add(t.id);
@@ -398,120 +379,7 @@ export class CommanderWatch {
     for (const id of this.seen.keys()) if (!ids.has(id)) this.seen.delete(id);
     for (const id of this.agentRows.keys()) if (!open.has(id)) this.agentRows.delete(id);
     this.pins = new Map([...pins].sort(([, a], [, b]) => a.at - b.at));
-    for (const k of this.review.keys()) if (!this.pins.has(k)) this.review.delete(k);
     this.wakes(open);
-    if (!this.group) {
-      this.offer(open);
-      this.host.live()?.commanderCallAsks(this.flagged().filter(withUser));
-    }
-  }
-
-  // Off stops hand-offs at once and clears every mark; on checks every pin again, those pinned before included.
-  setAutoApprove(on: boolean) {
-    this.auto = on;
-    this.gen++;
-    this.review.clear();
-  }
-
-  // Under auto-approve: each new pin goes through the checker (async, it may read the disk), and those that pass reach
-  // the commander in one message once its turn is over. An ask whose turn ended unanswered stays with the user.
-  private offer(open: Map<string, Session>) {
-    const live = this.host.live();
-    if (!live) this.auto = false;
-    if (!this.auto || !live) return;
-    const idle = !live.turnRunning;
-    for (const [key, p] of this.pins) {
-      const r = this.review.get(key);
-      if (r?.state === 'reviewing' && idle && live.ends > r.turn) this.review.set(key, { state: 'returned' });
-      if (r) continue;
-      this.review.set(key, { state: 'checking' });
-      const gen = this.gen;
-      const s = open.get(p.ask.sessionId);
-      const facts = s?.askCards.get(p.ask.id)?.facts;
-      const done = (why: string | null) => {
-        if (this.gen !== gen || this.review.get(key)?.state !== 'checking') return;
-        this.review.set(key, why ? { state: 'held', why } : { state: 'queued', facts });
-        this.dispatch();
-        this.changed();
-      };
-      const check = async () => {
-        if (!s) return 'Its session is not open';
-        return (await destructive(facts, this.host.roots(s))) ?? (approvalFits(p, facts) ? null : 'Too long to show the commander in full');
-      };
-      void check().then(done, (err: Error) => done(`Could not be checked: ${err.message}`));
-    }
-    this.dispatch();
-  }
-
-  // Sends the queued asks while the commander is idle, within APPROVAL_BATCH asks and APPROVAL_CHARS characters.
-  private dispatch() {
-    const live = this.host.live();
-    if (!this.auto || !live || live.turnRunning) return;
-    const batch: { pin: PinnedAsk; facts?: AskFacts }[] = [];
-    let size = 0;
-    for (const [key, r] of this.review) {
-      const pin = this.pins.get(key);
-      if (r.state !== 'queued' || !pin) continue;
-      size += approvalText([{ pin, facts: r.facts }]).length;
-      if (batch.length && (batch.length >= APPROVAL_BATCH || size > APPROVAL_CHARS)) break;
-      batch.push({ pin, facts: r.facts });
-    }
-    if (!batch.length) return;
-    for (const { pin } of batch) this.review.set(pin.id, { state: 'reviewing', turn: live.ends, gen: this.gen });
-    live.send(approvalText(batch), [], [], [], false, undefined, undefined, [], { sessionId: batch[0].pin.ask.sessionId, role: 'approval', actor: 'agent' });
-  }
-
-  // permission_answer. Only an ask handed to the commander in this generation of the switch, during the turn that
-  // followed, can be answered; the checker runs again here, whatever the earlier check said. Allow and deny take the
-  // user's buttons' path, never "always allow".
-  async answer(s: Session | undefined, askId: string, decision: CmdrDecision, reason: string) {
-    const key = `${s?.id} ${askId}`;
-    const gen = this.gen;
-    const ready = () => {
-      if (!this.auto || this.gen !== gen) throw new Error(say('Auto-approve is off or was switched since, so the user answers this ask. Do not answer it.', 'A aprovação automática está desligada ou foi trocada desde então, então quem responde a este pedido é o usuário. Não responda.'));
-      const a = s?.askCards.get(askId);
-      if (!s || !a?.card || !this.pins.has(key)) throw new Error(say('That ask is no longer waiting: the user or its session settled it.', 'Esse pedido não está mais esperando: o usuário ou a sessão dele o resolveu.'));
-      const r = this.review.get(key);
-      if (r?.state !== 'reviewing' || r.gen !== gen) throw new Error(say('That ask was not handed to you in this turn, so it stays with the user.', 'Esse pedido não foi entregue a você neste turno, então fica com o usuário.'));
-      return { s, a };
-    };
-    const { a } = ready();
-    const why = await destructive(a.facts, this.host.roots(s!));
-    ready();
-    if (why) {
-      this.mark(key, { state: 'held', why });
-      throw new Error(`${why}. ${say('It stays with the user.', 'Ele fica com o usuário.')}`);
-    }
-    if (decision === 'leave') {
-      this.mark(key, { state: 'left', why: reason });
-      return say('Left with the user; its pin shows your reason.', 'Deixado com o usuário; o pin dele mostra o seu motivo.');
-    }
-    this.answering = { key, reason };
-    s!.answerPermission(askId, decision === 'allow', decision === 'deny' ? { feedback: `${say('Denied by the commander session under auto-approve', 'Negado pela sessão comandante, na aprovação automática')}: ${reason}` } : undefined);
-    this.answering = null;
-    if (s!.askCards.has(askId)) throw new Error(say('That ask is no longer waiting.', 'Esse pedido não está mais esperando.'));
-    return decision === 'allow' ? say('Allowed.', 'Permitido.') : say('Denied; the session was told your reason.', 'Negado; a sessão foi informada do seu motivo.');
-  }
-
-  private mark(key: string, r: Review) {
-    this.review.set(key, r);
-    this.changed();
-  }
-
-  // A mark moved outside a tick: the commander's map and any voice call on it follow.
-  private changed() {
-    const live = this.host.live();
-    live?.commanderCallAsks(this.flagged().filter(withUser));
-    live?.mapChanged();
-  }
-
-  // Pins with their auto-approve state; checking and queued both read as queued.
-  private flagged(): PinnedAsk[] {
-    return [...this.pins.values()].map((p) => {
-      const r = this.review.get(p.id);
-      if (!r || r.state === 'returned') return p;
-      return { ...p, auto: r.state === 'checking' ? 'queued' : r.state, ...('why' in r ? { why: r.why } : {}) };
-    });
   }
 
   // A restart's cut already noted after the session was last active, in this run or before the restart; by each
@@ -542,7 +410,7 @@ export class CommanderWatch {
   // Every event another session logs passes here; the ones that make a relayed card go into the commander's conversation.
   relay(s: Session, e: ServerEvent) {
     if (this.stopped) return;
-    if (s.kind === 'commander' || e.type === 'cmdr-relay' || e.type === 'cmdr-relay-end') return;
+    if (e.type === 'cmdr-relay' || e.type === 'cmdr-relay-end') return;
     this.parentOf(s.id)?.relay(s, e);
     if (!this.group && s.accountId !== 'main') return;
     const key = 'id' in e ? `${s.id}:${e.id}` : '';
@@ -633,25 +501,7 @@ export class CommanderWatch {
     }
     const key = `${sessionId} ${askId}`;
     const pin = this.pins.get(key);
-    if (!pin) return;
-    this.pins.delete(key);
-    this.review.delete(key);
-    if (this.group) return;
-    const by = this.answering?.key === key ? this.answering : null;
-    const { tool, command, summary } = pin.ask;
-    // A phone answer reaches this side only as a cancel, so its decision is not known here.
-    this.put({
-      id: `cmdr:${randomUUID()}`, at: Date.now(),
-      note: {
-        kind: 'answered', ref: { sessionId, name: pin.name, text: '', at: Date.now() }, allow: how === 'phone' ? null : allow, by: by ? 'commander' : how === 'answered' ? 'you' : how,
-        tool, command: oneLine(command ?? summary, 300), ...(by ? { reason: oneLine(by.reason, 300) } : {}),
-      },
-    });
-  }
-
-  // The commander moved to the other provider: one divider row stays at that point of its conversation.
-  handoff(from: CmdrSide, to: CmdrSide) {
-    this.put({ id: `cmdr:${randomUUID()}`, at: Date.now(), note: { kind: 'handoff', from, to } });
+    if (pin) this.pins.delete(key);
   }
 
   // A session is closing: its asks abort after the next tick has dropped their pins, so each is recorded now.
@@ -759,7 +609,6 @@ export class CommanderWatch {
       const live = this.host.live();
       if (d.notice && !this.group && live && !live.isClosed) {
         live.send(d.notice, [], [], [], false, undefined, undefined, [], { sessionId: id, role: 'delegated', actor: 'agent' });
-        live.commanderCallReport(d.notice);
         delete d.notice;
         this.save();
       }
@@ -790,17 +639,6 @@ export class CommanderWatch {
     const json = JSON.stringify(row);
     this.agentRows.set(s.id, { rev: s.panelRev, row: json === c?.json ? c.row : row, json });
     return json !== c?.json;
-  }
-
-  // Only the commander's map asks, and only while someone views it.
-  rows(): CommanderRows & { auto: boolean } {
-    const agents: CmdrAgents[] = [];
-    for (const s of this.host.sessions()) {
-      this.agentsMoved(s);
-      const row = this.agentRows.get(s.id)?.row;
-      if (row) agents.push(row);
-    }
-    return { asks: this.flagged(), agents, auto: this.auto };
   }
 
   // Seeded history with the stored notes and relayed cards placed by time, so they keep their spot after a reopen or a
@@ -846,7 +684,7 @@ export class CommanderWatch {
     if (this.group || !LIVE_SERVER) return;
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = null;
-    const batch: [string, string][] = [[NOTES_FILE, JSON.stringify(this.notes)], [RELAYS_FILE, JSON.stringify(this.relays)], [GROUP_RELAYS_FILE, JSON.stringify([...this.groupRelays].map(([id, rows]) => ({ id, rows })))], [DELEGATIONS_FILE, JSON.stringify([...this.delegationScopes].map(([scope, rows]) => ({ scope, rows: [...rows.values()] })))]];
+    const batch: [string, string][] = [[GROUP_RELAYS_FILE, JSON.stringify([...this.groupRelays].map(([id, rows]) => ({ id, rows })))], [DELEGATIONS_FILE, JSON.stringify([...this.delegationScopes].map(([scope, rows]) => ({ scope, rows: [...rows.values()] })))]];
     this.writing = this.writing.then(async () => {
       await mkdir(CACHE_DIR, { recursive: true });
       for (const [file, text] of batch) {

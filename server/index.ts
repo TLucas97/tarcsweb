@@ -4,6 +4,8 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import { SessionManager, tabDefaults } from './sessions.ts';
+import * as metrics from './metrics/store.ts';
+import { fileIssue } from './metrics/issues.ts';
 import { CommanderWatch } from './commanderWatch.ts';
 import { findDirs, listDirs } from './dirs.ts';
 import { pruneImages, saveTab, serveFile } from './files.ts';
@@ -24,6 +26,7 @@ import { codexAccount } from './codex/account.ts';
 import { opencodeAccount } from './opencode/account.ts';
 import { opencodeServer } from './opencode/server.ts';
 import { stt } from './stt.ts';
+import { draftCaptions } from './content/captions.ts';
 import { callCodex, calls } from './voiceCall.ts';
 import { callVoices, unknownCallVoice } from './callVoices.ts';
 import { codexVoice } from './voiceCodex.ts';
@@ -42,10 +45,16 @@ import { serveTools, setToolBase } from './mcpHost.ts';
 import { setPageTheme, stopHelper } from './modTools.ts';
 import { PEEK_MAX, liteEvent, peekTail } from './peek.ts';
 import { PRACTICE_TOPIC_ID, codexInstalled, probeCodex } from './appTools.ts';
+import { bindContent } from './content/tools.ts';
+import { answerJob, cancelJob, configure, currentJobs, initContent, providerViews } from './content/jobs.ts';
+import { answerReview, reviewAnswer } from './content/reviews.ts';
+import { projectOf } from './content/paths.ts';
+import { addNote, assets } from './content/store.ts';
 import { OWNED_ENV, terminal } from './terminal.ts';
 import { hooksView, previewHooks, setHooks } from './terminalInstall.ts';
 import { folderOpen } from './folderOpen.ts';
 import { openSurface, openTab } from './appWindow.ts';
+import { openLocal } from './openLocal.ts';
 import { engineReady, onEngineOpened, switchEngine } from './engines.ts';
 import { IN_TAURI, serveShell, shellAuthorized, watchShellParent } from './shell.ts';
 import { findUserChrome } from './userChrome.ts';
@@ -131,6 +140,16 @@ const http = createServer((req, res) => {
 });
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 40 << 20 });
+function broadcastContent(message: ServerMessage) {
+  const json = JSON.stringify(message);
+  for (const client of wss.clients) sendRaw(client, json);
+}
+const incidentReaders = new Set<WebSocket>(); // One per subscribed socket, removed on close.
+metrics.watchIncidents(items => {
+  if (!incidentReaders.size) return;
+  const json = JSON.stringify({ type: 'incidents', items } satisfies ServerMessage);
+  for (const ws of incidentReaders) sendRaw(ws, json);
+});
 
 // This socket drives a coding agent, so only the local web UI may open it.
 http.on('upgrade', (req, socket, head) => {
@@ -216,7 +235,7 @@ function groupsMessage() {
 }
 function rosterMessage() {
   if (rosterJson === null) {
-    rosterJson = JSON.stringify({ type: 'sessions', open: manager.roster(), commander: config.commander } satisfies ServerMessage);
+    rosterJson = JSON.stringify({ type: 'sessions', open: manager.roster() } satisfies ServerMessage);
     queueMicrotask(() => (rosterJson = null));
   }
   return rosterJson;
@@ -292,6 +311,9 @@ const validModel = (model: unknown, effort: unknown) => {
   return p === 'claude' ? EFFORTS.includes(effort as never) : CODEX_MODEL.test(model) && CODEX_EFFORTS.includes(effort as never);
 };
 const validSettings = (m: Record<string, unknown>) => MODES.includes(m.mode as never) && validModel(m.model, m.effort);
+const pairSettings = (open: Record<string, unknown>) => open && typeof open.folder === 'string' && open.folder.length <= 4096
+  && short(open.model, 150) && short(open.effort, 32) && typeof open.worktree === 'boolean'
+  && (open.account === undefined || short(open.account, 36));
 const validSpeed = (v: unknown) => v === undefined || v === 'standard' || v === 'fast';
 
 // A question's answers, or how a plan ends; a plan can never approve back into plan mode.
@@ -375,6 +397,22 @@ function parse(raw: string, helperControls: boolean): ClientMessage | null {
         return Array.isArray(m.ids) && m.ids.length <= PEEK_MAX && m.ids.every(str) ? m : null;
       case 'ping':
         return m;
+      case 'pair-set':
+        return str(m.sessionId) && Array.isArray(m.targets) && m.targets.length <= 100 && m.targets.every((t: unknown) => short(t, 200)) && new Set(m.targets).size === m.targets.length ? m : null;
+      case 'pair-send':
+        return str(m.sessionId) && short(m.id, 200) && short(m.text, 16000) && !!m.text.trim() ? m : null;
+      case 'pair-retarget':
+        return str(m.sessionId) && short(m.id, 200) && (m.target === undefined ? pairSettings(m.open) : short(m.target, 200) && m.open === undefined) ? m : null;
+      case 'pair-open-request':
+        return str(m.sessionId) && pairSettings(m.open) && typeof m.text === 'string' && m.text.length <= 16000 ? m : null;
+      case 'pair-autopilot':
+        return str(m.sessionId) && typeof m.on === 'boolean' ? m : null;
+      case 'pair-discard':
+        return str(m.sessionId) && short(m.id, 200) ? m : null;
+      case 'pair-direct':
+        return str(m.sessionId) && short(m.target, 200) && typeof m.direct === 'boolean' ? m : null;
+      case 'pair-auto':
+        return str(m.sessionId) && short(m.target, 200) && typeof m.on === 'boolean' ? m : null;
       case 'group-open':
         return str(m.sessionId) && short(m.folder, 4096) && !!m.folder.trim() && short(m.instruction, 16000) && !!m.instruction.trim() && (m.handoff === undefined || (short(m.handoff, 16000) && !!m.handoff.trim()))
           && typeof m.worktree === 'boolean' && (m.model === undefined || validModel(m.model, m.effort)) ? m : null;
@@ -453,21 +491,12 @@ function parse(raw: string, helperControls: boolean): ClientMessage | null {
       case 'list-past':
         return m.fresh === undefined || typeof m.fresh === 'boolean' ? m : null;
       case 'open':
+        if (m.account !== undefined && m.account !== 'main') return null;
         return validSpeed(m.speed) && validSpeed(m.codexAgentSpeed) && str(m.cwd) && (m.model === '' ? MODES.includes(m.mode) && CODEX_EFFORTS.includes(m.effort) : m.model === undefined && m.effort === undefined ? m.mode === undefined || MODES.includes(m.mode) : validSettings(m)) ? m : null;
       case 'request-session':
         return str(m.sessionId) && short(m.folder, 4096) && !!m.folder.trim() && short(m.instruction, 16000) && !!m.instruction.trim() ? m : null;
       case 'resume':
         return str(m.id) && (m.widget === undefined || m.widget === true) ? m : null;
-      case 'commander-open':
-        return validSpeed(m.speed) && validSpeed(m.codexAgentSpeed) && (m.model === undefined && m.effort === undefined || (m.model === '' ? CODEX_EFFORTS.includes(m.effort) : validModel(m.model, m.effort))) ? m : null;
-      case 'commander-consult':
-        return str(m.sessionId) && short(m.id, 400) ? m : null;
-      case 'commander-auto':
-        return typeof m.on === 'boolean' ? m : null;
-      case 'commander-log-read':
-        return m;
-      case 'commander-power':
-        return typeof m.on === 'boolean' ? m : null;
       case 'set-mode':
         return str(m.sessionId) && MODES.includes(m.mode) && (m.req === undefined || short(m.req, 100)) ? m : null;
       case 'set-mcp': {
@@ -489,7 +518,7 @@ function parse(raw: string, helperControls: boolean): ClientMessage | null {
       case 'set-advisor':
         return str(m.sessionId) && typeof m.on === 'boolean' && (m.req === undefined || short(m.req, 100)) ? m : null;
       case 'close':
-        return str(m.sessionId) ? m : null;
+        return str(m.sessionId) && (m.unpair === undefined || typeof m.unpair === 'boolean') ? m : null;
       case 'rename':
         return str(m.id) && short(m.title, 200) && m.title.trim() ? m : null;
       case 'retitle':
@@ -498,8 +527,6 @@ function parse(raw: string, helperControls: boolean): ClientMessage | null {
         return str(m.id) && typeof m.archived === 'boolean' ? m : null;
       case 'delete':
         return str(m.id) && (m.worktree === undefined || m.worktree === true) ? m : null;
-      case 'branch':
-        return str(m.sessionId) && short(m.item, 400) && (m.worktree === undefined || m.worktree === true) ? m : null;
       case 'continue-in-worktree':
         return str(m.sessionId) && short(m.viewRoot, 4096) && m.viewRoot ? m : null;
       case 'list-dirs':
@@ -557,6 +584,24 @@ function parse(raw: string, helperControls: boolean): ClientMessage | null {
         return str(m.sessionId) && short(m.id, 200) && VISUAL_WHERE.includes(m.where) && typeof m.remember === 'boolean'
           && (m.figure === undefined || typeof m.figure === 'boolean') && (m.skipped === undefined || m.skipped === true) ? m : null;
       // Files are checked by the handler, so a refused answer gets a reply instead of silence.
+      case 'content-providers-load':
+        return m;
+      case 'content-provider-set':
+        return short(m.id, 200) && short(m.provider, 80) && (m.key == null || short(m.key, 8192))
+          && (m.capMicroUsd === undefined || Number.isSafeInteger(m.capMicroUsd) && m.capMicroUsd >= 0) ? m : null;
+      case 'content-assets-load':
+        return short(m.folder, 4096) ? m : null;
+      case 'content-asset-note':
+        return short(m.project, 100) && short(m.assetId, 200) && short(m.text, 4000)
+          && (m.revision === undefined || Number.isSafeInteger(m.revision) && m.revision > 0) ? m : null;
+      case 'content-job-answer':
+        return short(m.jobId, 200) && typeof m.approve === 'boolean' ? m : null;
+      case 'content-job-cancel':
+        return short(m.jobId, 200) ? m : null;
+      case 'review-answer':
+        if (!str(m.sessionId) || !short(m.id, 400)) return null;
+        if (m.answer === undefined) return m;
+        return { ...m, answer: reviewAnswer.parse(m.answer) };
       case 'upload-answer':
         return str(m.sessionId) && short(m.id, 200) && (m.files === undefined || Array.isArray(m.files)) ? m : null;
       case 'unqueue':
@@ -566,6 +611,20 @@ function parse(raw: string, helperControls: boolean): ClientMessage | null {
         return str(m.sessionId) && short(m.id, 200) ? m : null;
       case 'changes-load':
         return str(m.sessionId) && short(m.id, 400) && short(m.path, 4096) ? m : null;
+      case 'metrics-load':
+        return short(m.sessionId, 200) ? m : null;
+      case 'incidents-load':
+        return m;
+      case 'metrics-compare-load':
+        return m.weeks === undefined || Number.isInteger(m.weeks) ? m : null;
+      case 'incident-file':
+        return short(m.id, 200) && short(m.req, 200) && (m.context === undefined || short(m.context, 4000)) ? m : null;
+      case 'metrics-dismiss':
+        return ['incident', 'turn', 'week'].includes(m.scope) && short(m.id, 400) && (m.sessionId === undefined || short(m.sessionId, 200))
+          && (m.weeks === undefined || Number.isInteger(m.weeks)) ? m : null;
+      case 'metrics-clear':
+        return ['incidents', 'turns', 'weeks'].includes(m.scope) && (m.sessionId === undefined || short(m.sessionId, 200))
+          && (m.weeks === undefined || Number.isInteger(m.weeks)) ? m : null;
       case 'gh-load':
         return str(m.sessionId) && (m.fresh === undefined || typeof m.fresh === 'boolean') ? m : null;
       case 'gh-list':
@@ -670,6 +729,8 @@ function parse(raw: string, helperControls: boolean): ClientMessage | null {
         return m.accountId === undefined || short(m.accountId, 36) ? m : null;
       case 'codex-login-start':
         return m.flow === 'browser' || m.flow === 'device' ? m : null;
+      case 'captions-draft':
+        return short(m.path, 4096) ? m : null;
       case 'stt-start':
       case 'stt-stop':
       case 'stt-cancel':
@@ -706,7 +767,9 @@ function parse(raw: string, helperControls: boolean): ClientMessage | null {
       case 'update':
         return short(m.tag, 64) ? m : null;
       case 'open-surface':
-        return IN_TAURI && short(m.id, 100) && ['desktop', 'chrome-app', 'chrome-tab'].includes(m.mode) && (m.path === undefined || short(m.path, 4096)) ? m : null;
+        // Native opens from any client (the "Open in the Rust app" button) without changing the saved engine.
+        return short(m.id, 100) && (m.mode === 'native' || IN_TAURI && ['desktop', 'chrome-app', 'chrome-tab'].includes(m.mode))
+          && (m.path === undefined || short(m.path, 4096)) ? m : null;
       // The patch itself is checked when handled, so a bad value gets its reason back.
       case 'settings-set':
         return short(m.id, 64) && m.patch && typeof m.patch === 'object' ? m : null;
@@ -727,6 +790,8 @@ function parse(raw: string, helperControls: boolean): ClientMessage | null {
         return short(m.title, 400) ? m : null;
       case 'open-url':
         return short(m.url, 8192) && /^https?:\/\//i.test(m.url) && URL.canParse(m.url) ? m : null;
+      case 'open-local':
+        return short(m.sessionId, 100) && short(m.path, 4096) && !m.path.includes('\0') ? m : null;
       case 'open-html':
         return short(m.html, TAB_HTML_MAX) && typeof m.title === 'string' && m.title.length <= 400 ? m : null;
       case 'ui-press':
@@ -791,6 +856,7 @@ wss.on('connection', (ws, req) => {
   }
   // A page that reconnects mid-quit shows the stopped screen too.
   if (quitting) sendTo(ws, { type: 'quitting' });
+  for (const job of currentJobs()) sendTo(ws, { type: 'content-job', job: { ...job } });
   let unsubscribe: (() => void) | null = null;
   const seat = folderOpen.join((m) => sendTo(ws, m));
   voices.set(ws, 0);
@@ -937,10 +1003,38 @@ wss.on('connection', (ws, req) => {
       case 'group-open':
         try {
           await manager.wake(msg.sessionId);
-          await manager.openSeeded(msg.sessionId, { ...msg, subsession: true }, undefined, 'user');
+          // The dialog opens a paired session now; sub-sessions remain only for existing groups.
+          await manager.openSeeded(msg.sessionId, { ...msg, pair: true, account: undefined }, undefined, 'user');
         } catch (err) {
-          sendTo(ws, { type: 'notice', message: tr('Can\'t open the sub-session: {error}', { error: errText(err) }) });
+          sendTo(ws, { type: 'notice', message: tr('Can\'t open the paired session: {error}', { error: errText(err) }) });
         }
+        return;
+      case 'pair-set': {
+        let error: string | null = null;
+        try { await manager.pairs.set(msg.sessionId, msg.targets); } catch (err) { error = errText(err); }
+        sendTo(ws, { type: 'pair-set', sessionId: msg.sessionId, error });
+        return;
+      }
+      case 'pair-direct':
+        try { manager.pairs.setDirect(msg.sessionId, msg.target, msg.direct); } catch (err) { sendTo(ws, { type: 'notice', message: errText(err) }); }
+        return;
+      case 'pair-auto':
+        try { manager.pairs.setAuto(msg.sessionId, msg.target, msg.on); } catch (err) { sendTo(ws, { type: 'notice', message: errText(err) }); }
+        return;
+      case 'pair-send':
+        await manager.pairs.send(msg.sessionId, msg.id, msg.text);
+        return;
+      case 'pair-retarget':
+      case 'pair-open-request':
+      case 'pair-autopilot':
+        try {
+          if (msg.type === 'pair-retarget') await manager.pairs.retarget(msg.sessionId, msg.id, msg.target, msg.open);
+          else if (msg.type === 'pair-open-request') await manager.pairs.requestOpen(msg.sessionId, msg.open, msg.text);
+          else await manager.pairs.setAutopilot(msg.sessionId, msg.on);
+        } catch (err) { sendTo(ws, { type: 'notice', message: errText(err) }); }
+        return;
+      case 'pair-discard':
+        manager.pairs.discard(msg.sessionId, msg.id);
         return;
       case 'group-message':
         await manager.groupMessage(msg.sessionId, msg.target, msg.text, 'user');
@@ -1186,7 +1280,8 @@ wss.on('connection', (ws, req) => {
       case 'mcp-auth':
       case 'mcp-reconnect': {
         const s = manager.get(msg.sessionId);
-        if (!s) return;
+        // Always answer, or the row would wait forever.
+        if (!s) return sendTo(ws, { type: 'mcp-auth', sessionId: msg.sessionId, server: msg.server, ...(msg.type === 'mcp-reconnect' ? { checked: true as const } : {}), error: tr('That session is not open.') });
         const reply = msg.type === 'mcp-auth' ? await s.mcpAuth(msg.server) : await s.mcpReconnect(msg.server);
         sendTo(ws, { type: 'mcp-auth', sessionId: s.id, server: msg.server, ...reply });
         return;
@@ -1208,14 +1303,6 @@ wss.on('connection', (ws, req) => {
         }
         return;
       // The asking client moves to the new tab; the source tab is untouched.
-      case 'branch':
-        try {
-          const s = await manager.branch(msg.sessionId, msg.item, !!msg.worktree);
-          sendTo(ws, { type: 'opened', sessionId: s.id });
-        } catch (err) {
-          sendTo(ws, { type: 'notice', message: tr('Can\'t branch: {error}', { error: errText(err) }) });
-        }
-        return;
       case 'continue-in-worktree':
         try {
           const s = await manager.continueInWorktree(msg.sessionId, msg.viewRoot);
@@ -1268,6 +1355,27 @@ wss.on('connection', (ws, req) => {
       case 'visual-mode-answer':
         manager.get(msg.sessionId)?.answerChoice(msg.id, msg.skipped ? { where: msg.where, remember: false, skipped: true } : { where: msg.where, remember: msg.remember, ...(msg.figure !== undefined ? { figure: msg.figure } : {}) });
         return;
+      case 'content-providers-load':
+        return sendTo(ws, { type: 'content-providers', providers: await providerViews(true) });
+      case 'content-provider-set': {
+        const error = await configure(msg.provider, msg.key, msg.capMicroUsd);
+        return sendTo(ws, { type: 'content-providers', providers: await providerViews(true), reply: { id: msg.id, error } });
+      }
+      case 'content-assets-load': {
+        const project = projectOf(msg.folder);
+        return sendTo(ws, { type: 'content-assets', folder: msg.folder, project, assets: await assets(project) });
+      }
+      case 'content-asset-note': {
+        const [asset] = await addNote(msg.project, msg.assetId, msg.text, msg.revision);
+        return broadcastContent({ type: 'content-asset', asset });
+      }
+      case 'content-job-answer':
+        return answerJob(msg.jobId, msg.approve);
+      case 'content-job-cancel':
+        return cancelJob(msg.jobId);
+      case 'review-answer':
+        if (answerReview(msg.sessionId, msg.id, msg.answer) === false) sendTo(ws, { type: 'notice', message: tr('Could not submit this review.') });
+        return;
       case 'upload-answer': {
         const files = msg.files ?? [];
         // The ask stays open, so the user can fix the pick or cancel.
@@ -1283,7 +1391,7 @@ wss.on('connection', (ws, req) => {
         manager.get(msg.sessionId)?.stopImage(msg.id);
         return;
       case 'replay-load': {
-        // A card relayed into the commander can outlive its session being open; it then says so instead of loading forever.
+        // A card relayed into a group main or controller can outlive its session being open; it then says so instead of loading forever.
         const info = (await manager.get(msg.sessionId)?.replay(msg.id)) ?? { title: tr('Replay'), pages: [], error: tr('This replay is not available while its session is not open') };
         sendTo(ws, { type: 'replay', sessionId: msg.sessionId, id: msg.id, ...info });
         return;
@@ -1291,6 +1399,25 @@ wss.on('connection', (ws, req) => {
       case 'changes-load': {
         const s = manager.get(msg.sessionId);
         if (s) sendTo(ws, { type: 'changes-detail', sessionId: msg.sessionId, id: msg.id, path: msg.path, diff: await s.changeDetail(msg.id, msg.path) });
+        return;
+      }
+      case 'metrics-load':
+        return sendTo(ws, { type: 'metrics-turns', sessionId: msg.sessionId, turns: await metrics.turns(msg.sessionId) });
+      case 'incidents-load':
+        incidentReaders.add(ws);
+        return sendTo(ws, { type: 'incidents', items: await metrics.incidents() });
+      case 'metrics-compare-load':
+        return sendTo(ws, { type: 'metrics-compare', ...await metrics.comparison(Math.min(26, Math.max(1, msg.weeks ?? 8))) });
+      case 'incident-file':
+        return sendTo(ws, await fileIssue(msg));
+      // Incidents go back to every reader through the watcher; turns and weeks answer this client with the fresh view.
+      case 'metrics-dismiss':
+      case 'metrics-clear': {
+        const scope = msg.scope === 'incident' || msg.scope === 'incidents' ? 'incidents' : msg.scope === 'turn' || msg.scope === 'turns' ? 'turns' : 'weeks';
+        if (msg.type === 'metrics-dismiss') await metrics.dismiss(msg.scope, msg.id, msg.sessionId);
+        else await metrics.clear(msg.scope, msg.sessionId);
+        if (scope === 'turns' && msg.sessionId) sendTo(ws, { type: 'metrics-turns', sessionId: msg.sessionId, turns: await metrics.turns(msg.sessionId) });
+        if (scope === 'weeks') sendTo(ws, { type: 'metrics-compare', ...await metrics.comparison(Math.min(26, Math.max(1, msg.weeks ?? 8))) });
         return;
       }
       case 'gh-load': {
@@ -1434,6 +1561,9 @@ wss.on('connection', (ws, req) => {
         if (Date.now() - lastClientDiagAt < 10_000) return;
         lastClientDiagAt = Date.now();
         console.log(`[client-diag] ${JSON.stringify({ scope: msg.scope, events: msg.events })}`);
+        return;
+      case 'captions-draft':
+        void draftCaptions(msg.path).then((reply) => sendTo(ws, reply));
         return;
       case 'stt-start':
         return stt.start(ws, msg.take);
@@ -1581,7 +1711,7 @@ wss.on('connection', (ws, req) => {
         sendTo(ws, { type: 'call-voices', voices: await callVoices() });
         return;
       case 'open-surface': {
-        if (!IN_TAURI) return;
+        if (!IN_TAURI && msg.mode !== 'native') return;
         sendTo(ws, { type: 'open-surface-result', id: msg.id, error: await openSurface(msg.mode, msg.path, await isWslHost()) });
         return;
       }
@@ -1599,11 +1729,9 @@ wss.on('connection', (ws, req) => {
         if (!error) voiceState();
         if (!error && msg.patch.handoffAt !== undefined) manager.syncHandoffAt();
         if (!error && msg.patch.keepAwake !== undefined) syncKeepAwake();
-        // The same power switch as commander-power: off closes the commander.
-        if (!error && msg.patch.commander !== undefined) manager.setCommanderPower(config.commander);
         const settings = settingsView();
         sendTo(ws, { type: 'settings', settings, reply: { id: msg.id, error } });
-        if (!error && msg.patch.linkRelay !== undefined) {
+        if (!error && (msg.patch.linkRelay !== undefined || msg.patch.language !== undefined || msg.patch.agentLanguage !== undefined)) {
           const update: ServerMessage = { type: 'settings', settings };
           for (const c of wss.clients) if (c !== ws) sendTo(c, update);
         }
@@ -1643,6 +1771,16 @@ wss.on('connection', (ws, req) => {
         return folderOpen.raise(msg.title);
       case 'open-url': {
         const error = await openTab(msg.url, await isWslHost());
+        if (error) sendTo(ws, { type: 'notice', message: error });
+        return;
+      }
+      case 'open-local': {
+        const live = manager.get(msg.sessionId);
+        const parked = live ? undefined : manager['parked'].get(msg.sessionId);
+        const session = live ?? parked;
+        const error = session
+          ? await openLocal(session.cwd, [session.id, live?.['resumeId'] ?? session.transcriptId, session.codexThreadId, session.opencodeSessionId, live?.sides().away?.id], msg.path)
+          : tr('That session is no longer open');
         if (error) sendTo(ws, { type: 'notice', message: error });
         return;
       }
@@ -1721,7 +1859,10 @@ wss.on('connection', (ws, req) => {
         skillOrganize.stop();
         return;
       case 'close':
-        return mutate((error) => tr('Close failed: {error}', { error }), () => manager.close(msg.sessionId));
+        return mutate((error) => tr('Close failed: {error}', { error }), async () => {
+          if (msg.unpair) await manager.unpairTarget(msg.sessionId);
+          return manager.close(msg.sessionId);
+        });
       case 'rename':
         return mutate((error) => tr('Rename failed: {error}', { error }), () => manager.rename(msg.id, oneLine(msg.title, 80)));
       case 'retitle':
@@ -1752,41 +1893,6 @@ wss.on('connection', (ws, req) => {
           sendTo(ws, { type: 'dirs', path: msg.path, error: errText(err) });
         }
         return;
-      case 'commander-open':
-        try {
-          const s = await manager.openCommander({
-            ...tabDefaults(config.defaults), ...(msg.model && msg.effort ? { model: msg.model, effort: msg.effort } : {}),
-            ...(msg.speed ? { speed: msg.speed } : {}), ...(msg.codexAgentSpeed ? { codexAgentSpeed: msg.codexAgentSpeed } : {}),
-          });
-          sendTo(ws, { type: 'opened', sessionId: s.id });
-        } catch (err) {
-          sendTo(ws, { type: 'notice', message: tr('Can\'t open the commander: {error}', { error: errText(err) }) });
-        }
-        return;
-      case 'commander-consult':
-        try {
-          manager.consultCommander(msg.sessionId, msg.id);
-        } catch (err) {
-          sendTo(ws, { type: 'notice', message: tr('Can\'t ask the commander: {error}', { error: errText(err) }) });
-        }
-        return;
-      case 'commander-auto':
-        try {
-          manager.setAutoApprove(msg.on);
-        } catch (err) {
-          sendTo(ws, { type: 'notice', message: tr('Can\'t change auto-approve: {error}', { error: errText(err) }) });
-        }
-        return;
-      case 'commander-log-read':
-        sendTo(ws, { type: 'commander-log', entries: manager.readCommanderLog() });
-        return;
-      case 'commander-power': {
-        // In memory before any await, so a commander-open sent right after finds it on.
-        manager.setCommanderPower(msg.on);
-        const error = await saveSettings({ commander: msg.on });
-        if (error) sendTo(ws, { type: 'notice', message: tr('The Commander\'s switch was not saved: {error}', { error }) });
-        return;
-      }
       case 'open':
       case 'resume':
         try {
@@ -1797,7 +1903,7 @@ wss.on('connection', (ws, req) => {
                 ...(msg.mode ? { mode: msg.mode } : {}), ...(msg.model !== undefined ? { model: msg.model } : {}), ...(msg.effort ? { effort: msg.effort } : {}),
                 ...(msg.speed ? { speed: msg.speed } : {}),
                 ...(msg.codexAgentSpeed ? { codexAgentSpeed: msg.codexAgentSpeed } : {}),
-              })
+              }, msg.account)
               : await manager.resume(msg.id);
           sendTo(ws, { type: 'opened', sessionId: s.id, ...(msg.type === 'resume' && msg.widget ? { widget: true as const } : {}) });
         } catch (err) {
@@ -1815,6 +1921,7 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('close', () => {
+    incidentReaders.delete(ws);
     manager.voice.disconnect(ws);
     // A hello still waiting on a restored tab must not subscribe for this closed socket.
     helloNo++;
@@ -1915,6 +2022,22 @@ onPerfChange((profile, prev) => {
   for (const c of wss.clients) sendTo(c, msg);
 });
 
+try {
+  await initContent(broadcastContent);
+  // guardFile is unique to each live tab, including those without a saved transcript.
+  bindContent(guard => {
+    const session = [...manager['sessions'].values()].find(s => s['guardFile'] === guard);
+    if (!session) return;
+    return {
+      id: session.id, cwd: session.cwd,
+      push: event => { if (!session.isClosed) session['push'](event); },
+      notify: text => { if (!session.isClosed) session['codexReport'](text); },
+    };
+  });
+} catch {
+  console.error('Content tools disabled: could not load local job or spend records.');
+}
+
 http.listen(PORT, HOST, () => {
   if (IN_TAURI || process.platform === 'linux') {
     const address = http.address();
@@ -1979,7 +2102,7 @@ function shutdown(why: 'quit' | NodeJS.Signals) {
   if (IN_TAURI || process.platform === 'win32') {
     if (quit || process.platform !== 'linux') closing.push(runbar.stopAll());
   } else if (quit) closing.push(runbar.stopAll());
-  void Promise.all(closing).then(() => {
+  void Promise.all(closing).then(() => metrics.drain()).finally(() => {
     wss.close();
     http.close();
     console.log(quit ? 'quit: stopped sessions and project commands' : `stopped on ${why}`);

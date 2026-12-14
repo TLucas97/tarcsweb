@@ -13,13 +13,11 @@ export type Language = (typeof LANGUAGES)[number];
 export type Config = {
   desktopInstallDismissed: boolean;
   groupAutoCleanup: boolean;
-  // The commander session: one app-wide session that oversees the others. Off until the user turns it on.
-  commander: boolean;
   mcpDefaults: { keys: string[]; servers: Record<string, boolean> } | null;
   defaults: Settings;
   providerDefaults: ProviderDefaults;
-  // Language of generated text (summaries, recaps, explanations, notifications); the UI stays English.
   language: Language;
+  agentLanguage: Language;
   voice: { name: string; speed: number };
   ntfy: { topic: string; server: string } | null;
   linkRelay: string | null;
@@ -49,6 +47,7 @@ export type Config = {
   browserAgentModel: BrowserAgentModel;
   // The browser choice a new session starts with (browser.default); ask shows the card on its first browser call.
   browserDefault: BrowserDefault;
+  browserEngine?: 'cef' | 'chrome';
   // The voice Codex speaks in on a voice call, read at each call start; null keeps Codex's default.
   callVoice: CallVoice | null;
   recapRenderer: 'kokoro' | 'codex';
@@ -70,7 +69,6 @@ const VOICES: Record<Language, string> = { en: 'af_heart', 'pt-BR': 'pf_dora' };
 const DEFAULTS: Omit<Config, 'voice'> & { voice: { speed: number } } = {
   desktopInstallDismissed: false,
   groupAutoCleanup: true,
-  commander: false,
   mcpDefaults: null,
   defaults: { mode: 'default', model: 'claude-sonnet-5-5', effort: 'high' },
   providerDefaults: {
@@ -79,6 +77,7 @@ const DEFAULTS: Omit<Config, 'voice'> & { voice: { speed: number } } = {
     opencode: { mode: 'default', model: OPENCODE_DEFAULT, effort: 'high' },
   },
   language: 'en',
+  agentLanguage: 'en',
   voice: { speed: 1 },
   ntfy: null,
   linkRelay: null,
@@ -166,9 +165,10 @@ export function normalize(raw: Raw): Config {
   const n = obj(raw.ntfy);
   const topic = str(n.topic, '');
   const language = oneOf<Language>(raw.language, LANGUAGES, DEFAULTS.language);
+  const engine = obj(raw.browser).engine ?? raw.browserEngine;
+  const agentLanguage = oneOf<Language>(raw.agentLanguage, LANGUAGES, language);
   return {
     groupAutoCleanup: raw.groupAutoCleanup !== false,
-    commander: raw.commander === true,
     desktopInstallDismissed: raw.desktopInstallDismissed === true,
     mcpDefaults: Array.isArray(obj(raw.mcpDefaults).keys) ? {
       keys: (obj(raw.mcpDefaults).keys as unknown[]).filter((k): k is string => typeof k === 'string').slice(0, 50),
@@ -177,7 +177,8 @@ export function normalize(raw: Raw): Config {
     defaults: providerDefaults[active],
     providerDefaults,
     language,
-    voice: { name: str(v.name, VOICES[language]), speed: num(v.speed, DEFAULTS.voice.speed) },
+    agentLanguage,
+    voice: { name: str(v.name, VOICES[agentLanguage]), speed: num(v.speed, DEFAULTS.voice.speed) },
     ntfy: topic ? { topic, server: str(n.server, 'https://ntfy.sh').replace(/\/+$/, '') } : null,
     linkRelay: parseLinkRelay(raw.linkRelay),
     handoffAt: raw.handoffAt === false ? false : typeof raw.handoffAt === 'number' && raw.handoffAt > 0 ? raw.handoffAt : null,
@@ -192,6 +193,7 @@ export function normalize(raw: Raw): Config {
     claimCheckers: validClaimCheckers(raw.claimCheckers) ? raw.claimCheckers : DEFAULTS.claimCheckers,
     perf: PERF_PROFILES.includes(raw.perf as never) ? (raw.perf as PerfProfile) : undefined,
     browserAgents: obj(raw.browser).agents === true,
+    browserEngine: engine === 'cef' || engine === 'chrome' ? engine : undefined,
     browserAgentModel: oneOf<BrowserAgentModel>(obj(raw.browser).agentModel, BROWSER_AGENT_MODELS, DEFAULTS.browserAgentModel),
     browserDefault: oneOf<BrowserDefault>(obj(raw.browser).default, BROWSER_DEFAULTS, DEFAULTS.browserDefault),
     // Codex checks the name at call start; any listed voice is saved, so only its shape is checked here.
@@ -212,10 +214,11 @@ export const config = normalize(rawConfig.value);
 export const linkRelayOverride = parseLinkRelay(process.env.CW_LINK_RELAY);
 export const configuredLinkRelay = () => linkRelayOverride ?? config.linkRelay;
 
-// The language the user picked; undefined while the default stands, so replies follow the language they write in.
-export const pickedLanguage = () => (rawConfig.value.language === config.language ? config.language : undefined);
+// An explicit interface choice still counts for configs that predate agentLanguage.
+export const pickedLanguage = () =>
+  rawConfig.value.agentLanguage === config.agentLanguage || rawConfig.value.language === config.language ? config.agentLanguage : undefined;
 
-// Picks the variant for the configured language.
+// Interface strings outside the translation catalog.
 export const t = <T>(by: Record<Language, T>): T => by[config.language];
 
 // Options a Claude Code mod keeps under pluginConfigs in ~/.claude/settings.json.

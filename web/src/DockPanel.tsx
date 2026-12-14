@@ -1,16 +1,19 @@
 import { locale, tr } from './i18n.ts';
 import { Fragment, Suspense, lazy, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { sessionOrder, useStore } from './store.ts';
+import { inAccount, useAccountPast } from './historyAccount.ts';
 import { flushSync } from 'react-dom';
 import { send } from './socket.ts';
 import { newKey, openNew, resumeKey, resumeSession } from './actions.ts';
-import { BranchIcon, Chev, ProviderTag, RenameInput, XIcon, ago, baseName, pref } from './bits.tsx';
+import { controllerOf, controlsOf } from './pairing.ts';
+import { BranchIcon, Chev, PairIcon, ProviderTag, RenameInput, XIcon, ago, baseName, pref } from './bits.tsx';
 import { HistIcon } from './SessionMenu.tsx';
 import { FolderIcon, TermIcon, needsYou, subLabel, termState, termTone } from './DockFolders.tsx';
 import { reduceMotion } from './perf.ts';
 import { ownsCtrlKeys } from './appWindow.ts';
 import { usePins } from './prefs.ts';
 import { SessionTile } from './sessionColor.tsx';
+import { atBackground, backgroundTitle } from './bgWork.ts';
 import { TabPhone } from './Remote.tsx';
 import { RowLink } from './Link.tsx';
 import { terminalName } from './terminal.ts';
@@ -30,6 +33,7 @@ const fold = (s: string) => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCas
 
 export type PanelProps = {
   folder: string | null;
+  account: string;
   past: PastSession[];
   term: TerminalSession[];
   current: string | null;
@@ -92,8 +96,13 @@ function Place({ w, cost, grouped = false, mainName, link }: { w: Where; cost?: 
   );
 }
 
+// The main account goes unmarked, so only the others take room.
+function AccountMark({ s }: { s: Pick<SessionSummary, 'accountId' | 'accountName'> }) {
+  return s.accountId && s.accountId !== 'main' && s.accountName ? <span className="dp-ac" dir="auto" title={s.accountName}>{s.accountName}</span> : null;
+}
+
 // brief: name, state and place only, for sessions listed away from their folder's tree. n: its Ctrl/Alt+digit number.
-type RowProps = Omit<PanelProps, 'folder' | 'past' | 'term' | 'curPattern'> & {
+type RowProps = Omit<PanelProps, 'folder' | 'account' | 'past' | 'term' | 'curPattern'> & {
   id: string; index: number; member?: GroupMember; onSub?: (s: SessionSummary) => void;
   brief?: boolean; n?: number; grouped?: boolean; curPattern?: LedPattern; mainName?: string;
 };
@@ -105,7 +114,7 @@ const Live = memo(function Live({ id, index, member, onSub, brief, n, grouped, m
   if (!s) return null;
   const cur = s.id === p.current;
   const need = needsYou(s);
-  const mood = need ? 'needs' : s.state === 'done' ? 'done' : undefined;
+  const mood = need ? 'needs' : s.stuck ? 'stuck' : s.state === 'done' ? 'done' : undefined;
   const tone = mood ? ` ${mood}` : '';
   const state = tr(subLabel(s));
   // While a turn runs, what it is doing; otherwise the end of its last reply.
@@ -114,7 +123,8 @@ const Live = memo(function Live({ id, index, member, onSub, brief, n, grouped, m
   const wt = member?.worktree;
   const where = { cwd: s.cwd, folder: s.worktreeRepo ?? wt?.sourceCwd, branch: wt?.branch ?? s.branch, worktree: !!wt || !!s.worktree };
   const armed = p.armed === s.id;
-  const tile = <SessionTile id={s.id} state={s.state} needsYou={s.needsYou} background={s.background} pattern={cur ? p.curPattern : undefined} />;
+  const bg = atBackground(s) && s.state !== 'working' && !need ? backgroundTitle(s) : undefined;
+  const tile = <SessionTile id={s.id} state={s.state} needsYou={s.needsYou} background={atBackground(s)} bgTitle={bg} pattern={cur ? p.curPattern : undefined} />;
   const key = n && n <= 9 ? `${ownsCtrlKeys() ? 'Ctrl' : 'Alt'}+${n}` : undefined;
   const body = (
     <>
@@ -126,9 +136,11 @@ const Live = memo(function Live({ id, index, member, onSub, brief, n, grouped, m
         ) : (
           <span className="dp-nm" dir="auto">{s.name}</span>
         )}
+        {controlsOf(s).length > 0 && <span className="dp-ac" role="img" aria-label={tr('Paired')}><PairIcon /></span>}
+        <AccountMark s={s} />
         <ProviderTag p={s.provider} />
         {s.remote && <TabPhone state={s.remote.state} />}
-        <span className={`dp-st${tone}`} title={state}>{state}</span>
+        <span className={`dp-st${tone}`} title={bg ?? state}>{state}</span>
       </span>
       <Place w={where} cost={money(s.cost)} grouped={grouped} mainName={mainName} link={linked ? <RowLink id={s.id} unread={s.linkUnread} /> : null} />
       {reply && !brief && <span className={`dp-l3${doing ? ' doing' : ''}`} dir="auto" title={reply}>{reply}</span>}
@@ -148,7 +160,7 @@ const Live = memo(function Live({ id, index, member, onSub, brief, n, grouped, m
       )}
       <span className="dp-acts">
         {onSub && (
-          <button type="button" className="dp-add" aria-label={tr('New sub-session of {session}', { session: s.name })} title={tr("New sub-session")} onClick={() => onSub(s)}><PlusIcon /></button>
+          <button type="button" className="dp-add" aria-label={tr('New paired session of {session}', { session: s.name })} title={tr("New paired session")} onClick={() => onSub(s)}><PlusIcon /></button>
         )}
         <button
           type="button" className="dp-x" aria-label={tr(armed ? 'Stop and close {session}' : 'Close {session}', { session: s.name })} title={tr(armed ? 'Click again to stop it and close' : 'Close (alt W)')}
@@ -196,6 +208,7 @@ function Past({ x, p, place, snip }: { x: PastSession; p: PanelProps; place?: bo
         <span className="dp-ic">{busy ? <span className="g spin"></span> : <HistIcon />}</span>
         <span className="dp-l1">
           <span className="dp-nm" dir="auto">{x.name}</span>
+          <AccountMark s={x} />
           <ProviderTag p={x.provider} />
           <span className="dp-st">{ago(x.lastModified)}</span>
         </span>
@@ -228,8 +241,8 @@ type FolderRow = { id: string; index: number; member?: GroupMember; worktree: bo
 type Entry = { row: FolderRow; children: FolderRow[]; group?: GroupState; mainName?: string; busy: boolean; at: number };
 type FolderGroup = { cwd: string; count: number; at: number; busy: boolean; entries: Entry[] };
 
-// Background agents count too: the session still has work running.
-const busy = (s: SessionSummary) => s.state === 'working' || s.background || needsYou(s);
+// Background agents and commands count too: the session still has work running.
+const busy = (s: SessionSummary) => s.state === 'working' || atBackground(s) || needsYou(s);
 // Collapsed folder groups, kept in this browser.
 const COLLAPSED_KEY = 'dock.collapsed';
 const EASE = 'cubic-bezier(.23,1,.32,1)';
@@ -248,7 +261,7 @@ export default function DockPanel(p: PanelProps) {
   const dockOrder = useStore((s) => s.dockOrder);
   const pins = usePins();
   const groups = useStore((s) => s.groups);
-  const allPast = useStore((s) => s.past);
+  const allPast = useAccountPast(p.account);
   const pastLoaded = useStore((s) => s.pastLoaded);
   const [creating, setCreating] = useState<SessionSummary | null>(null);
   const [query, setQuery] = useState('');
@@ -280,7 +293,7 @@ export default function DockPanel(p: PanelProps) {
     };
     fade.finished.then(done, done);
   };
-  const { open, indices, num, folders, treeHistory, folderOf, pinnedTop } = useMemo(() => {
+  const { open, indices, num, folders, treeHistory, folderOf, pinnedTop, pairsOf } = useMemo(() => {
     const open = new Map(roster.map((r) => [r.id, r]));
     const indices = new Map(roster.map((r, i) => [r.id, i]));
     const order = sessionOrder({ roster, dockOrder }, pins);
@@ -305,19 +318,26 @@ export default function DockPanel(p: PanelProps) {
       const path = s?.cwd ?? members.get(id)!.cwd;
       return s?.worktreeRepo ?? members.get(id)?.worktree?.sourceCwd ?? repos.get(path) ?? path;
     };
+    // A paired session sits under the open session that controls it, unless either one is a sub-session.
+    const ownerOf = new Map<string, string>();
+    for (const r of roster) {
+      const by = controllerOf(r);
+      if (by && open.has(by) && !groupOf.has(r.id) && (groupOf.get(by)?.main.id ?? by) === by) ownerOf.set(r.id, by);
+    }
     const pinned = new Set(pins);
     // A pinned session outside a group leaves its folder for the Pinned section at the top.
-    const pinnedTop = pins.filter((id) => open.has(id) && !groupOf.has(id));
+    const pinnedTop = pins.filter((id) => open.has(id) && !groupOf.has(id) && !ownerOf.has(id));
     const lifted = new Set(pinnedTop);
     for (const id of [...order, ...closed.map((m) => m.id)]) {
-      if (lifted.has(id)) {
-        folderOf.set(id, placeOf(id));
+      const owner = ownerOf.get(id);
+      if (lifted.has(owner ?? id)) {
+        folderOf.set(id, placeOf(owner ?? id));
         continue;
       }
       const s = open.get(id);
       const member = members.get(id);
       // A sub-session sits under its main session, even when its worktree belongs to another repo.
-      const main = groupOf.get(id)?.main.id;
+      const main = owner ?? groupOf.get(id)?.main.id;
       const cwd = placeOf(main ?? id);
       folderOf.set(id, cwd);
       let bucket = buckets.get(cwd);
@@ -331,7 +351,7 @@ export default function DockPanel(p: PanelProps) {
         bucket.folder.at = Math.max(bucket.folder.at, s.lastActive);
         if (busy(s)) bucket.folder.busy = true;
       }
-      bucket.rows.push({ id, index: indices.get(id) ?? -1, member, worktree: !!s?.worktree || !!member?.worktree });
+      if (!ownerOf.has(id)) bucket.rows.push({ id, index: indices.get(id) ?? -1, member, worktree: !!s?.worktree || !!member?.worktree });
       if (member?.savedId) treeHistory.add(member.savedId);
     }
     // Busy sessions lead in dock order, then pinned ones in pin order; the rest go by last use, newest first.
@@ -340,6 +360,8 @@ export default function DockPanel(p: PanelProps) {
     const at = (id: string) => open.get(id)?.lastActive ?? 0;
     const byWork = (a: FolderRow, b: FolderRow) => tier(b.id) - tier(a.id)
       || (tier(a.id) ? num.get(a.id)! - num.get(b.id)! : at(b.id) - at(a.id));
+    const pairsOf = (id: string): FolderRow[] => [...ownerOf].filter(([, owner]) => owner === id)
+      .map(([target]) => ({ id: target, index: indices.get(target)!, worktree: !!open.get(target)!.worktree })).sort(byWork);
     for (const { folder, rows } of buckets.values()) {
       const byId = new Map(rows.map((row) => [row.id, row]));
       const seen = new Set<string>();
@@ -347,12 +369,15 @@ export default function DockPanel(p: PanelProps) {
         const group = groupOf.get(row.id);
         const main = group && byId.get(group.main.id);
         if (!group || !main) {
-          folder.entries.push({ row, children: [], mainName: group?.main.name, busy: isBusy(row.id), at: at(row.id) });
+          const children = pairsOf(row.id);
+          folder.entries.push({
+            row, children, mainName: group?.main.name, busy: isBusy(row.id) || children.some((c) => isBusy(c.id)), at: Math.max(at(row.id), ...children.map((c) => at(c.id))),
+          });
           continue;
         }
         if (seen.has(group.id)) continue;
         seen.add(group.id);
-        const children = group.children.flatMap((m) => byId.get(m.id) ?? []).sort(byWork);
+        const children = [...group.children.flatMap((m) => byId.get(m.id) ?? []).sort(byWork), ...pairsOf(main.id)];
         folder.entries.push({
           row: main, children, group, busy: isBusy(main.id) || children.some((c) => isBusy(c.id)), at: Math.max(at(main.id), ...children.map((c) => at(c.id))),
         });
@@ -365,12 +390,12 @@ export default function DockPanel(p: PanelProps) {
     }
     // Busy folders lead; the rest go by their newest session.
     const folders = [...buckets.values()].map((b) => b.folder).sort((a, b) => Number(b.busy) - Number(a.busy) || b.at - a.at);
-    return { open, indices, num, folders, treeHistory, folderOf, pinnedTop };
+    return { open, indices, num, folders, treeHistory, folderOf, pinnedTop, pairsOf };
   }, [roster, dockOrder, pins, groups]);
   const here = folders.find((f) => f.cwd === p.folder);
   const others = folders.filter((f) => f !== here);
   const orderedFolders = here ? [here, ...others] : others;
-  const { folder: _folder, past: _past, term: _term, curPattern: _pattern, ...liveProps } = p;
+  const { folder: _folder, account, past: _past, term: _term, curPattern: _pattern, ...liveProps } = p;
   const past = p.past.filter((s) => !treeHistory.has(s.id)).slice(0, fill);
 
   // Opening a session in another folder moves that folder to the top, so the list scrolls up to follow it.
@@ -438,10 +463,10 @@ export default function DockPanel(p: PanelProps) {
     const f = fold(xs.join(' '));
     return tokens.every((t) => f.includes(t));
   };
-  const findOpen = q ? roster.filter((r) => r.kind !== 'commander' && has(r.name, r.branch, baseName(r.cwd), baseName(folderOf.get(r.id) ?? r.cwd))) : [];
+  const findOpen = q ? roster.filter((r) => has(r.name, r.branch, baseName(r.cwd), baseName(folderOf.get(r.id) ?? r.cwd))) : [];
   const findPast = q ? allPast.filter((x) => !x.archived && !open.has(x.id) && has(x.name, x.branch, baseName(x.cwd))).slice(0, FIND_PAST) : [];
   const named = new Set([...findOpen, ...findPast].map((x) => x.id));
-  const hits = q.length >= 2 && found ? found.hits.filter((h) => !h.archived && !named.has(h.id)) : [];
+  const hits = q.length >= 2 && found ? found.hits.filter((h) => !h.archived && !named.has(h.id) && inAccount(h, account)) : [];
   const onFindKey = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -452,6 +477,14 @@ export default function DockPanel(p: PanelProps) {
       listRef.current!.querySelector<HTMLElement>('.dp-main')?.click();
     }
   };
+
+  const tree = (rows: FolderRow[], label: string, brief: boolean) => rows.length > 0 && (
+    <div className="dp-tree" role="group" aria-label={label}>
+      {rows.map((c) => c.index >= 0 ? (
+        <Live key={c.id} {...liveProps} id={c.id} index={c.index} member={c.member} grouped brief={brief} onSub={c.member ? undefined : setCreating} n={num.get(c.id)} curPattern={c.id === p.current ? p.curPattern : undefined} />
+      ) : <Closed key={c.id} m={c.member!} p={p} grouped />)}
+    </div>
+  );
 
   return (
     <>
@@ -493,9 +526,10 @@ export default function DockPanel(p: PanelProps) {
                 <div key={id} className="dp-grp" data-flip={`g:${id}`}>
                   <Live {...liveProps} id={id} index={indices.get(id)!} grouped brief={!!p.folder && folderOf.get(id) !== p.folder}
                     onSub={setCreating} n={num.get(id)} curPattern={id === p.current ? p.curPattern : undefined} />
+                  {tree(pairsOf(id), tr('Paired'), !!p.folder && folderOf.get(id) !== p.folder)}
                 </div>
               ))}
-              {p.folder && !here && !pinnedTop.some((id) => open.get(id)?.cwd === p.folder) && <p className="dp-empty">{tr("No open sessions in this folder.")}</p>}
+              {p.folder && !here && ![...folderOf.keys()].some((id) => open.get(id)?.cwd === p.folder) && <p className="dp-empty">{tr("No open sessions in this folder.")}</p>}
               {!p.folder && !folders.length && !pinnedTop.length && <p className="dp-empty">{tr("No open sessions.")}</p>}
               {orderedFolders.map((f, i) => (
                 <Fragment key={f.cwd}>
@@ -527,20 +561,12 @@ export default function DockPanel(p: PanelProps) {
                             <Live {...liveProps} id={row.id} index={row.index} member={row.member} grouped mainName={mainName} brief={!!p.folder && f !== here}
                               onSub={mainName ? undefined : setCreating} n={num.get(row.id)} curPattern={row.id === p.current ? p.curPattern : undefined} />
                           ) : <Closed m={row.member!} p={p} grouped />}
-                          {group && (
-                            <>
-                              {children.length > 0 && <div className="dp-tree" role="group" aria-label={tr('Sub-sessions of {name}', { name: group.main.name })}>
-                                {children.map((c) => c.index >= 0 ? (
-                                  <Live key={c.id} {...liveProps} id={c.id} index={c.index} member={c.member} grouped brief={!!p.folder && f !== here} n={num.get(c.id)} curPattern={c.id === p.current ? p.curPattern : undefined} />
-                                ) : <Closed key={c.id} m={c.member!} p={p} grouped />)}
-                              </div>}
-                              {group.cleanupNotice && group.cleanupAt && (
-                                <p className="dp-note">
-                                  {tr('Group cleanup {date}', { date: new Date(group.cleanupAt).toLocaleDateString(locale, { month: 'short', day: 'numeric' }) })}
-                                  <button type="button" onClick={() => send({ type: 'group-keep', groupId: group.id })}>{tr("Keep")}</button>
-                                </p>
-                              )}
-                            </>
+                          {tree(children, group ? tr('Sub-sessions of {name}', { name: group.main.name }) : tr('Paired'), !!p.folder && f !== here)}
+                          {group?.cleanupNotice && group.cleanupAt && (
+                            <p className="dp-note">
+                              {tr('Group cleanup {date}', { date: new Date(group.cleanupAt).toLocaleDateString(locale, { month: 'short', day: 'numeric' }) })}
+                              <button type="button" onClick={() => send({ type: 'group-keep', groupId: group.id })}>{tr("Keep")}</button>
+                            </p>
                           )}
                         </div>
                       ))}

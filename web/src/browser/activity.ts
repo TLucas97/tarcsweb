@@ -1,24 +1,14 @@
 import { useSyncExternalStore } from 'react';
-import type { BrowserServerMessage, BrowserStatus, BrowserTool, BrowserWhy } from '../../../server/protocol.ts';
+import type { BrowserServerMessage, BrowserStatus, BrowserWhy } from '../../../server/protocol.ts';
 import { useStore } from '../store.ts';
 import { openBrowser } from './open.ts';
 import { browserSocketUrl, onBrowserKey } from './key.ts';
 
-// Tool calls on the panel's Chrome arrive on a small watch socket that stays open while the panel is closed.
-type Acted = { tool: BrowserTool; at: number };
-
-let acted: Acted | null = null;
-const subs = new Set<() => void>();
-// Whether Chrome runs and why, and the agents switch, for the header icon; the panel need not be open.
+// A small watch socket that stays open while the panel is closed: whether Chrome runs and why, and the agents switch,
+// for the header icon, plus the server's request to show the panel.
 type Run = { status: BrowserStatus; why: BrowserWhy | null; agents: boolean };
 let run: Run = { status: 'stopped', why: null, agents: false };
 const runSubs = new Set<() => void>();
-
-// Lights the badges only: agent work never opens the panel; the user opens it to watch.
-function onActivity(m: Extract<BrowserServerMessage, { type: 'activity' }>) {
-  acted = { tool: m.tool, at: Date.now() };
-  for (const fn of subs) fn();
-}
 
 let started = false;
 // Set while another view engine shows tarcsweb; the watch socket stays closed.
@@ -52,8 +42,7 @@ export function watchBrowser() {
     sock.onmessage = (e) => {
       if (typeof e.data !== 'string') return;
       const m = JSON.parse(e.data) as BrowserServerMessage;
-      if (m.type === 'activity') onActivity(m);
-      else if (m.type === 'show') {
+      if (m.type === 'show') {
         if (m.session === useStore.getState().current) openBrowser(null);
       } else if (m.type === 'run') setRun({ status: m.status, why: m.why, agents: m.agents === true });
     };
@@ -77,12 +66,6 @@ export function watchBrowser() {
   });
   connect();
 }
-
-const subscribe = (fn: () => void) => {
-  subs.add(fn);
-  return () => void subs.delete(fn);
-};
-export const useBrowserActivity = () => useSyncExternalStore(subscribe, () => acted);
 
 function setRun(next: Run) {
   if (next.status === run.status && next.why === run.why && next.agents === run.agents) return;

@@ -97,7 +97,7 @@ pub(super) struct Activity {
 pub(super) struct AgentCache(AgentText);
 
 impl AgentDetail {
-    fn new(session: String, id: String, inline: bool) -> Self {
+    pub(super) fn new(session: String, id: String, inline: bool) -> Self {
         Self { session, id, text: None, loaded_rev: f64::NAN, text_asked: None, activity: None, final_fetched: false, inline, compact: false }
     }
 
@@ -291,9 +291,9 @@ impl Desktop {
         let view = AgentView::new(false, window, cx);
         let desktop = cx.weak_entity();
         let p = self.palette;
-        window.open_dialog(cx, move |dialog, window, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let desktop = desktop.clone();
-            kit::compact_frame(dialog, 720., p, window)
+            kit::compact_frame(dialog, 720., p, window, cx)
                 .on_ok(|_, _, _| false)
                 .child(kit::titled_body(name.clone(), p).child(view.clone()))
                 .on_close(move |_, _, cx| {
@@ -708,7 +708,7 @@ impl Desktop {
                                 }, |_, _, _, _| {}).absolute().inset_0())
                             })
                             .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(bar_tip.clone()).build(window, cx)
+                                crate::theme::Tip::new(bar_tip.clone()).build(window, cx)
                             })
                             .child(
                                 div()

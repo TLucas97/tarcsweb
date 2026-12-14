@@ -640,7 +640,7 @@ impl FilesView {
         let tail = name.char_indices().rev().nth(11).map_or(0, |(index, _)| index);
         let (head, tail) = name.split_at(tail);
         let (head, tail) = (head.to_owned(), tail.to_owned());
-        let icon = super::file_icons::image(name, dir, on, p.appearance != Appearance::Light);
+        let icon = super::file_icons::image(name, dir, on, !p.appearance.is_light());
         let parent = parent.to_owned();
         let selected = if dir { false } else { on };
         let open_path = path.clone();
@@ -1025,7 +1025,6 @@ impl Render for FilesView {
                     .p(px(6.))
                     .child(
                         Input::new(&self.query)
-                            .small()
                             .text_size(px(13.))
                             .text_color(p.muted)
                             .cleanable(true),
@@ -1178,7 +1177,7 @@ impl Render for FilesView {
                 viewer = viewer.child(
                     bar(p)
                         .child(div().min_w_0().flex_1().child(
-                            Input::new(&self.find).small().cleanable(true).aria_label(tr("Find in file")),
+                            Input::new(&self.find).cleanable(true).aria_label(tr("Find in file")),
                         ))
                         .child(
                             div().id("file-find-result").role(Role::Status)

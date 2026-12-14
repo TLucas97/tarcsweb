@@ -2,10 +2,14 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<style>html{background:#faf9f5}html[data-theme=dark]{background:#1e1d1a;color-scheme:dark}html[data-skin=carbon]{background:#0a0b0d}</style>
-<script>try{var m=JSON.parse(localStorage.getItem('cw:theme'));var d=m==='system'?matchMedia('(prefers-color-scheme: dark)').matches:m!=='light';document.documentElement.dataset.theme=d?'dark':'light';if(m==='carbon'||m==null)document.documentElement.dataset.skin='carbon'}catch(e){document.documentElement.dataset.theme='dark';document.documentElement.dataset.skin='carbon'}
-try{var p=JSON.parse(localStorage.getItem('cw:prefs'))||{};if(p.textScale===undefined&&p.textSize)p.textScale={s:'m',m:'l',l:'xl'}[p.textSize];if(p.msgFont===undefined&&p.fontScope==='messages'){p.msgFont=p.font;p.font='lexend'}for(var k in p)document.documentElement.dataset[k]=p[k]}catch(e){}
-try{var f=localStorage.getItem('cw:perf')==='lite'?'lite':'standard';document.documentElement.dataset.perf=f;if(f==='lite'){document.documentElement.dataset.backdrop='false';document.documentElement.dataset.clickRipple='false'}}catch(e){}</script>
+<style>html{background:#faf9f5}html[data-theme=dark]{background:#1e1d1a;color-scheme:dark}html[data-skin=carbon]{background:#0a0b0d}html[data-skin=forest]{background:#0f1512}html[data-skin=kanagawa]{background:#181616}html[data-skin=flexoki]{background:#100f0f}html[data-skin=gruvbox]{background:#282828}html[data-skin=nord]{background:#2e3440}html[data-skin=mist]{background:#f2f5f7}</style>
+<script>var m='carbon';
+try{var saved=JSON.parse(localStorage.getItem('cw:theme'));if(saved==='midnight'||saved==='ember')saved='dark';if(['system','light','dark','carbon','forest','kanagawa','flexoki','gruvbox','nord','mist'].includes(saved))m=saved}catch(e){}
+var d=m==='system'?matchMedia('(prefers-color-scheme: dark)').matches:m!=='light'&&m!=='mist';
+document.documentElement.dataset.theme=d?'dark':'light';
+if(m!=='system'&&m!=='dark'&&m!=='light')document.documentElement.dataset.skin=m;
+try{var p=JSON.parse(localStorage.getItem('cw:prefs'))||{};if(typeof p.backdrop==='boolean')p.backdrop=p.backdrop?'grid':'plain';if(p.textScale===undefined&&p.textSize)p.textScale={s:'m',m:'l',l:'xl'}[p.textSize];if(p.msgFont===undefined&&p.fontScope==='messages'){p.msgFont=p.font;p.font='lexend'}for(var k in p)document.documentElement.dataset[k]=p[k]}catch(e){}
+try{var f=localStorage.getItem('cw:perf')==='lite'?'lite':'standard';document.documentElement.dataset.perf=f;if(f==='lite'){document.documentElement.dataset.clickRipple='false'}}catch(e){}</script>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>agent</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='1' y='1' width='30' height='30' rx='7.2' fill='%231f1c19'/%3E%3Cg fill='%23c9c2b5'%3E%3Ccircle cx='9.2' cy='9.2' r='2.9'/%3E%3Ccircle cx='22.8' cy='9.2' r='2.9'/%3E%3Ccircle cx='22.8' cy='16' r='2.9'/%3E%3Ccircle cx='9.2' cy='22.8' r='2.9'/%3E%3Ccircle cx='16' cy='22.8' r='2.9'/%3E%3C/g%3E%3Cg fill='%23ffac2a'%3E%3Ccircle cx='16' cy='9.2' r='2.9'/%3E%3Ccircle cx='9.2' cy='16' r='2.9'/%3E%3Ccircle cx='16' cy='16' r='2.9'/%3E%3Ccircle cx='22.8' cy='22.8' r='2.9'/%3E%3C/g%3E%3C/svg%3E">

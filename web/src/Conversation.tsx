@@ -3,11 +3,14 @@ import { Activity, Suspense, lazy, memo, startTransition, useContext, useEffect,
 import { Source, currentSummary, lastRow, onSent, sent, useSession, useStore, type Item, type Tldr } from './store.ts';
 import { send } from './socket.ts';
 import { Markdown } from './Markdown.tsx';
+import { Receipt } from './Receipt.tsx';
 import { UiReport } from './UiBlock.tsx';
 import { DiffFrame, ToolGroup } from './Tools.tsx';
 import { Rich } from './Rich.tsx';
 import { UserBody } from './Composer.tsx';
-import { BranchIcon, Check, CopyBtn, reduceMotion } from './bits.tsx';
+import { BranchIcon, Check, CopyBtn, PairIcon, XIcon, reduceMotion } from './bits.tsx';
+import { openLog } from './Agents.tsx';
+import { runFor } from './bgWork.ts';
 import { isLite, pauseOffscreen } from './perf.ts';
 import { ListenBtn } from './Voice.tsx';
 import { PhoneIcon } from './Remote.tsx';
@@ -36,20 +39,25 @@ import { M } from './Menus.tsx';
 import { AdvisorRow } from './AdvisorRow.tsx';
 import { shownReply } from './stretch/compose.ts';
 import { openOf } from './stretch/store.ts';
-import { BranchBtn, BranchMenu } from './BranchMenu.tsx';
 import { answerAsk, useAnswering, watchAsk } from './answering.ts';
 import { ChunkGuard } from './Stale.tsx';
 import { ThinkingRow } from './Thinking.tsx';
 
 const thoughtRow = (item: import('./store.ts').ThinkingItem) => <ThinkingRow item={item} />;
 
-// Only the commander's conversation has these rows, so other tabs never load them.
-const CmdrNoteRow = lazy(() => import('./Commander.tsx').then((m) => ({ default: m.CmdrNoteRow })));
-const RelayedCard = lazy(() => import('./Commander.tsx').then((m) => ({ default: m.RelayedCard })));
-const Skeleton = lazy(() => import('./skeleton/Reveal.tsx').then((m) => ({ default: m.Skeleton })));
+// Only a group main or a controller gets these rows, so other tabs never load them.
+const RelayedCard = lazy(() => import('./Relays.tsx').then((m) => ({ default: m.RelayedCard })));
+// Only a session that controls others has these.
+const PairDraftCard = lazy(() => import('./PairCards.tsx').then((m) => ({ default: m.PairDraftCard })));
+const PairResultCard = lazy(() => import('./PairCards.tsx').then((m) => ({ default: m.PairResultCard })));
+const PairWaiting = lazy(() => import('./PairWaiting.tsx'));
 
-// User rows from the transcript or the composer carry their prompt uuid; others (notes, wakes) cannot be branched from.
-const PROMPT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Linked sessions waiting for the user; loads only in a session that controls others.
+function PairWaitingSlot() {
+  const on = useStore((s) => { const p = currentSummary(s)?.pair; return !!p && 'controls' in p && p.controls.length > 0; });
+  return on ? <ChunkGuard><Suspense fallback={null}><PairWaiting /></Suspense></ChunkGuard> : null;
+}
+const Skeleton = lazy(() => import('./skeleton/Reveal.tsx').then((m) => ({ default: m.Skeleton })));
 
 // The rule above a row that starts a turn. Its own box, since content-visibility clips a row's paint to the row.
 const TURN = <div className="turn-sep" aria-hidden="true"></div>;
@@ -101,7 +109,7 @@ function AskCommand({ tool, text, fresh, done }: { tool: string; text: string; f
 
 const REASON_MAX = 2000;
 
-function AllowCard({ item }: { item: Extract<Item, { kind: 'permission' }> }) {
+export function AllowCard({ item }: { item: Extract<Item, { kind: 'permission' }> }) {
   const current = useSession();
   // One answer per ask, shared with the heads-up and the keys: the buttons stay off until it resolves.
   const sending = useAnswering((s) => !!s.ids[item.id]);
@@ -272,11 +280,12 @@ function AgentReply({ id, text, tldr }: { id: string; text: string; tldr?: Tldr 
       <UiReport.Provider value={report}>
         <Markdown text={text} live={live} id={id} msg={id} plain={relayed} />
       </UiReport.Provider>
+      {!live && !relayed && <Receipt id={id} />}
       {!live && (
         <div className="macts">
           <CopyBtn text={() => shownReply(text, openOf(id))} />
           <SendTextBtn text={() => `Your earlier reply:\n\n${shownReply(text, openOf(id))}`} what={tr('this reply')} className="cpb" />
-          {!relayed && <><ListenBtn id={id} text={text} /><BranchBtn id={id} /></>}
+          {!relayed && <ListenBtn id={id} text={text} />}
           {current && !relayed && <CheckReplyBtn sessionId={current} replyId={id} />}
         </div>
       )}
@@ -562,8 +571,8 @@ function rowOfItem(id: string, item: Item) {
               )}
               <UserBody text={item.text} files={item.files} pastes={item.pastes} links={item.links} />
             </div>
+            {item.paired && <span className="pair-from" role="img" aria-label={tr('From a paired session')} title={tr('From a paired session')}><PairIcon /></span>}
             {item.text.trim() && <CopyBtn text={item.text} label={false} />}
-            {!item.queued && !item.unsent && PROMPT_ID.test(id) && <BranchBtn id={id} user />}
           </div>
         </>
       );
@@ -590,12 +599,16 @@ function rowOfItem(id: string, item: Item) {
       return <UpdateRow item={item} />;
     case 'quiet':
       return <QuietRow item={item} />;
-    case 'cmdr':
-      return <ChunkGuard><Suspense fallback={null}><CmdrNoteRow item={item} /></Suspense></ChunkGuard>;
     case 'switch':
       return <SwitchRow item={item} />;
     case 'link-mark':
       return <LinkMarkRow item={item} />;
+    case 'proc-exit':
+      return <ProcExitRow item={item} />;
+    case 'pair-draft':
+      return <ChunkGuard><Suspense fallback={null}><PairDraftCard item={item} /></Suspense></ChunkGuard>;
+    case 'pair-result':
+      return <ChunkGuard><Suspense fallback={null}><PairResultCard item={item} /></Suspense></ChunkGuard>;
     case 'advisor':
       return <AdvisorRow item={item} />;
   }
@@ -618,6 +631,20 @@ function LinkMarkRow({ item }: { item: Extract<Item, { kind: 'link-mark' }> }) {
   return (
     <div className="prov-switch lk-divider" data-id={item.id} role="separator" aria-label={`${item.text}, ${clock(item.at)}`}>
       <span>{item.text} · <time dateTime={new Date(item.at).toISOString()}>{clock(item.at)}</time></span>
+    </div>
+  );
+}
+
+// A background command that died right after starting (a dev server printing an update notice and exiting 1).
+function ProcExitRow({ item }: { item: Extract<Item, { kind: 'proc-exit' }> }) {
+  const sid = useStore((s) => s.current);
+  const text = tr('{name} exited with code {code} after {time}', { name: item.name, code: item.code, time: runFor(item.ms) });
+  return (
+    <div className="pexit" data-id={item.id} role="status">
+      <XIcon />
+      <span className="pexit-t" title={text}>{text}</span>
+      <time className="mono" dateTime={new Date(item.at).toISOString()}>{clock(item.at)}</time>
+      {item.taskId && sid && <button type="button" className="btnx" onClick={() => openLog(sid, item.taskId!)}>{tr('View log')}</button>}
     </div>
   );
 }
@@ -728,7 +755,6 @@ export function Conversation() {
   // The reader scrolled up far enough that a way back to the latest message helps.
   const [away, setAway] = useState(false);
   const working = useStore((s) => s.status === 'working');
-  const canBranch = useStore((s) => currentSummary(s)?.caps?.branch === true);
   const canCheckReply = useStore((s) => currentSummary(s)?.provider === 'claude');
   const watching = useWatching();
   const convEl = useLayoutVars(convRef);
@@ -958,12 +984,19 @@ export function Conversation() {
     fadeTimer.current = 0;
     putMark({ id: seen.current, leaving: false });
   }, [lastId]);
-  // The empty gutter beside the conversation (the folded Agents panel's column) scrolls it too.
+  // The gutters beside the conversation scroll it too: a wheel outside it and outside panels and dialogs,
+  // when nothing under the pointer can still scroll that way.
   useEffect(() => {
     const onWheel = (e: WheelEvent) => {
       const t = e.target as Element;
       const el = convRef.current;
-      if (e.ctrlKey || !el || !(t === document.body || t === document.documentElement || t.id === 'root')) return;
+      // defaultPrevented: a pane that took the wheel itself (the Browser panel forwards it to its page).
+      if (e.defaultPrevented || e.ctrlKey || !el || !e.deltaY || Math.abs(e.deltaX) > Math.abs(e.deltaY) || !(t instanceof Element)) return;
+      if (el.contains(t) || t.closest('aside, dialog, [role=dialog], [role=menu], [role=listbox], [role=note]')) return;
+      for (let a: Element | null = t; a && a !== document.body; a = a.parentElement) {
+        if (a.scrollHeight <= a.clientHeight + 1 || !/auto|scroll|overlay/.test(getComputedStyle(a).overflowY)) continue;
+        if (e.deltaY < 0 ? a.scrollTop > 0 : a.scrollTop + a.clientHeight < a.scrollHeight - 1) return;
+      }
       el.scrollBy({ top: e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY });
       byReader();
     };
@@ -1174,7 +1207,7 @@ export function Conversation() {
   return (
     <>
       <main className="conv" ref={convEl} onScroll={onScroll} onWheel={onWheel} onTouchMove={byReader} onPointerMove={onPointerMove} onKeyDown={onKey}>
-        <div className="col" ref={colRef} data-nobranch={canBranch ? undefined : ''} data-noclaim-check={canCheckReply ? undefined : ''}>
+        <div className="col" ref={colRef} data-noclaim-check={canCheckReply ? undefined : ''}>
           <Activity mode={watching ? 'hidden' : 'visible'}>
             {order.length === 0 && <Hello />}
             {order.length > 0 && from === 0 && <BranchedFrom key=":lineage" />}
@@ -1185,6 +1218,7 @@ export function Conversation() {
               <>
                 <GroupNote />
                 <Outbox />
+                <PairWaitingSlot />
                 <Working />
                 <InterruptedTurn />
                 <HandoffCard />
@@ -1195,7 +1229,6 @@ export function Conversation() {
         <div className="conv-room" ref={roomRef} aria-hidden="true" />
       </main>
       <SwitchFx convRef={convRef} />
-      <BranchMenu />
       <FindBar convRef={convRef} release={() => { byReader(); stick.current = false; }} />
       {lens.on && (
         <div className="lens-chip" role="status">

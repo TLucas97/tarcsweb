@@ -1,20 +1,40 @@
 use super::Activation;
 use futures_lite::{StreamExt, future::race};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::OnceLock};
 use zbus::{Connection, MatchRule, Message, MessageStream, Variant, message};
 
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 
+pub(super) async fn probe() -> zbus::Result<()> {
+    Connection::session()
+        .await?
+        .call_method(Some(SERVICE), PATH, Some(SERVICE), "GetCapabilities", &())
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn show(
     title: &str,
     body: &str,
+    action: &str,
     cancelled: async_channel::Receiver<()>,
 ) -> zbus::Result<Option<Activation>> {
     if cancelled.is_closed() {
         return Ok(None);
     }
-    let connection = Connection::session().await?;
+    static BUS: std::sync::Mutex<Option<Connection>> = std::sync::Mutex::new(None);
+    let cached = BUS.lock().unwrap().clone().filter(|bus| !bus.is_closed());
+    let connection = if let Some(bus) = cached {
+        bus
+    } else {
+        let bus = Connection::session().await?;
+        let mut slot = BUS.lock().unwrap();
+        if slot.as_ref().is_none_or(Connection::is_closed) {
+            *slot = Some(bus);
+        }
+        slot.as_ref().unwrap().clone()
+    };
     let rule = MatchRule::builder()
         .msg_type(message::Type::Signal)
         .sender(SERVICE)
@@ -26,6 +46,31 @@ pub(super) async fn show(
     if cancelled.is_closed() {
         return Ok(None);
     }
+    static ICON: OnceLock<Option<image::RgbaImage>> = OnceLock::new();
+    let mut hints = HashMap::from([("desktop-entry", Variant::from(crate::APP_ID))]);
+    if let Some(icon) = ICON.get_or_init(|| {
+        image::load_from_memory(super::ICON)
+            .ok()
+            .map(|i| i.into_rgba8())
+    }) {
+        let (width, height) = (icon.width() as i32, icon.height() as i32);
+        hints.insert(
+            "image-data",
+            Variant::new((
+                width,
+                height,
+                width * 4,
+                true,
+                8_i32,
+                4_i32,
+                icon.as_raw().as_slice(),
+            )),
+        );
+    }
+    let body = body
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
     let reply = connection
         .call_method(
             Some(SERVICE),
@@ -37,9 +82,9 @@ pub(super) async fn show(
                 0_u32,
                 "tarcsweb",
                 title,
-                body,
-                ["default", crate::i18n::tr("Open session")].as_slice(),
-                HashMap::from([("desktop-entry", Variant::from(crate::APP_ID))]),
+                &body,
+                ["default", action].as_slice(),
+                hints,
                 6000_i32,
             ),
         )

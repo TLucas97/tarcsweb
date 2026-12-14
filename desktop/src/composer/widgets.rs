@@ -3,7 +3,7 @@ use super::pickers::{Picker, SkillRef};
 use crate::{
     protocol::{
         ClientMessage, ContextBreakdown, ContextCategory, ContextCategoryKind, ContextDetail,
-        LimitKey, McpGroup, McpPhase, McpRow, McpRowState, McpRowStateCase1, ServerMessage,
+        LimitKey, McpGroup, McpPhase, McpRow, McpRowState, McpRowStateCase1, McpRowStateCase2, ServerMessage,
     },
     shell::Desktop,
     theme::{Palette, TypeRole},
@@ -35,6 +35,10 @@ pub(super) struct Widgets {
     mcp_applied: bool,
     mcp_scroll: gpui::ScrollHandle,
     mcp_auth: BTreeMap<String, AuthState>,
+    // When each Opening or Checking began, so a missing answer times out.
+    mcp_auth_at: BTreeMap<String, std::time::Instant>,
+    // Short marks after a change lands, by row key: the English key and when it started.
+    mcp_flash: BTreeMap<String, (&'static str, std::time::Instant)>,
     usage_open: BTreeSet<String>,
     usage_nested: BTreeSet<String>,
     usage_details: VecDeque<(String, f64, UsageDetail)>,
@@ -42,12 +46,17 @@ pub(super) struct Widgets {
     usage_peek: bool,
 }
 
+// Checking keeps the sign-in link, so a check that finds no sign-in can still offer Reopen and Check.
 enum AuthState {
     Opening,
-    Ready { url: String, manual: bool },
-    Checking,
+    Ready { url: String, manual: bool, error: Option<String> },
+    Checking { url: String, manual: bool },
     Error(String),
 }
+
+const MCP_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
+// How long a row shows "Signed in" or "Applied", as on the web.
+const MCP_FLASH: Duration = Duration::from_millis(2400);
 
 enum UsageDetail {
     Loading,
@@ -198,7 +207,7 @@ fn cost(n: Option<f64>) -> String {
 }
 
 impl Desktop {
-    pub(super) fn observe_composer_widgets(&mut self, message: &ServerMessage) {
+    pub(super) fn observe_composer_widgets(&mut self, message: &ServerMessage, cx: &mut Context<Self>) {
         match message {
             ServerMessage::ContextDetail {
                 session_id,
@@ -231,27 +240,35 @@ impl Desktop {
                 checked,
                 error,
             } if self.is_selected(session_id) => {
-                let auth = &mut self.composer_ui.widgets.mcp_auth;
-                if let Some(error) = error {
+                let widgets = &mut self.composer_ui.widgets;
+                widgets.mcp_auth_at.remove(server);
+                let auth = &mut widgets.mcp_auth;
+                if checked.is_some() {
+                    // A check keeps the link it had, so Reopen and Check stay next to the message.
+                    match (error, auth.remove(server)) {
+                        (None, _) => {}
+                        (Some(error), Some(AuthState::Checking { url, manual } | AuthState::Ready { url, manual, .. })) => {
+                            auth.insert(server.clone(), AuthState::Ready { url, manual, error: Some(error.clone()) });
+                        }
+                        (Some(error), _) => {
+                            auth.insert(server.clone(), AuthState::Error(error.clone()));
+                        }
+                    }
+                } else if let Some(error) = error {
                     auth.insert(server.clone(), AuthState::Error(error.clone()));
                 } else if let Some(url) = url
                     .as_ref()
                     .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
                 {
+                    // Opened at once, like the web client; Reopen stays on the row.
+                    cx.open_url(url);
                     auth.insert(
                         server.clone(),
-                        AuthState::Ready {
-                            url: url.clone(),
-                            manual: manual.is_some(),
-                        },
+                        AuthState::Ready { url: url.clone(), manual: manual.is_some(), error: None },
                     );
-                } else if checked.is_some() {
-                    auth.remove(server);
                 } else {
-                    auth.insert(
-                        server.clone(),
-                        AuthState::Error("No sign-in link returned".into()),
-                    );
+                    // Nothing to open: the server already refreshed the row.
+                    auth.remove(server);
                 }
             }
             _ => {}
@@ -266,6 +283,15 @@ impl Desktop {
             && self.is_selected(session_id)
         {
             let widgets = &mut self.composer_ui.widgets;
+            let now = std::time::Instant::now();
+            let mut flashed = false;
+            for row in servers.iter().filter(|row| matches!(row.state, Some(McpRowState::Case1(McpRowStateCase1::Connected)))) {
+                let was = widgets.mcp.iter().find(|old| old.key == row.key);
+                if was.is_some_and(|old| matches!(old.state, Some(McpRowState::Case1(McpRowStateCase1::NeedsAuth)))) {
+                    widgets.mcp_flash.insert(row.key.clone(), ("Signed in", now));
+                    flashed = true;
+                }
+            }
             widgets.mcp.clone_from(servers);
             widgets.mcp_loading = false;
             widgets.mcp_live = *live;
@@ -275,10 +301,26 @@ impl Desktop {
                 if error.is_some() {
                     widgets.staged.append(&mut widgets.mcp_applying);
                 } else if phase.is_none() {
+                    let before: Vec<String> = widgets.mcp_applying.keys().cloned().collect();
                     widgets.mcp_applying.retain(|key, enabled| servers.iter()
                         .any(|row| row.key == *key && (row.pending.is_some() || row.on != *enabled)));
                     widgets.mcp_applied = widgets.mcp_applying.is_empty();
+                    for key in before.into_iter().filter(|key| !widgets.mcp_applying.contains_key(key)) {
+                        widgets.mcp_flash.insert(key, ("Applied", now));
+                        flashed = true;
+                    }
                 }
+            }
+            if flashed {
+                // One re-render after the marks expire clears them.
+                cx.spawn(async move |weak, cx| {
+                    cx.background_executor().timer(MCP_FLASH + Duration::from_millis(100)).await;
+                    let _ = weak.update(cx, |app, cx| {
+                        app.composer_ui.widgets.mcp_flash.retain(|_, (_, at)| at.elapsed() < MCP_FLASH);
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             widgets.mcp_auth.retain(|name, _| {
                 servers.iter().any(|row| {
@@ -301,6 +343,72 @@ impl Desktop {
             self.composer_ui.widgets.mcp_applied = false;
             self.composer_ui.widgets.mcp_loading =
                 self.request(ClientMessage::McpStatus { session_id });
+        }
+    }
+
+    // Boots this session's Claude Code without a message, so connectors, plugins and live states show up.
+    fn start_composer_mcp(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.store.current.clone().filter(|_| self.can_write()) else {
+            return;
+        };
+        if self.request(ClientMessage::Warm { session_id, style: None, spare: None }) {
+            let widgets = &mut self.composer_ui.widgets;
+            widgets.mcp_phase = Some(McpPhase::Starting);
+            widgets.mcp_error = None;
+            cx.notify();
+        }
+    }
+
+    // Opening or Checking; becomes an error if the server never answers.
+    fn start_mcp_wait(&mut self, key: String, state: AuthState, cx: &mut Context<Self>) {
+        let widgets = &mut self.composer_ui.widgets;
+        widgets.mcp_auth.insert(key.clone(), state);
+        widgets.mcp_auth_at.insert(key.clone(), std::time::Instant::now());
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(MCP_AUTH_TIMEOUT).await;
+            let _ = weak.update(cx, |app, cx| {
+                let widgets = &mut app.composer_ui.widgets;
+                if !widgets.mcp_auth_at.get(&key).is_some_and(|at| at.elapsed() >= MCP_AUTH_TIMEOUT) {
+                    return;
+                }
+                widgets.mcp_auth_at.remove(&key);
+                let error = tr("No answer from the server. Try again.").to_string();
+                let next = match widgets.mcp_auth.get(&key) {
+                    Some(AuthState::Checking { url, manual }) => {
+                        AuthState::Ready { url: url.clone(), manual: *manual, error: Some(error) }
+                    }
+                    Some(AuthState::Opening) => AuthState::Error(error),
+                    _ => return,
+                };
+                widgets.mcp_auth.insert(key, next);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // Coming back to the app checks claude.ai sign-ins, as the web client does on focus.
+    pub(super) fn check_mcp_sign_ins(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<String> = self.composer_ui.widgets.mcp_auth.iter()
+            .filter(|(_, auth)| matches!(auth, AuthState::Ready { manual: true, .. }))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.check_mcp_sign_in(key, cx);
+        }
+    }
+
+    fn check_mcp_sign_in(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(session_id) = self.store.current.clone().filter(|_| self.can_write()) else {
+            return;
+        };
+        let state = match self.composer_ui.widgets.mcp_auth.get(&key) {
+            Some(AuthState::Ready { url, manual, .. }) => AuthState::Checking { url: url.clone(), manual: *manual },
+            _ => return,
+        };
+        if self.request(ClientMessage::McpReconnect { session_id, server: key.clone() }) {
+            self.start_mcp_wait(key, state, cx);
+            cx.notify();
         }
     }
 
@@ -365,14 +473,19 @@ impl Desktop {
             let checked = widgets.staged.get(&row.key).or_else(|| widgets.mcp_applying.get(&row.key))
                 .copied().unwrap_or(row.on);
             let staged = checked != row.on;
+            let flash = widgets.mcp_flash.get(&row.key).filter(|(_, at)| at.elapsed() < MCP_FLASH).map(|(word, _)| *word);
+            let off_in_cli = matches!(row.state, Some(McpRowState::Case2(McpRowStateCase2::Disabled)));
             let state = if staged || row.pending.is_some() {
                 tr("Pending").into()
+            } else if let Some(word) = flash {
+                if word == "Applied" { tr("Applied").into() } else { tr("Signed in").into() }
             } else {
                 match &row.state {
                     Some(McpRowState::Case1(McpRowStateCase1::Connected)) => row
                         .tools
                         .map_or_else(|| tr("Connected").into(), |n| trf("{n} tools", &[("n", &format_args!("{n:.0}"))])),
-                    Some(McpRowState::Case1(McpRowStateCase1::Failed)) => "Failed".into(),
+                    Some(McpRowState::Case2(McpRowStateCase2::Disabled)) => tr("Off in /mcp").into(),
+                    Some(McpRowState::Case1(McpRowStateCase1::Failed)) => tr("Failed").into(),
                     Some(McpRowState::Case1(McpRowStateCase1::NeedsAuth)) => tr("Needs sign-in").into(),
                     Some(McpRowState::Case1(McpRowStateCase1::Pending)) => tr("Connecting").into(),
                     _ if checked => tr("Not loaded").into(),
@@ -393,8 +506,31 @@ impl Desktop {
                 row.state,
                 Some(McpRowState::Case1(McpRowStateCase1::NeedsAuth))
             );
-            let auth = (needs_auth && checked && original && row.pending.is_none())
-                .then(|| self.render_mcp_auth(&key, disabled, cx));
+            let (note, auth) = (needs_auth && checked && original && row.pending.is_none())
+                .then(|| self.render_mcp_auth(&key, disabled, cx))
+                .map_or((None, None), |(note, actions)| (note, Some(actions)));
+            let busy = matches!(widgets.mcp_auth.get(&row.key), Some(AuthState::Opening | AuthState::Checking { .. }))
+                && note.is_some();
+            let shown = flash.is_some() && !staged && row.pending.is_none();
+            // The sign-in line sits under the name, so its actions never squeeze the name.
+            let status_line = div().id(("mcp-status-line", count)).flex().flex_wrap().items_center().gap_x(px(6.)).min_w_0()
+                .text_size(px(12.))
+                .children(busy.then(|| crate::dock::led::Led::new(
+                    format!("mcp-auth-led-{}", row.key), crate::dock::led::LedPattern::Calm,
+                    p.accent, p.line, !self.lite_mode() && self.window_visible,
+                ).in_slot(8.)))
+                .child(match note {
+                    Some((text, true)) => div().text_color(p.red).child(text),
+                    Some((text, false)) => div().min_w_0().truncate().text_color(p.muted).child(text),
+                    None => div().min_w_0().truncate()
+                        .text_color(if shown { p.appearance.color("--green").unwrap_or(p.muted) } else { p.muted })
+                        .child(state),
+                })
+                .children(auth)
+                .when(busy, |line| line.role(gpui::Role::Status));
+            let off_note = off_in_cli.then(|| div().text_size(px(12.)).text_color(p.faint)
+                .child(tr("Turned off in Claude Code for this folder")));
+            let full_name = name.clone();
             let toggle = move |app: &mut Desktop, on: bool, cx: &mut Context<Desktop>| {
                 let widgets = &mut app.composer_ui.widgets;
                 let staged = &mut widgets.staged;
@@ -427,16 +563,14 @@ impl Desktop {
                             .flex_col()
                             .pl(px(10.)).py(px(6.))
                             .child(div().flex().items_center().gap(px(6.)).min_w_0()
-                                .child(div().min_w_0().truncate().child(name.clone()))
+                                .child(div().id(("mcp-name-text", count)).min_w_0().truncate().child(name.clone())
+                                    .tooltip(move |window, cx| {
+                                        crate::theme::Tip::new(full_name.clone()).build(window, cx)
+                                    }))
                                 .child(div().flex_none().rounded(px(4.)).px(px(5.)).bg(p.soft)
                                     .text_size(px(11.)).text_color(p.muted).child(source.to_owned())))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(self.palette.muted)
-                                    .child(state),
-                            )
+                            .child(status_line)
+                            .children(off_note)
                             .children(row.error.as_ref().map(|err| {
                                 div()
                                     .text_size(px(12.))
@@ -444,7 +578,6 @@ impl Desktop {
                                     .child(err.clone())
                             })),
                     )
-                    .children(auth)
                     .child(
                         Switch::new(("mcp-toggle", count))
                             .color(self.palette.accent)
@@ -515,12 +648,11 @@ impl Desktop {
                     .role(gpui::Role::Status)
                     .text_size(px(12.))
                     .text_color(p.muted)
-                    .child(if pending == 0 {
-                        tr("No unapplied changes").into()
-                    } else {
+                    // Empty with nothing staged, so it never reads as the status of a sign-in above it.
+                    .children((pending > 0).then(|| {
                         let noun = if pending == 1 { "change" } else { "changes" };
                         trf("{pending} {noun} ready to apply", &[("pending", &pending), ("noun", &tr(noun))])
-                    }))
+                    })))
                 .child(
                 div().flex().flex_wrap().gap(px(4.)).children(
                     [
@@ -544,18 +676,34 @@ impl Desktop {
                     }),
                 )))
             .children(widgets.mcp_error.as_deref().or(status).map(|message| {
+                // Same actions as the web footer: boot Claude Code to see live states, or retry after a failure.
+                let idle = !widgets.mcp_loading && widgets.mcp_phase.is_none() && widgets.mcp_applying.is_empty();
+                let start = if widgets.mcp_error.is_some() {
+                    Some(tr("Check connection"))
+                } else if idle && !widgets.mcp_live && !widgets.mcp_applied && self.can_write() {
+                    Some(tr("Check now"))
+                } else {
+                    None
+                };
                 div().id("mcp-status").role(gpui::Role::Status)
                     .mx(px(4.)).mt(px(4.)).pt(px(8.)).px(px(6.))
                     .border_t_1().border_color(p.soft).text_size(px(12.))
+                    .flex().items_center().gap(px(8.))
                     .text_color(if widgets.mcp_error.is_some() { p.red } else if widgets.mcp_applied {
                         p.appearance.color("--green").unwrap_or(p.muted)
                     } else { p.muted })
-                    .child(message.to_owned())
+                    .child(div().flex_1().min_w_0().child(message.to_owned()))
+                    .children(start.map(|label| {
+                        Button::new("mcp-start").cursor_pointer().small().ghost().flex_none()
+                            .label(label)
+                            .on_click(cx.listener(|app, _, _, cx| app.start_composer_mcp(cx)))
+                    }))
             }))
             .into_any_element()
     }
 
-    fn render_mcp_auth(&self, server: &str, disabled: bool, cx: &Context<Self>) -> AnyElement {
+    // The note that replaces the row's status line (true: an error) and the actions beside it.
+    fn render_mcp_auth(&self, server: &str, disabled: bool, cx: &Context<Self>) -> (Option<(String, bool)>, AnyElement) {
         let key = server.to_owned();
         let sign_in = |label: &str| {
             Button::new(ElementId::Name(format!("mcp-auth-{key}").into())).cursor_pointer()
@@ -575,77 +723,49 @@ impl Desktop {
                                 server: key.clone(),
                             })
                         {
-                            app.composer_ui
-                                .widgets
-                                .mcp_auth
-                                .insert(key.clone(), AuthState::Opening);
+                            app.start_mcp_wait(key.clone(), AuthState::Opening, cx);
                             cx.notify();
                         }
                     }
                 }))
         };
+        let check = |key: String| {
+            Button::new(ElementId::Name(format!("mcp-check-{key}").into())).cursor_pointer()
+                .small()
+                .ghost()
+                .label(tr("Check"))
+                .accessibility_label(trf("Check sign-in for {key}", &[("key", &key)]))
+                .disabled(disabled)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.check_mcp_sign_in(key.clone(), cx);
+                }))
+        };
+        let reopen = |url: String| {
+            Button::new(ElementId::Name(format!("mcp-open-{key}").into())).cursor_pointer()
+                .small()
+                .ghost()
+                .label(tr("Reopen"))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.open_url(&url);
+                })
+        };
         match self.composer_ui.widgets.mcp_auth.get(server) {
-            Some(AuthState::Opening) => div()
-                .text_size(px(12.))
-                .child(tr("Opening…"))
-                .into_any_element(),
-            Some(AuthState::Checking) => div()
-                .text_size(px(12.))
-                .child(tr("Checking…"))
-                .into_any_element(),
-            Some(AuthState::Error(error)) => div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(self.palette.red)
-                        .child(error.clone()),
-                )
-                .child(sign_in(tr("Try again")))
-                .into_any_element(),
-            Some(AuthState::Ready { url, manual }) => {
-                let url = url.clone();
-                div()
-                    .flex()
-                    .gap(px(4.))
-                    .child(
-                        Button::new(ElementId::Name(format!("mcp-open-{key}").into())).cursor_pointer()
-                            .small()
-                            .ghost()
-                            .label(tr(if *manual { "Connect" } else { "Open sign-in" }))
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                cx.open_url(&url);
-                            }),
-                    )
-                    .child(
-                        Button::new(ElementId::Name(format!("mcp-check-{key}").into())).cursor_pointer()
-                            .small()
-                            .ghost()
-                            .label(tr("Check"))
-                            .accessibility_label(trf("Check sign-in for {key}", &[("key", &key)]))
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(session_id) = app.store.current.clone()
-                                    && app.can_write()
-                                    && app.request(ClientMessage::McpReconnect {
-                                        session_id,
-                                        server: key.clone(),
-                                    })
-                                {
-                                    app.composer_ui
-                                        .widgets
-                                        .mcp_auth
-                                        .insert(key.clone(), AuthState::Checking);
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .into_any_element()
+            Some(AuthState::Opening) => (Some((tr("Opening…").to_string(), false)), div().into_any_element()),
+            Some(AuthState::Checking { .. }) => (Some((tr("Checking…").to_string(), false)), div().into_any_element()),
+            Some(AuthState::Error(error)) => (Some((error.clone(), true)), sign_in(tr("Try again")).into_any_element()),
+            Some(AuthState::Ready { url, manual, error }) => {
+                let note = error.clone().map(|error| (error, true)).unwrap_or_else(|| {
+                    let hint = if *manual { "Finish in the new tab, then come back" } else { "Finish in the new tab; this updates itself" };
+                    (tr(hint).to_string(), false)
+                });
+                let actions = div().flex().items_center().gap(px(2.))
+                    .children(manual.then(|| check(key.clone())))
+                    .child(reopen(url.clone()));
+                (Some(note), actions.into_any_element())
             }
-            None => sign_in(tr("Sign in")).into_any_element(),
+            None => (None, sign_in(tr("Sign in")).into_any_element()),
         }
     }
 

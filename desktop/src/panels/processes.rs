@@ -594,7 +594,7 @@ impl Desktop {
                 let next = (index + 1).min(rows.len() - 1);
                 let prev = (prev, rows[prev].id.clone());
                 let next = (next, rows[next].id.clone());
-                let owner = proc.owner.as_ref().map(|owner| owner.label.as_str());
+                let owner = proc.owner.as_ref().map(|owner| if owner.kind == ProcRowOwnerKind::Main { tr("Main session") } else { owner.label.as_str() });
                 let status = owner.map_or_else(|| label.to_owned(), |owner| format!("{label} · {owner}"));
                 div().id(id.clone()).role(Role::ListBoxOption).aria_selected(on)
                     .aria_label(format!("{}, {status}", process_name(proc)))
@@ -810,6 +810,7 @@ impl Desktop {
                             };
                             let name = one_line(process_name(proc));
                             let is_running = proc.state == ProcState::Running;
+                            let turn_bash = proc.turn == Some(crate::protocol::ProcRowTurn::Bash);
                             let seconds = (run_ms(proc, now) / 1_000.).max(0.) as u64;
                             let elapsed = super::duration(seconds as f64 * 1_000.);
                             let tip = {
@@ -856,7 +857,12 @@ impl Desktop {
                             let task = proc.id.clone();
                             let stop_task = task.clone();
                             let title = name.clone();
-                            let owner = proc.owner.as_ref().map(|owner| owner.label.clone());
+                            // The server names the main thread in English.
+                            let owner = proc.owner.as_ref().map(|owner| if owner.kind == ProcRowOwnerKind::Main {
+                                tr("Main session").to_owned()
+                            } else {
+                                owner.label.clone()
+                            });
                             let selected = inline && self.inline_log_task() == Some(proc.id.as_str());
                             let state = note.as_deref().unwrap_or(tr(if is_running { "running" } else { "done" }));
                             let label = owner.as_ref().map_or_else(
@@ -918,6 +924,12 @@ impl Desktop {
                                                         .text_color(color)
                                                         .child(note)
                                                 }))
+                                                // Web `.pr-turn`: a command the turn waits on.
+                                                .children((proc.turn.is_some() && is_running).then(|| {
+                                                    div().flex_none().px(px(6.)).border_1().border_color(p.line).rounded(px(5.))
+                                                        .text_size(meta).line_height(px(18.)).text_color(p.muted)
+                                                        .child(tr("in the turn"))
+                                                }))
                                                 .children(owner.filter(|_| !inline && !grouped).map(|owner| {
                                                     div().flex_none().max_w(px(100.)).truncate().text_size(meta)
                                                         .text_color(p.muted).child(owner)
@@ -948,7 +960,17 @@ impl Desktop {
                                             .opacity(0.)
                                             .group_hover("process-row", |style| style.opacity(1.))
                                             .in_focus(|style| style.opacity(1.))
-                                            .child(
+                                            .child(if turn_bash {
+                                                // A foreground Bash cannot stop alone; only the turn that waits on it can.
+                                                Button::new(format!("stop-process-{}", proc.id)).cursor_pointer()
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label(tr("Stop the turn"))
+                                                    .disabled(!self.can_write())
+                                                    .on_click(cx.listener(move |app, _, _, _| {
+                                                        app.request(ClientMessage::Interrupt { session_id: stop_session.clone() });
+                                                    }))
+                                            } else {
                                                 Button::new(format!("stop-process-{}", proc.id)).cursor_pointer()
                                                     .ghost()
                                                     .xsmall()
@@ -961,8 +983,8 @@ impl Desktop {
                                                             session_id: stop_session.clone(),
                                                             task_id: stop_task.clone(),
                                                         });
-                                                    })),
-                                            ),
+                                                    }))
+                                            }),
                                     )
                                 })
                                 .into_any_element()
@@ -995,7 +1017,7 @@ impl Desktop {
         )
     }
 
-    pub(super) fn open_process_log(
+    pub(crate) fn open_process_log(
         &mut self, session: String, task: String, title: String, window: &mut Window, cx: &mut Context<Self>,
     ) {
         self.unwatch_process_log();
@@ -1105,7 +1127,7 @@ impl Desktop {
                         let elapsed = super::duration(crate::display_time::run_time(at, None, now).max(0.));
                         div().id("log-quiet").flex_none().text_color(p.faint)
                             .text_size(self.text_scale.size(TypeRole::Caption))
-                            .tooltip(|window, cx| Tooltip::new(tr("Time since any of its outputs last grew")).build(window, cx))
+                            .tooltip(|window, cx| crate::theme::Tip::new(tr("Time since any of its outputs last grew")).build(window, cx))
                             .child(if exact {
                                 trf("last output {duration} ago", &[("duration", &elapsed)])
                             } else {
@@ -1114,8 +1136,14 @@ impl Desktop {
                     }))
                     .children(proc.map(|proc| div().flex_none().text_color(p.muted).child(super::duration(run_ms(proc, now)))))
                     .when(proc.is_some_and(|proc| proc.state == ProcState::Running), |head| {
-                        let message = ClientMessage::StopTask { session_id: log.session.clone(), task_id: log.task.clone() };
-                        head.child(Button::new("stop-work-process").ghost().xsmall().label(tr("Stop"))
+                        // A foreground Bash cannot stop alone; only the turn that waits on it can.
+                        let turn = proc.is_some_and(|proc| proc.turn == Some(crate::protocol::ProcRowTurn::Bash));
+                        let message = if turn {
+                            ClientMessage::Interrupt { session_id: log.session.clone() }
+                        } else {
+                            ClientMessage::StopTask { session_id: log.session.clone(), task_id: log.task.clone() }
+                        };
+                        head.child(Button::new("stop-work-process").ghost().xsmall().label(tr(if turn { "Stop the turn" } else { "Stop" }))
                             .icon(IconName::Square).disabled(!self.can_write())
                             .on_click(move |_, _, cx| {
                                 let _ = stop.update(cx, |app, _| { app.request(message.clone()); });

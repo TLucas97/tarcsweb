@@ -1,7 +1,6 @@
 import { ask, type Asking } from './titles.ts';
 import { proseWords } from './voice.ts';
-import { t } from './config.ts';
-import { say } from './modelText.ts';
+import { forModel, say } from './modelText.ts';
 import { oneLine } from './text.ts';
 import { CLAIMS_MODEL, type Provider } from './protocol.ts';
 import { tuning } from './profile.ts';
@@ -44,7 +43,7 @@ Exemplo do que fazer:
 const TLDR_MIN_WORDS = 300;
 
 // pt-BR is verbatim from the error-translator mod; en is a faithful translation.
-const ERROR = () => t({
+const ERROR = () => forModel({
   en: `You explain terminal errors to a developer who prefers short sentences.
 Answer in English, at most 2 sentences, one idea per sentence, no unexplained jargon.
 Sentence 1: what broke. Sentence 2: the most likely cause or what to check.
@@ -96,8 +95,7 @@ Não aponte:
 Confira cada frase factual da resposta com a evidência; um assistente que soa seguro não é evidência. Se você não encontrar sustentação, aponte.
 
 Responda com um array JSON de no máximo 4 objetos e nada mais: sem prosa, sem cerca de código. Ponha primeiro as afirmações que guiam uma decisão. Cada objeto tem duas strings: "claim" cita ou parafraseia de perto a afirmação do assistente, e "why" diz com clareza por que falta evidência. Use no máximo 25 palavras por objeto. Responda [] só quando toda afirmação tiver sustentação.`;
-// The notice is read by the user, so it follows the app's language, never the reply's.
-const CLAIMS_LANGUAGE = () => t({
+const CLAIMS_LANGUAGE = () => forModel({
   en: '\n\nWrite every string in plain English, with everyday words.',
   'pt-BR': '\n\nEscreva toda string em português do Brasil simples, com palavras do dia a dia, incluindo as citações: traduza qualquer inglês que você usaria. Nunca misture idiomas.',
 });
@@ -136,7 +134,7 @@ export async function tldr(answer: string, provider: Provider, accountId = 'main
   if (!tuning().sideNotes) return null;
   const words = proseWords(answer);
   if (words < TLDR_MIN_WORDS) return null;
-  const reply = await ask(answer, track({ q: null }), t({ en: TLDR_EN, 'pt-BR': TLDR_PT }), { effort: 'low', maxTokens: MAX_TOKENS, timeoutMs: 30_000, provider, accountId });
+  const reply = await ask(answer, track({ q: null }), forModel({ en: TLDR_EN, 'pt-BR': TLDR_PT }), { effort: 'low', maxTokens: MAX_TOKENS, timeoutMs: 30_000, provider, accountId });
   const text = (reply ?? '').replace(/\s+/g, ' ').trim();
   return text ? { text, words } : null;
 }

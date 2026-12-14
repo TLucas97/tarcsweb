@@ -2,7 +2,7 @@ use super::Desktop;
 use crate::protocol::{ClientMessage, LiteralBool, TerminalAsk, TerminalSession};
 use gpui::{AnyElement, Context, IntoElement, Styled as _, Window, prelude::FluentBuilder};
 use gpui_component::{
-    Disableable as _, Sizable as _,
+    Disableable as _,
     button::{Button, ButtonVariants as _},
 };
 
@@ -47,7 +47,6 @@ impl Desktop {
         .map(|(label, allow, always)| {
             let id = ask.id.clone();
             Button::new(("answer-terminal", label.len())).cursor_pointer()
-                .small()
                 .label(crate::i18n::tr(label))
                 .when(allow && !always, |button| button.primary())
                 .disabled(!self.store.connected())

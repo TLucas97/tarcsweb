@@ -2,7 +2,7 @@ use crate::{
     i18n::{tr, trf},
     protocol::{
         ClientMessage, ClientMessageRunSuggestion, LiteralBool, RunEdit, RunFolder, RunKind,
-        RunPhase, ServerMessage, SessionKind,
+        RunPhase, ServerMessage,
     },
     shell::Desktop,
     theme::{CODE_FONT, GAP, TypeRole, dialog as kit},
@@ -105,7 +105,7 @@ impl Desktop {
         let folder = self
             .store
             .selected()
-            .filter(|s| self.stress.is_none() && s.kind != Some(SessionKind::Commander))
+            .filter(|_| self.stress.is_none())
             .map(|s| s.cwd.clone());
         if folder != self.panel_ui.runbar.watched {
             self.panel_ui.runbar = RunBar {
@@ -210,7 +210,7 @@ impl Desktop {
             }
             let (on_ok, on_save) = (save.clone(), save.clone());
             let cancel = cancel_focus.clone();
-            kit::compact_frame(dialog, 460., p, window)
+            kit::compact_frame(dialog, 460., p, window, cx)
                 .on_ok(move |_, window, cx| cancel.is_focused(window) || on_ok(cx))
                 .child(
                     kit::compact_body(tr("Rename command"), None, p)
@@ -242,8 +242,7 @@ impl Desktop {
     ) -> Option<AnyElement> {
         let selected = self
             .store
-            .selected()
-            .filter(|s| s.kind != Some(SessionKind::Commander))?;
+            .selected()?;
         let p = self.palette;
         let viewport = window.viewport_size();
         let compact = viewport.width < px(1024.);
@@ -421,7 +420,7 @@ impl Desktop {
                                     trf("Project commands for {name}: {status}", &[("name", &name), ("status", &status)])
                                 })
                                 .tooltip(move |window, cx| {
-                                    gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+                                    crate::theme::Tip::new(tooltip.clone()).build(window, cx)
                                 })
                                 .w(pill_width)
                                 .h(pill_height)
@@ -622,11 +621,11 @@ impl Desktop {
                             .child(metadata),
                     )
                     .child(
-                        // Web `.rb-hd .hu-act`: a 28px soft chip with 6px corners.
+                        // Web `.rb-hd .hu-act`: a 32px soft chip with 6px corners.
                         Button::new("run-edit").cursor_pointer()
                             .small()
                             .custom(action_style(false))
-                            .h(px(28.))
+                            .h(px(32.))
                             .px(px(10.))
                             .rounded(px(6.))
                             .bg(p.soft)
@@ -768,6 +767,7 @@ impl Desktop {
                             Button::new("run-start-all").cursor_pointer()
                                 .small()
                                 .custom(action_style(false))
+                                .h(px(32.))
                                 .bg(p.soft)
                                 .text_size(meta_size)
                                 .label(tr("Start all"))
@@ -964,6 +964,7 @@ impl Desktop {
                             Button::new(format!("run-takeover-{}", c.id)).cursor_pointer()
                                 .small()
                                 .ghost()
+                                .h(px(32.))
                                 .label(tr("Take over"))
                                 .disabled(!writable)
                                 .on_click(cx.listener(move |app, _, window, cx| {
@@ -1035,7 +1036,7 @@ impl Desktop {
                     card = card.child(div().ml(px(26.)).mr(px(6.)).mb(px(8.)).flex().items_center().gap(px(6.))
                         .children(attachment.map(|attachment| {
                             Button::new(format!("run-attach-log-{}", c.id)).cursor_pointer()
-                                .small().custom(action_style(true)).label(tr("Attach to chat")).disabled(!writable)
+                                .small().custom(action_style(true)).h(px(32.)).label(tr("Attach to chat")).disabled(!writable)
                                 .on_click(cx.listener(move |app, _, window, cx| {
                                     if app.can_write() {
                                         app.close_project_commands();
@@ -1048,6 +1049,7 @@ impl Desktop {
                             Button::new(format!("run-full-log-{}", c.id)).cursor_pointer()
                                 .small()
                                 .ghost()
+                                .h(px(32.))
                                 .label(tr("Full log"))
                                 .disabled(!writable)
                                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -1096,7 +1098,7 @@ impl Desktop {
                                 .small()
                                 .custom(action_style(true))
                                 .bg(accent_fill)
-                                .h(px(27.))
+                                .h(px(32.))
                                 .px(px(10.))
                                 .rounded(px(6.))
                                 .text_size(meta_size)
@@ -1211,6 +1213,7 @@ impl Desktop {
                     Button::new(format!("run-add-suggestion-{}", s.id)).cursor_pointer()
                         .small()
                         .custom(action_style(false))
+                        .h(px(32.))
                         .bg(p.soft)
                         .rounded(px(6.))
                         .text_size(meta_size)

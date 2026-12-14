@@ -1,5 +1,5 @@
 import { tr } from '../i18n.ts';
-import { useEffect, useRef, useState, type PointerEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type PointerEvent } from 'react';
 import type { BrowserFeedback, BrowserVideo } from '../../../server/protocol.ts';
 import { drawEl } from '../board/render.ts';
 import type { El, Pt } from '../board/types.ts';
@@ -8,8 +8,8 @@ import { attachFeedback } from '../SendToChat.tsx';
 import { openSession } from '../socket.ts';
 import { useStore } from '../store.ts';
 
-// A capture waiting in the panel's tray. marks: the user's drawings, kept between edits. at: a frame's time in its recording.
-export type Capture = BrowserFeedback & { marks: El[]; at?: number };
+// A capture waiting in the dock. marks: the user's drawings, kept between edits. at: a frame's time in its recording.
+export type Capture = BrowserFeedback & { marks: El[]; at?: number; comment?: string };
 const captureLabel = (c: Capture) => c.at === undefined ? c.name : tr('Frame {time}s', { time: c.at.toFixed(3) });
 
 type Tool = 'stroke' | 'arrow' | 'rect' | 'ellipse' | 'text';
@@ -58,52 +58,24 @@ const png = (cv: HTMLCanvasElement) => new Promise<Blob>((ok, no) => cv.toBlob((
 const safe = (s: string) => s.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) || 'Capture';
 const notesOf = (c: Capture) => c.marks.flatMap((m) => (m.kind === 'text' && m.text.trim() ? [JSON.stringify(m.text.trim())] : []));
 
-// Frames in one image with their times under them: one attachment instead of one per frame.
-async function contactSheet(frames: Capture[]) {
-  const cells = await Promise.all(frames.map(flatten));
-  const cols = Math.min(3, cells.length);
-  const rows = Math.ceil(cells.length / cols);
-  const w = cols < 3 ? 720 : 480;
-  const h = Math.round((w * cells[0].height) / cells[0].width);
-  const band = 30;
-  const gap = 10;
-  const cv = document.createElement('canvas');
-  cv.width = cols * w + (cols + 1) * gap;
-  cv.height = rows * (h + band) + (rows + 1) * gap;
-  const ctx = cv.getContext('2d')!;
-  ctx.fillStyle = '#fff';
-  ctx.fillRect(0, 0, cv.width, cv.height);
-  ctx.font = '600 16px system-ui, sans-serif';
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = '#1e1d1a';
-  cells.forEach((cell, i) => {
-    const x = gap + (i % cols) * (w + gap);
-    const y = gap + Math.floor(i / cols) * (h + band + gap);
-    const k = Math.min(w / cell.width, h / cell.height);
-    ctx.drawImage(cell, x + (w - cell.width * k) / 2, y + (h - cell.height * k) / 2, cell.width * k, cell.height * k);
-    ctx.fillText(`${i + 1} · ${frames[i].at!.toFixed(3)} s`, x + 4, y + h + band / 2);
-  });
-  return cv;
-}
-
-// One image per capture (frames may share one sheet) plus one text file saying what each image shows.
-async function attachCaptures(owner: string, captures: Capture[], sheet: boolean) {
-  const frames = captures.filter((c) => c.at !== undefined).sort((a, b) => a.at! - b.at!);
-  const groups = sheet && frames.length > 1 ? [...captures.filter((c) => c.at === undefined).map((c) => [c]), frames] : captures.map((c) => [c]);
-  if (groups.length + 1 > MESSAGE_FILES) {
-    return tr(frames.length > 1 && !sheet ? "That makes {n} files and a message takes {limit}. Remove some captures or put the frames in one image." : "That makes {n} files and a message takes {limit}. Remove some captures.", { n: groups.length + 1, limit: MESSAGE_FILES });
+// One image per mark plus one text file, laid out like the desktop client's: the note, then each mark's request and details.
+async function attachCaptures(owner: string, captures: Capture[], note: string) {
+  if (captures.length + 1 > MESSAGE_FILES) {
+    return tr("That makes {n} files and a message takes {limit}. Remove some captures.", { n: captures.length + 1, limit: MESSAGE_FILES });
   }
   const files: File[] = [];
-  const text = ['Visual feedback from the Browser panel. Red marks and notes on the images were drawn by the user.'];
-  for (const g of groups) {
-    const base = safe(g.length > 1 ? `Frames ${g[0].at!.toFixed(3)}s to ${g.at(-1)!.at!.toFixed(3)}s` : g[0].name);
+  const text = ['Browser feedback'];
+  if (captures.some((c) => c.marks.length)) text.push('Red marks and notes on the images were drawn by the user.');
+  if (note.trim()) text.push('', `Note: ${note.trim()}`);
+  for (const [i, c] of captures.entries()) {
+    const base = safe(c.name);
     let name = `${base}.png`;
     for (let k = 2; files.some((f) => f.name === name); k++) name = `${base} (${k}).png`;
-    files.push(new File([await png(g.length > 1 ? await contactSheet(g) : await flatten(g[0]))], name, { type: 'image/png' }));
-    text.push('', `[${name}]`);
-    if (g.length > 1) text.push(`${g.length} frames, numbered left to right then down:`, ...g.map((c, i) => `${i + 1}. ${c.text}`));
-    else text.push(g[0].text);
-    const notes = g.flatMap(notesOf);
+    files.push(new File([await png(await flatten(c))], name, { type: 'image/png' }));
+    text.push('', `[${i + 1}] ${name}`);
+    if (c.comment?.trim()) text.push(`Requested change: ${c.comment.trim()}`);
+    text.push(c.text);
+    const notes = notesOf(c);
     if (notes.length) text.push(`Notes written on it: ${notes.join('; ')}`);
   }
   files.push(new File([text.join('\n')], 'Browser feedback.txt', { type: 'text/plain' }));
@@ -229,37 +201,49 @@ export default function Editor({ item, n, onChange, onClose, onRemove }: { item:
   );
 }
 
-type TrayProps = {
+// Browsers without field-sizing: the comment grows with its text, up to the CSS max-height of 3 lines.
+const grow = (el: HTMLTextAreaElement) => {
+  if (CSS.supports('field-sizing', 'content')) return;
+  el.style.height = 'auto';
+  el.style.height = `${el.scrollHeight + 2}px`;
+};
+
+type MarksProps = {
   captures: Capture[];
   owner: string | null;
-  sheet: boolean;
-  onSheet: (sheet: boolean) => void;
+  note: string;
+  fresh: string | null;
+  onFocused: () => void;
+  onNote: (note: string) => void;
+  onComment: (id: string, comment: string) => void;
   onEdit: (id: string) => void;
   onRemove: (id: string) => void;
-  onClear: () => void;
   onOwner: (id: string) => void;
   onAttached: () => void;
 };
 
-// Captures waiting for the composer of the session that owns them; switching sessions shows it and never moves them.
-export function Tray({ captures, owner, sheet, onSheet, onEdit, onRemove, onClear, onOwner, onAttached }: TrayProps) {
+// The dock's numbered marks, the note and Send. They go to the composer of the session that owns them; switching
+// sessions shows it and never moves them.
+export function Marks({ captures, owner, note, fresh, onFocused, onNote, onComment, onEdit, onRemove, onOwner, onAttached }: MarksProps) {
   const current = useStore((s) => s.current);
-  // Captures taken with no session open follow the one shown, as the head says.
+  // Captures taken with no session open follow the one shown.
   const target = owner ?? current;
   const targetName = useStore((s) => (target ? s.roster.find((r) => r.id === target)?.name ?? null : null));
   const currentName = useStore((s) => s.roster.find((r) => r.id === s.current)?.name ?? tr("another session"));
+  const noteRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const frames = captures.filter((c) => c.at !== undefined).length;
   const gone = !!target && targetName === null;
   const away = !!current && target !== current;
   const why = !target ? tr("Open a session to attach these") : gone ? tr("Its session is closed") : away ? tr("Open {name} to attach these", { name: targetName! }) : '';
 
-  const attach = async () => {
+  const attach = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy || why) return;
     setBusy(true);
     setError('');
     try {
-      const failed = await attachCaptures(target!, captures, sheet);
+      const failed = await attachCaptures(target!, captures, note);
       if (failed) setError(failed);
       else onAttached();
     } catch (e) {
@@ -270,12 +254,48 @@ export function Tray({ captures, owner, sheet, onSheet, onEdit, onRemove, onClea
   };
 
   return (
-    <div className="brw-fbt" role="region" aria-label={tr("Captures")}>
-      <div className="brw-fbt-head">
-        <b>{tr(captures.length === 1 ? "{n} capture" : "{n} captures", { n: captures.length })}</b>
-        <span title={targetName ?? undefined}>{!target ? tr("no session open") : gone ? tr("for a closed session") : tr("for {name}", { name: targetName! })}</span>
-        <button type="button" className="brw-lib-btn" title={tr("Remove all captures")} onClick={onClear}>{tr("Clear")}</button>
-      </div>
+    <div className="brw-marks" role="group" aria-label={tr("Captures")}>
+      <ol className="brw-mk-list">
+        {captures.map((c, i) => (
+          <li key={c.id} className="brw-mk">
+            <i className="brw-mk-n" aria-hidden="true">{i + 1}</i>
+            <button
+              type="button" className={`brw-mk-thumb${c.marks.length ? ' marked' : ''}`} aria-label={tr("Annotate capture {n}", { n: i + 1 })}
+              title={tr("Annotate capture")} onClick={() => onEdit(c.id)}
+            >
+              <img src={c.src} alt="" decoding="async" />
+            </button>
+            <div className="brw-mk-body">
+              <textarea
+                value={c.comment ?? ''} placeholder={tr("What should change here?")} aria-label={tr("What should change here?")}
+                rows={1} maxLength={2000} spellCheck autoComplete="off" enterKeyHint="next"
+                // Focused once on arrival; a remount (the frames view) leaves focus alone.
+                ref={c.id === fresh ? (el) => {
+                  if (!el) return;
+                  el.focus();
+                  onFocused();
+                } : undefined}
+                onChange={(e) => {
+                  onComment(c.id, e.target.value);
+                  grow(e.currentTarget);
+                }}
+                onKeyDown={(e) => {
+                  // The app's shortcuts stay out of typing; Enter moves to the next field, Shift+Enter is a new line.
+                  e.stopPropagation();
+                  if (e.key === 'Escape') e.currentTarget.blur();
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    const fields = [...e.currentTarget.closest('.brw-marks')!.querySelectorAll<HTMLElement>('textarea, .brw-mk-send input')];
+                    fields[fields.indexOf(e.currentTarget) + 1]?.focus();
+                  }
+                }}
+              />
+              <small title={captureLabel(c)}>{captureLabel(c)}</small>
+            </div>
+            <button type="button" className="brw-x" aria-label={tr("Remove capture {n}", { n: i + 1 })} title={tr("Remove capture")} onClick={() => onRemove(c.id)}><XIcon /></button>
+          </li>
+        ))}
+      </ol>
       {(away || gone) && current && (
         <div className="brw-fbt-away" role="status">
           <span title={currentName}>{gone ? tr("That session is closed.") : tr("You're viewing {name}.", { name: currentName })}</span>
@@ -283,31 +303,21 @@ export function Tray({ captures, owner, sheet, onSheet, onEdit, onRemove, onClea
           <button type="button" className="brw-lib-btn" title={tr("Attach these to {name} instead", { name: currentName })} onClick={() => onOwner(current)}>{tr("Move here")}</button>
         </div>
       )}
-      <div className="brw-fbt-row">
-        <ol className="brw-fbt-list">
-          {captures.map((c, i) => (
-            <li key={c.id}>
-              <button type="button" className={`brw-fbt-chip${c.marks.length ? ' marked' : ''}`} title={tr("{name} · draw on it", { name: captureLabel(c) })} aria-label={tr("{n}. {name}. Draw on it", { n: i + 1, name: captureLabel(c) })} onClick={() => onEdit(c.id)}>
-                <img src={c.src} alt="" decoding="async" />
-                <i aria-hidden="true">{i + 1}</i>
-              </button>
-              <button type="button" className="brw-x" aria-label={tr("Remove {n}. {name}", { n: i + 1, name: captureLabel(c) })} title={tr("Remove")} onClick={() => onRemove(c.id)}><XIcon /></button>
-            </li>
-          ))}
-        </ol>
-        <button type="button" className="set-btn" disabled={busy || !!why} title={why || tr("Add to your message with their details. Nothing is sent yet.")} onClick={attach}>
-          {tr(busy ? "Attaching…" : "Attach to message")}
+      <form className="brw-mk-send" onSubmit={attach}>
+        <input
+          ref={noteRef} value={note} placeholder={tr("Anything else for the agent?")} aria-label={tr("Anything else for the agent?")}
+          maxLength={4000} spellCheck autoComplete="off" enterKeyHint="send"
+          onChange={(e) => onNote(e.target.value)}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === 'Escape') e.currentTarget.blur();
+          }}
+        />
+        <button type="submit" className="brw-send" disabled={busy || !!why} title={why || tr("Add to {name}'s message", { name: targetName! })}>
+          {tr(busy ? "Attaching…" : "Send")}
         </button>
-      </div>
-      {(frames > 1 || error) && (
-        <div className="brw-fbt-foot">
-          {frames > 1 && (
-            <label className="brw-fbt-sheet">
-              <button type="button" role="switch" className="mcp-sw" aria-checked={sheet} onClick={() => onSheet(!sheet)}><i></i></button>{tr("Frames as one image")}</label>
-          )}
-          {error && <span role="alert">{error}</span>}
-        </div>
-      )}
+      </form>
+      {error && <p className="brw-mk-err" role="alert">{error}</p>}
     </div>
   );
 }
@@ -428,7 +438,7 @@ export function Frames({ video, picked, full, onAdd, onRemove }: FramesProps) {
           );
         })}
       </ol>
-      <p className="brw-frames-note" role="status">{status || tr("Click frames to add them, or drag the bar to an exact moment.")}</p>
+      {status && <p className="brw-frames-note" role="status">{status}</p>}
     </div>
   );
 }

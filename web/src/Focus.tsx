@@ -102,12 +102,13 @@ function show(view: View, from: DOMRect, live: Omit<Live, 'anims' | 'back' | 'mo
   const o = { duration: 300, easing: FOSI };
   const a = fx.anims;
   a.push(surface!.animate([{ clipPath: clipAt(from) }, { clipPath: roundOf(fx) }], o));
-  a.push(surface!.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 200, easing: FOSI, pseudoElement: '::backdrop' }));
-  for (const c of chrome()) a.push(c.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 220, delay: 90, easing: FOSI, fill: 'backwards' }));
+  // Scrim, frame, chrome and body share one duration and curve from the same frame, so the view arrives as one movement.
+  a.push(surface!.animate([{ opacity: 0 }, { opacity: 1 }], { ...o, pseudoElement: '::backdrop' }));
+  for (const c of chrome()) a.push(c.animate([{ opacity: 0 }, { opacity: 1 }], o));
   if (fx.el) a.push(fx.el.node.animate([{ transform: over(fx.el, bodyOf(fx.el, from)) }, { transform: `scale(${fx.el.z})` }], o));
   else {
     const node = surface!.querySelector('.fx-stage')?.firstElementChild;
-    if (node) a.push(node.animate([{ opacity: 0, transform: 'scale(.92)' }, { opacity: 1, transform: 'none' }], { duration: 220, delay: 90, easing: FOSI, fill: 'backwards' }));
+    if (node) a.push(node.animate([{ opacity: 0, transform: 'scale(.92)' }, { opacity: 1, transform: 'none' }], o));
   }
 }
 

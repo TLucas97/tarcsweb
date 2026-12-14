@@ -188,5 +188,14 @@
   "{pct}% · {used} / {max} tokens": "{pct}% · {used} / {max} tokens",
   "permission": "permissão",
   "Launch tarcsweb from the source launcher to rebuild": "Abra o tarcsweb pelo inicializador do código-fonte para recompilar",
-  "Launcher closed the rebuild request": "O inicializador encerrou a solicitação de recompilação"
+  "Launcher closed the rebuild request": "O inicializador encerrou a solicitação de recompilação",
+  " · Modified": " · Modificado",
+  "Available only on the web.": "Disponível só na web.",
+  "Anything else for the agent?": "Algo mais para o agente?",
+  "Add to {name}'s message": "Adicionar à mensagem de {name}",
+  "Mark": "Marcar",
+  "Mark an element (Ctrl+Shift+D)": "Marcar um elemento (Ctrl+Shift+D)",
+  "Open the agents’ browser": "Abrir o navegador dos agentes",
+  "Starting the browser…": "Iniciando o navegador…",
+  "The browser could not start": "O navegador não pôde iniciar"
 }

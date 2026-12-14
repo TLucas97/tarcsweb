@@ -4,8 +4,9 @@ import { tilde } from '../bits.tsx';
 import type { ChangeCard } from '../../../server/protocol.ts';
 import { FileIcon, openFile } from '../FileTree.tsx';
 import { openDiff } from '../Focus.tsx';
-import { currentSummary, useStore } from '../store.ts';
-import { Card } from './card.tsx';
+import { currentSummary, useSession, useStore } from '../store.ts';
+import { send } from '../socket.ts';
+import { Card, selecting } from './card.tsx';
 import { defineUi } from './define.ts';
 import { schema, statusOf, type Data, type Status } from './files.schema.ts';
 import { fade, rise, type Stage } from './motion.ts';
@@ -23,6 +24,8 @@ export function StatusMark({ s }: { s: Status }) {
 
 // "src/a.ts:42" carries its line.
 const LINE = /^(.*?):(\d+)(?::\d+)?$/;
+// Videos and images open in the system's default player or viewer.
+const VIDEO = /\.(mp4|webm|mov|mkv|png|jpe?g|gif|webp)$/i;
 function split(raw: string, line?: number) {
   const m = LINE.exec(raw.trim());
   return m ? { path: m[1], line: line ?? Number(m[2]) } : { path: raw.trim(), line };
@@ -57,6 +60,7 @@ function cardFor(path: string) {
 }
 
 function Files({ b }: { b: Data }) {
+  const sessionId = useSession();
   const cwd = useStore((s) => currentSummary(s)?.cwd ?? '');
   const home = useStore((s) => s.home);
   const [miss, setMiss] = useState<number | null>(null);
@@ -111,6 +115,12 @@ function Files({ b }: { b: Data }) {
                 <button
                   type="button" className={`ub-fl-b${f.st ? ` ${f.st}` : ''}`} title={tr('Open {path}', { path: p + (f.line ? `:${f.line}` : '') })}
                   onClick={(e) => {
+                    if (selecting(e)) return;
+                    if (VIDEO.test(f.path)) {
+                      const path = home && f.path.startsWith('~/') ? home + f.path.slice(1) : f.path;
+                      if (sessionId) send({ type: 'open-local', sessionId, path });
+                      return;
+                    }
                     // A changed file opens its diff, like the diff cards; anything else opens the file.
                     const c = f.st && cardFor(f.path);
                     if (c) return openDiff({ sessionId: c.sessionId, item: c.item, card: c.card.id }, c.card.name, e.currentTarget);

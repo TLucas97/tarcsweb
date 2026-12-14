@@ -1,9 +1,38 @@
 use crate::i18n::{tr, trf};
 mod forms;
+mod pdf;
+mod picture_gallery;
 mod practice;
 mod proto;
 mod replay;
 mod upload;
+mod video;
+
+impl Desktop {
+    pub(crate) fn recording_player(
+        &self,
+        key: SharedString,
+        recording: &crate::protocol::BrowserVideo,
+        src: String,
+        poster: Option<crate::conversation::images::ConversationImage>,
+        desktop: WeakEntity<Desktop>,
+    ) -> impl IntoElement + use<> {
+        let width = recording.w.max(1.).min(560.) as f32;
+        let height = width * (recording.h.max(1.) / recording.w.max(1.)) as f32;
+        video::VideoCard {
+            key,
+            src,
+            title: recording.path.clone().into(),
+            poster,
+            dimensions: (width, height),
+            duration: recording.ms.max(0.) / 1000.,
+            desktop,
+            palette: self.palette,
+            in_gallery: false,
+            header: false,
+        }
+    }
+}
 
 use super::*;
 use crate::protocol::{
@@ -16,7 +45,35 @@ use gpui::relative;
 use gpui::{FontWeight, ObjectFit, StyledImage, img};
 use std::path::Path;
 
-pub(crate) use forms::{permission_feedback_open, render_permission_card};
+fn captions_path(image: &crate::protocol::GenImage) -> Option<std::path::PathBuf> {
+    image.local_path.as_deref().map(Path::new).filter(|path| path.is_absolute()).map(Path::to_path_buf)
+}
+
+fn captions_menu(path: std::path::PathBuf, palette: Palette) -> AnyElement {
+    use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+    use gpui_kit_assets::IconName;
+
+    Button::new("media-actions")
+        .small()
+        .ghost()
+        .flex_none()
+        .cursor_pointer()
+        .icon(IconName::Ellipsis)
+        .tooltip(tr("More actions"))
+        .accessibility_label(tr("More actions"))
+        .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
+            let path = path.clone();
+            menu.item(PopupMenuItem::new(tr("Draft captions")).on_click(move |_, window, cx| {
+                let path = path.clone();
+                window.defer(cx, move |window, cx| {
+                    crate::media::captions::draft_captions(path, palette, window, cx);
+                });
+            }))
+        })
+        .into_any_element()
+}
+
+pub(crate) use forms::{permission_feedback_open, render_pair_question, render_peer_permission, render_permission_card};
 pub(crate) use upload::observe_upload_notice;
 pub(crate) use replay::{CloseReplay, Info as ReplayInfo, open_viewer as open_replay, remember_info as remember_replay, replay_open, forget_closed as forget_closed_replays};
 
@@ -25,6 +82,7 @@ struct Target {
     id: String,
     session: String,
     desktop: WeakEntity<Desktop>,
+    peer: bool,
 }
 
 impl Target {
@@ -33,12 +91,18 @@ impl Target {
             id: id.into(),
             session: ctx.session_id.into(),
             desktop: ctx.desktop.clone(),
+            peer: false,
         }
     }
 
     fn available(&self, cx: &App) -> bool {
         self.desktop.upgrade().is_some_and(|desktop| {
             let app = desktop.read(cx);
+            if self.peer {
+                return app.can_write()
+                    && (app.has_paired_permission(&self.session, &self.id)
+                        || app.has_paired_question(&self.session, &self.id));
+            }
             app.is_selected(&self.session)
                 && app.can_write()
                 && app
@@ -50,6 +114,19 @@ impl Target {
     fn send(&self, cx: &mut App, message: impl FnOnce(String, String) -> ClientMessage) -> bool {
         self.desktop
             .update(cx, |app, cx| {
+                if self.peer {
+                    let permission = app.has_paired_permission(&self.session, &self.id);
+                    let question = app.has_paired_question(&self.session, &self.id);
+                    if !app.can_write() || !(permission || question) {
+                        return false;
+                    }
+                    let message = message(self.session.clone(), self.id.clone());
+                    return if matches!(message, ClientMessage::PermissionAnswer { .. }) {
+                        app.send_permission_answer(message, cx)
+                    } else {
+                        question && app.request(message)
+                    };
+                }
                 if !app.is_selected(&self.session) || !app.can_write() {
                     return false;
                 }
@@ -128,6 +205,16 @@ fn ctrl_enter(key: &gpui::Keystroke) -> bool {
     (key.modifiers.control || key.modifiers.platform) && !key.modifiers.shift && !key.modifiers.alt
 }
 
+pub(crate) fn bind_card_ctrl_enter(
+    key: String,
+    focus: &gpui::FocusHandle,
+    cx: &mut App,
+    submit: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    hook_key_zones(cx);
+    key_zone(key, focus, ctrl_enter, submit);
+}
+
 pub(crate) fn render_tool_card(
     id: &str,
     detail: &ToolDetail,
@@ -178,6 +265,14 @@ pub(crate) fn render_tool_card(
         ToolDetail::Upload { prompt, accept } => {
             upload::upload(prompt, accept, result, partial, target, ctx)
         }
+        ToolDetail::ContentJob { job } => crate::content::job_card(id, job, result, ctx),
+        ToolDetail::Review { review } => {
+            let send = target.clone();
+            let ready = target.clone();
+            crate::content::review_card(id, review, result, partial,
+                std::rc::Rc::new(move |cx: &mut App, answer| send.send(cx, move |session_id, id| ClientMessage::ReviewAnswer { session_id, id, answer })),
+                std::rc::Rc::new(move |cx: &App| ready.available(cx)), ctx)
+        }
         ToolDetail::Table { table } => match error {
             Some(error) => frame(
                 p,
@@ -190,7 +285,7 @@ pub(crate) fn render_tool_card(
             None => render_table_card(table, ctx),
         },
         ToolDetail::Plan { .. } => div().into_any_element(),
-        ToolDetail::Picture { path, caption } => {
+        ToolDetail::Picture { path, caption, .. } => {
             let label = title(
                 caption,
                 Path::new(path)
@@ -198,27 +293,78 @@ pub(crate) fn render_tool_card(
                     .and_then(|name| name.to_str())
                     .unwrap_or("Image"),
             );
-            let pictured = match result {
+            let images = match result {
                 Some(ServerEvent::ToolResult {
                     images: Some(images),
                     ..
-                }) => images.first(),
-                _ => None,
+                }) => images.as_slice(),
+                _ => &[],
             };
-            let body = match (error, pictured) {
+            if error.is_none() && images.len() > 1 {
+                return Some(picture_gallery::PictureGallery::new(label, images, target, ctx)
+                    .into_any_element());
+            }
+            let mut actions: Vec<AnyElement> = Vec::new();
+            if let (None, Some(image)) = (error, images.first()) {
+                match image.kind {
+                    Some(crate::protocol::ShownMediaKind::Pdf) => {
+                        actions.extend(pdf::outside_button(image).map(IntoElement::into_any_element));
+                        actions.push(pdf::full_button(image, label.clone().into(), target.clone(), p).into_any_element());
+                    }
+                    Some(crate::protocol::ShownMediaKind::Video) => {
+                        actions.extend(video::outside_button(image, &target).map(IntoElement::into_any_element));
+                        actions.push(video::full_button(&target).into_any_element());
+                    }
+                    Some(crate::protocol::ShownMediaKind::Audio) => {}
+                    None | Some(crate::protocol::ShownMediaKind::Unknown(_)) => {
+                        if let Some(path) = crate::conversation::local_image_path(&image.src)
+                            .or_else(|| crate::conversation::local_image_path(&image.path))
+                        {
+                            actions.push(crate::conversation::images::ConversationImage::Local(path)
+                                .copy_button(ctx.desktop.clone()).into_any_element());
+                        }
+                    }
+                }
+            }
+            let actions = actions.into_iter();
+            let actions = actions.chain(images.first()
+                .filter(|image| error.is_none() && matches!(image.kind,
+                    Some(crate::protocol::ShownMediaKind::Video | crate::protocol::ShownMediaKind::Audio)))
+                .and_then(captions_path)
+                .map(|path| captions_menu(path, p)));
+            let body = match (error, images.first()) {
                 (Some(error), _) => message(p, error, true).into_any_element(),
+                (_, Some(image)) if image.kind == Some(crate::protocol::ShownMediaKind::Pdf) => {
+                    pdf::PdfCard::new(image, 0, target.clone(), p, false).into_any_element()
+                }
+                (_, Some(image)) if image.kind == Some(crate::protocol::ShownMediaKind::Video) => {
+                    video::VideoCard::picture(image, 0, label.clone().into(), target.clone(), p, false).into_any_element()
+                }
+                (_, Some(image)) if image.kind == Some(crate::protocol::ShownMediaKind::Audio) => {
+                    crate::media::audio::card(
+                        image,
+                        (ElementId::from("shown-audio"), SharedString::from(target.id.clone())),
+                        ctx.desktop.clone(),
+                        p,
+                    ).into_any_element()
+                }
                 (_, Some(image)) => div()
                     .p(px(12.))
                     .flex()
                     .flex_col()
                     .items_start()
                     .gap(px(18.))
-                    .child(crate::conversation::tool_image_thumbnail(
-                        &image.path,
-                        label.clone().into(),
-                        ctx.desktop.clone(),
-                        p,
-                    ))
+                    .child(if let Some(path) = crate::conversation::local_image_path(&image.src)
+                        .or_else(|| crate::conversation::local_image_path(&image.path))
+                    {
+                        crate::conversation::images::ConversationImage::Local(path).tool_thumbnail(
+                            "shown-image".into(), label.clone().into(), ctx.desktop.clone(),
+                        ).into_any_element()
+                    } else {
+                        crate::conversation::tool_image_thumbnail(
+                            &image.path, label.clone().into(), ctx.desktop.clone(), p,
+                        ).into_any_element()
+                    })
                     .child(
                         muted(p, image.path.clone())
                             .font_family(CODE_FONT)
@@ -262,7 +408,8 @@ pub(crate) fn render_tool_card(
                                 .text_size(ctx.text_scale.reading_size(TypeRole::Caption))
                                 .child("show_image"),
                         )
-                        .child(div().min_w_0().truncate().child(label)),
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        .children(actions),
                 )
                 .child(body)
                 .into_any_element()
@@ -288,15 +435,20 @@ pub(crate) fn render_tool_card(
             height,
             interactive,
             wrote,
+            fit,
             ..
         } => {
             let label = title(name, tr("Visual"));
+            let fit = if matches!(fit, Some(crate::protocol::ToolDetailVisualFit::Content)) {
+                live_frame::Fit::Content
+            } else {
+                live_frame::Fit::Scale
+            };
             let png = match result {
                 Some(ServerEvent::ToolResult { png, .. }) => png.as_deref(),
                 _ => None,
             };
             let still = png.and_then(crate::conversation::local_image_path);
-            // Web Rich.tsx Visual: the .vbox is the canvas at width x height, scaled down to the column.
             let ready = !partial && error.is_none() && !html.is_empty();
             let spec = live_frame::PageSpec {
                 key: id.to_owned().into(),
@@ -312,11 +464,10 @@ pub(crate) fn render_tool_card(
                 origin: None,
             };
             let body = if ready {
-                live_frame::card_surface(spec.clone(), ctx.desktop.clone()).into_any_element()
+                live_frame::card_surface(spec.clone(), ctx.desktop.clone()).fit(fit).into_any_element()
             } else {
                 preview_body(p, png, &label, spec.height, error, partial)
             };
-            // Same order as the web header: replay, send image, full screen.
             let mut actions = Vec::new();
             if ready {
                 let key = id.to_owned();
@@ -329,7 +480,8 @@ pub(crate) fn render_tool_card(
                         .accessibility_label(tr("Replay animation"))
                         .on_click(move |_, _, cx| live_frame::replay(&key, cx)),
                 );
-                if let Some(image) = still {
+                if let Some(image) = &still {
+                    let image = image.clone();
                     let attach = target.clone();
                     actions.push(
                         Button::new("attach-preview")
@@ -347,6 +499,13 @@ pub(crate) fn render_tool_card(
                             }),
                     );
                 }
+            }
+            if let Some(image) = still {
+                actions.push(crate::conversation::images::ConversationImage::Local(image)
+                    .copy_frame_button(ctx.desktop.clone())
+                    .tooltip(tr("Copy image")));
+            }
+            if ready {
                 let desktop = target.desktop.clone();
                 actions.push(
                     Button::new("focus-preview")
@@ -358,7 +517,7 @@ pub(crate) fn render_tool_card(
                         .on_click(move |_, window, cx| {
                             let mut spec = spec.clone();
                             spec.origin = live_frame::origin(&desktop, cx);
-                            live_frame::open_full(spec, p, window, cx)
+                            live_frame::open_full(spec, fit, p, window, cx)
                         }),
                 );
             }
@@ -369,7 +528,14 @@ pub(crate) fn render_tool_card(
                 .children(wrote.filter(|_| partial).map(|kb| muted(p, trf("{kb} KB", &[("kb", &kb)])).flex_none()));
             // The measured page can be wider than the declared canvas; the card follows it.
             let page_width = live_frame::known_size(id).map_or(*width as f32, |(w, _)| w);
-            let frame_width = if ready { page_width + 2. } else { (*width as f32 + 2.).clamp(260., 762.) };
+            let frame_width = if fit == live_frame::Fit::Content {
+                // The frame's max width follows the column, which is capped at 1080 px.
+                1080.
+            } else if ready {
+                page_width + 2.
+            } else {
+                (*width as f32 + 2.).clamp(260., 762.)
+            };
             frame_with_heading(p, ctx.text_scale, label, frame_width.max(260.), body, actions, heading)
         }
         ToolDetail::Prototype {
@@ -384,9 +550,9 @@ pub(crate) fn render_tool_card(
             ..
         } => {
             let label = title(name, tr("Prototype"));
-            let png = match result {
-                Some(ServerEvent::ToolResult { png, .. }) => png.as_deref(),
-                _ => None,
+            let (png, pictures) = match result {
+                Some(ServerEvent::ToolResult { png, page_pngs, .. }) => (png.as_deref(), page_pngs.as_deref()),
+                _ => (None, None),
             };
             let variants = variants.as_ref().filter(|v| !v.is_empty());
             let pages: Vec<(String, String)> = match variants {
@@ -394,7 +560,7 @@ pub(crate) fn render_tool_card(
                 None => vec![(String::new(), html.clone())],
             };
             // Web Prototype.tsx:426-436: while the input streams, a short card names the step.
-            if partial || pages.iter().any(|(_, html)| html.is_empty()) {
+            if partial {
                 return Some(frame(
                     p,
                     ctx.text_scale,
@@ -415,16 +581,24 @@ pub(crate) fn render_tool_card(
                 title: label,
                 question: question.clone(),
                 many: variants.is_some(),
-                pages,
                 width: (*width as f32).max(1.),
                 height: (*height as f32).max(1.),
                 placeholders: placeholders.clone().filter(|text| !text.is_empty()),
                 theme: themed.then_some(p.appearance),
-                still: png.and_then(crate::conversation::local_image_path),
+                pictures: pages.iter().map(|(label, _)| {
+                    let path = match pictures {
+                        Some(pictures) => pictures.iter().find(|picture| &picture.id == label)
+                            .map(|picture| picture.png.as_str()),
+                        None => png.filter(|_| variants.is_none()),
+                    };
+                    path.and_then(crate::conversation::local_image_path)
+                }).collect(),
+                pages,
                 answered,
                 error: failed,
                 target,
                 p,
+                scale: ctx.text_scale,
                 origin: None,
             })
             .into_any_element()
@@ -467,6 +641,7 @@ pub(crate) fn render_tool_card(
                     "type": "chart", "kind": kind, "title": chart.title, "unit": chart.unit,
                     "labels": chart.labels, "series": chart.series, "legacySpec": chart,
                 }),
+                id,
                 ctx,
             );
         }
@@ -556,6 +731,16 @@ impl RenderOnce for ImageJob {
             let seconds = (ms / 1000.) as u64;
             format!("{}:{:02}", seconds / 60, seconds % 60)
         });
+        let origin = live_frame::origin(&self.target.desktop, cx);
+        let copy = self.result.as_ref().and_then(|result| {
+            if result.error.is_some() || result.images.len() != 1 {
+                return None;
+            }
+            let image = crate::conversation::images::ConversationImage::picture(
+                &result.images[0], origin.as_deref(), false,
+            );
+            Some(image.copy_button(self.target.desktop.clone()))
+        });
         let body = match self.result {
             Some(ImageResult {
                 error: Some(error), ..
@@ -580,22 +765,31 @@ impl RenderOnce for ImageJob {
                                     .flex_1()
                                     .min_w_0()
                                     .gap(px(6.))
-                                    .child(crate::conversation::tool_image_thumbnail(
-                                        &path,
+                                    .child(crate::conversation::images::ConversationImage::picture(
+                                        image, origin.as_deref(), false,
+                                    ).tool_thumbnail(
+                                        SharedString::from(path.clone()).into(),
                                         name.to_owned().into(),
                                         self.target.desktop.clone(),
-                                        p,
                                     ))
                                     .child(
-                                        muted(p, path.clone())
-                                            .id("saved-image-path")
-                                            .truncate()
-                                            .font_family(CODE_FONT)
-                                            .text_size(scale.reading_size(TypeRole::Caption))
-                                            .tooltip(move |window, cx| {
-                                                gpui_component::tooltip::Tooltip::new(path.clone())
-                                                    .build(window, cx)
-                                            }),
+                                        div().flex().items_center().gap(px(4.))
+                                            .child(muted(p, path.clone())
+                                                .id("saved-image-path")
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate()
+                                                .font_family(CODE_FONT)
+                                                .text_size(scale.reading_size(TypeRole::Caption))
+                                                .tooltip(move |window, cx| {
+                                                    crate::theme::Tip::new(path.clone())
+                                                        .build(window, cx)
+                                                }))
+                                            .children(many.then(|| {
+                                                crate::conversation::images::ConversationImage::picture(
+                                                    image, origin.as_deref(), false,
+                                                ).copy_button(self.target.desktop.clone())
+                                            })),
                                     )
                             }))
                             .when(many && row.len() == 1, |row| row.child(div().flex_1()))
@@ -658,7 +852,6 @@ impl RenderOnce for ImageJob {
                             .when(!self.partial, |row| {
                                 row.child(
                                     Button::new("stop-image")
-                                        .small()
                                         .ghost()
                                         .label(tr("Stop"))
                                         .on_click(move |_, _, cx| {
@@ -704,11 +897,12 @@ impl RenderOnce for ImageJob {
                             .truncate()
                             .child(self.prompt.clone())
                             .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(self.prompt.clone())
+                                crate::theme::Tip::new(self.prompt.clone())
                                     .build(window, cx)
                             }),
                     )
-                    .children(clock.map(|time| muted(p, time).flex_none().font_family(CODE_FONT))),
+                    .children(clock.map(|time| muted(p, time).flex_none().font_family(CODE_FONT)))
+                    .children(copy),
             )
             .child(body);
         let Some(elapsed) = elapsed.filter(|_| !stale) else {
@@ -786,9 +980,9 @@ pub(crate) fn render_plan_card(plan: &PlanSpec, ctx: &BlockContext<'_>) -> AnyEl
         p,
         scale,
         title.clone(),
-        458.,
+        FILL,
         div().relative()
-            .child(canvas(move |rect, _, _| measured.set(rect.size), |_, _, _, _| {})
+            .child(canvas(move |rect, _, _| measured.set(natural_size(rect.size, 458.)), |_, _, _, _| {})
                 .absolute().inset_0().size_full())
             .child(plan_body(plan, p)),
         [Button::new("focus-plan")
@@ -848,7 +1042,7 @@ fn plan_body(plan: &PlanSpec, p: Palette) -> gpui::Stateful<Div> {
                 .py(px(6.))
                 .gap(px(8.))
                 .child(tag(p, mark, kind))
-                .child(step.text.clone())
+                .child(gpui_base::SelectableText::new(("plan-step", i), step.text.clone()))
         }))
 }
 
@@ -991,7 +1185,7 @@ fn layout_table(table: &TableSpec, ctx: &BlockContext<'_>, window: &mut Window, 
                 Align::Center => el.text_center(),
                 _ => el,
             })
-            .child(div().child(value.to_owned()).when_some(status, |el, status| {
+            .child(div().child(gpui_base::SelectableText::new(("table-text", index), value.to_owned())).when_some(status, |el, status| {
                 let (fg, bg) = tone(p, status);
                 el.flex_none()
                     .map(|el| match align {
@@ -1062,7 +1256,7 @@ fn layout_table(table: &TableSpec, ctx: &BlockContext<'_>, window: &mut Window, 
             "| {} |",
             cells
                 .iter()
-                .map(|s| s.replace('|', "\\|").replace('\n', " "))
+                .map(|s| s.replace('\\', "\\\\").replace('|', "\\|").replace(['\r', '\n'], " ").trim().to_owned())
                 .collect::<Vec<_>>()
                 .join(" | ")
         )
@@ -1081,20 +1275,71 @@ fn layout_table(table: &TableSpec, ctx: &BlockContext<'_>, window: &mut Window, 
         })
         .collect::<Vec<_>>();
     let mut markdown = vec![markdown_row(&table.columns), markdown_row(&hyphens)];
-    markdown.extend(table.rows.iter().map(|r| markdown_row(r)));
-    if !table.note.is_empty() {
-        markdown.push(format!("\n{}", table.note));
-    }
+    markdown.extend(table.rows.iter().map(|row| {
+        let cells = (0..table.columns.len())
+            .map(|i| row.get(i).cloned().unwrap_or_default())
+            .collect::<Vec<_>>();
+        markdown_row(&cells)
+    }));
     let actions = (!table.columns.is_empty()).then(|| {
-        let source = markdown.join("\n");
+        let markdown = markdown.join("\n");
+        let source = if table.note.is_empty() {
+            markdown.clone()
+        } else {
+            format!("{markdown}\n\n{}", table.note)
+        };
         let send = draft_button(ctx, source.clone());
-        let table = table.clone();
+        let table = Rc::new(table.clone());
+        let csv_table = table.clone();
+        let png_table = table.clone();
         let session = ctx.session_id.to_owned();
         let desktop = ctx.desktop.clone();
         let text_scale = ctx.text_scale;
         let name = name.clone();
         [
             send,
+            Button::new("table-copy-csv")
+                .size(px(22.))
+                .ghost()
+                .icon(gpui_kit_assets::IconName::FileText)
+                .accessibility_label(tr("Copy CSV"))
+                .tooltip(tr("Copy CSV"))
+                .on_click(move |_, _, cx| {
+                    let csv = std::iter::once(&csv_table.columns)
+                        .chain(&csv_table.rows)
+                        .map(|row| {
+                            (0..csv_table.columns.len())
+                                .map(|i| {
+                                    let cell = row.get(i).map_or("", String::as_str);
+                                    if cell.contains([',', '"', '\r', '\n']) {
+                                        format!("\"{}\"", cell.replace('"', "\"\""))
+                                    } else {
+                                        cell.to_owned()
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\r\n");
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(csv));
+                }),
+            Button::new("table-copy-markdown")
+                .size(px(22.))
+                .ghost()
+                .icon(gpui_kit_assets::IconName::Copy)
+                .accessibility_label(tr("Copy Markdown"))
+                .tooltip(tr("Copy Markdown"))
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(markdown.clone()));
+                }),
+            Button::new("table-save-png")
+                .size(px(22.))
+                .ghost()
+                .icon(crate::dock::path_icon(16, "M8 2.5v7M5 6.5l3 3 3-3M3 11v2.5h10V11").size(px(14.)))
+                .accessibility_label(tr("Save PNG"))
+                .tooltip(tr("Save PNG"))
+                .on_click(move |_, window, cx| save_table_png(&png_table, &alignment, p, window, cx)),
             Button::new("focus-table")
                 .size(px(22.))
                 .ghost()
@@ -1125,14 +1370,126 @@ fn layout_table(table: &TableSpec, ctx: &BlockContext<'_>, window: &mut Window, 
         p,
         ctx.text_scale,
         name,
-        width + 2.,
+        FILL,
         div().relative()
-            .child(canvas(move |rect, _, _| measured.set(rect.size), |_, _, _, _| {})
+            .child(canvas(move |rect, _, _| measured.set(natural_size(rect.size, width + 2.)), |_, _, _, _| {})
                 .absolute().inset_0().size_full())
             .child(body),
         actions.into_iter().flatten(),
         (!table.note.is_empty()).then(|| muted(p, table.note.clone()).into_any_element()),
     )
+}
+
+fn save_table_png(table: &TableSpec, alignment: &[Align], p: Palette, window: &mut Window, cx: &mut App) {
+    let stem: String = table.title.chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | ' ' | '-'))
+        .collect();
+    let stem = stem.trim();
+    let name = if stem.is_empty() { "table".into() } else { stem.chars().take(80).collect::<String>() };
+    let document = table_png_document(table, alignment, p);
+    let renderer = cx.svg_renderer();
+    let save = cx.background_executor().spawn(async move {
+        use std::io::Write;
+        let home = std::env::home_dir().ok_or("Downloads directory is unavailable")?;
+        let directory = home.join("Downloads");
+        std::fs::create_dir_all(&directory).map_err(|err| err.to_string())?;
+        let fonts: [&[u8]; 2] = [
+            include_bytes!("../../../../web/src/fonts/lexend-latin-ext.woff2"),
+            include_bytes!("../../../../web/src/fonts/lexend-latin.woff2"),
+        ];
+        let expression = r#"(async (fonts) => {
+            for (const bytes of fonts) {
+                const font = new FontFace('Lexend', new Uint8Array(bytes), {weight: '300 700'});
+                document.fonts.add(await font.load());
+            }
+            const sheet = document.querySelector('main');
+            const rows = [...document.querySelectorAll('tr')];
+            const g = document.createElement('canvas').getContext('2d');
+            g.font = '14px Lexend, "Atkinson Hyperlegible", system-ui, sans-serif';
+            let width = 0;
+            [...document.querySelectorAll('col')].forEach((col, i) => {
+                const w = 28 + Math.min(320, Math.max(48, ...rows.map(r => Math.ceil(g.measureText(r.cells[i].textContent).width))));
+                col.style.width = w + 'px';
+                width += w;
+            });
+            sheet.style.width = width + 'px';
+            return {width, height: Math.ceil(sheet.getBoundingClientRect().height)};
+        })"#;
+        let expression = format!("{expression}({fonts:?})");
+        let (png, _, _, _) =
+            live_frame::capture_png(&renderer, document, expression, (4176, 100_000)).await?;
+        for n in 0.. {
+            let file = if n == 0 { format!("{name}.png") } else { format!("{name} ({n}).png") };
+            let path = directory.join(file);
+            match std::fs::File::create_new(&path) {
+                Ok(mut file) => {
+                    if let Err(error) = file.write_all(&png) {
+                        drop(file);
+                        let _ = std::fs::remove_file(path);
+                        return Err(error.to_string());
+                    }
+                    return Ok(());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        unreachable!()
+    });
+    window.spawn(cx, async move |cx| {
+        if let Err(error) = save.await {
+            let _ = cx.update(|window, cx| {
+                drop(window.prompt(gpui::PromptLevel::Warning, tr("Couldn't save the image"), Some(&error), &[tr("OK")], cx));
+            });
+        }
+    }).detach();
+}
+
+fn table_png_document(table: &TableSpec, alignment: &[Align], p: Palette) -> String {
+    use std::fmt::Write;
+    let escape = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let css = |token: &str, fallback| {
+        let c: gpui::Rgba = color(p, token, fallback).into();
+        format!("rgba({},{},{},{})", c.r * 255., c.g * 255., c.b * 255., c.a)
+    };
+    let mut html = format!(
+        "<!doctype html><meta charset=utf-8><style>
+        body{{margin:0;font:14px/20px Lexend,'Atkinson Hyperlegible',system-ui,sans-serif}}
+        main{{background:{};color:{}}}
+        h1{{margin:0;padding:0 14px;font-size:15px;line-height:40px;font-weight:600;white-space:nowrap;overflow:hidden}}
+        table{{width:100%;table-layout:fixed;border-collapse:collapse}}
+        th,td{{padding:8px 14px;vertical-align:top;overflow-wrap:anywhere}}
+        th{{font-size:12px;font-weight:400;color:{};box-shadow:inset 0 -1px {}}}
+        td{{box-shadow:inset 0 -1px {}}}
+        </style><main>",
+        css("--surface", p.surface), css("--ink", p.ink), css("--faint", p.faint),
+        css("--line", p.line), css("--soft", p.soft)
+    );
+    if !table.title.is_empty() {
+        let _ = write!(html, "<h1>{}</h1>", escape(&table.title));
+    }
+    html.push_str("<table><colgroup>");
+    for _ in &table.columns {
+        html.push_str("<col>");
+    }
+    html.push_str("</colgroup>");
+    for (index, row) in std::iter::once(&table.columns).chain(&table.rows).enumerate() {
+        let tag = if index == 0 { "th" } else { "td" };
+        html.push_str("<tr>");
+        for (i, align) in alignment.iter().enumerate() {
+            let align = match align {
+                Align::Left | Align::Unknown(_) => "left",
+                Align::Center => "center",
+                Align::Right => "right",
+            };
+            let value = row.get(i).map_or("", String::as_str);
+            let value = value.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+            let _ = write!(html, "<{tag} style='text-align:{align}'>{}</{tag}>", escape(&value));
+        }
+        html.push_str("</tr>");
+    }
+    html.push_str("</table></main>");
+    html
 }
 
 fn table_number(text: &str) -> bool {

@@ -31,8 +31,18 @@ fn server_key() -> String {
         .unwrap_or_else(|| "default".into())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn claim() -> Claim {
+    let claim = claim_platform();
+    let result = match &claim {
+        Claim::First(_) | Claim::Forwarded => Ok(()),
+        Claim::Unavailable => Err("could not open or forward to instance endpoint".into()),
+    };
+    crate::shell::platform::record("single_instance", result);
+    claim
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn claim_platform() -> Claim {
     use std::{
         io::Write,
         os::unix::net::{UnixListener, UnixStream},
@@ -115,7 +125,7 @@ pub(crate) fn claim() -> Claim {
 }
 
 #[cfg(windows)]
-pub(crate) use windows::claim;
+use windows::claim as claim_platform;
 
 #[cfg(windows)]
 mod windows {
@@ -409,6 +419,6 @@ fn read_generation(stream: impl std::io::Read) -> u64 {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub(crate) fn claim() -> Claim {
+fn claim_platform() -> Claim {
     Claim::Unavailable
 }

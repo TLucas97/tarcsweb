@@ -3,7 +3,11 @@
 //! Any other frame renders every part, so nothing outside the clock can go stale.
 
 use super::Desktop;
-use crate::theme::{Appearance, carbon::CarbonBackground};
+use crate::theme::{
+    backdrop::Backdrop,
+    carbon::CarbonBackground,
+    fades::{Edge, EdgeFades, Live},
+};
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, DispatchPhase, Entity, Hsla, IntoElement, KeyDownEvent,
     ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
@@ -109,6 +113,7 @@ pub(crate) struct Parts {
     pending: RefCell<Vec<SharedString>>,
     grid: Entity<Grid>,
     pub(crate) carbon: CarbonBackground,
+    fades: EdgeFades,
     _observer: Subscription,
 }
 
@@ -143,10 +148,10 @@ impl GridStreak {
         }
     }
 
-    fn paint(self, bounds: Bounds<Pixels>, now: Instant, accent: Hsla, window: &mut Window) {
+    fn paint(self, bounds: Bounds<Pixels>, now: Instant, accent: Hsla, alpha: f32, window: &mut Window) {
         let time = (now.duration_since(self.born).as_secs_f32() / self.duration.as_secs_f32()).min(1.);
         let travel = time * time * (3. - 2. * time);
-        let opacity = (time / 0.15).min(1.).min((1. - time) / 0.25);
+        let opacity = alpha * (time / 0.15).min(1.).min((1. - time) / 0.25);
         let shift = px(travel * self.distance - STREAK_LENGTH / 2.);
         let (offset, size, angle) = if self.across {
             (point(shift, px(0.)), size(px(STREAK_LENGTH), px(1.)), 90.)
@@ -165,6 +170,9 @@ pub(crate) struct Grid {
     desktop: WeakEntity<Desktop>,
     palette: crate::theme::Palette,
     light: bool,
+    kind: Backdrop,
+    lite: bool,
+    elapsed: Duration,
     last: Rc<Cell<Option<Instant>>>,
     trailing: Rc<Cell<bool>>,
     lamp: Point<Pixels>,
@@ -172,6 +180,8 @@ pub(crate) struct Grid {
     streaks: [Option<GridStreak>; 4],
     streak_timer: Option<Task<()>>,
     streak_due: bool,
+    /// Whether the last frame moved, so the transcript fades repaint the same state.
+    active: bool,
 }
 
 impl Grid {
@@ -183,7 +193,8 @@ impl Grid {
     fn motion_allowed(&self, window: &Window, cx: &App) -> bool {
         self.light && window.is_window_active() && window.is_visible() && !cx.reduce_motion()
             && self.desktop.read_with(cx, |app, _| {
-                app.window_visible && !app.lite_mode() && !app.panel_ui.preferences.plain_background
+                app.window_visible && !app.lite_mode() && app.panel_ui.preferences.backdrop == self.kind
+                    && app.palette.appearance != crate::theme::Appearance::Carbon
                     && app.store.active.transcript.status != crate::protocol::Status::Working
             }).unwrap_or(false)
     }
@@ -223,23 +234,6 @@ impl Grid {
             }
         }
     }
-
-    fn carbon_lines() -> impl IntoElement {
-        canvas(|_, _, _| (), |bounds, (), window, _| {
-            // Match Dark's line contrast against Carbon's near-black background.
-            let color = Hsla::from(gpui::rgb(0xc8d7e6)).opacity(0.036);
-            let axes = [
-                (bounds.size.width, point(px(1.), px(0.)), size(px(1.), bounds.size.height)),
-                (bounds.size.height, point(px(0.), px(1.)), size(bounds.size.width, px(1.))),
-            ];
-            for (extent, axis, line_size) in axes {
-                for offset in (0..f32::from(extent) as usize).step_by(GRID_CELL) {
-                    let line = Bounds::new(bounds.origin + axis * offset as f32, line_size);
-                    window.paint_quad(fill(line, color));
-                }
-            }
-        }).absolute().inset_0()
-    }
 }
 
 impl Render for Grid {
@@ -247,7 +241,8 @@ impl Render for Grid {
         let view = cx.entity_id();
         let (last, trailing) = (self.last.clone(), self.trailing.clone());
         let active = self.motion_allowed(window, cx);
-        let carbon = self.palette.appearance == Appearance::Carbon;
+        self.active = active;
+        let kind = self.kind;
         let now = Instant::now();
         if active {
             for streak in &mut self.streaks {
@@ -255,17 +250,12 @@ impl Render for Grid {
                     *streak = None;
                 }
             }
-            if carbon {
-                self.streak_timer = None;
-                self.streak_due = false;
-                self.streaks = [None; 4];
-            }
             if std::mem::take(&mut self.streak_due)
                 && let Some(slot) = self.streaks.iter_mut().find(|streak| streak.is_none())
             {
                 *slot = Some(GridStreak::new(now, window.viewport_size()));
             }
-            if !carbon && self.streak_timer.is_none() {
+            if self.streak_timer.is_none() {
                 let grid = cx.weak_entity();
                 self.streak_timer = Some(window.spawn(cx, async move |cx| {
                     let pause = Duration::from_millis(rand::random_range(500..1900));
@@ -283,6 +273,7 @@ impl Render for Grid {
             }
 
             let elapsed = last.replace(Some(now)).map_or(GRID_FRAME, |last| now.duration_since(last));
+            self.elapsed += elapsed.min(GRID_FRAME * 4);
             let frames = (elapsed.as_secs_f32() * 60.).clamp(0., 4.);
             let cursor = window.mouse_position();
             let inside = window.is_window_hovered() && Bounds::new(point(px(0.), px(0.)), window.viewport_size()).contains(&cursor);
@@ -312,11 +303,7 @@ impl Render for Grid {
 
         let lamp = self.lamp;
         let accent = self.palette.accent;
-        let lit = match self.palette.appearance {
-            Appearance::Light => 0.13,
-            Appearance::Dark => 0.08,
-            Appearance::Carbon => 0.085,
-        };
+        let lit = if self.palette.appearance.is_light() { 0.13 } else { 0.08 };
         let glow = self.glow;
         let streaks = self.streaks;
         let effects = canvas(|_, _, _| (), move |bounds, _, window, _| {
@@ -324,7 +311,7 @@ impl Render for Grid {
                 Self::paint_lamp(bounds, lamp, accent.opacity(lit * glow), window);
             }
             for streak in streaks.into_iter().flatten() {
-                streak.paint(bounds, now, accent, window);
+                streak.paint(bounds, now, accent, 1., window);
             }
         }).absolute().inset_0();
         let grid = cx.weak_entity();
@@ -354,9 +341,8 @@ impl Render for Grid {
             });
         });
         div().absolute().top_0().left_0().size_full().overflow_hidden()
-            .when(carbon, |grid| grid.child(Self::carbon_lines()))
-            .when(!carbon, |grid| grid.child(crate::panels::background_grid(self.palette, GRID_CELL)))
-            .when(active, |grid| grid.child(effects).child(follow.absolute().size(px(0.))))
+            .child(kind.layer(self.palette, GRID_CELL))
+            .when(active && kind == Backdrop::Grid, |grid| grid.child(effects).child(follow.absolute().size(px(0.))))
     }
 }
 
@@ -372,6 +358,9 @@ impl Parts {
             desktop,
             palette: crate::theme::Palette::new(crate::theme::Appearance::Dark),
             light: false,
+            kind: Backdrop::Grid,
+            lite: false,
+            elapsed: Duration::ZERO,
             last: Rc::default(),
             trailing: Rc::default(),
             lamp: Point::default(),
@@ -379,10 +368,12 @@ impl Parts {
             streaks: [None; 4],
             streak_timer: None,
             streak_due: false,
+            active: false,
         });
         Self {
             grid,
             carbon: CarbonBackground::default(),
+            fades: EdgeFades::default(),
             map: HashMap::new(),
             reuse: false,
             reuse_fill: false,
@@ -479,13 +470,58 @@ impl Parts {
         })
     }
 
-    /// The background grid; `light` turns on the pointer glow.
-    pub(crate) fn grid(&self, palette: crate::theme::Palette, light: bool, cx: &mut Context<Desktop>) -> AnyElement {
+    /// The same view owns each backdrop so switching can't leave a second clock running.
+    pub(crate) fn grid(&self, palette: crate::theme::Palette, kind: Backdrop, light: bool, lite: bool, cx: &mut Context<Desktop>) -> AnyElement {
         self.grid.update(cx, |grid, _| {
             grid.palette = palette;
+            grid.kind = kind;
+            grid.lite = lite;
             grid.light = light;
         });
         self.grid.clone().into_any_element()
+    }
+
+    /// The transcript's top and bottom fades, painted after the conversation part from the edges it laid out.
+    /// Outside the part, so a replayed conversation still gets the backdrop's current frame.
+    pub(crate) fn edge_fades(
+        &self,
+        palette: crate::theme::Palette,
+        backdrop: Option<Backdrop>,
+        edges: Rc<Cell<[Option<Edge>; 2]>>,
+    ) -> AnyElement {
+        let grid = self.grid.clone();
+        let carbon = (palette.appearance == crate::theme::Appearance::Carbon).then(|| self.carbon.clone());
+        let fades = self.fades.clone();
+        canvas(|_, _, _| (), move |_, _, window, cx| {
+            let root = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+            let grid = grid.read(cx);
+            let active = grid.active;
+            let live = backdrop.map(|kind| Live { kind, cell: GRID_CELL });
+            let (lamp, glow, streaks, accent) = (grid.lamp, grid.glow, grid.streaks, palette.accent);
+            let lit = if palette.appearance.is_light() { 0.13 } else { 0.08 };
+            let lights = active && backdrop == Some(Backdrop::Grid);
+            let now = Instant::now();
+            let effects = move |_: Bounds<Pixels>, alpha: f32, window: &mut Window| {
+                if !lights {
+                    return;
+                }
+                if glow > 0. {
+                    Grid::paint_lamp(root, lamp, accent.opacity(lit * glow * alpha), window);
+                }
+                for streak in streaks.into_iter().flatten() {
+                    streak.paint(root, now, accent, alpha, window);
+                }
+            };
+            for edge in edges.get().into_iter().flatten() {
+                if carbon.as_ref().is_some_and(|carbon| carbon.paint_fade(edge.band, edge.opaque_top, window)) {
+                    continue;
+                }
+                fades.paint(edge, root, palette, live, &effects, window);
+            }
+        })
+        .absolute()
+        .inset_0()
+        .into_any_element()
     }
 
     /// Input marks the next frame full; painted once per frame from the window root.

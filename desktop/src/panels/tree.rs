@@ -58,9 +58,9 @@ impl Desktop {
         });
         let desktop = cx.weak_entity();
         let p = self.palette;
-        window.open_dialog(cx, move |dialog, window, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let desktop = desktop.clone();
-            kit::compact_frame(dialog, 680., p, window)
+            kit::compact_frame(dialog, 680., p, window, cx)
                 .child(kit::titled_body(tr("Browse files"), p).child(view.clone()))
                 .on_close(move |_, _, cx| {
                     let _ = desktop.update(cx, |app, cx| {

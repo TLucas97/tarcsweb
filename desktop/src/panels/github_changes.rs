@@ -5,7 +5,7 @@ use super::github::{Mode, Picked, ago_iso, coral_t, chevron, disclosure_frame, d
 use crate::{
     protocol::gh::{GhChanges, GhCommit, GhDiffSpec, GhFileChange, GhKind, GhList, GhState},
     shell::Desktop,
-    theme::{Appearance, CODE_FONT, TypeRole},
+    theme::{CODE_FONT, TypeRole},
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
@@ -213,7 +213,7 @@ fn status_letter(status: &str) -> (&'static str, &'static str) {
 }
 
 impl Desktop {
-    pub(super) fn gh_changes_view(&self, state: &GhState, wide: bool, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn gh_changes_view(&self, state: &GhState, wide: bool, diffs: bool, cx: &Context<Self>) -> AnyElement {
         let p = self.palette;
         let meta = self.text_scale.size(TypeRole::Meta);
         let session = self.gh_session().unwrap_or_default().to_owned();
@@ -251,7 +251,7 @@ impl Desktop {
                 .text_color(if on { p.ink } else { p.muted })
                 .when(on, |d| d.bg(p.surface).shadow(ring(p.line)))
                 .hover(|d| d.text_color(p.ink))
-                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
+                .tooltip(move |window, cx| crate::theme::Tip::new(tip).build(window, cx))
                 .child(stroke_icon(path, 14.))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.github.mode = m;
@@ -294,7 +294,7 @@ impl Desktop {
                 .child(div().min_w_0().text_color(tok(p, "--coralD", p.red)).child(error.clone()))
                 .child(self.gh_go("gh-retry-changes", tr("Try again"), false).on_click(cx.listener(|app, _, _, _| app.gh_reload(Some(GhKind::Changes)))))
                 .into_any_element(),
-            Some(_) => ch.map(|ch| self.gh_tree(ch, state, wide, cx)).unwrap_or_else(|| div().into_any_element()),
+            Some(_) => ch.map(|ch| self.gh_tree(ch, state, diffs, cx)).unwrap_or_else(|| div().into_any_element()),
         };
         div()
             .flex()
@@ -318,7 +318,8 @@ impl Desktop {
             .into_any_element()
     }
 
-    fn gh_tree(&self, ch: &GhChanges, state: &GhState, full: bool, cx: &Context<Self>) -> AnyElement {
+    /// `diffs`: the window fits the full-screen diff column, so a file click opens it.
+    fn gh_tree(&self, ch: &GhChanges, state: &GhState, diffs: bool, cx: &Context<Self>) -> AnyElement {
         let p = self.palette;
         let meta = self.text_scale.size(TypeRole::Meta);
         let caption = self.text_scale.size(TypeRole::Caption);
@@ -333,7 +334,7 @@ impl Desktop {
         let picked = self.github.picked.as_ref().filter(|(id, _)| *id == session).map(|(_, pk)| pk.k.clone());
         let root = state.root.clone();
         let line2 = p.line2;
-        let dark = p.appearance != Appearance::Light;
+        let dark = !p.appearance.is_light();
         div()
             .id("gh-tree")
             .role(Role::Tree)
@@ -416,7 +417,7 @@ impl Desktop {
                         let tip = n.extra.clone().unwrap_or_default();
                         base.cursor_pointer()
                             .hover(|d| d.bg(p.soft))
-                            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                            .tooltip(move |window, cx| crate::theme::Tip::new(tip.clone()).build(window, cx))
                             .child(cv(open))
                             .child(div().flex_none().size(px(16.)).children(icon.map(|i| img(i).size_full())))
                             .child(div().flex_1().min_w_0().truncate().child(n.label.clone()))
@@ -431,7 +432,7 @@ impl Desktop {
                         base.py(px(5.))
                             .cursor_pointer()
                             .hover(|d| d.bg(p.soft))
-                            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                            .tooltip(move |window, cx| crate::theme::Tip::new(tip.clone()).build(window, cx))
                             .child(cv(open))
                             .child(
                                 div()
@@ -451,9 +452,9 @@ impl Desktop {
                         let (letter, _) = status_letter(&f.status);
                         let folder = f.path.ends_with('/');
                         let deleted = f.status == "deleted";
-                        let inert = !full && (deleted || folder);
-                        let selected = full && picked.as_deref() == Some(k.as_str());
-                        let verb = if full { tr("Show the changes in") } else if deleted { tr("Deleted:") } else if folder { tr("New folder:") } else { tr("Open") };
+                        let inert = !diffs && (deleted || folder);
+                        let selected = diffs && self.panel_ui.expanded && picked.as_deref() == Some(k.as_str());
+                        let verb = if diffs { tr("Show the changes in") } else if deleted { tr("Deleted:") } else if folder { tr("New folder:") } else { tr("Open") };
                         let tip = format!("{verb} {}{}", f.old_path.as_ref().map(|o| format!("{o} → ")).unwrap_or_default(), f.path);
                         let letter_color = match f.status.as_str() {
                             "added" | "untracked" => green(p),
@@ -469,7 +470,7 @@ impl Desktop {
                         base.when(selected, |d| d.bg(coral_t(p)))
                             .when(!inert, |d| d.cursor_pointer().hover(|d| d.bg(p.soft)))
                             .aria_selected(selected)
-                            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                            .tooltip(move |window, cx| crate::theme::Tip::new(tip.clone()).build(window, cx))
                             .when(mode == Mode::Tree, |d| d.child(cv(None)))
                             .child(div().flex_none().size(px(16.)).children(icon.map(|i| img(i).size_full())))
                             .child(
@@ -524,8 +525,10 @@ impl Desktop {
                             )
                             .when(!inert, |d| {
                                 d.on_click(cx.listener(move |app, _, window, cx| {
-                                    if full {
+                                    if diffs {
                                         let session = app.gh_session().unwrap_or_default().to_owned();
+                                        app.panel_ui.agent_search = None;
+                                        app.panel_ui.expanded = true;
                                         app.github.picked = Some((session, Picked { k: key.clone(), f: f.clone(), spec: spec.clone(), place: place.clone() }));
                                         app.github_sync(cx);
                                         cx.notify();
@@ -586,7 +589,7 @@ impl Desktop {
         let f = &pk.f;
         let add = f.add.or(entry.and_then(|e| e.diff.as_ref()).map(|d| d.add as u64));
         let rm = f.del.or(entry.and_then(|e| e.diff.as_ref()).map(|d| d.rm as u64));
-        let icon = super::file_icons::image(base_of(&f.path).trim_end_matches('/'), f.path.ends_with('/'), false, p.appearance != Appearance::Light);
+        let icon = super::file_icons::image(base_of(&f.path).trim_end_matches('/'), f.path.ends_with('/'), false, !p.appearance.is_light());
         let split = !self.panel_ui.diff_unified;
         let path = f.path.clone();
         let open_path = state.root.as_ref().map_or(f.path.clone(), |r| format!("{}/{}", r.trim_end_matches('/'), f.path));
@@ -645,7 +648,7 @@ impl Desktop {
                     .text_color(p.muted)
                     .cursor_pointer()
                     .hover(|d| d.bg(p.soft))
-                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(tr("Copy path")).build(window, cx))
+                    .tooltip(|window, cx| crate::theme::Tip::new(tr("Copy path")).build(window, cx))
                     .child(stroke_icon("M4.5 4.5V2.8c0-.4.3-.8.8-.8h5.9c.4 0 .8.3.8.8v5.9c0 .4-.3.8-.8.8H9.5M2.8 4.5h5.9c.4 0 .8.3.8.8v5.9c0 .4-.3.8-.8.8H2.8c-.4 0-.8-.3-.8-.8V5.3c0-.4.3-.8.8-.8z", 14.))
                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))),
             )

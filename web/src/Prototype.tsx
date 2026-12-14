@@ -12,6 +12,8 @@ import { pauseOffscreen } from './perf.ts';
 import { Pending } from './bits.tsx';
 import { useBuildNotice } from './announce.ts';
 import { OpenTabBtn } from './OpenInBrowser.tsx';
+import { CopyImageBtn } from './CopyImage.tsx';
+import { sign } from './LocalImage.tsx';
 
 type Detail = Extract<RichDetail, { kind: 'prototype' }>;
 type Values = Record<string, unknown>;
@@ -73,6 +75,8 @@ const VALUE_SHOWN = 200;
 const WIDTHS = [{ px: 390, label: tr('Phone'), title: tr('Phone width, 390px') }, { px: 768, label: tr('Tablet'), title: tr('Tablet width, 768px') }];
 // Full screen: the card takes the whole stage at 1:1 and the page reflows into it.
 const PROTO_STAGE: Stage = { kind: 'prototype', fit: 'fill' };
+// Inline, a page wider than the column scales down to this; below it the text gets too small, so it stays 1:1 and scrolls sideways.
+const FIT_FLOOR = 0.75;
 
 const CHECK = (
   <svg className="pro-ck" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -199,8 +203,8 @@ function Sent({ answer, error, fresh, pins }: { answer: ProtoAnswer | null; erro
 type PageApi = { collect: () => Promise<Values | null> };
 
 // One live page of the card: its frame, bridge port, restore after a reload, and the badges of its comments.
-function ProtoPage({ html, title, themed, frozen, restoreValues, pins, picking, onDraft, onPin, onUnpick, onApi }: {
-  html: string; title: string; themed: boolean; frozen: boolean; restoreValues: () => Values | null; pins: { n: number; selector: string }[]; picking: boolean;
+function ProtoPage({ html, title, themed, frozen, size, restoreValues, pins, picking, onDraft, onPin, onUnpick, onApi }: {
+  html: string; title: string; themed: boolean; frozen: boolean; size: CSSProperties | null; restoreValues: () => Values | null; pins: { n: number; selector: string }[]; picking: boolean;
   onDraft: (values: Values) => void; onPin: (on: string, selector: string) => void; onUnpick: () => void; onApi: (api: PageApi | null) => void;
 }) {
   const frame = useRef<HTMLIFrameElement>(null);
@@ -280,7 +284,7 @@ function ProtoPage({ html, title, themed, frozen, restoreValues, pins, picking, 
   return (
     <iframe
       key={gen} ref={frame} className="live-vis" sandbox="allow-scripts" title={title} srcDoc={compose(html, title, true, BRIDGE, theme)}
-      data-themed={theme ? '' : undefined} onLoad={restore} style={frozen ? undefined : { pointerEvents: 'auto' }}
+      data-themed={theme ? '' : undefined} onLoad={restore} style={{ ...size, ...(frozen ? {} : { pointerEvents: 'auto' }) }}
     />
   );
 }
@@ -298,7 +302,8 @@ export function Prototype({ item }: { item: RichItem }) {
   const r = item.result;
   // A relayed card whose session stopped waiting is frozen too, here and in the full-screen controls.
   const frozen = !!r || !!item.gone;
-  const ready = !item.partial && pages.every((p) => !!p.html);
+  // A page left empty after the input finished (its path is gone) shows an error in its own slot, so the rest still load.
+  const ready = !item.partial;
   // A page on the project's own stylesheets keeps its look, so only an unstyled one follows the app's theme.
   // Read once per mount, so a cancel or interrupt result never flips a live card's theme and reloads its frame.
   const [themed] = useState(() => !d.styled && followsTheme(r));
@@ -308,7 +313,9 @@ export function Prototype({ item }: { item: RichItem }) {
   // A width picked full screen that the inline card does not offer falls back to Fit there.
   const narrow = widths.some((w) => w.px === vw) ? vw : null;
   const pageW = narrow ?? d.width;
-  const [ref, k] = useFit(pageW);
+  const [ref, fitK] = useFit(pageW);
+  const pan = !full && fitK < FIT_FLOOR;
+  const k = full || pan ? 1 : fitK;
   // Each mounted page's collect, by page index; read only in handlers.
   const apis = useRef(new Map<number, PageApi>());
 
@@ -437,10 +444,17 @@ export function Prototype({ item }: { item: RichItem }) {
   }
   const cur = Math.min(tab, pages.length - 1);
   const shown = pages[cur];
+  const png = r?.pagePngs?.find(({ id }) => id === shown.label)?.png ?? (!r?.pagePngs && !many ? r?.png : undefined);
   const tabTitle = many ? `${title} · ${shown.label}` : title;
   const qid = `${uid}q`;
-  // Inline the box fits the column and the page reflows into it at 1:1, so text stays sharp; full screen CSS fills the stage.
-  const boxStyle: CSSProperties | undefined = full ? (narrow ? { width: narrow } : undefined) : { width: pageW * k, height: d.height };
+  // Inline the box takes the scaled page, or the column with a sideways scroll past the floor; full screen CSS fills the stage.
+  const boxStyle: CSSProperties | undefined = full ? (narrow ? { width: narrow } : undefined)
+    // A missing page shows a one-line error, not an empty canvas-sized box.
+    : live && !shown.html ? { width: pageW * k }
+    : pan ? { width: pageW, minHeight: d.height } : { width: pageW * k, height: d.height * k };
+  // The page keeps its own width when scaled or panned, so it lays out as designed.
+  const size: CSSProperties | null = full || (k === 1 && !pan) ? null
+    : { width: pageW, height: d.height, flex: 'none', ...(k < 1 ? { transform: `scale(${k})`, transformOrigin: '0 0' } : {}) };
 
   const showTab = (i: number) => {
     setTab(i);
@@ -489,6 +503,7 @@ export function Prototype({ item }: { item: RichItem }) {
   );
   const acts = (cls: string) => (
     <>
+      {png && <CopyImageBtn key={png} src={() => sign(png)} className={cls} />}
       {live && !frozen && (
         <button
           type="button" className={`${cls} pro-cm`} aria-pressed={picking} aria-label={tr('Comment on a part of the prototype')}
@@ -501,7 +516,7 @@ export function Prototype({ item }: { item: RichItem }) {
       )}
       {live && <button type="button" className={cls} title={tr(many ? 'Replay this variant, keeping the values set' : 'Reload, keeping the values set')} aria-label={tr(many ? 'Replay this variant' : 'Reload the prototype')} onClick={() => setTicks((t) => ({ ...t, [cur]: (t[cur] ?? 0) + 1 }))}>{RELOAD}</button>}
       {ready && <SendTextBtn icon className={cls} text={toChat} what={tr('the prototype and its values')} />}
-      {ready && <OpenTabBtn className={cls} page={() => ({ html: compose(shown.html, tabTitle, true, TAB_SHIM, themed ? pageTheme() : null), title: tabTitle })} />}
+      {ready && !!shown.html && <OpenTabBtn className={cls} page={() => ({ html: compose(shown.html, tabTitle, true, TAB_SHIM, themed ? pageTheme() : null), title: tabTitle })} />}
     </>
   );
   // The question sits over the note and Send, where the user acts; it wraps instead of truncating.
@@ -546,14 +561,14 @@ export function Prototype({ item }: { item: RichItem }) {
           <button type="button" className="opt" onClick={() => setPicking(false)}>{tr('Cancel')}</button>
         </div>
       )}
-      <div className={`vbox pro-box${many ? ' many' : ''}`} style={boxStyle} inert={frozen}>
+      <div className={`vbox pro-box${many ? ' many' : ''}${pan ? ' pan' : k < 1 ? ' zoom' : ''}`} style={boxStyle} inert={frozen && !pan}>
         {!live ? (
           <div className="vmsg"><span className="think" ref={pauseOffscreen}>{tr('Loading…')}</span></div>
         ) : (
           pages.map((p, i) => {
-            const page = (!many || i === cur || ticks[i] !== undefined) && (
+            const page = !p.html ? <div key={i} className="vmsg bad">{tr("The page's file is missing.")}</div> : (!many || i === cur || ticks[i] !== undefined) && (
               <ProtoPage
-                key={`${i}:${ticks[i] ?? 0}`} html={p.html} title={p.label || title} themed={themed} frozen={frozen}
+                key={`${i}:${ticks[i] ?? 0}`} html={p.html} title={p.label || title} themed={themed} frozen={frozen} size={size}
                 onApi={(api) => (api ? apis.current.set(i, api) : apis.current.delete(i))}
                 restoreValues={() => (frozen ? sentValues(i) : (drafts.get(pageKey(item.id, i, many))?.values ?? null))}
                 pins={shownPins.flatMap((c, n) => (c.page === i ? [{ n: n + 1, selector: c.selector }] : []))}

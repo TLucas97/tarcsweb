@@ -3,7 +3,7 @@ use crate::{
     composer::{PROVIDERS, label_model},
     i18n::{tr, trf},
     protocol::{
-        ClientMessage, DockState, Effort, GroupMember, Provider, SessionKind, SessionSummary,
+        ClientMessage, DockState, Effort, GroupMember, Provider, SessionSummary,
     },
     shell::Desktop,
     theme::{
@@ -87,7 +87,62 @@ pub(crate) fn bind_keys(cx: &mut gpui::App) {
 }
 
 impl Desktop {
+    // A paired session sits under the open session that controls it, unless either one is a sub-session.
+    pub(super) fn pair_owner(&self, session: &SessionSummary) -> Option<&SessionSummary> {
+        let by = crate::panels::pairing::controller(session)?;
+        if session.group.is_some() {
+            return None;
+        }
+        self.store
+            .roster
+            .iter()
+            .find(|row| row.id == by && row.group.as_ref().is_none_or(|group| group.main_id == row.id))
+    }
+
+    // A pinned session outside a group or pair leaves its folder for the Pinned section.
+    pub(super) fn pinned_alone(&self, session: &SessionSummary) -> bool {
+        session.group.is_none()
+            && self.pair_owner(session).is_none()
+            && self.panel_ui.pinned.contains(&session.id)
+    }
+
+    // A session's row with the rows that belong to it below, like a sub-session group.
+    pub(super) fn session_tree(
+        &self,
+        id: &str,
+        main: Option<AnyElement>,
+        children: Vec<AnyElement>,
+        label: String,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id((
+                ElementId::from("session-group"),
+                SharedString::from(id.to_owned()),
+            ))
+            .min_w_0()
+            .children(main)
+            .when(!children.is_empty(), |row| {
+                row.child(
+                    div()
+                        .id("subsessions")
+                        .role(Role::Group)
+                        .aria_label(label)
+                        .ml(px(13.))
+                        .pl(px(6.))
+                        .border_l_1()
+                        .border_color(self.palette.line)
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .children(children),
+                )
+            })
+    }
+
     pub(super) fn picker_folder<'a>(&'a self, session: &'a SessionSummary) -> &'a str {
+        if let Some(owner) = self.pair_owner(session) {
+            return folder_path(owner);
+        }
         let Some(group) = &session.group else {
             return folder_path(session);
         };
@@ -133,8 +188,10 @@ impl Desktop {
             .collect()
     }
 
+    /// Web `SubsessionDialog`'s rule, now for a paired session: not a paired target, another account or a group child.
     pub(crate) fn can_open_subsession(session: &SessionSummary) -> bool {
-        session.kind != Some(SessionKind::Commander)
+        crate::panels::pairing::controller(session).is_none()
+            && session.account_id.as_deref().unwrap_or("main") == "main"
             && session
                 .group
                 .as_ref()
@@ -210,8 +267,8 @@ impl Desktop {
                     .opacity(0.).group_hover("folder-header", |button| button.opacity(1.))
                     .focus_visible(|button| button.opacity(1.))
                     .disabled(!self.can_write())
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.open_folder(folder.clone());
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.open_folder(folder.clone(), window, cx);
                         cx.notify();
                     })))
             })
@@ -296,8 +353,25 @@ impl Desktop {
                             child
                         }
                     };
-                    let Some(link) = &session.group else {
-                        return Some(shift(&session.id, live_row(session)));
+                    // Whichever of a pair comes first places the whole pair.
+                    let lead: &SessionSummary = self.pair_owner(session)
+                        .and_then(|owner| sessions.iter().copied().find(|row| row.id == owner.id))
+                        .unwrap_or(session);
+                    let paired = |owner: &str| sessions.iter()
+                        .filter(|row| self.pair_owner(row).is_some_and(|row| row.id == owner))
+                        .map(|row| live_row(row))
+                        .collect::<Vec<_>>();
+                    let Some(link) = &lead.group else {
+                        if !rendered.insert(lead.id.as_str()) {
+                            return None;
+                        }
+                        let row = live_row(lead);
+                        let children = paired(&lead.id);
+                        return Some(shift(&lead.id, if children.is_empty() {
+                            row
+                        } else {
+                            self.session_tree(&lead.id, Some(row), children, tr("Paired").into()).into_any_element()
+                        }));
                     };
                     if !rendered.insert(link.id.as_str()) {
                         return None;
@@ -330,6 +404,7 @@ impl Desktop {
                                 .map(|member| self.closed_picker_row(member, cx)),
                         );
                     }
+                    children.extend(paired(&link.main_id));
                     let name = group
                         .map(|group| group.main.name.as_str())
                         .or_else(|| {
@@ -340,29 +415,7 @@ impl Desktop {
                         })
                         .unwrap_or(tr("main session"));
                     Some(shift(&link.id,
-                        div()
-                            .id((
-                                ElementId::from("session-group"),
-                                SharedString::from(link.id.clone()),
-                            ))
-                            .min_w_0()
-                            .children(main)
-                            .when(!children.is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .id("subsessions")
-                                        .role(Role::Group)
-                                        .aria_label(trf("Sub-sessions of {name}", &[("name", &name)]))
-                                        .ml(px(13.))
-                                        .pl(px(6.))
-                                        .border_l_1()
-                                        .border_color(p.line)
-                                        .flex()
-                                        .flex_col()
-                                        .min_w_0()
-                                        .children(children),
-                                )
-                            })
+                        self.session_tree(&link.id, main, children, trf("Sub-sessions of {name}", &[("name", &name)]).to_string())
                             .when_some(group.filter(|group| sidebar.is_some() && group.cleanup_notice && group.cleanup_at.is_some()), |row, group| {
                                 let id = group.id.clone();
                                 row.child(div().flex().items_center().gap(px(4.)).ml(px(13.))
@@ -399,8 +452,8 @@ impl Desktop {
             .xsmall()
             .size(px(24.))
             .child(super::path_icon(12, "M6 1.5v9M1.5 6h9").size(px(12.)).text_color(p.muted))
-            .tooltip(tr("New sub-session"))
-            .accessibility_label(trf("New sub-session of {session}", &[("session", &session.name)]))
+            .tooltip(tr("New paired session"))
+            .accessibility_label(trf("New paired session of {session}", &[("session", &session.name)]))
             .disabled(!self.can_write())
             .on_click(cx.listener(move |app, _, window, cx| {
                 app.open_subsession(id.clone(), window, cx)
@@ -493,7 +546,7 @@ impl Desktop {
         let task = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
-                .placeholder(tr("What should this sub-session do?"))
+                .placeholder(tr("What should this session do?"))
         });
         let desktop = cx.weak_entity();
         let view = cx.new(|cx: &mut Context<Subsession>| {
@@ -533,7 +586,7 @@ impl Desktop {
             if initial.replace(false) {
                 task.focus_handle(cx).focus(window, cx);
             }
-            crate::theme::dialog::compact_frame(dialog, 520., p, window).child(view.clone())
+            crate::theme::dialog::compact_frame(dialog, 520., p, window, cx).child(view.clone())
         });
     }
 }
@@ -907,11 +960,11 @@ impl Render for Subsession {
         };
         let row_name = |text: &'static str| div().text_size(px(15.)).line_height(px(22.5)).text_color(p.ink).child(tr(text));
         let hint = if self.source.fresh {
-            "This session has no conversation yet, so it starts with your task and the group’s shared summary. The main session merges the results."
+            "This session has no conversation yet, so it starts with your task."
         } else {
-            "It starts with a handoff written from this session’s conversation, your task and the group’s shared summary. The main session merges the results."
+            "It starts with a handoff written from this session's conversation and your task."
         };
-        kit::compact_body(tr("New sub-session"), Some(tr(hint).into()), p).key_context("Subsession")
+        kit::compact_body(tr("New paired session"), Some(tr(hint).into()), p).key_context("Subsession")
             .text_size(app.text_scale.size(crate::theme::TypeRole::Ui))
             .on_action(cx.listener(|view, _: &OpenSubsession, window, cx| view.submit(window, cx)))
             .child(kit::labeled(tr("Folder"), self.folder_picker(p, &home, window, cx), p))
@@ -925,7 +978,7 @@ impl Render for Subsession {
                         cx.notify();
                     }))))
             .child(kit::labeled(tr("Task"),
-                kit::text_area(&self.task, tr("Sub-session task"), false, p, window, cx).min_h(px(76.)), p))
+                kit::text_area(&self.task, tr("Task"), false, p, window, cx).min_h(px(76.)), p))
             .child(div().flex().items_center().justify_between().gap(px(16.))
                 .child(row_label(row_name("Model").font_weight(FontWeight::MEDIUM).into_any_element(),
                     tr("Defaults to this session’s model").to_owned()))
@@ -934,7 +987,7 @@ impl Render for Subsession {
                 .text_size(px(13.)).text_color(p.red).child(error)))
             .child(kit::actions()
                 .child(kit::secondary_button("cancel-subsession", tr("Cancel"), p).on_click(|_, window, cx| window.close_dialog(cx)))
-                .child(kit::primary_button("open-subsession", tr("Open sub-session"), p, cx).kit_disabled(!ready)
+                .child(kit::primary_button("open-subsession", tr("Open paired session"), p, cx).kit_disabled(!ready)
                     .on_click(cx.listener(|view, _, window, cx| view.submit(window, cx)))))
     }
 }

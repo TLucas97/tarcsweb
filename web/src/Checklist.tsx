@@ -4,6 +4,7 @@ import { ROUND_CANCELLED, type ChecklistAnswer, type ChecklistSpec, type RichDet
 import { pickChoiceLocal, useSession, type RichItem } from './store.ts';
 import { send } from './socket.ts';
 import { SendTextBtn } from './SendToChat.tsx';
+import './ui/card-reading.css';
 import { autosizeRef } from './autosize.ts';
 
 const cancelled = (e: string) => e === ROUND_CANCELLED || /interrupt/i.test(e);
@@ -53,7 +54,7 @@ function ChecklistDone({ id, spec, answer, fresh, error }: { id: string; spec: C
         ))}
       </ul>
       {answer?.note && <div className="rnd-ex">{answer.note}</div>}
-      {answer && <SendTextBtn text={() => checklistText(spec, answer.ticked, answer.note)} what={tr('the checklist and your picks')} />}
+      {answer && <SendTextBtn icon text={() => checklistText(spec, answer.ticked, answer.note)} what={tr('the checklist and your picks')} />}
     </div>
   );
 }
@@ -107,7 +108,7 @@ export function Checklist({ item }: { item: RichItem }) {
     <form className="frame choice aq ckl" data-id={item.id} onSubmit={(e) => (e.preventDefault(), submit())} onKeyDown={onKey}>
       <div className="fh">
         <span className="n">{spec.title || tr(total === 1 ? '{n} item' : '{n} items', { n: total })}</span>
-        {!item.partial && <SendTextBtn text={() => checklistText(spec, ticked, note.trim())} what={tr('the checklist and your current picks')} />}
+        {!item.partial && <SendTextBtn icon text={() => checklistText(spec, ticked, note.trim())} what={tr('the checklist and your current picks')} />}
       </div>
       <div className="ckl-items">
         {spec.items.map((it, i) => (

@@ -82,16 +82,13 @@ struct ListItem {
 }
 
 impl Desktop {
+    // Dictation runs on the server's Claude Code engine, so every session kind gets the mic.
     fn dictation_available(&self) -> bool {
-        self.can_write()
-            && self
-                .store
-                .selected()
-                .is_some_and(|session| session.caps.voice_input)
+        self.can_write() && self.show_mic()
     }
 
     pub(super) fn show_mic(&self) -> bool {
-        self.store.selected().is_some_and(|session| session.caps.voice_input)
+        self.panel_ui.preferences.voice_input && self.store.selected().is_some()
     }
 
     pub(super) fn pointer_dictation(&self) -> bool {
@@ -114,17 +111,18 @@ impl Desktop {
         super::settings::menu_icon(16, "M8 1.75a2.25 2.25 0 0 1 2.25 2.25v3.5a2.25 2.25 0 0 1-4.5 0V4A2.25 2.25 0 0 1 8 1.75ZM3.25 7.75a4.75 4.75 0 0 0 9.5 0M8 12.5v1.75", 1.5)
     }
 
-    pub(super) fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.mic_enabled() {
-            return;
+            return false;
         }
         self.focus_composer(window, cx);
         if self.pointer_dictation() {
-            self.end_dictation_hold(false, cx);
+            self.end_dictation_hold(false, cx)
         } else {
             self.warm_dictation();
-            self.start_dictation(true);
+            let started = self.start_dictation(true, window, cx);
             cx.notify();
+            started
         }
     }
 
@@ -182,7 +180,7 @@ impl Desktop {
         let Some(at) = self.composer_ui.dictation.space_at.take() else {
             return;
         };
-        if !self.start_dictation(false) {
+        if !self.start_dictation(false, window, cx) {
             return;
         }
         window.prevent_default();
@@ -203,7 +201,7 @@ impl Desktop {
         cx.notify();
     }
 
-    fn start_dictation(&mut self, pointer: bool) -> bool {
+    fn start_dictation(&mut self, pointer: bool, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
         let Some(session) = self.store.current.clone() else {
             return false;
         };
@@ -226,7 +224,7 @@ impl Desktop {
         true
     }
 
-    pub(super) fn end_dictation_hold(&mut self, cancel: bool, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn end_dictation_hold(&mut self, cancel: bool, cx: &mut Context<Self>) -> bool {
         let dictation = &mut self.composer_ui.dictation;
         dictation.space_at = None;
         if !std::mem::take(&mut dictation.holding) {

@@ -120,7 +120,10 @@ function eventsOf(turns: HistoryTurn[], cwd: string, chapters: Chapters, tools: 
     // Each item's own times when Codex recorded them (0.166+); older items take the turn's start.
     let start = at;
     let end = at;
-    const put = (e: ServerEvent, when = start) => out.push(when === null ? e : { ...e, at: when });
+    const put = (e: ServerEvent, when = start) => {
+      chapters.observe(e);
+      out.push(when === null ? e : { ...e, at: when });
+    };
     for (const raw of turn.items) {
       const item = toItem(raw);
       start = item.startedAtMs ?? at;
@@ -142,14 +145,13 @@ function eventsOf(turns: HistoryTurn[], cwd: string, chapters: Chapters, tools: 
           const mark = linkWakeMark(text);
           put(mark ? { type: 'link-mark', id: `link:${id}`, text: mark, at: start ?? 0 }
             : { type: 'user', id, ...decoded, ...(files.length ? { files } : {}), ...(pastes?.length ? { pastes } : {}), ...(links?.length ? { links } : {}) });
-          if (chapters.size) chapters.end(start);
-          chapters.start(id, text.trim() ? noteLabel(text) ?? text : files.map((f) => f.name).join(', '), start);
+          if (!chapters.running) chapters.start(id, text.trim() ? noteLabel(text) ?? text : files.map((f) => f.name).join(', '), start);
           break;
         }
         case 'agentMessage':
           if (!item.text) break;
           put({ type: 'text', id, delta: item.text });
-          chapters.text(item.text + '\n');
+          chapters.text(item.text + '\n', id);
           break;
         case 'webSearch':
           chapters.tool();
@@ -192,6 +194,7 @@ function eventsOf(turns: HistoryTurn[], cwd: string, chapters: Chapters, tools: 
             put(e);
           }
           for (const [cid, error] of endStates(item)) put({ type: 'tool-result', id: cid, error }, end);
+          if (item.type === 'commandExecution') chapters.check(id, shell(item.command), item.exitCode);
           if (item.type === 'fileChange' && item.status === 'completed') {
             for (const e of cards) if (e.detail?.kind === 'diff') chapters.edited(e.detail.path, e.detail.add, e.detail.rm);
           }
@@ -199,6 +202,10 @@ function eventsOf(turns: HistoryTurn[], cwd: string, chapters: Chapters, tools: 
         }
       }
     }
+    const completed = turn.completedAt ? turn.completedAt * 1000 : null;
+    if (chapters.running) chapters.end(completed);
+    const receipt = chapters.receipt(completed);
+    if (receipt && turn.status === 'completed') put(receipt, completed);
     // A safety stop (tooManyDenials) ends the turn as interrupted, yet unlike the user's Stop it needs a reason.
     const halted = turn.status === 'interrupted' && turn.error?.codexErrorInfo === 'tooManyDenials';
     if ((turn.status === 'failed' || halted) && turn.error) {

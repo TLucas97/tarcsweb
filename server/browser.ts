@@ -1,5 +1,6 @@
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { tr } from './i18n.ts';
+import { CefHost, cefRuntime } from '../desktop/browser-host/host.ts';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, chmod, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
@@ -14,7 +15,7 @@ import { levelGet } from './leveldb.ts';
 import { onPerfChange, tuning } from './profile.ts';
 import { onAgentsChange, saveSettings } from './settings.ts';
 import { BROWSER_TEXT_MAX } from './protocol.ts';
-import { browserFeedback } from './browserFeedback.ts';
+import { BrowserFeedbackLayer, type FeedbackAnchors, type FeedbackPin } from './browserFeedback.ts';
 import type { BrowserClientMessage, BrowserServerMessage, CursorShape, BrowserState, BrowserTab, BrowserTool, BrowserWhy } from './protocol.ts';
 import { NO_FFMPEG, REC_SIZE, Recording, clearRecordings, deleteRecording, encoder, listRecordings, prune, sweepParts, videoOf, type Saved } from './recorder.ts';
 
@@ -523,9 +524,31 @@ class Cdp {
 }
 
 type Viewer = { open: boolean; visible: boolean; w: number; h: number; dpr: number };
+type ScreencastFrame = {
+  data: string;
+  sessionId: number;
+  metadata: { deviceWidth: number; deviceHeight: number; timestamp?: number };
+};
+type Screencast = {
+  key: string;
+  session: string;
+  w: number;
+  h: number;
+  scale: number;
+  rec: Recording | null;
+  ready: boolean;
+  revision: number;
+  timestamp: number;
+  lastJpeg: ScreencastFrame | null;
+  pending: ScreencastFrame | null;
+  flush: NodeJS.Immediate | null;
+  settle: NodeJS.Timeout | null;
+};
 // What one start created, so its teardown reaches all of it even when a newer start or stop came in between.
 // abort fires when the run goes stale, so its pending steps give up at once.
-type Run = { run: number; abort: AbortController; lock: Server | null; xvfb: ChildProcess | null; chrome: ChildProcess | null; cdp: Cdp | null };
+type CrashTab = { url: string; active: boolean; feedback?: TargetFeedback };
+type Run = { cef?: CefHost | null; surface?: { memfd: string; socket: string }; reopen?: CrashTab[]; run: number; abort: AbortController; lock: Server | null; xvfb: ChildProcess | null; chrome: ChildProcess | null; cdp: Cdp | null };
+type TargetFeedback = { anchors: FeedbackAnchors; marks?: { viewer: WebSocket; pins: FeedbackPin[]; color?: string } };
 const num = (v: unknown, lo: number, hi: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo);
 const text = (v: unknown, max: number) => (typeof v === 'string' && v.length <= max ? v : null);
 const BUTTONS = ['none', 'left', 'middle', 'right'];
@@ -606,12 +629,19 @@ const fault = (e: unknown) => (e instanceof Error ? e.message : String(e));
 class BrowserHost {
   // Pages get it with the main socket's hello; the browser sockets need it on top of the origin and host checks.
   readonly key = randomBytes(24).toString('base64url');
+  readonly adapterKey = randomBytes(24).toString('base64url');
+  private dispatch: Promise<void> = Promise.resolve();
+  private selected = new Map<string, string>();
+  private adapters = new Set<WebSocket>();
   private wss = new WebSocketServer({ noServer: true, maxPayload: 1 << 20 });
   private viewers = new Map<WebSocket, Viewer>();
+  private local = new WeakSet<WebSocket>();
+  private nativeViewer?: WebSocket;
+  private runtime = config.browserEngine === 'chrome' ? null : cefRuntime(CACHE_DIR);
   private state: BrowserState = {
     status: 'stopped', error: null, engine: null, port: null, held: false, agents: config.browserAgents, tabs: [], active: null, canBack: false, canForward: false, loading: false, tools: [],
     unavailable: {}, rec: null, saved: null, recWhy: null, recError: null, claude: null, setupWindow: false, setupError: null,
-    driving: false,
+    driving: false, activity: null, notice: null,
   };
   // The setup window's run while it is open, and the tabs it has; the window counts as closed once the last tab goes.
   private desk: Run | null = null;
@@ -636,11 +666,10 @@ class BrowserHost {
   // Browser layers per session whose CLI runs; a panel pack among them keeps Chrome from idling out once it was used.
   private holds = new Map<string, BrowserTool[]>();
   // Tool calls running on this Chrome, by session and tool use id.
-  private leases = new Map<string, { session: string; timer: NodeJS.Timeout }>();
+  private leases = new Map<string, { session: string; tool?: BrowserTool; timer: NodeJS.Timeout }>();
   // Sessions whose CLI made a call here; its pack MCPs connect on first use, so only these hold a live DevTools link.
   private used = new Set<string>();
-  // When the owner last sent input, and when the last screencast frame was acked, for pacing frames.
-  private inputAt = 0;
+  // The last recording ack, for pacing the JPEG feed to ffmpeg.
   private ackAt = 0;
   // Largest monitor (CSS px) any panel reported, so the hidden screen fits it; null until one does.
   private monitor: { w: number; h: number } | null = null;
@@ -654,19 +683,23 @@ class BrowserHost {
   private queue: Promise<void> = Promise.resolve();
   // CDP session of the active tab; only that tab is attached.
   private session: string | null = null;
+  private feedback: BrowserFeedbackLayer | null = null;
+  private feedbackTargets = new Map<string, TargetFeedback>();
   // The select in flight, and a counter so a superseded one detaches its session.
   private picking: { id: string; p: Promise<void> } | null = null;
   private picks = 0;
   // Token of the cursor script installed on the active tab's session, and its world per frame there.
   private cursorToken = '';
   private worlds = new Map<string, number>();
-  // Key of the running screencast (session and size), '' when off.
-  private streaming = '';
+  private stream: Screencast | null = null;
   private meta = { w: 0, h: 0 };
   // The newest screencast frame and the tab it came from, for a panel that opens while the page sits still.
   private lastFrame: { session: string; buf: Buffer } | null = null;
+  private sendingFrame = new WeakSet<WebSocket>();
   // Bumps on every start and stop, so a step from an older run bails out.
   private run = 0;
+  private restarts: number[] = [];
+  private crashTabs?: CrashTab[];
   private idle: NodeJS.Timeout | null = null;
   private pushing: NodeJS.Timeout | null = null;
   private poll: NodeJS.Timeout | null = null;
@@ -704,7 +737,7 @@ class BrowserHost {
     // In the queue, so a first start waits for it.
     this.queue = this.queue.then(() => this.sweepOrphans());
     // Sessions need to know before their first CLI whether Claude in Chrome can run on the panel.
-    void this.detect(AbortSignal.timeout(2 * STEP_MS)).catch(() => {});
+    if (!this.runtime) void this.detect(AbortSignal.timeout(2 * STEP_MS)).catch(() => {});
   }
 
   // Compatibility state for older clients; sessions own routing and browser holds.
@@ -733,8 +766,10 @@ class BrowserHost {
   // Before detection finishes, Linux assumes the panel can host Claude in Chrome, so its calls stay checked.
   private syncSupport() {
     const f = this.found;
-    const why = claudeLimit(f?.chrome ?? null, f?.display ?? (OS === 'linux' ? 'xvfb' : 'headless'));
+    const detail = this.runtime ? 'Claude integration is unavailable in CEF.' : claudeLimit(f?.chrome ?? null, f?.display ?? (OS === 'linux' ? 'xvfb' : 'headless'));
+    const why = detail ? tr('The assistant extension is unavailable in this browser.') : null;
     if (why === this.claudeWhyNot) return;
+    if (detail) console.log(`browser: ${detail}`);
     this.set({ unavailable: why ? { claude: why } : {}, ...(why ? { claude: null } : {}) });
     if (!why && this.viewers.size) void this.checkClaude(true);
     for (const fn of this.supportFns) fn();
@@ -743,6 +778,7 @@ class BrowserHost {
   // Reads how far Claude in Chrome is set up in the panel profile. Files only, so it is cheap; still cached for
   // CLAUDE_TTL_MS unless forced (panel opened, Check again, a browser event that may have changed it).
   private checkClaude(force = false) {
+    if (this.runtime) return Promise.resolve();
     if (this.claudeRun) return this.claudeRun;
     if (!force && Date.now() - this.claudeAt < CLAUDE_TTL_MS) return Promise.resolve();
     const p = this.readClaude().catch((e) => console.log(`browser: checking the Claude in Chrome setup failed: ${fault(e)}`)).finally(() => {
@@ -786,14 +822,81 @@ class BrowserHost {
   upgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
     const q = new URL(req.url ?? '/', 'http://local').searchParams;
     const got = Buffer.from(q.get('key') ?? '');
-    const want = Buffer.from(this.key);
+    const adapter = q.get('adapter');
+    const want = Buffer.from(adapter ? this.adapterKey : this.key);
     if (got.length !== want.length || !timingSafeEqual(got, want)) return void socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     this.wss.handleUpgrade(req, socket, head, (ws) => {
       // A frame over maxPayload errors this socket only, and ws closes it.
       ws.on('error', (e) => console.log(`browser: socket error: ${fault(e)}`));
-      if (q.has('watch')) this.watch(ws);
-      else this.connect(ws);
+      if (adapter === 'playwright' || adapter === 'devtools') this.route(ws, adapter, q.get('session') ?? '');
+      else if (adapter) ws.close();
+      else if (q.has('watch')) this.watch(ws);
+      else {
+        if (['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '') && !req.headers.forwarded && !req.headers['x-forwarded-for']) this.local.add(ws);
+        // The native socket has no browser headers. Only one reader can bind the host's viewer socket.
+        if (this.local.has(ws) && !req.headers['user-agent'] && !req.headers['sec-fetch-mode'] && !this.nativeViewer) this.nativeViewer = ws;
+        this.connect(ws);
+      }
     });
+  }
+
+  // Viewer changes and MCP calls share one queue. The adapter holds its turn until the tool replies or disconnects.
+  private serialize<T>(fn: () => Promise<T>) {
+    const cdp = this.cdp;
+    const next = this.dispatch.then(() => {
+      if (!cdp || cdp !== this.cdp) throw new Error(STALE);
+      return fn();
+    });
+    this.dispatch = next.then(() => {}, () => {});
+    return next;
+  }
+
+  private route(ws: WebSocket, tool: 'playwright' | 'devtools', session: string) {
+    const key = session + '\0' + tool;
+    const done = Promise.withResolvers<void>();
+    this.adapters.add(ws);
+    ws.once('close', () => {
+      this.adapters.delete(ws);
+      done.resolve();
+    });
+    const live = () => [...this.leases.values()].some(l => l.session === session && l.tool === tool);
+    void this.serialize(async () => {
+      if (!live() || ws.readyState !== WebSocket.OPEN) return ws.close();
+      const cdp = this.cdp!;
+      const target = this.selected.get(key) ?? this.state.active;
+      const timer = setTimeout(() => ws.terminate(), LEASE_MAX_MS);
+      const touch = async (id: string) => {
+        if (cdp !== this.cdp || !live() || !this.tabs.has(id)) throw new Error(STALE);
+        await this.select(id);
+        const tab = this.tabs.get(id);
+        if (cdp !== this.cdp || !tab) throw new Error(STALE);
+        tab.owner = session;
+        this.selected.delete(key);
+        if (this.selected.size >= 1024) this.selected.delete(this.selected.keys().next().value!);
+        this.selected.set(key, id);
+        this.push();
+      };
+      ws.on('message', async raw => {
+        try {
+          const { op, id, url, seq } = JSON.parse(String(raw));
+          if (!live() || cdp !== this.cdp) throw new Error(STALE);
+          let result: object = {};
+          if (op === 'create') {
+            const created = await this.createTab(cdp, url);
+            await touch(created.targetId);
+            result = created;
+          } else if (op === 'touch') await touch(id);
+          else if (op === 'close' && this.cur?.cef) result = await this.cur.cef.command('close', { id });
+          else throw new Error(STALE);
+          this.sendTo(ws, JSON.stringify({ seq, result }));
+        } catch (error) {
+          ws.close(1011, 'Browser target unavailable');
+        }
+      });
+      this.sendTo(ws, JSON.stringify({ target, cef: !!this.cur?.cef, tabs: [...this.tabs.keys()] }));
+      await done.promise;
+      clearTimeout(timer);
+    }).catch(() => ws.close());
   }
 
   // A recording running or still being saved, so shutdown waits longer for its file.
@@ -925,13 +1028,16 @@ class BrowserHost {
   // A panel pack's tool call waits here, since its MCP server connects on first use. It overrides the owner's Stop.
   async ensure(until = Date.now() + 40_000) {
     // The profile can run only once, and the owner is using it in the setup window.
-    if (this.state.setupWindow) throw new Error(SETUP_OPEN);
+    if (this.state.setupWindow) {
+      console.log(`browser: ${SETUP_OPEN}`);
+      throw new Error(tr('Close the setup window and try again.'));
+    }
     const status = () => this.state.status;
     if (status() !== 'live') {
       if (this.state.held) this.set({ held: false });
       if (status() !== 'starting') void this.start();
       while (status() === 'starting' && Date.now() < until) await sleep(100);
-      if (status() !== 'live') throw new Error(this.state.error ?? 'Chrome did not start in time.');
+      if (status() !== 'live') throw new Error(this.state.error ?? tr('The browser did not start in time.'));
     }
     this.review();
   }
@@ -940,15 +1046,25 @@ class BrowserHost {
   async openPage(url: string, session: string) {
     await this.ensure();
     const cdp = this.cdp;
-    if (!cdp || this.state.status !== 'live') throw new Error(this.state.error ?? 'Chrome stopped before the page could open.');
-    const { targetId } = await cdp.send('Target.createTarget', { url });
-    await this.select(targetId);
+    if (!cdp || this.state.status !== 'live') throw new Error(this.state.error ?? tr('The browser stopped before the page could open.'));
+    await this.serialize(async () => {
+      const { targetId } = await this.createTab(cdp, url);
+      await this.select(targetId);
+    });
     const json = JSON.stringify({ type: 'show', session } satisfies BrowserServerMessage);
     for (const ws of this.watchers) this.sendTo(ws, json);
   }
 
   // Sessions report only calls that act on this Chrome; Claude in Chrome's are checked against its selected browser first.
-  activity(tool: BrowserTool, session: string, turn: number) {
+  activity(tool: BrowserTool, session: string, turn: number, callId?: string, text = tr('Used the browser')) {
+    const lease = callId ? this.leases.get(`${session}\0${callId}`)
+      : [...this.leases.values()].find(l => l.session === session && !l.tool);
+    if (lease) lease.tool = tool;
+    this.set({ activity: { session, text, at: Date.now() } });
+    if (tool === 'claude' && this.state.active) {
+      const tab = this.tabs.get(this.state.active);
+      if (tab) { tab.owner = session; this.push(); }
+    }
     if (!this.watchers.size || (tool === 'claude' && this.state.status !== 'live')) return;
     const json = JSON.stringify({ type: 'activity', tool, session, turn } satisfies BrowserServerMessage);
     for (const ws of this.watchers) this.sendTo(ws, json);
@@ -960,7 +1076,7 @@ class BrowserHost {
     if (this.recChecked) return;
     this.recChecked = true;
     this.pruned = sweepParts((p) => p === this.recLast?.rec.part).then(() => prune()).catch(() => {});
-    void encoder().then((e) => this.set({ recWhy: e ? null : NO_FFMPEG }));
+    void encoder().then((e) => this.set({ recWhy: e ? null : tr('Recording is unavailable.') }));
   }
 
   private async sendLibrary(to: Iterable<WebSocket>) {
@@ -975,19 +1091,20 @@ class BrowserHost {
 
   // The panel's record button and browser_record both start here, on the active tab of a live Chrome.
   async recordStart(title: string | null) {
-    const busy = () => (this.rec ? 'A recording is already running.' : this.state.rec ? 'The last recording is still being saved.' : null);
+    const busy = () => (this.rec ? tr('A recording is already running.') : this.state.rec ? tr('The last recording is still being saved.') : null);
     if (busy()) throw new Error(busy()!);
     // A Chrome that just went live may still be attaching its first tab.
     for (let i = 0; i < 50 && this.state.status === 'live' && !this.session; i++) await sleep(100);
-    if (this.state.status !== 'live' || !this.session) throw new Error('The browser is not running.');
+    if (this.state.status !== 'live' || !this.session) throw new Error(tr('The browser is not running'));
     this.recCheck();
     const enc = await encoder();
     if (!enc) {
-      this.set({ recWhy: NO_FFMPEG });
-      throw new Error(NO_FFMPEG);
+      console.log(`browser: ${NO_FFMPEG}`);
+      this.set({ recWhy: tr('Recording is unavailable.') });
+      throw new Error(tr('Recording is unavailable.'));
     }
     if (busy()) throw new Error(busy()!);
-    if (this.state.status !== 'live') throw new Error('The browser is not running.');
+    if (this.state.status !== 'live') throw new Error(tr('The browser is not running'));
     let done = () => {};
     this.recDone = new Promise<void>((ok) => (done = ok));
     const rec: Recording = new Recording(enc, title?.trim().slice(0, 80) || null, {
@@ -1003,8 +1120,10 @@ class BrowserHost {
       },
       ended: (r) => {
         done();
-        if (r instanceof Error) this.set({ rec: null, recError: r.message });
-        else this.set({ rec: null, saved: videoOf(r), recError: null, recWhy: null });
+        if (r instanceof Error) {
+          console.log(`browser: recording failed: ${fault(r)}`);
+          this.set({ rec: null, recError: tr('Could not save the recording.') });
+        } else this.set({ rec: null, saved: videoOf(r), recError: null, recWhy: null });
         this.pushLibrary();
       },
     });
@@ -1018,7 +1137,7 @@ class BrowserHost {
   // Stops the running recording; one that already ended on its own (a cap, Chrome stopped) is returned once.
   recordStop(): Promise<Saved> {
     const last = this.recLast;
-    if (!last || last.claimed) return Promise.reject(new Error('No recording is running.'));
+    if (!last || last.claimed) return Promise.reject(new Error(tr('No recording is running.')));
     last.claimed = true;
     return last.rec.stop('stopped');
   }
@@ -1027,7 +1146,7 @@ class BrowserHost {
     this.viewers.set(ws, { open: false, visible: false, w: 0, h: 0, dpr: 1 });
     this.recCheck();
     void this.checkClaude(true);
-    this.sendTo(ws, JSON.stringify(this.stateMessage()));
+    this.sendTo(ws, JSON.stringify(this.stateMessage(this.local.has(ws))));
     if (this.meta.w) this.sendTo(ws, JSON.stringify({ type: 'meta', ...this.meta } satisfies BrowserServerMessage));
     ws.on('message', (raw, binary) => {
       if (binary) return;
@@ -1037,10 +1156,16 @@ class BrowserHost {
       } catch {
         return;
       }
-      this.handle(ws, msg).catch((e) => console.log(`browser: ${msg?.type} failed: ${fault(e)}`));
+      const run = () => this.handle(ws, msg);
+      const task = typeof msg?.type === 'string' && msg.type.startsWith('tab-') ? this.serialize(run) : run();
+      task.catch((e) => console.log(`browser: ${msg?.type} failed: ${fault(e)}`));
     });
     ws.on('close', () => {
       this.viewers.delete(ws);
+      const redraw = this.feedbackTargets.get(this.state.active ?? '')?.marks?.viewer === ws;
+      for (const target of this.markTargets()) if (target.marks?.viewer === ws) target.marks = undefined;
+      if (redraw) this.redrawMarks();
+      if (ws === this.nativeViewer) this.nativeViewer = undefined;
       this.libraryViewers.delete(ws);
       this.review();
     });
@@ -1050,14 +1175,28 @@ class BrowserHost {
     const cdp = this.cdp;
     const s = this.session;
     if (m?.type === 'feedback') {
-      // Only a capture the user asked for reports a failure; hover and off have nothing to say without a page.
-      const asked = m.action === 'pick' || m.action === 'screenshot';
-      if (!cdp || !s) return void (asked && this.sendTo(ws, JSON.stringify({ type: 'feedback', error: tr('The browser is not running') })));
+      if (m.action === 'marks') {
+        if (!Array.isArray(m.ids) || !m.ids.every((id) => typeof id === 'string')) return;
+        const ids = m.ids.slice(0, 40);
+        const color = text(m.color, 256) ?? undefined;
+        for (const target of this.markTargets()) {
+          const pins = ids.flatMap((id, i) => target.anchors.has(id) ? [{ id, number: i + 1 }] : []);
+          if (pins.length) target.marks = { viewer: ws, pins, color };
+          else if (target.marks?.viewer === ws) target.marks = undefined;
+        }
+        this.redrawMarks();
+        return;
+      }
+      const asked = m.action === 'pick' || m.action === 'screenshot' || m.action === 'area';
+      const feedback = this.feedback;
+      if (!feedback) return void (asked && this.sendTo(ws, JSON.stringify({ type: 'feedback', error: tr('The browser is not running') })));
       try {
-        const item = await browserFeedback(cdp, s, m);
+        const item = await feedback.request(m.action === 'hover' || m.action === 'pick'
+          ? { ...m, color: text(m.color, 256) ?? undefined } : m);
         if (item) this.sendTo(ws, JSON.stringify({ type: 'feedback', item } satisfies BrowserServerMessage));
       } catch (e) {
-        if (asked) this.sendTo(ws, JSON.stringify({ type: 'feedback', error: fault(e) } satisfies BrowserServerMessage));
+        if (m.action !== 'hover') console.log(`browser: feedback ${m.action}: ${fault(e)}`);
+        if (asked) this.sendTo(ws, JSON.stringify({ type: 'feedback', error: tr('Could not capture the page.') } satisfies BrowserServerMessage));
       }
       return;
     }
@@ -1065,12 +1204,13 @@ class BrowserHost {
       case 'view': {
         const v = { open: m.open === true, visible: m.visible === true, w: num(m.w, 0, 8192), h: num(m.h, 0, 8192), dpr: num(m.dpr ?? 1, 0.5, 4) };
         const was = this.viewers.get(ws);
+        this.viewers.delete(ws);
         this.viewers.set(ws, v);
         // A recording pins the screencast's size, so a panel shown mid-recording gets no first frame from a restart.
         const f = this.lastFrame;
         if (v.open && v.visible && !(was?.open && was.visible) && f?.session === this.session && this.state.status === 'live' && ws.readyState === WebSocket.OPEN) {
           if (this.meta.w) this.sendTo(ws, JSON.stringify({ type: 'meta', ...this.meta } satisfies BrowserServerMessage));
-          ws.send(f.buf, { binary: true });
+          this.sendFrame(ws);
         }
         if (v.open) this.dpr = v.dpr;
         const sw = num(m.sw, 0, 16384);
@@ -1092,7 +1232,10 @@ class BrowserHost {
       case 'setup-window':
         return m.open === true ? this.openSetup() : void this.closeSetup();
       case 'record':
-        if (m.on === true) return void this.recordStart(null).catch((e) => this.set({ recError: fault(e) }));
+        if (m.on === true) return void this.recordStart(null).catch((e) => {
+          console.log(`browser: could not start recording: ${fault(e)}`);
+          this.set({ recError: tr('Could not start recording.') });
+        });
         return void this.recordStop().catch(() => {});
       case 'record-delete': {
         const path = text(m.path, 4096);
@@ -1112,11 +1255,19 @@ class BrowserHost {
       }
     }
     if (!cdp || this.state.status !== 'live') return;
-    if (m.type === 'mouse' || m.type === 'key' || m.type === 'text') this.inputAt = Date.now();
     switch (m.type) {
       case 'navigate': {
         const url = text(m.url, 8000);
-        if (url && s) await cdp.send('Page.navigate', { url }, s);
+        if (url && s) {
+          if (this.state.error) this.set({ error: null });
+          try {
+            const { errorText } = await cdp.send('Page.navigate', { url }, s);
+            if (errorText && errorText !== 'net::ERR_ABORTED') throw new Error(errorText);
+          } catch (e) {
+            console.log(`browser: could not open page: ${fault(e)}`);
+            if (cdp === this.cdp && s === this.session) this.set({ error: tr('Could not open the page.') });
+          }
+        }
         return;
       }
       case 'back':
@@ -1134,7 +1285,7 @@ class BrowserHost {
       case 'tab-open': {
         const url = m.type === 'tab-open' ? text(m.url, 8000) : 'about:blank';
         if (!url) return;
-        const { targetId } = await cdp.send('Target.createTarget', { url });
+        const { targetId } = await this.createTab(cdp, url);
         return this.select(targetId);
       }
       case 'tab-select':
@@ -1143,8 +1294,9 @@ class BrowserHost {
       case 'tab-close': {
         if (typeof m.id !== 'string' || !this.tabs.has(m.id)) return;
         // Chrome quits with its last tab.
-        if (this.tabs.size === 1) await cdp.send('Target.createTarget', { url: 'about:blank' });
-        await cdp.send('Target.closeTarget', { targetId: m.id });
+        if (this.tabs.size === 1) await this.createTab(cdp, 'about:blank');
+        if (this.cur?.cef) await this.cur.cef.command('close', { id: m.id });
+        else await cdp.send('Target.closeTarget', { targetId: m.id });
         return;
       }
       case 'mouse': {
@@ -1206,7 +1358,7 @@ class BrowserHost {
     this.review();
   }
 
-  // The window follows the largest visible panel, so the page fills it instead of being letterboxed.
+  // Coalesce layout changes before resizing the viewport.
   private fit() {
     if (this.fitTimer) clearTimeout(this.fitTimer);
     this.fitTimer = setTimeout(() => {
@@ -1220,8 +1372,34 @@ class BrowserHost {
     const s = this.session;
     const id = this.state.active;
     const shown = [...this.viewers.values()].filter((v) => v.open && v.visible && v.w && v.h);
-    // The window keeps its size while recording, so the video never changes scale mid-way.
-    if (!cdp || !s || !id || !shown.length || this.state.status !== 'live' || this.rec) return;
+    if (!cdp || !s || !id || !shown.length || this.state.status !== 'live') return;
+    const cef = this.cur?.cef;
+    if (cef) {
+      const view = shown.at(-1)!;
+      const scale = view.dpr;
+      const w = Math.min(Math.floor(SCREEN_MAX.w / scale), Math.max(1, Math.round(view.w / scale)));
+      const h = Math.min(Math.floor(SCREEN_MAX.h / scale), Math.max(1, Math.round(view.h / scale)));
+      const key = `${w}x${h}:${scale}`;
+      let sizeMatches = key === this.fitted;
+      // A surface reader can also resize CEF over its input socket. The latest visible view remains authoritative.
+      if (sizeMatches && cef.viewing) {
+        const { result } = await cdp.send('Runtime.evaluate', { expression: '[innerWidth, innerHeight, devicePixelRatio]', returnByValue: true }, s);
+        const [width, height, dpr] = result.value ?? [];
+        sizeMatches = width === w && height === h && Math.abs(dpr - scale) < 0.01;
+      }
+      if (this.cdp !== cdp || this.session !== s) return;
+      if (!sizeMatches) {
+        await cef.command('resize', { w, h, scale });
+        if (this.cdp !== cdp || this.session !== s) return;
+        this.fitted = key;
+      }
+      // Native-only views have no screencast metadata to position the agent cursor.
+      if (this.nativeViewer && this.cur?.surface) {
+        this.sendTo(this.nativeViewer, JSON.stringify({ type: 'meta', w, h } satisfies BrowserServerMessage));
+      }
+      return;
+    }
+    if (this.rec) return;
     const big = shown.reduce((a, b) => (b.w * b.h > a.w * a.h ? b : a));
     // Window bounds are in CSS px, the hidden screen in device px.
     const w = Math.min(Math.floor(this.screen.w / this.scale) - 240, Math.max(MIN_WIN.w, Math.round(big.w / big.dpr)));
@@ -1242,17 +1420,29 @@ class BrowserHost {
     this.fitted = `${w}x${h}`;
   }
 
-  private start() {
-    if (this.state.status === 'starting' || this.state.status === 'live' || this.state.setupWindow || this.closing) return this.queue;
-    const r: Run = { run: ++this.run, abort: new AbortController(), lock: null, xvfb: null, chrome: null, cdp: null };
+  private async createTab(cdp: Cdp, url: string): Promise<{ targetId: string }> {
+    const { targetId } = this.cur?.cef ? await this.cur.cef.command('create', { url })
+      : await cdp.send<{ targetId: string }>('Target.createTarget', { url });
+    // CEF replies on stdout. Target discovery arrives independently over CDP.
+    for (let i = 0; targetId && !this.tabs.has(targetId) && this.cdp === cdp && i < 100; i++) await sleep(10);
+    if (!targetId || !this.tabs.has(targetId)) throw new Error(tr('This tab is no longer available.'));
+    return { targetId };
+  }
+
+  private start(backup = false) {
+    if (this.cur || this.state.setupWindow || this.closing) return this.queue;
+    const r: Run = { run: ++this.run, abort: new AbortController(), lock: null, xvfb: null, chrome: null, cdp: null, reopen: this.crashTabs };
+    this.crashTabs = undefined;
+    this.runtime = backup || config.browserEngine === 'chrome' ? null : cefRuntime(CACHE_DIR);
+    this.syncSupport();
     this.cur = r;
-    this.set({ status: 'starting', error: null, port: null });
-    return (this.queue = this.queue.then(() => this.boot(r)));
+    this.set({ status: 'starting', error: null, notice: null, port: null });
+    return (this.queue = this.queue.then(() => this.boot(r, backup)));
   }
 
   // Never throws: a failure becomes the error state, and a start overtaken by a stop leaves its teardown to that stop.
   // Every step is bounded and gives up when the run goes stale, so the queue (and Stop behind it) always moves on.
-  private async boot(r: Run) {
+  private async boot(r: Run, backup: boolean) {
     const stale = () => r.run !== this.run;
     const signal = r.abort.signal;
     try {
@@ -1268,37 +1458,68 @@ class BrowserHost {
       // Xvfb's framebuffer is resident memory, so it fits the panel's monitor once one reported it (~25 MB less at 1080p).
       const css = this.monitor ? { w: this.monitor.w + SCREEN_PAD, h: this.monitor.h + SCREEN_PAD } : SCREEN;
       this.screen = { w: Math.min(SCREEN_MAX.w, Math.round(css.w * this.scale)), h: Math.min(SCREEN_MAX.h, Math.round(css.h * this.scale)) };
-      const { chrome: found, display } = await this.detect(signal);
-      if (stale()) return;
-      if (!found) throw new Error(OS ? (snapSkipped ? `${NO_BROWSER} A snap browser was found but snap builds are not supported (they cannot read the panel's profile), so use a non-snap build.` : NO_BROWSER) : UNSUPPORTED);
-      const engine = launch(found, this.port, this.scale, display);
-      this.set({ engine: display === 'headless' ? `${engine.label} (headless)` : engine.label });
-      if (!this.claudeWhyNot) await nativeHost(found).catch((e) => console.log(`browser: native host setup failed: ${fault(e)}`));
-      let env = baseEnv();
-      let xvfb: ChildProcess | null = null;
-      if (display === 'xvfb') {
-        await writeXauth();
+      let chrome: ChildProcess;
+      if (this.runtime) {
+        // Mark the attempt before profile setup, which can fail before a process exists.
+        r.cef = null;
+        const host = r.cef = await CefHost.launch(this.runtime, CACHE_DIR, this.port);
+        host.onViewer = () => {
+          if (stale()) return;
+          this.fitted = '';
+          void this.syncStream();
+          this.fit();
+        };
+        chrome = r.chrome = host.child;
+        this.track(chrome, true);
+        let log = '';
+        chrome.stderr!.on('data', d => (log = (log + d).slice(-4000)));
+        chrome.once('error', e => !stale() && this.fail(`CEF failed to start: ${e.message}`, true));
+        chrome.once('close', (code, sig) => {
+          if (stale()) return;
+          console.log(`browser: CEF stopped (${sig ?? `exit code ${code}`})`, log.trim());
+          this.fail('The CEF browser stopped.', true);
+        });
+        const { memfd } = await host.ready;
         if (stale()) return;
-        xvfb = r.xvfb = spawnDisplay(this.screen);
-        this.track(xvfb, false);
-        env = await displayEnv(xvfb, signal);
+        if (memfd) r.surface = { memfd, socket: `/proc/${chrome.pid}/cwd/events` };
+        this.set({ engine: 'CEF 158' });
+      } else {
+        if (backup || config.browserEngine === 'cef') {
+          console.log('browser: CEF is unavailable. Using Chrome instead.');
+          if (!r.reopen) this.set({ notice: { text: tr('Preferred browser unavailable. Using the backup.'), at: Date.now() } });
+        }
+        const { chrome: found, display } = await this.detect(signal);
         if (stale()) return;
-        if (gone(xvfb)) throw new Error('The hidden display closed.');
-        xvfb.once('exit', () => !stale() && this.fail('The hidden display closed.'));
+        if (!found) throw new Error(OS ? (snapSkipped ? `${NO_BROWSER} A snap browser was found but snap builds are not supported (they cannot read the panel's profile), so use a non-snap build.` : NO_BROWSER) : UNSUPPORTED);
+        const engine = launch(found, this.port, this.scale, display);
+        this.set({ engine: display === 'headless' ? `${engine.label} (headless)` : engine.label });
+        if (!this.claudeWhyNot) await nativeHost(found).catch((e) => console.log(`browser: native host setup failed: ${fault(e)}`));
+        let env = baseEnv();
+        let xvfb: ChildProcess | null = null;
+        if (display === 'xvfb') {
+          await writeXauth();
+          if (stale()) return;
+          xvfb = r.xvfb = spawnDisplay(this.screen);
+          this.track(xvfb, false);
+          env = await displayEnv(xvfb, signal);
+          if (stale()) return;
+          if (gone(xvfb)) throw new Error('The hidden display closed.');
+          xvfb.once('exit', () => !stale() && this.fail('The hidden display closed.', true));
+        }
+        if (stale()) return;
+        let err = '';
+        chrome = spawn(engine.cmd, engine.args, { env, detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
+        r.chrome = chrome;
+        this.track(chrome, true);
+        chrome.stderr!.on('data', (d: Buffer) => (err = (err + d).slice(-4000)));
+        chrome.once('error', (e) => !stale() && this.fail(`Chrome failed to start: ${e.message}`));
+        chrome.once('exit', (code, sig) => !stale() && this.fail(`Chrome closed unexpectedly (${sig ?? `exit code ${code}`}). ${tail(err)}`.trim(), true));
       }
-      if (stale()) return;
-      let err = '';
-      const chrome = spawn(engine.cmd, engine.args, { env, detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
-      r.chrome = chrome;
-      this.track(chrome, true);
-      chrome.stderr!.on('data', (d: Buffer) => (err = (err + d).slice(-4000)));
-      chrome.once('error', (e) => !stale() && this.fail(`Chrome failed to start: ${e.message}`));
-      chrome.once('exit', (code, sig) => !stale() && this.fail(`Chrome closed unexpectedly (${sig ?? `exit code ${code}`}). ${tail(err)}`.trim()));
-      const tmp = await writeAside(OWNER, { server: process.pid, run: r.run, xvfb: xvfb?.pid, chrome: chrome.pid });
+      const tmp = await writeAside(OWNER, { server: process.pid, run: r.run, xvfb: r.xvfb?.pid, chrome: chrome.pid });
       await rename(tmp, OWNER);
       const path = await this.waitPort(r, chrome);
       const ws = await Cdp.open(`ws://127.0.0.1:${this.port}${path}`, signal);
-      const cdp: Cdp = new Cdp(ws, (m, p, s) => this.cdp === cdp && this.onEvent(m, p, s), () => !stale() && this.fail('Lost the DevTools connection.'));
+      const cdp: Cdp = new Cdp(ws, (m, p, s) => this.cdp === cdp && this.onEvent(m, p, s), () => !stale() && this.fail('Lost the DevTools connection.', true));
       r.cdp = cdp;
       if (stale()) return;
       this.cdp = cdp;
@@ -1306,16 +1527,73 @@ class BrowserHost {
       const { targetInfos } = await timed(cdp.send('Target.getTargets'), STEP_MS, 'the tab list', signal);
       if (stale()) return;
       for (const t of targetInfos) if (t.type === 'page' && !t.subtype) this.tabs.set(t.targetId, { id: t.targetId, title: t.title, url: t.url });
-      const first = [...this.tabs.keys()].at(-1) ?? (await timed(cdp.send('Target.createTarget', { url: 'about:blank' }), STEP_MS, 'a new tab', signal)).targetId;
+      let first: string | undefined;
+      let notice = this.state.notice;
+      if (r.reopen?.length) {
+        const initial = [...this.tabs.keys()];
+        const navigations: Promise<boolean>[] = [];
+        for (const tab of r.reopen) {
+          const { targetId } = await timed(this.createTab(cdp, 'about:blank'), STEP_MS, 'reopening a tab', signal);
+          if (tab.active || !first) first = targetId;
+          navigations.push(this.reopenUrl(cdp, targetId, tab.url, signal).then(restored => {
+            if (!signal.aborted && restored && tab.feedback) this.feedbackTargets.set(targetId, tab.feedback);
+            return restored;
+          }));
+        }
+        const restored = await Promise.all(navigations);
+        signal.throwIfAborted();
+        for (const id of initial) {
+          if (r.cef) await timed(r.cef.command('close', { id }), STEP_MS, 'closing a startup tab', signal);
+          else await timed(cdp.send('Target.closeTarget', { targetId: id }), STEP_MS, 'closing a startup tab', signal);
+        }
+        const text = restored.every(Boolean) && r.reopen.some((tab) => tab.url !== 'about:blank')
+          ? tr('The browser restarted and reopened your tabs.') : tr('The browser restarted.');
+        notice = { text, at: Date.now() };
+      } else if (r.reopen) {
+        notice = { text: tr('The browser restarted.'), at: Date.now() };
+      }
+      first ??= [...this.tabs.keys()].at(-1);
+      first ??= (await timed(this.createTab(cdp, 'about:blank'), STEP_MS, 'a new tab', signal)).targetId;
       if (stale()) return;
-      this.set({ status: 'live', port: this.port });
-      // The native host was just copied, and a policy may install the extension on a first run.
-      void this.checkClaude(true);
       this.fitted = '';
       await timed(this.select(first), STEP_MS, 'the first tab', signal);
+      if (stale()) return;
+      r.reopen = undefined;
+      this.set({ status: 'live', port: this.port, notice });
+      void this.checkClaude(true);
+      void this.syncStream();
       this.fit();
     } catch (e) {
       if (!stale()) this.fail(fault(e));
+    }
+  }
+
+  // Target creation can report a blank page before navigation commits, even when the engine accepted a URL.
+  private async reopenUrl(cdp: Cdp, id: string, url: string, signal: AbortSignal) {
+    if (url === 'about:blank') return true;
+    let sessionId: string | undefined;
+    const ready = AbortSignal.any([signal, AbortSignal.timeout(STEP_MS)]);
+    try {
+      ({ sessionId } = await timed(cdp.send('Target.attachToTarget', { targetId: id, flatten: true }), STEP_MS, 'a restored tab', ready));
+      const { loaderId, errorText } = await timed(cdp.send('Page.navigate', { url }, sessionId), STEP_MS, 'the restored URL', ready);
+      if (errorText) throw new Error(errorText);
+      for (;;) {
+        ready.throwIfAborted();
+        const { frameTree: { frame } } = await timed(cdp.send('Page.getFrameTree', {}, sessionId), STEP_MS, 'the committed URL', ready);
+        const committed = frame.url + (frame.urlFragment ?? '');
+        if (loaderId ? frame.loaderId === loaderId : committed === url) {
+          if (frame.unreachableUrl || committed === 'about:blank') throw new Error('The restored URL did not load');
+          const tab = this.tabs.get(id);
+          if (tab) tab.url = committed;
+          return !!tab;
+        }
+        await sleep(50);
+      }
+    } catch (e) {
+      if (!signal.aborted) console.log(`browser: could not restore tab: ${fault(e)}`);
+      return false;
+    } finally {
+      if (sessionId) void cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
     }
   }
 
@@ -1406,36 +1684,63 @@ class BrowserHost {
     ++this.run;
     if (this.idle) clearTimeout(this.idle);
     this.idle = null;
+    this.crashTabs = undefined;
     const r = this.cur;
     r?.abort.abort();
     this.reset();
-    this.set({ status: 'stopped', error: null, port: null });
+    this.set({ status: 'stopped', error: null, notice: null, port: null });
     void this.rec?.stop('chrome').catch(() => {});
     return (this.queue = this.queue.then(() => this.teardown(r, true)));
   }
 
-  private fail(error: string) {
-    ++this.run;
+  private fail(error: string, crashed = false) {
+    const live = this.state.status === 'live';
     const r = this.cur;
+    const backup = !live && r?.cef !== undefined && !this.closing;
+    this.crashTabs = r?.reopen ?? (crashed && live ? [...this.tabs.values()].map(tab => ({
+      url: tab.url || 'about:blank', active: tab.id === this.state.active, feedback: this.feedbackTargets.get(tab.id),
+    })) : r?.cef ? [] : undefined);
+    ++this.run;
     r?.abort.abort();
     this.reset();
-    this.set({ status: 'error', error, port: null });
     void this.rec?.stop('chrome').catch(() => {});
     console.log(`browser: ${error}`);
     this.queue = this.queue.then(() => this.teardown(r, false));
+    if (backup) {
+      this.crashTabs = r.reopen;
+      void this.start(true);
+      return;
+    }
+    this.restarts = this.restarts.filter(at => Date.now() - at < 60_000);
+    if (!this.crashTabs || this.closing || this.restarts.length >= 2) {
+      this.set({ status: 'error', error: crashed || this.crashTabs ? tr('The browser stopped.') : tr('Could not start the browser.'), notice: null, port: null });
+      return;
+    }
+    this.set({ status: 'starting', error: null, notice: null, port: null });
+    const failedRun = this.run;
+    setTimeout(() => {
+      if (this.run !== failedRun || this.closing) return;
+      if (this.state.held || (![...this.viewers.values()].some(v => v.open) && !this.kept() && !this.leases.size)) return void this.stop();
+      this.restarts.push(Date.now());
+      void this.start();
+    }, 1000 * (this.restarts.length + 1)).unref();
   }
 
   private reset() {
     this.cur = null;
     this.cdp = null;
     this.session = null;
+    this.feedback = null;
+    this.feedbackTargets.clear();
     this.worlds.clear();
     this.picking = null;
-    this.streaming = '';
+    this.clearStream();
     if (this.poll) clearInterval(this.poll);
     this.poll = null;
+    for (const ws of this.adapters) ws.terminate();
+    this.selected.clear();
     this.tabs.clear();
-    this.state = { ...this.state, active: null, canBack: false, canForward: false, loading: false };
+    this.state = { ...this.state, active: null, activity: null, canBack: false, canForward: false, loading: false };
   }
 
   // Browser.close lets Chrome save cookies; signals follow if it hangs, Xvfb goes last so Chrome never loses its display
@@ -1444,13 +1749,18 @@ class BrowserHost {
     if (!r) return;
     try {
       const { cdp, chrome, xvfb } = r;
-      if (cdp && graceful && chrome && !gone(chrome)) await Promise.race([cdp.send('Browser.close').catch(() => {}), sleep(1500)]);
+      if (r.cef && chrome && !gone(chrome)) {
+        await r.cef.command('quit').then(reply => {
+          if (!reply.shutdown) console.log('browser: missing CEF shutdown acknowledgement');
+        }, e => console.log('browser: CEF shutdown', fault(e)));
+      } else if (cdp && graceful && chrome && !gone(chrome)) await Promise.race([cdp.send('Browser.close').catch(() => {}), sleep(1500)]);
       cdp?.close();
       if (chrome) await end(chrome, true, graceful ? 3000 : 500);
       if (xvfb) await end(xvfb, false, 0);
     } catch (e) {
       console.log(`browser: teardown failed: ${fault(e)}`);
     } finally {
+      if (r.cef) await r.cef.cleanup().catch(e => console.log('browser: CEF cleanup', fault(e)));
       if (r.lock) await this.unlock(r).catch((e) => console.log(`browser: unlock failed: ${fault(e)}`));
     }
   }
@@ -1458,12 +1768,13 @@ class BrowserHost {
   // Opens the panel's profile as a normal window on the owner's desktop, for what the panel cannot show: the Web Store's
   // Add dialog and the extension's sign-in. The panel's own Chrome stops first, since a profile runs only once.
   private async openSetup() {
+    if (this.runtime) return;
     if (this.state.setupWindow || this.closing) return;
     const f = this.found ?? (await this.detect(AbortSignal.timeout(2 * STEP_MS)).catch(() => null));
     if (this.state.setupWindow || this.closing) return;
-    const why = !f?.chrome || f.display !== 'xvfb' || this.claudeWhyNot || !deskMode() ? tr('The setup window needs a desktop display and a Chrome that can run Claude in Chrome.')
-      : this.leases.size ? 'An agent is using the browser right now. Try again once its call ends.'
-      : this.rec || this.state.rec ? 'Stop the recording first.' : null;
+    const why = !f?.chrome || f.display !== 'xvfb' || this.claudeWhyNot || !deskMode() ? tr('The setup window is unavailable on this machine.')
+      : this.leases.size ? tr('An agent is using the browser. Try again in a moment.')
+      : this.rec || this.state.rec ? tr('Stop the recording first.') : null;
     if (why) return this.set({ setupError: why });
     this.set({ setupWindow: true, setupError: null, held: false });
     void this.stop();
@@ -1483,11 +1794,11 @@ class BrowserHost {
       await mkdir(PROFILE, { recursive: true });
       await this.claim(r);
       if (stale()) return;
-      if (!(await this.portReady())) throw new Error(tr('Port {port} is taken by another program, so the setup window cannot open DevTools there.', { port: this.port }));
+      if (!(await this.portReady())) throw new Error(`Setup window CDP port ${this.port} is occupied.`);
       const { chrome: found } = await this.detect(signal);
       const desk = deskMode();
       if (stale()) return;
-      if (!found || !desk) throw new Error(tr('No Chrome or desktop display was found for the setup window.'));
+      if (!found || !desk) throw new Error('No Chrome or desktop display was found for the setup window.');
       await nativeHost(found).catch((e) => console.log(`browser: native host setup failed: ${fault(e)}`));
       const url = await setupUrl();
       if (stale()) return;
@@ -1497,9 +1808,9 @@ class BrowserHost {
       r.chrome = chrome;
       this.track(chrome, true);
       chrome.stderr!.on('data', (d: Buffer) => (err = (err + d).slice(-4000)));
-      chrome.once('error', (e) => this.deskGone(r, tr('The setup window could not open: {error}', { error: e.message })));
+      chrome.once('error', (e) => this.deskGone(r, e.message));
       // The owner closing the window ends Chrome; an exit before any tab showed up is a failed start.
-      chrome.once('exit', (code, sig) => this.deskGone(r, this.deskSeen || code === 0 ? null : tr('The setup window closed ({reason}). {details}', { reason: sig ?? tr('exit code {code}', { code: String(code) }), details: tail(err) }).trim()));
+      chrome.once('exit', (code, sig) => this.deskGone(r, this.deskSeen || code === 0 ? null : `Setup window closed (${sig ?? `exit code ${code}`}). ${tail(err)}`));
       await rename(await writeAside(OWNER, { server: process.pid, run: r.run, chrome: chrome.pid }), OWNER);
       const path = await this.waitPort(r, chrome, stale);
       const ws = await Cdp.open(`ws://127.0.0.1:${this.port}${path}`, signal);
@@ -1539,7 +1850,7 @@ class BrowserHost {
     this.deskTabs.clear();
     r.abort.abort();
     if (error) console.log(`browser: ${error}`);
-    this.set({ setupWindow: false, setupError: error });
+    this.set({ setupWindow: false, setupError: error ? tr('Could not open the setup window.') : null });
     this.queue = this.queue.then(() => this.teardown(r, true)).then(() => this.claudeRun).then(() => this.checkClaude(true));
     this.review();
     return this.queue;
@@ -1554,29 +1865,36 @@ class BrowserHost {
         // A subtype marks a prerender or other hidden page, not a tab.
         if (t.type !== 'page' || t.subtype) return;
         const fresh = !this.tabs.has(t.targetId);
-        this.tabs.set(t.targetId, { id: t.targetId, title: t.title, url: t.url });
-        // A page's popup or target=_blank tab is shown at once; any other tab (an agent's, maybe in the background) is
-        // followed by sweep() only once it is really in front.
-        if (fresh && t.openerId && this.state.status === 'live') void this.select(t.targetId).catch(() => {});
+        this.tabs.set(t.targetId, { ...this.tabs.get(t.targetId), id: t.targetId, title: t.title, url: t.url });
+        if (fresh && t.openerId && this.state.status === 'live') {
+          void this.serialize(() => this.select(t.targetId)).catch(() => {});
+        }
         else if (t.targetId !== this.state.active) this.sweepSoon();
         return this.push();
       }
       case 'Target.targetDestroyed': {
         if (!this.tabs.delete(p.targetId)) return;
+        this.feedbackTargets.delete(p.targetId);
+        for (const [key, id] of this.selected) if (id === p.targetId) this.selected.delete(key);
         if (this.state.active === p.targetId) {
           this.session = null;
+          this.feedback = null;
           this.worlds.clear();
-          this.streaming = '';
+          this.clearStream();
           const next = [...this.tabs.keys()].at(-1);
-          if (next) void this.select(next).catch(() => {});
+          this.set({ active: null });
+          if (next) void this.serialize(async () => {
+            if (!this.state.active && this.tabs.has(next)) await this.select(next);
+          }).catch(() => {});
         }
         return this.push();
       }
       case 'Target.detachedFromTarget':
         if (p.sessionId === this.session) {
           this.session = null;
+          this.feedback = null;
           this.worlds.clear();
-          this.streaming = '';
+          this.clearStream();
         }
         return;
     }
@@ -1584,27 +1902,34 @@ class BrowserHost {
     switch (method) {
       case 'Page.screencastFrame':
         return this.frame(p, session);
+      case 'Page.frameResized':
+        if (this.cur?.cef?.viewing) this.fit();
+        return;
       case 'Runtime.bindingCalled':
         if (p.name === CURSOR_BINDING) this.cursor(p.payload);
         return;
       case 'Page.frameNavigated':
         if (!p.frame.parentId) void this.history();
+        this.feedback?.navigated(p.frame.id);
         // The old document took its world along.
         this.worlds.delete(p.frame.id);
         void this.watchCursor(session, p.frame.id);
         return;
       case 'Page.frameDetached':
+        this.feedback?.navigated(p.frameId);
         this.worlds.delete(p.frameId);
         return;
       case 'Page.navigatedWithinDocument':
+        if (this.feedbackTargets.get(this.state.active ?? '')?.marks) this.redrawMarks();
         this.sweepSoon();
         return void this.history();
       case 'Page.frameStartedLoading':
       case 'Page.frameStoppedLoading':
         // The main frame's id is the tab's target id.
-        if (p.frameId !== this.state.active) return;
-        this.set({ loading: method === 'Page.frameStartedLoading' });
+        if (p.frameId === this.state.active) this.set({ loading: method === 'Page.frameStartedLoading' });
         if (method !== 'Page.frameStoppedLoading') return;
+        if (!this.state.loading && this.feedbackTargets.get(this.state.active ?? '')?.marks) this.redrawMarks(true);
+        if (p.frameId !== this.state.active) return;
         this.sweepSoon();
         this.claudeSoon();
         return;
@@ -1620,32 +1945,22 @@ class BrowserHost {
   }
 
   // Chrome sends targetInfoChanged on URL changes only, so titles are read after loads and on a slow poll while shown.
-  // An agent switching tabs (Target.activateTarget, Page.bringToFront) sends no event at all; /json/list puts the last
-  // activated tab first, so once the shown tab went hidden the panel follows that one.
   private async sweep() {
     const cdp = this.cdp;
-    const picks = this.picks;
     if (!cdp || this.sweeping) return;
     this.sweeping = true;
     try {
       const list = await (await fetch(`http://127.0.0.1:${this.port}/json/list`, { signal: AbortSignal.timeout(1000) })).json().catch(() => null);
       if (cdp !== this.cdp || !Array.isArray(list)) return;
       let changed = false;
-      let front: string | null = null;
       for (const t of list) {
         const tab = typeof t?.id === 'string' ? this.tabs.get(t.id) : undefined;
         if (!tab || t.type !== 'page') continue;
-        front ??= t.id;
         if (tab.title === t.title && tab.url === t.url) continue;
-        this.tabs.set(t.id, { id: t.id, title: String(t.title ?? ''), url: String(t.url ?? '') });
+        this.tabs.set(t.id, { ...tab, title: String(t.title ?? ''), url: String(t.url ?? '') });
         changed = true;
       }
       if (changed) this.push();
-      const s = this.session;
-      if (!front || !s || front === this.state.active || this.picking || picks !== this.picks) return;
-      // A tab opened in the background also sorts first, so the shown tab must really be hidden.
-      const r = await timed(cdp.send('Runtime.evaluate', { expression: 'document.visibilityState', returnByValue: true }, s), 1000, 'a visibility check').catch(() => null);
-      if (r?.result?.value === 'hidden' && s === this.session && picks === this.picks && this.tabs.has(front)) void this.select(front).catch(() => {});
     } catch {
     } finally {
       this.sweeping = false;
@@ -1654,6 +1969,7 @@ class BrowserHost {
 
   // Concurrent selects of one tab share a single attach.
   private select(id: string): Promise<void> {
+    if (!this.tabs.has(id)) return Promise.reject(new Error(tr('This tab is no longer available.')));
     if (this.picking?.id === id) return this.picking.p;
     if (this.state.active === id && this.session) return Promise.resolve();
     const p: Promise<void> = this.attach(id).finally(() => {
@@ -1663,28 +1979,54 @@ class BrowserHost {
     return p;
   }
 
+  private markTargets() {
+    const targets = new Set(this.feedbackTargets.values());
+    for (const tab of this.cur?.reopen ?? this.crashTabs ?? []) if (tab.feedback) targets.add(tab.feedback);
+    return targets;
+  }
+
+  private redrawMarks(loaded = false) {
+    const feedback = this.feedback;
+    const target = this.state.active ? this.feedbackTargets.get(this.state.active) : undefined;
+    const marks = target?.marks;
+    return feedback?.marks(marks?.pins ?? [], marks?.color, loaded).then((missing) => {
+      if (!target || !marks || target.marks !== marks || this.feedback !== feedback || !missing.length) return;
+      for (const id of missing) target.anchors.delete(id);
+      marks.pins = marks.pins.filter(({ id }) => !missing.includes(id));
+      if (!marks.pins.length) target.marks = undefined;
+    }).catch((e) => console.log(`browser: draw marks: ${fault(e)}`));
+  }
+
   private async attach(id: string) {
     const cdp = this.cdp;
     if (!cdp) return;
     const n = ++this.picks;
     const old = this.session;
+    const cleanup = this.feedback?.marks([]);
+    this.feedback = null;
     this.session = null;
-    this.streaming = '';
+    this.clearStream();
     this.rec?.hideCursor();
     this.set({ active: id, loading: false });
     // The old tab's cursor scripts go off before the detach, so they keep no listeners or events in its document.
     const worlds = [...this.worlds.values()];
     this.worlds.clear();
-    if (old) void this.cursorOff(cdp, old, worlds).then(() => cdp.send('Target.detachFromTarget', { sessionId: old })).catch(() => {});
-    await cdp.send('Target.activateTarget', { targetId: id }).catch(() => {});
+    if (old) void Promise.all([this.cursorOff(cdp, old, worlds), timed(Promise.resolve(cleanup), 1000, 'feedback cleanup').catch(() => {})])
+      .then(() => cdp.send('Target.detachFromTarget', { sessionId: old })).catch(() => {});
+    if (this.cur?.cef) await this.cur.cef.command('activate', { id });
+    else await cdp.send('Target.activateTarget', { targetId: id }).catch(() => {});
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: id, flatten: true });
     // A newer select took over meanwhile.
     if (this.cdp !== cdp || n !== this.picks) return void cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
     this.session = sessionId;
+    const target: TargetFeedback = this.feedbackTargets.get(id) ?? { anchors: new Map() };
+    this.feedbackTargets.set(id, target);
+    this.feedback = new BrowserFeedbackLayer(cdp, sessionId, id, target.anchors);
     this.cursorToken = randomBytes(6).toString('hex');
     await cdp.send('Page.enable', {}, sessionId);
     await cdp.send('Page.bringToFront', {}, sessionId);
-    await Promise.all([this.history(), this.syncStream(), this.watchFrames(sessionId, id)]);
+    const marks = sessionId === this.session && target.marks ? this.redrawMarks(!this.state.loading) : undefined;
+    await Promise.all([marks, this.history(), this.syncStream(), this.watchFrames(sessionId, id)]);
   }
 
   // Frames already loaded get the script on attach; later documents get it from frameNavigated.
@@ -1742,36 +2084,123 @@ class BrowserHost {
     if (h && s === this.session) this.set({ canBack: h.currentIndex > 0, canForward: h.currentIndex < h.entries.length - 1 });
   }
 
-  // Frames are sized to the largest visible panel (in device px), never past the viewport. A recording takes them at
-  // the viewport's own size, capped at REC_SIZE, whether a panel shows them or not.
+  // Screencast limits are in device px. The recorder keeps its own output size when the viewport changes.
   private async syncStream() {
     const cdp = this.cdp;
     const s = this.session;
-    const rec = !!this.rec;
-    const shown = [...this.viewers.values()].filter((v) => v.open && v.visible);
+    const rec = this.rec;
+    const visible = [...this.viewers].filter(([, v]) => v.open && v.visible);
+    const shown = visible.filter(([ws]) => !this.usesSurface(ws)).map(([, v]) => v);
+    const owner = this.cur?.cef ? visible.findLast(([, v]) => v.w && v.h)?.[1] : undefined;
+    const scale = owner?.dpr ?? this.scale;
+    const screen = this.cur?.cef ? SCREEN_MAX : this.screen;
     const step = (v: number, max: number) => Math.min(max, Math.max(320, Math.ceil(v / 64) * 64));
-    const w = rec ? Math.min(this.screen.w, REC_SIZE.w) : step(Math.max(0, ...shown.map((v) => v.w)) || WIN.w * this.scale, this.screen.w);
-    const h = rec ? Math.min(this.screen.h, REC_SIZE.h) : step(Math.max(0, ...shown.map((v) => v.h)) || WIN.h * this.scale, this.screen.h);
+    const w = rec ? Math.min(screen.w, REC_SIZE.w) : step((owner?.w ?? Math.max(0, ...shown.map((v) => v.w))) || WIN.w * scale, screen.w);
+    const h = rec ? Math.min(screen.h, REC_SIZE.h) : step((owner?.h ?? Math.max(0, ...shown.map((v) => v.h))) || WIN.h * scale, screen.h);
     // A recording keeps small text sharp; the panel alone follows the profile's quality.
     const q = rec ? 95 : tuning().browserQuality;
-    const want = cdp && s && (shown.length || rec) && this.state.status === 'live' ? `${s}:${w}x${h}:${q}` : '';
-    if (!want && this.poll) clearInterval(this.poll);
-    if (!want) this.poll = null;
+    const want = cdp && s && (shown.length || rec) && this.state.status === 'live' ? `${s}:${w}x${h}:${scale}:${q}:${!!rec}` : '';
+    const poll = cdp && s && (visible.length || rec) && this.state.status === 'live';
+    if (!poll && this.poll) clearInterval(this.poll);
+    if (!poll) this.poll = null;
     else if (!this.poll) {
       this.poll = setInterval(() => void this.sweep(), tuning().browserTitleMs);
       this.sweepSoon();
     }
-    if (want === this.streaming) return;
-    const was = this.streaming;
-    this.streaming = want;
+    if (want === (this.stream?.key ?? '')) return;
+    const was = this.stream;
+    this.clearStream();
     if (!cdp || !s) return;
-    if (was.startsWith(`${s}:`)) await cdp.send('Page.stopScreencast', {}, s).catch(() => {});
-    if (want && this.streaming === want) await cdp.send('Page.startScreencast', { format: 'jpeg', quality: q, maxWidth: w, maxHeight: h, everyNthFrame: 1 }, s).catch(() => {});
+    const stream: Screencast | null = want ? {
+      key: want, session: s, w, h, scale, rec, ready: false, revision: 0, timestamp: -Infinity,
+      lastJpeg: null, pending: null, flush: null, settle: null,
+    } : null;
+    this.stream = stream;
+    if (was?.session === s) await cdp.send('Page.stopScreencast', {}, s).catch(() => {});
+    if (!stream || this.stream !== stream) return;
+    stream.ready = true;
+    const params = { format: 'jpeg', quality: q, maxWidth: w, maxHeight: h, everyNthFrame: 1 };
+    try {
+      await cdp.send('Page.startScreencast', rec ? params : { ...params, maxFramesInFlight: 1, sendLastFrame: true }, s);
+    } catch {
+      if (!rec && this.stream === stream) await cdp.send('Page.startScreencast', params, s).catch(() => {});
+    }
   }
 
-  // The ack waits until the frame left for every viewer, so a slow socket slows Chrome down instead of queueing. Acks
-  // are also spaced out, more widely once the owner stops giving input; a recording keeps the faster pace.
-  private frame(p: any, session: string) {
+  private clearStream() {
+    if (this.stream?.flush) clearImmediate(this.stream.flush);
+    if (this.stream?.settle) clearTimeout(this.stream.settle);
+    this.stream = null;
+  }
+
+  private frame(p: ScreencastFrame, session: string) {
+    const cdp = this.cdp;
+    if (!cdp) return;
+    const stream = this.stream;
+    const ack = () => cdp.send('Page.screencastFrameAck', { sessionId: p.sessionId }, session).catch(() => {});
+    if (stream?.ready && stream.rec && stream.rec === this.rec) {
+      const buf = this.cacheFrame(p, session);
+      stream.rec.frame(buf, p.metadata.deviceWidth);
+      const sent: Promise<void>[] = [];
+      for (const [ws, v] of this.viewers) if (v.visible) sent.push(new Promise((done) => this.sendFrame(ws, done)));
+      void Promise.all(sent).then(() => {
+        const next = () => {
+          this.ackAt = Date.now();
+          if (this.stream === stream) void ack();
+        };
+        const wait = this.ackAt + tuning().browserFrameMs - Date.now();
+        if (wait > 0) setTimeout(next, wait);
+        else next();
+      });
+      return;
+    }
+    void ack();
+    if (!stream?.ready || stream.rec || this.rec) return;
+    const timestamp = p.metadata.timestamp ?? stream.timestamp;
+    if (timestamp < stream.timestamp) return;
+    stream.timestamp = timestamp;
+    // Chrome may emit an identical JPEG while capturing the PNG. That repaint isn't motion.
+    const last = stream.lastJpeg;
+    if (last?.data === p.data && last.metadata.deviceWidth === p.metadata.deviceWidth && last.metadata.deviceHeight === p.metadata.deviceHeight) return;
+    stream.lastJpeg = p;
+    stream.pending = p;
+    stream.revision++;
+    if (stream.settle) clearTimeout(stream.settle);
+    stream.settle = setTimeout(() => void this.stillFrame(cdp, stream), 200);
+    // A CDP read can deliver several frames in one turn. Decode only the last one.
+    stream.flush ??= setImmediate(() => {
+      stream.flush = null;
+      const frame = stream.pending;
+      stream.pending = null;
+      if (!frame || this.stream !== stream) return;
+      this.cacheFrame(frame, session);
+      for (const ws of this.viewers.keys()) this.sendFrame(ws);
+    });
+  }
+
+  private async stillFrame(cdp: Cdp, stream: Screencast) {
+    stream.settle = null;
+    const revision = stream.revision;
+    const current = () => this.stream === stream && stream.revision === revision;
+    const { session } = stream;
+    try {
+      const params: { format: string; clip?: { x: number; y: number; width: number; height: number; scale: number } } = { format: 'png' };
+      const scale = Math.min(stream.w / (this.meta.w * stream.scale), stream.h / (this.meta.h * stream.scale));
+      if (scale < 1) {
+        const { cssVisualViewport: viewport } = await cdp.send('Page.getLayoutMetrics', {}, session);
+        if (!current()) return;
+        params.clip = { x: viewport.pageX, y: viewport.pageY, width: viewport.clientWidth, height: viewport.clientHeight, scale };
+      }
+      const { data } = await cdp.send<{ data: string }>('Page.captureScreenshot', params, session);
+      if (!current()) return;
+      this.lastFrame = { session, buf: Buffer.from(data, 'base64') };
+      for (const ws of this.viewers.keys()) this.sendFrame(ws);
+    } catch (e) {
+      if (current()) console.log(`browser: capturing still frame failed: ${fault(e)}`);
+    }
+  }
+
+  private cacheFrame(p: ScreencastFrame, session: string) {
     const w = Math.round(p.metadata.deviceWidth);
     const h = Math.round(p.metadata.deviceHeight);
     if (w !== this.meta.w || h !== this.meta.h) {
@@ -1780,23 +2209,22 @@ class BrowserHost {
     }
     const buf = Buffer.from(p.data, 'base64');
     this.lastFrame = { session, buf };
-    this.rec?.frame(buf, p.metadata.deviceWidth);
-    const sent: Promise<void>[] = [];
-    for (const [ws, v] of this.viewers) {
-      if (!v.visible || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 4 << 20) continue;
-      sent.push(new Promise((ok) => ws.send(buf, { binary: true }, () => ok())));
-    }
-    void Promise.all(sent).then(() => {
-      const t = tuning();
-      const now = Date.now();
-      const gap = !this.rec && now - this.inputAt > t.browserInputIdleMs ? t.browserIdleFrameMs : t.browserFrameMs;
-      const wait = Math.max(0, this.ackAt + gap - now);
-      const ack = () => {
-        this.ackAt = Date.now();
-        if (this.session === session) this.cdp?.send('Page.screencastFrameAck', { sessionId: p.sessionId }, session).catch(() => {});
-      };
-      if (wait) setTimeout(ack, wait);
-      else ack();
+    return buf;
+  }
+
+  private usesSurface(ws: WebSocket) {
+    return ws === this.nativeViewer && !!this.cur?.cef?.viewing && !!this.cur.surface && !!this.state.active;
+  }
+
+  private sendFrame(ws: WebSocket, done?: () => void) {
+    const frame = this.lastFrame;
+    if (this.usesSurface(ws) || !frame || frame.session !== this.session || !this.viewers.get(ws)?.visible || ws.readyState !== WebSocket.OPEN ||
+      this.sendingFrame.has(ws) || ws.bufferedAmount > 4 << 20) return done?.();
+    this.sendingFrame.add(ws);
+    ws.send(frame.buf, { binary: true }, (error) => {
+      this.sendingFrame.delete(ws);
+      done?.();
+      if (!error && frame !== this.lastFrame) this.sendFrame(ws);
     });
   }
 
@@ -1806,8 +2234,10 @@ class BrowserHost {
     if (patch.status) this.announce();
   }
 
-  private stateMessage(): BrowserServerMessage {
-    return { type: 'state', state: { ...this.state, tabs: [...this.tabs.values()] } };
+  private stateMessage(local: boolean): BrowserServerMessage {
+    const state = { ...this.state, tabs: [...this.tabs.values()] };
+    if (local && this.cur?.surface && state.active) state.surface = { ...this.cur.surface, target: state.active };
+    return { type: 'state', state };
   }
 
   // Title and URL changes come in bursts; one state message per 40 ms is plenty.
@@ -1815,7 +2245,9 @@ class BrowserHost {
     if (this.pushing) return;
     this.pushing = setTimeout(() => {
       this.pushing = null;
-      this.broadcast(JSON.stringify(this.stateMessage()));
+      const remote = JSON.stringify(this.stateMessage(false));
+      const local = this.cur?.surface ? JSON.stringify(this.stateMessage(true)) : remote;
+      for (const ws of this.viewers.keys()) this.sendTo(ws, this.local.has(ws) ? local : remote);
     }, 40);
   }
 

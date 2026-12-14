@@ -1,14 +1,15 @@
 import { execFile } from 'node:child_process';
-import { mkdir, realpath } from 'node:fs/promises';
+import { mkdir, realpath, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { CACHE_DIR } from './config.ts';
+import { tr } from './i18n.ts';
 import { isDir } from './dirs.ts';
 import type { Worktree } from './lineage.ts';
 
 const run = promisify(execFile);
-// Branch worktrees live only here; tarcsweb never removes one anywhere else.
+// Branch worktrees and older pairs live here.
 export const WORKTREES = join(CACHE_DIR, 'worktrees');
 const GIT_MS = 15_000;
 // A checkout of a large repo takes a while.
@@ -54,20 +55,40 @@ async function root() {
 }
 
 // A new worktree on a new branch at the source's HEAD; uncommitted changes stay behind. cwd keeps the source's subfolder.
-export async function addWorktree(cwd: string, short: string, sourceCwd = cwd): Promise<{ worktree: Worktree; cwd: string }> {
+export async function addWorktree(cwd: string, short: string, sourceCwd = cwd, task?: string): Promise<{ worktree: Worktree; cwd: string }> {
   const repo = await repoOf(cwd);
   if (!repo) throw new Error('This folder is not in a git repository with a commit.');
-  const base = await root();
-  const name = basename(repo.top).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 60) || 'repo';
-  const path = join(base, `${name}-${short}`);
+  let path: string;
+  let owner = repo.top;
+  if (task !== undefined) {
+    const common = await repoKey(cwd);
+    if (common && basename(common) === '.git') owner = dirname(common);
+    const base = owner + '-worktrees';
+    await mkdir(base, { recursive: true });
+    if (await realpath(base) !== base) throw new Error(tr('Choose a worktree folder without symlinks.'));
+    const slug = task.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 60).replace(/^-|-$/g, '') || 'session';
+    for (let n = 1; ; n++) {
+      path = join(base, n === 1 ? slug : `${slug}-${n}`);
+      try {
+        await mkdir(path);
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      }
+    }
+  } else {
+    const name = basename(repo.top).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 60) || 'repo';
+    path = join(await root(), `${name}-${short}`);
+  }
   const branch = `tarcsweb/branch-${short}`;
   try {
     await git(repo.top, ['worktree', 'add', '-b', branch, path, repo.head], ADD_MS);
   } catch (e) {
+    if (task !== undefined) await rmdir(path).catch(() => {});
     throw new Error(`git worktree add failed: ${errText(e)}`);
   }
   const inner = repo.sub ? join(path, repo.sub) : path;
-  return { worktree: { path, repo: repo.top, branch, sourceCwd }, cwd: (await isDir(inner)) ? inner : path };
+  return { worktree: { path, repo: owner, branch, sourceCwd }, cwd: (await isDir(inner)) ? inner : path };
 }
 
 // A new worktree on an existing local branch the caller checked is free; no branch is made, so undo with removeWorktree only.
@@ -112,16 +133,19 @@ export function worktreeSource(w: Worktree, cwd: string, worktrees: ReadonlyMap<
   return sourceFolder(w.sourceCwd ?? join(w.repo, relative(w.path, cwd)), worktrees);
 }
 
-// Only a direct child of WORKTREES counts, checked on real paths so a symlink cannot point it elsewhere.
-async function managed(path: string) {
+// A readable pair path can be reused, so also match the original branch.
+async function managed({ path, repo, branch }: Worktree) {
   const [base, real] = await Promise.all([realpath(WORKTREES).catch(() => null), realpath(path).catch(() => null)]);
-  return !!base && !!real && dirname(real) === base;
+  if (!real) return false;
+  if (base && dirname(real) === base) return true;
+  return real === path && dirname(real) === repo + '-worktrees' && /^tarcsweb\/branch-[a-f0-9]{8}$/.test(branch)
+    && await git(path, ['branch', '--show-current']).catch(() => '') === branch;
 }
 
 // Why the worktree cannot be removed, or null when it can.
 export async function blockedRemove(w: Worktree): Promise<string | null> {
   if (!(await isDir(w.path))) return null;
-  if (!(await managed(w.path))) return `${w.path} is not a worktree tarcsweb made, so it stays.`;
+  if (!(await managed(w))) return `${w.path} is not a worktree tarcsweb made, so it stays.`;
   try {
     if (await git(w.path, ['status', '--porcelain'])) return `${w.path} has uncommitted changes, so it stays.`;
   } catch (e) {

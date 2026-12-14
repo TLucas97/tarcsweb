@@ -17,7 +17,7 @@ import { opencode, type FileDiff, type FormAnswer, type FormInfo, type ModelInfo
 import { opencodeServer } from './server.ts';
 import { resumeThread, startThread, type ApprovalResult, type OpencodeThread, type OpencodeThreadEvent, type Tool } from './threads.ts';
 import { OPENCODE_PREFIX } from './types.ts';
-import { diffsOf, nativeCall, patchCards, shellFailed, todosOf, TURN_OPEN } from './history.ts';
+import { diffsOf, nativeCall, patchCards, shellFailed, todosOf, TURN_OPEN, writeFallback } from './history.ts';
 
 const QUEUE_MAX = 20;
 // Streamed message ids and called tools, each kept only while their item is open.
@@ -30,7 +30,7 @@ const CATALOG_MS = 60_000;
 export const MAIN_MARK = { tarcsweb: 'main' };
 
 type ToolEvent = Extract<ServerEvent, { type: 'tool' }>;
-type Msg = { id: string; text: string };
+type Msg = { id: string; text: string; pairNote: string };
 type Obj = Record<string, unknown>;
 export type TokenCounts = { input: number; cachedInput: number; cacheWriteInput: number; output: number; reasoning: number };
 
@@ -60,6 +60,7 @@ export type OpencodeHost = {
   turnEnded: (ok: boolean, subtype: string, text: { id: string; text: string } | null, ms: number | null, more: boolean) => void;
   edited: (path: string, before: string | null, after: string | null, note: string | null, add: number, rm: number) => void;
   plan: (steps: { step: string; status: string }[]) => void;
+  check: (id: string, command: string, exit: number | null) => void;
   context: (counts: TokenCounts, max: number | null) => void;
   total: (tokens: number, cost: number | null) => void;
   compacting: (on: boolean) => void;
@@ -87,7 +88,6 @@ const capAdd = <K, V>(m: Map<K, V>, k: K, v: V) => {
 };
 const changeOf = (f: FileDiff): FileUpdateChange => ({ path: f.file, kind: f.status === 'added' ? { type: 'add' } : f.status === 'deleted' ? { type: 'delete' } : { type: 'update', move_path: null }, diff: f.patch });
 const wildcard = (pattern: string) => new RegExp(`^${pattern.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 's');
-const lineCount = (s: string) => (s ? s.split('\n').length - (s.endsWith('\n') ? 1 : 0) : 0);
 
 // Also used by reopened history, so the wording stays the same in both.
 export const errorMessage = (error: string) => `OpenCode: ${oneLine(error, 400)}`;
@@ -104,6 +104,7 @@ export class OpencodeMain {
   private startedAt = 0;
   private queue: Msg[] = [];
   private steering = false;
+  private pendingEdits = 0;
   private ended: (() => void) | null = null;
   private runs = 0;
   private closed = false;
@@ -132,7 +133,7 @@ export class OpencodeMain {
     return !!this.thread && !this.thread.closed;
   }
 
-  async send(id: string, text: string, files: Upload[], segs?: Seg[] | null) {
+  async send(id: string, text: string, files: Upload[], segs?: Seg[] | null, pairNote = '') {
     let body: string;
     try {
       body = segs ? (await Promise.all(segs.map((s) => ('file' in s ? this.fileNote(s.file) : s.text)))).join('\n\n') : [...(await Promise.all(files.map((f) => this.fileNote(f)))), text].filter((t) => t.trim()).join('\n\n');
@@ -140,7 +141,7 @@ export class OpencodeMain {
       return this.host.notSent([id], tr('The attachment could not be saved ({error}).', { error: errText(e) }));
     }
     if (this.closed) return;
-    const msg = { id, text: body };
+    const msg = { id, text: body, pairNote };
     if (!this.active) return void this.run([msg]);
     if (this.enqueue(msg)) await this.flushSteer();
   }
@@ -219,7 +220,8 @@ export class OpencodeMain {
   private async steer(msg: Msg) {
     if (this.compactingNow || !this.thread?.turnId) return false;
     try {
-      if (!(await this.thread.steer(msg.text))) return false;
+      const text = msg.pairNote ? `${msg.text}\n\n${TURN_OPEN}\n${msg.pairNote}\n</tarcsweb_turn>` : msg.text;
+      if (!(await this.thread.steer(text))) return false;
     } catch {
       return false;
     }
@@ -239,15 +241,16 @@ export class OpencodeMain {
       }
     } finally {
       this.steering = false;
-      const end = this.ended;
-      this.ended = null;
-      end?.();
+      this.finishPending();
     }
   }
 
-  private afterSteer(fn: () => void) {
-    if (this.steering) this.ended ??= fn;
-    else fn();
+  private finishPending(fn?: () => void) {
+    this.ended ??= fn ?? null;
+    if (this.steering || this.pendingEdits) return;
+    const end = this.ended;
+    this.ended = null;
+    end?.();
   }
 
   private async run(msgs: Msg[]) {
@@ -261,11 +264,12 @@ export class OpencodeMain {
       const thread = await this.ensureThread();
       await this.sync(thread);
       const replay = await this.host.replay();
-      const text = `${replay ? `${replay}\n\n` : ''}${msgs.map((m) => m.text).join('\n\n')}\n\n${TURN_OPEN}\n${this.host.turnNote()}\n</tarcsweb_turn>`;
+      const note = [this.host.turnNote(), ...msgs.map(m => m.pairNote)].filter(Boolean).join('\n\n');
+      const text = `${replay ? `${replay}\n\n` : ''}${msgs.map((m) => m.text).join('\n\n')}\n\n${TURN_OPEN}\n${note}\n</tarcsweb_turn>`;
       await thread.startTurn(text);
       if (replay) this.host.replayDelivered();
     } catch (e) {
-      this.afterSteer(() => this.runFailed(e, gen));
+      this.finishPending(() => this.runFailed(e, gen));
     }
   }
 
@@ -401,7 +405,7 @@ export class OpencodeMain {
         this.host.push({ type: 'error', message: errorMessage(e.error) });
         return;
       case 'turn-ended':
-        return this.afterSteer(() => this.turnDone(e.status, e.error));
+        return this.finishPending(() => this.turnDone(e.status, e.error));
       case 'closed':
         return this.lost();
     }
@@ -444,7 +448,7 @@ export class OpencodeMain {
     const id = `oc:${t.id}`;
     if (t.name === 'patch') {
       if (kind === 'tool-start') this.host.activity('Editing files');
-      if (kind === 'tool-end') void this.patchDone(id, t);
+      if (kind === 'tool-end') this.patchDone(id, t);
       return;
     }
     const call = nativeCall(t.name, obj(t.input));
@@ -459,12 +463,16 @@ export class OpencodeMain {
     const failed = t.status === 'failed' || (call.name === 'Bash' && shellFailed(t.metadata));
     const content = t.output ?? (t.error ? [{ type: 'text', text: t.error }] : []);
     this.host.ownResult(id, content, failed);
+    if (call.name === 'Bash') {
+      const exit = obj(t.metadata).exit;
+      this.host.check(id, str(call.input.command), typeof exit === 'number' ? exit : null);
+    }
     if (call.name === 'Bash' && failed && !this.stopAsked) this.host.failedCommand(id, str(call.input.command), resultText(content) || t.error || '');
-    if (t.status === 'completed' && (t.name === 'edit' || t.name === 'write')) void this.recordEdits(t).catch((e: unknown) => console.warn('[opencode] file change not recorded', e));
+    if (t.status === 'completed' && (t.name === 'edit' || t.name === 'write')) this.trackEdits(t);
   }
 
   // A patch shows one diff card per file it changed, built when it ends.
-  private async patchDone(id: string, t: Tool) {
+  private patchDone(id: string, t: Tool) {
     const files = diffsOf(t.metadata);
     const cards = patchCards(this.host.cwd, id, files);
     const error = t.status === 'completed' ? null : oneLine(t.error ?? tr('Failed'), 200);
@@ -473,7 +481,15 @@ export class OpencodeMain {
       this.host.tool(c);
       this.host.push({ type: 'tool-result', id: c.id, error });
     }
-    if (!error) await this.recordEdits(t).catch((e: unknown) => console.warn('[opencode] file change not recorded', e));
+    if (!error) this.trackEdits(t);
+  }
+
+  private trackEdits(t: Tool) {
+    this.pendingEdits++;
+    void this.recordEdits(t).catch((e: unknown) => console.warn('[opencode] file change not recorded', e)).finally(() => {
+      this.pendingEdits--;
+      this.finishPending();
+    });
   }
 
   // Both texts of each applied change, for the ChangeLog: from OpenCode's patches, else from a write's content.
@@ -483,11 +499,10 @@ export class OpencodeMain {
       const c = await changeTexts(this.host.cwd, changeOf(f));
       this.host.edited(c.dest, c.before, c.after, c.note, c.add, c.rm);
     }
-    const input = obj(t.input);
-    if (files.length || t.name !== 'write' || typeof input.content !== 'string' || !str(input.path)) return;
+    const write = !files.length && t.name === 'write' && writeFallback(this.host.cwd, obj(t.input));
+    if (!write) return;
     const created = /^Created/.test(resultText(t.output));
-    const after = input.content;
-    this.host.edited(resolve(this.host.cwd, str(input.path)), created ? '' : null, after, created ? null : tr('Diff not available'), lineCount(after), 0);
+    this.host.edited(write.dest, created ? '' : null, write.after, created ? null : tr('Diff not available'), write.add, 0);
   }
 
   private turnDone(status: 'succeeded' | 'failed' | 'interrupted', error: string | null) {
@@ -510,7 +525,7 @@ export class OpencodeMain {
   private lost() {
     this.unsub();
     this.thread = null;
-    this.afterSteer(() => {
+    this.finishPending(() => {
       if (this.closed || !this.active) return;
       this.active = false;
       this.host.push({ type: 'error', message: tr('OpenCode stopped: the session closed.') });

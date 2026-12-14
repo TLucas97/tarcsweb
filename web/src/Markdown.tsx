@@ -128,7 +128,7 @@ const base: Components = {
 // Per-instance data for the module-level renderers: the block's own source and whether the message still streams.
 const BlockSrc = createContext('');
 const Live = createContext(false);
-// A reply relayed into the commander: its ui blocks and show_table fences are not drawn.
+// A reply relayed from another session: its ui blocks and show_table fences are not drawn.
 const Plain = createContext(false);
 
 // Sends the table's own Markdown source, sliced from the block like a fence.

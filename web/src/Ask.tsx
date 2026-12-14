@@ -5,6 +5,7 @@ import { useSession, type Item } from './store.ts';
 import { send } from './socket.ts';
 import { Markdown } from './Markdown.tsx';
 import { PM } from './Menus.tsx';
+import './ui/card-reading.css';
 
 type Perm = Extract<Item, { kind: 'permission' }>;
 const OTHER = '\0other';

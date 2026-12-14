@@ -5,19 +5,127 @@ use gpui::{
     Window, div, px,
 };
 use gpui_component::{
-    WindowExt as _,
+    ActiveTheme as _, Theme, WindowExt as _,
     Disableable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    dialog::{Dialog, DialogClose},
+    dialog::{Dialog, DialogClose, DialogEntrance},
     input::{Input, InputState, Textarea, TextareaState},
 };
 use gpui_kit_assets::IconName;
-use std::rc::Rc;
+use std::{rc::Rc, time::Instant};
+
+/// The dim behind every dialog. The kit fades the surface and its shadow (`Fade`); the shell paints this scrim from the
+/// same start with the theme's duration and curve, so scrim, shadow and panel arrive as one movement.
+#[derive(Default)]
+pub(crate) struct DialogScrim {
+    opened: Option<Instant>,
+    closing: Option<(Instant, f32)>,
+    strength: f32,
+}
+
+impl gpui::Global for DialogScrim {}
+
+fn enter_ms(cx: &App) -> f32 {
+    cx.theme().motion_tokens().duration_normal.as_secs_f32() * 1000.
+}
+
+fn enter_ease(t: f32, cx: &App) -> f32 {
+    cx.theme().motion_tokens().easing_enter.sample(t).clamp(0., 1.)
+}
+
+/// Light-skin scrim strength for the next dialog; dark skins always use the web's 37.5% black.
+pub(crate) fn scrim_strength(strength: f32, cx: &mut App) {
+    let scrim = cx.default_global::<DialogScrim>();
+    if scrim.opened.is_none() || scrim.closing.is_some() {
+        scrim.strength = strength;
+    }
+    // The kit backdrop is painted in a deferred pass that no parent opacity reaches, so it only takes the clicks.
+    if cx.theme().overlay.a > 0. {
+        Theme::update(cx, |theme| theme.colors.overlay = gpui::black().opacity(0.));
+    }
+}
+
+pub(crate) fn scrim_active(cx: &App) -> bool {
+    cx.try_global::<DialogScrim>().is_some_and(|scrim| scrim.strength > 0.)
+}
+
+/// Every dialog builder goes through here: centred, fading in on the shared scrim clock from its first frame.
+pub(crate) fn present(dialog: Dialog, window: &mut Window, cx: &mut App) -> Dialog {
+    let starting = cx.try_global::<DialogScrim>().is_none_or(|scrim| scrim.opened.is_none() || scrim.closing.is_some());
+    if starting {
+        scrim_strength(0.14, cx);
+        let scrim = cx.default_global::<DialogScrim>();
+        scrim.opened = Some(Instant::now());
+        scrim.closing = None;
+    }
+    let elapsed = cx.global::<DialogScrim>().opened.map_or(0., |at| at.elapsed().as_secs_f32() * 1000.);
+    // The shell's scrim lives in another view, so every view redraws until the entrance ends.
+    if elapsed < enter_ms(cx) && !cx.reduce_motion() {
+        window.on_next_frame(|window, _| window.refresh());
+    }
+    dialog.entrance(DialogEntrance::Fade).centered()
+}
+
+/// This frame's scrim as (opacity, light strength), driven by whether any dialog is still open. When the fade-out ends
+/// it puts `rest` back as the kit overlay and returns None.
+pub(crate) fn scrim_frame(open: bool, rest: Hsla, window: &mut Window, cx: &mut App) -> Option<(f32, f32)> {
+    let duration = enter_ms(cx);
+    let reduced = cx.reduce_motion();
+    let scrim = cx.try_global::<DialogScrim>()?;
+    if scrim.strength == 0. {
+        return None;
+    }
+    let (opened, closing, strength) = (scrim.opened, scrim.closing, scrim.strength);
+    let now = Instant::now();
+    // Settings opens with its own entrance, so its scrim starts with the first frame that sees it open.
+    let opened = match opened {
+        Some(opened) => opened,
+        None if open => {
+            cx.global_mut::<DialogScrim>().opened = Some(now);
+            now
+        }
+        None => {
+            *cx.global_mut::<DialogScrim>() = DialogScrim::default();
+            return None;
+        }
+    };
+    let open_progress = |cx: &App| if reduced { 1. } else { enter_ease(opened.elapsed().as_secs_f32() * 1000. / duration, cx) };
+    if open {
+        if closing.is_some() {
+            cx.global_mut::<DialogScrim>().closing = None;
+        }
+        let progress = open_progress(cx);
+        if progress < 1. {
+            window.request_animation_frame();
+        }
+        return Some((progress, strength));
+    }
+    let (since, from) = match closing {
+        Some(closing) => closing,
+        None => {
+            let closing = (now, open_progress(cx));
+            cx.global_mut::<DialogScrim>().closing = Some(closing);
+            closing
+        }
+    };
+    let t = since.elapsed().as_secs_f32() * 1000. / duration;
+    if reduced || t >= 1. {
+        *cx.global_mut::<DialogScrim>() = DialogScrim::default();
+        cx.defer(move |cx| Theme::update(cx, |theme| {
+            if theme.colors.overlay.a == 0. {
+                theme.colors.overlay = rest;
+            }
+        }));
+        return None;
+    }
+    window.request_animation_frame();
+    // The kit reverses the same curve from where the entrance stood.
+    Some((from * (1. - enter_ease(t, cx)), strength))
+}
 
 /// Web `.pal`: no padding, 14px corners, surface fill and a 1px line edge; the body draws the rest.
-pub(crate) fn compact_frame(dialog: Dialog, width: f32, p: Palette, window: &Window) -> Dialog {
-    dialog
-        .centered()
+pub(crate) fn compact_frame(dialog: Dialog, width: f32, p: Palette, window: &mut Window, cx: &mut App) -> Dialog {
+    present(dialog, window, cx)
         .close_button(false)
         .p(px(0.))
         .rounded(px(14.))
@@ -132,7 +240,7 @@ pub(crate) fn confirm(
         } else {
             primary_button("confirm-ok", action.clone(), p, cx)
         };
-        compact_frame(dialog, 460., p, window)
+        compact_frame(dialog, 460., p, window, cx)
             .on_ok(move |_, window, cx| {
                 if !cancel.is_focused(window) {
                     on_ok(window, cx);
@@ -156,9 +264,59 @@ pub(crate) fn confirm(
     });
 }
 
-/// Web `.qd-acts`: right aligned, 8px apart, 4px below the last section.
+/// The web `ConfirmDialog` with `alt`: Cancel, a second way on (`.qd-alt`) and the main action.
+pub(crate) fn confirm_or(
+    window: &mut Window,
+    cx: &mut App,
+    p: Palette,
+    title: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    action: impl Into<SharedString>,
+    on_confirm: impl Fn(&mut Window, &mut App) + 'static,
+    alt: impl Into<SharedString>,
+    on_alt: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let (title, action, alt) = (title.into(), action.into(), alt.into());
+    let (on_confirm, on_alt) = (Rc::new(on_confirm), Rc::new(on_alt));
+    let cancel_focus = cx.focus_handle();
+    let first = std::cell::Cell::new(true);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if first.replace(false) {
+            cancel_focus.focus(window, cx);
+        }
+        let (on_ok, on_click, on_second) = (on_confirm.clone(), on_confirm.clone(), on_alt.clone());
+        let cancel = cancel_focus.clone();
+        compact_frame(dialog, 500., p, window, cx)
+            .on_ok(move |_, window, cx| {
+                if !cancel.is_focused(window) {
+                    on_ok(window, cx);
+                }
+                true
+            })
+            .child(
+                compact_body(title.clone(), hint.clone(), p).child(
+                    actions()
+                        .child(
+                            secondary_button("confirm-cancel", crate::i18n::tr("Cancel"), p)
+                                .track_focus(&cancel_focus)
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(secondary_button("confirm-alt", alt.clone(), p).text_color(p.ink).on_click(move |_, window, cx| {
+                            on_second(window, cx);
+                            window.close_dialog(cx);
+                        }))
+                        .child(primary_button("confirm-ok", action.clone(), p, cx).on_click(move |_, window, cx| {
+                            on_click(window, cx);
+                            window.close_dialog(cx);
+                        })),
+                ),
+            )
+    });
+}
+
+/// Web `.qd-acts`: right aligned, 8px apart, 4px below the last section, wrapping when the labels do not fit.
 pub(crate) fn actions() -> Div {
-    div().mt(px(4.)).flex().items_center().justify_end().gap(px(8.))
+    div().mt(px(4.)).flex().flex_wrap().items_center().justify_end().gap(px(8.))
 }
 
 /// Web `.set-btn`: 34px, 0 14px, 8px corners, fill with on-fill text.

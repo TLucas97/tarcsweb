@@ -271,9 +271,12 @@ impl Desktop {
             .children(
                 roots
                     .iter()
-                    .filter_map(|tool| self.render_tool_image(tool, entity)),
+                    .filter_map(|tool| {
+                        let image = self.render_tool_image(tool, entity)?;
+                        Some(if tool.dup { self.shown_below(tool, row, index, entity, || image) } else { image })
+                    }),
             )
-            .children(roots.iter().filter_map(|tool| self.render_tool_recording(tool)))
+            .children(roots.iter().filter_map(|tool| self.render_tool_recording(tool, entity)))
             .children(
                 trailing
                     .iter()
@@ -343,13 +346,16 @@ impl Desktop {
         })
     }
 
-    fn render_tool_recording(&self, tool: &Tool) -> Option<AnyElement> {
+    fn render_tool_recording(&self, tool: &Tool, entity: &Entity<Self>) -> Option<AnyElement> {
         let ServerEvent::ToolResult { video: Some(video), .. } = tool.result.as_deref()? else {
             return None;
         };
         let origin = self.web_url();
         let url = browser_url(&video.src, origin.as_deref())?;
-        let poster = video.poster.as_deref().and_then(local_image_path);
+        let poster = video.poster.as_deref().and_then(|src| {
+            ConversationImage::attachment(src, origin.as_deref())
+                .or_else(|| browser_url(src, origin.as_deref()).and_then(|url| ConversationImage::remote(&url)))
+        });
         let p = self.palette;
         let seconds = (video.ms.max(0.) / 1000.) as u64;
         let label = format!("{} · {}:{:02}", video.path, seconds / 60, seconds % 60);
@@ -357,16 +363,10 @@ impl Desktop {
             .id((ElementId::from("tool-recording"), tool.id.clone()))
             .w(px(video.w.clamp(1., 560.) as f32))
             .max_w_full()
-            .child(div().relative().w_full()
-                .aspect_ratio((video.w.max(1.) / video.h.max(1.)) as f32)
-                .rounded(px(10.)).border_1().border_color(p.line).bg(p.soft).overflow_hidden()
-                .children(poster.map(|path| img(path).absolute().inset_0().size_full().object_fit(ObjectFit::Contain)))
-                .child(div().absolute().inset_0().flex().items_center().justify_center()
-                    .child(action("play-recording", "Play the recording")
-                        .size(px(44.)).rounded_full()
-                        .icon(gpui_kit_assets::IconName::Play)
-                        .bg(gpui::rgba(0x1e1d1bb8)).text_color(gpui::white())
-                        .on_click(move |_, _, cx| cx.open_url(&url)))))
+            .child(div().rounded(px(10.)).border_1().border_color(p.line).overflow_hidden()
+                .child(self.recording_player(
+                    format!("recording:{}", tool.id).into(), video, url, poster, entity.downgrade(),
+                )))
             .child(div().mt(px(6.)).truncate().font_family(CODE_FONT)
                 .text_size(self.text_scale.reading_size(TypeRole::Caption))
                 .text_color(p.faint).child(label))
@@ -613,7 +613,7 @@ impl Desktop {
             .max_w_full()
             .when_some(tool.desc.clone(), |el, desc| {
                 el.tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(desc.clone()).build(window, cx)
+                    crate::theme::Tip::new(desc.clone()).build(window, cx)
                 })
             })
             .child(
@@ -1433,7 +1433,7 @@ impl RenderOnce for FailedOutput {
                         .font_family(CODE_FONT)
                         .text_color(self.palette.red)
                         .tooltip(move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(self.error.clone()).build(window, cx)
+                            crate::theme::Tip::new(self.error.clone()).build(window, cx)
                         })
                         .child(self.brief))
                     .child(

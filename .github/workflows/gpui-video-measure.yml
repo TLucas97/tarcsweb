@@ -1,0 +1,108 @@
+name: GPUI video decoder measurements
+
+# Rerun manually when a codec or OS changes.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Generate the decoder clips
+        id: clips
+        shell: bash
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            case "$RUNNER_OS" in
+              macOS) brew install ffmpeg ;;
+              Windows) choco install ffmpeg --yes ;;
+            esac
+          fi
+          mkdir clips
+          cd clips
+          bash ../desktop/scripts/video-clips.sh
+
+      - name: Measure Media Foundation
+        if: runner.os == 'Windows'
+        working-directory: clips
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          cl /std:c++17 /EHsc /O2 ..\desktop\src\media\video\probe\foundation.cpp /Fe:media-foundation.exe mfreadwrite.lib mfplat.lib mfuuid.lib ole32.lib uuid.lib || exit /b 1
+          python ..\desktop\scripts\video-measure.py media-foundation.exe
+
+      - name: Measure AVFoundation
+        if: runner.os == 'macOS'
+        working-directory: clips
+        run: |
+          clang++ -std=c++17 -fobjc-arc -O2 ../desktop/src/media/video/probe/avfoundation.mm \
+            -framework AVFoundation -framework Foundation -framework CoreFoundation \
+            -framework CoreMedia -framework CoreVideo -o avfoundation
+          python ../desktop/scripts/video-measure.py avfoundation
+
+      - name: Measure the relocated MSVC runtime
+        if: "!cancelled() && steps.clips.outcome == 'success' && runner.os == 'Windows'"
+        working-directory: clips
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          python ..\desktop\scripts\video-bundle.py || exit /b 1
+          python ..\desktop\scripts\video-measure.py gstreamer.exe runtime
+
+      - name: Measure the relocated macOS framework
+        if: "!cancelled() && steps.clips.outcome == 'success' && runner.os == 'macOS'"
+        working-directory: clips
+        run: |
+          python ../desktop/scripts/video-bundle.py
+          python ../desktop/scripts/video-measure.py gstreamer GStreamer.framework
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gpui-video-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            clips/results/*.json
+            clips/results/*.png
+          if-no-files-found: error
+
+      - name: Print measurement reports
+        if: always()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for file in clips/results/*.json; do
+            printf '=====VIDEO_JSON_BEGIN name=%s=====\n' "${file##*/}"
+            cat "$file"
+            printf '\n%s\n' '=====VIDEO_JSON_END====='
+          done
+
+      - name: Print decoded frames
+        if: always()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          failed=0
+          for file in clips/results/*.png; do
+            if ! jpeg=$(ffmpeg -v error -i "$file" -vf scale=960:-2 -frames:v 1 \
+                -c:v mjpeg -q:v 5 -f image2pipe - | base64 | fold -w 1024); then
+              failed=1
+              continue
+            fi
+            printf '=====FRAME_JPEG_BASE64_BEGIN name=%s=====\n' "${file##*/}"
+            printf '%s\n' "$jpeg"
+            printf '%s\n' '=====FRAME_JPEG_BASE64_END====='
+          done
+          exit "$failed"

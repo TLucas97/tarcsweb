@@ -56,7 +56,6 @@ pub(crate) struct PanelState {
     pub pinned: Vec<String>,
     pub preferences: NativePreferences,
     pub(super) settings_pane: std::cell::Cell<super::settings::Pane>,
-    pub(super) settings_scrim: Option<super::settings::SettingsScrim>,
     #[cfg(target_os = "linux")]
     pub(super) rebuild: super::settings::rebuild::Rebuild,
     pub(crate) runbar: crate::dock::runbar::RunBar,
@@ -138,7 +137,6 @@ pub(crate) struct PanelState {
     pub(super) work_process_pick: Option<(String, String)>,
     pub(super) process_rows_focus: RefCell<std::collections::HashMap<String, gpui::FocusHandle>>,
     pub(super) process_rows_scroll: gpui::ScrollHandle,
-    pub(super) commander_work: Option<(String, Vec<crate::protocol::CmdrAgents>)>,
     pub(super) events: RefCell<PanelEvents>,
     pub(super) files_request: Option<(String, i64, String)>,
     pub(super) files_net: Vec<ChangeIndexFile>,
@@ -156,6 +154,7 @@ pub(crate) struct PanelState {
     pub(super) diff_asked: std::collections::HashMap<(String, String, String), DiffAsk>,
     pub(super) plugin_focus: RefCell<super::plugin::PluginFocus>,
     pub(super) integrations: super::integrations::Integrations,
+    pub(crate) metrics: super::metrics::MetricsState,
     capture_view: Option<String>,
     // The server's answer to `quit-check`; None while it is pending.
     pub(crate) quit_work: Option<crate::protocol::QuitWork>,
@@ -212,6 +211,7 @@ impl PanelState {
 
     pub fn observe(&mut self, message: &ServerMessage, current: Option<&str>) {
         self.integrations.observe(message);
+        self.metrics.observe(message);
         self.runbar.observe(message);
         if let Some(browse) = &mut self.file_browse {
             browse.observe(message);
@@ -347,31 +347,8 @@ impl PanelState {
             ServerMessage::Limits { limits, account_id } => {
                 self.limits.insert(account_id.clone().unwrap_or_else(|| "main".to_owned()), limits.clone());
             }
-            ServerMessage::Map {
-                session_id, usage, cmdr, cmdr_order, full, ..
-            } if Some(session_id.as_str()) == current => {
+            ServerMessage::Map { session_id, usage, .. } if Some(session_id.as_str()) == current => {
                 self.usage = Some((session_id.clone(), usage.clone()));
-                if *full {
-                    self.commander_work = cmdr.as_ref().map(|rows| (session_id.clone(), rows.agents.clone()));
-                } else if let Some(rows) = cmdr {
-                    let (id, previous) = self.commander_work.get_or_insert_with(|| (session_id.clone(), Vec::new()));
-                    if id != session_id {
-                        id.clone_from(session_id);
-                        previous.clear();
-                    }
-                    for row in &rows.agents {
-                        if let Some(existing) = previous.iter_mut().find(|existing| existing.id == row.id) {
-                            *existing = row.clone();
-                        } else {
-                            previous.push(row.clone());
-                        }
-                    }
-                    if let Some(order) = cmdr_order.as_ref().and_then(|order| order.agents.as_ref()) {
-                        let mut by_id: std::collections::HashMap<_, _> = previous.drain(..)
-                            .map(|row| (row.id.clone(), row)).collect();
-                        previous.extend(order.iter().filter_map(|id| by_id.remove(id)));
-                    }
-                }
             }
             ServerMessage::SearchFound {
                 query,
@@ -651,23 +628,24 @@ impl Desktop {
                     .line_height(px(18.))
                     .child(tr("Opens a tab in your Chrome.")),
             )
-            .when(self.panel_ui.header_browser_running, |popover| popover.child(
+            // Always offered: opening the panel starts the agents' browser when it is stopped.
+            .child(
                 Button::new("show-agent-browser").cursor_pointer()
                     .ghost()
                     .small()
                     .w_full()
                     .justify_start()
-                    .label(if self.browser_open() {
-                        tr("Hide the agents’ Browser panel")
-                    } else {
+                    .label(if self.panel_ui.header_browser_running {
                         tr("Show the agents’ Browser panel")
+                    } else {
+                        tr("Open the agents’ browser")
                     })
                     .disabled(!self.store.connected() || self.store.browser_key.is_none())
                     .on_click(cx.listener(|app, _, window, cx| {
                         app.close_chrome_menu(window, cx);
                         app.open_browser_panel(false, window, cx);
                     })),
-            ))
+            )
             .into_any_element()
     }
 
@@ -706,10 +684,13 @@ impl Desktop {
     }
 
     pub(crate) fn select_capture_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.store.selected().is_none()
-            && !(self.panel_ui.capture_view.as_deref() == Some("settings:general")
-                && Self::offline_settings_capture())
-        {
+        let offline_view = match self.panel_ui.capture_view.as_deref() {
+            Some("settings:general") => Self::offline_settings_capture(),
+            Some("confirm:pair-close") => std::env::var("WAYLAND_DISPLAY").as_deref() == Ok("tarcsweb-shot")
+                && std::env::var("TARCSWEB_WS_URL").as_deref() == Ok("ws://127.0.0.1:1/ws"),
+            _ => false,
+        };
+        if self.store.selected().is_none() && !offline_view {
             return;
         }
         let Some(view) = self.panel_ui.capture_view.as_deref() else {
@@ -736,7 +717,6 @@ impl Desktop {
         };
         if let Some(open) = match view.as_str() {
             "dock:folders:exit" => Some("dock:folders"),
-            "dock:app-menu:exit" => Some("dock:app-menu"),
             "dock:tab-menu:exit" => Some("dock:tab-menu"),
             "header:globe:exit" => Some("header:globe"),
             _ => None,
@@ -778,9 +758,25 @@ impl Desktop {
             "processes" | "panel:processes" => self.panel = PanelId::Processes,
             view if view.starts_with("panel:agents:") => self.capture_agents_hook(view, window, cx),
             "files" | "panel:files" => self.panel = PanelId::Files,
+            "pair" | "panel:pair" => self.panel = PanelId::Pair,
+            "assets" | "panel:assets" => self.panel = PanelId::Assets,
             "github" | "panel:github" => {
                 self.panel = PanelId::Github;
                 self.github_sync(cx);
+            }
+            // metrics[:incidents|:weeks][:expanded]
+            view if view.starts_with("metrics") => {
+                self.panel = PanelId::Metrics;
+                self.panel_ui.hidden = false;
+                self.panel_ui.expanded = view.ends_with(":expanded");
+                self.panel_ui.metrics.show(if view.contains(":incidents") {
+                    super::metrics::View::Incidents
+                } else if view.contains(":weeks") {
+                    super::metrics::View::Weeks
+                } else {
+                    super::metrics::View::Timeline
+                });
+                self.load_metrics();
             }
             "panel:expanded" | "panel:tasks:expanded" => {
                 if view == "panel:tasks:expanded" {
@@ -801,6 +797,9 @@ impl Desktop {
                 self.capture_composer_overlay(view, window, cx);
             }
             "confirm:quit" => self.confirm_quit(window, cx),
+            // The dialog a paired target's close opens; both actions do nothing here.
+            "confirm:pair-close" => crate::theme::dialog::confirm_or(window, cx, self.palette, tr("Close this paired session?"), None,
+                tr("Keep pairing"), |_, _| {}, tr("Unpair"), |_, _| {}),
             // Dialog captures for the current session; each closes on Escape without acting.
             "dialog:rename" | "dialog:handoff" => {
                 let id = self.store.current.clone().unwrap_or_default();
@@ -860,9 +859,6 @@ impl Desktop {
             "dock:all" => self.open_all_sessions(window, cx),
             "header:search" => self.header_search(window, cx),
             "header:globe" | "header:globe:running" => self.header_browser(window, cx),
-            "dock:app-menu" | "dock:session-menu" => {
-                self.capture_chrome_menu(crate::dock::ChromeMenu::App, window, cx);
-            }
             // Opens the link popover on the current session without starting an invite.
             "title:link" | "title:link:join" => {
                 let join = view == "title:link:join";
@@ -1313,7 +1309,6 @@ impl Desktop {
                     } else {
                         [
                             ("globe-trigger", app.dock_motion.chrome_trigger(&crate::dock::ChromeMenu::Browser)),
-                            ("app-trigger", app.dock_motion.chrome_trigger(&crate::dock::ChromeMenu::App)),
                             ("find-trigger", app.panel_ui.header_search_focus.as_ref()),
                             ("heads-up-trigger", app.heads_up_trigger()),
                         ].into_iter().find_map(|(label, handle)| {
@@ -1739,9 +1734,9 @@ impl Desktop {
                                         menu,
                                         |menu, (label, mode)| {
                                             let label = if mode == mode_session.mode {
-                                                format!("✓ {label}")
+                                                format!("✓ {}", tr(label))
                                             } else {
-                                                label.to_owned()
+                                                tr(label).to_owned()
                                             };
                                             menu.item(menu_request(
                                                 label,
@@ -1863,6 +1858,18 @@ impl Desktop {
                         }
                         menu
                     }),
+            )
+            .child(div().mx(px(6.)).w(px(1.)).h(px(18.)).bg(p.line))
+            .child(
+                Button::new("header-settings").cursor_pointer()
+                    .small().ghost().size(px(30.)).rounded(px(8.))
+                    .bg(p.accent.opacity(0.09))
+                    .border_1().border_color(p.accent.opacity(0.28))
+                    .child(crate::dock::chrome_icon(gpui_kit_assets::IconName::Settings)
+                        .size(px(15.)).text_color(p.accent))
+                    .tooltip(tr("Settings"))
+                    .accessibility_label(tr("Settings"))
+                    .on_click(cx.listener(|app, _, window, cx| app.open_settings(window, cx))),
             )
     }
 }

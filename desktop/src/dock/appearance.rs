@@ -1,7 +1,7 @@
 use super::{ChromeMenu, DockItem, basename, chrome_icon, folder_path};
 use crate::{
     i18n::{tr, trf},
-    protocol::{ClientMessage, DockState, PastSession, SearchHit, SessionKind, SessionSummary},
+    protocol::{ClientMessage, DockState, PastSession, SearchHit, SessionSummary},
     shell::Desktop,
     theme::{GAP, TypeRole},
 };
@@ -302,6 +302,15 @@ where
                 ).with_priority(2)
             }))
     }
+}
+
+// The main account goes unmarked, so only the others take room.
+fn other_account<'a>(id: Option<&str>, name: Option<&'a str>) -> Option<&'a str> {
+    name.filter(|name| !name.is_empty() && id.is_some_and(|id| id != "main"))
+}
+
+fn account_mark(name: &str, size: Pixels, p: crate::theme::Palette) -> gpui::Div {
+    div().flex_none().max_w(px(105.)).truncate().text_size(size).text_color(p.muted).child(name.to_owned())
 }
 
 // Web `TabPhone`: a small phone outline while Remote Control is on, red when it failed.
@@ -675,12 +684,7 @@ impl Desktop {
     }
 
     pub(crate) fn dock_layout(&self, width: Pixels) -> DockLayout {
-        if width < px(720.)
-            || self
-                .store
-                .selected()
-                .is_some_and(|s| s.kind == Some(SessionKind::Commander))
-        {
+        if width < px(720.) {
             DockLayout::Top
         } else {
             self.panel_ui.preferences.dock_layout
@@ -927,9 +931,12 @@ impl Desktop {
     }
 
     fn sidebar_conversation_matches<'a>(&'a self, query: &str) -> impl Iterator<Item = &'a SearchHit> {
+        let account = self.sidebar_anchor_session().and_then(|session| session.account_id.as_deref()).unwrap_or("main");
         self.dock_motion.sidebar_hits.as_deref()
             .filter(|_| self.dock_motion.sidebar_query == query)
-            .unwrap_or_default().iter().filter(|hit| !hit.archived)
+            .unwrap_or_default().iter().filter(move |hit| {
+                !hit.archived && hit.account_id.as_deref().unwrap_or("main") == account
+            })
     }
 
     fn sidebar_matches(&self, query: &str) -> (Vec<&SessionSummary>, Vec<&crate::protocol::PastSession>) {
@@ -939,10 +946,10 @@ impl Desktop {
             query.split_whitespace().all(|word| text.contains(word))
         };
         let open = self.store.roster.iter().filter(|session| {
-            session.kind != Some(SessionKind::Commander)
-                && matches(&session.name, session.branch.as_deref(), &session.cwd, self.picker_folder(session))
+            matches(&session.name, session.branch.as_deref(), &session.cwd, self.picker_folder(session))
         }).collect();
-        let closed = self.store.past.iter().filter(|session| {
+        let account = self.sidebar_anchor_session().and_then(|session| session.account_id.as_deref()).unwrap_or("main");
+        let closed = self.store.past_for_account(account).filter(|session| {
             !session.archived
                 && !self.store.roster.iter().any(|live| live.id == session.id)
                 && matches(&session.name, session.branch.as_deref(), &session.cwd, "")
@@ -954,7 +961,8 @@ impl Desktop {
     fn side_dock_controls(&self, layout: DockLayout, height: Pixels, cx: &Context<Self>) -> SideControls<'_> {
         let p = self.palette;
         let large = layout == DockLayout::Sidebar;
-        let active_folder = self.store.selected().map(folder_path);
+        let anchor = if large { self.sidebar_anchor_session() } else { self.store.selected() };
+        let active_folder = anchor.map(folder_path);
         let folder_label = active_folder.map_or(tr("Folders"), basename);
         let toggle_label = tr(if large {
             "Collapse sidebar"
@@ -990,9 +998,10 @@ impl Desktop {
             .tooltip(tr("New session"))
             .accessibility_label(tr("New session"))
             .disabled(!self.store.connected() || self.stress.is_some())
-            .on_click(cx.listener(|app, _, window, cx| {
-                if let Some(folder) = app.store.selected().map(|session| session.cwd.clone()) {
-                    app.open_folder(folder);
+            .on_click(cx.listener(move |app, _, window, cx| {
+                let anchor = if large { app.sidebar_anchor_session() } else { app.store.selected() };
+                if let Some(folder) = anchor.map(|session| session.cwd.clone()) {
+                    app.open_folder(folder, window, cx);
                 } else {
                     app.open_all_folders(window, cx);
                 }
@@ -1024,7 +1033,7 @@ impl Desktop {
                                 .child(folder_label.to_owned()),
                         )
                         .child(self.chrome_chevron(ChromeMenu::Folders, 200, 11., cx).text_color(p.faint))
-                        .children(self.folder_attention_badge().map(|badge| badge.ml(px(3.))))
+                        .children(self.folder_attention_badge(active_folder).map(|badge| badge.ml(px(3.))))
                         .children(self.folder_done_badge().map(|badge| badge.flex_none()))),
             )
             .when(large, |button| button.h(px(36.)).pl(px(9.)).pr(px(10.)))
@@ -1054,7 +1063,8 @@ impl Desktop {
     pub(crate) fn render_side_dock(&self, layout: DockLayout, width: Pixels, height: Pixels, cx: &Context<Self>) -> AnyElement {
         let p = self.palette;
         let large = layout == DockLayout::Sidebar;
-        let active_folder = self.store.selected().map(folder_path);
+        let anchor = if large { self.sidebar_anchor_session() } else { self.store.selected() };
+        let active_folder = anchor.map(folder_path);
         let SideControls { toggle, all, new, folder, rail_fit, rail_tabs } = self.side_dock_controls(layout, height, cx);
         let side = div()
             .id(if large { "side-session-sidebar" } else { "side-session-rail" })
@@ -1102,7 +1112,7 @@ impl Desktop {
                                     badge.h(px(14.)).px(px(4.)),
                                 )
                             }))
-                            .children(self.folder_attention_badge().map(|badge| {
+                            .children(self.folder_attention_badge(active_folder).map(|badge| {
                                 div().absolute().top(px(-4.)).right(px(-4.)).child(badge)
                             })),
                     ),
@@ -1125,7 +1135,6 @@ impl Desktop {
                         .border_1()
                         .border_color(p.line)
                         .bg(p.surface)
-                        .children(self.commander_control(true, cx))
                         .children(
                             rail_tabs
                                 .iter()
@@ -1173,8 +1182,7 @@ impl Desktop {
             .iter()
             .filter_map(|id| self.store.roster.iter().find(|s| s.id == *id))
         {
-            if session.kind != Some(SessionKind::Commander)
-                && !(session.group.is_none() && self.panel_ui.pinned.contains(&session.id))
+            if !self.pinned_alone(self.pair_owner(session).unwrap_or(session))
             {
                 groups
                     .entry(self.picker_folder(session))
@@ -1184,11 +1192,11 @@ impl Desktop {
         }
         let pinned_top: Vec<&SessionSummary> = self.panel_ui.pinned.iter()
             .filter_map(|id| self.store.roster.iter().find(|s| &s.id == id))
-            .filter(|s| s.group.is_none() && s.kind != Some(SessionKind::Commander))
+            .filter(|s| self.pinned_alone(s))
             .collect();
         for sessions in groups.values_mut() {
             sessions.sort_by_key(|session| {
-                let busy = session.background || matches!(session.state, DockState::Working | DockState::Waiting);
+                let busy = session.at_background() || matches!(session.state, DockState::Working | DockState::Waiting);
                 let pin = self.panel_ui.pinned.iter().position(|id| id == &session.id);
                 (
                     !busy,
@@ -1202,7 +1210,7 @@ impl Desktop {
             .unwrap_or_default();
         let mut groups: Vec<_> = groups.into_iter().collect();
         groups.sort_by_cached_key(|(_, sessions)| {
-            let busy = sessions.iter().any(|session| session.background || matches!(session.state, DockState::Working | DockState::Waiting));
+            let busy = sessions.iter().any(|session| session.at_background() || matches!(session.state, DockState::Working | DockState::Waiting));
             (!busy, std::cmp::Reverse(sessions.iter().map(|session| session.last_active).max()))
         });
         let nested = self.nested_recent_ids();
@@ -1212,10 +1220,10 @@ impl Desktop {
             .iter()
             .map(|session| session.id.as_str())
             .collect();
+        let account = anchor.and_then(|session| session.account_id.as_deref()).unwrap_or("main");
         let mut recent: Vec<_> = self
             .store
-            .past
-            .iter()
+            .past_for_account(account)
             .filter(|s| {
                 // Like the web dock, Recent lists only the current folder's sessions.
                 active_folder == Some(s.cwd.as_str())
@@ -1288,6 +1296,7 @@ impl Desktop {
                                 self.live_picker_row(session, Some((numbered, true)), cx)
                             } else {
                                 self.render_recent(&PastSession {
+                                    account_id: hit.account_id.clone(), account_name: hit.account_name.clone(),
                                     id: hit.id.clone(), name: hit.name.clone(), cwd: hit.cwd.clone(),
                                     branch: hit.branch.clone(), last_modified: hit.last_modified,
                                     archived: hit.archived, provider: hit.provider.clone(),
@@ -1304,7 +1313,11 @@ impl Desktop {
                 .when(query.is_empty() && !pinned_top.is_empty(), |list| {
                     list.child(section("Pinned")).children(pinned_top.iter().map(|session| {
                         let brief = active_folder != Some(self.picker_folder(session));
-                        self.live_picker_row(session, Some((numbered, brief)), cx)
+                        let row = |session| self.live_picker_row(session, Some((numbered, brief)), cx);
+                        let children = self.store.roster.iter()
+                            .filter(|other| self.pair_owner(other).is_some_and(|owner| owner.id == session.id))
+                            .map(row).collect();
+                        self.session_tree(&session.id, Some(row(session)), children, tr("Paired").into())
                     }))
                 })
                 .when(query.is_empty(), |list| list.children(
@@ -1419,7 +1432,6 @@ impl Desktop {
             .border_color(self.palette.line)
             .pb(px(5.))
             .child(div().flex_1().min_w_0().child(self.place_dock_control(false, DockItem::Folder, folder)))
-            .children(self.commander_control(true, cx))
             .child(self.place_dock_control(false, DockItem::New, new))
             .child(self.arrange_trigger(true, cx))
             .into_any_element()
@@ -1501,10 +1513,14 @@ impl Desktop {
             crate::protocol::Provider::Opencode => Some("OpenCode"),
             _ => None,
         };
+        let account = other_account(session.account_id.as_deref(), session.account_name.as_deref());
         let button = Button::new(format!("recent-{id}")).cursor_pointer()
             .ghost()
             .small()
-            .accessibility_label(format!("{}, {age}", session.name))
+            .accessibility_label(match account {
+                Some(account) => format!("{}, {account}, {age}", session.name),
+                None => format!("{}, {age}", session.name),
+            })
             .disabled(!self.store.connected() || self.stress.is_some())
             .w_full()
             .h(px(32.))
@@ -1515,7 +1531,9 @@ impl Desktop {
                 .child(div().size(px(20.)).flex_none().flex().items_center().justify_center()
                     .child(chrome_icon(IconName::Clock).size(px(12.)).text_color(p.faint)))
                 .child(div().flex_1().min_w_0().flex().items_center().gap(px(6.))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).child(session.name.clone()))
+                    .child(div().flex_1().min_w_0().flex().items_center().gap(px(6.))
+                        .child(div().min_w_0().truncate().text_size(px(14.)).child(session.name.clone()))
+                        .children(account.map(|name| account_mark(name, px(13.), p))))
                     .children(provider.map(|provider| {
                         div().flex_none().px(px(6.)).rounded(px(4.)).border_1().border_color(p.line2)
                             .text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).child(provider)
@@ -1567,13 +1585,18 @@ impl Desktop {
         let (rest, hover) = self.sidebar_row_colors(session);
         let menu_open = self.dock_motion.tab_menu_id() == Some(id.as_str());
         let fill = if menu_open { Some(hover) } else { rest };
+        let stuck = session.stuck_label();
         let status = match session.state {
             _ if needs => tr("needs you").to_owned(),
+            _ if stuck.is_some() => stuck.clone().unwrap_or_default(),
             DockState::Working => tr("working").to_owned(),
             _ if unread => tr("done").to_owned(),
             _ if session.background => tr("agents running").to_owned(),
-            _ => super::popover::relative_activity(session.last_active),
+            _ if session.background_procs.is_some() => tr("in the background").to_owned(),
+            _ => session.early_exit_label().unwrap_or_else(|| super::popover::relative_activity(session.last_active)),
         };
+        let background_tip = (!needs && session.state != DockState::Working && session.at_background())
+            .then(|| crate::state::background_title(session));
         // The link pill rides on the second line, as the web's, so a long name keeps the first.
         let link_pill = self.render_row_link(&session.id, |size| self.text_scale.shell(size));
         let place = session.branch.is_some() || session.cost.flatten().is_some() || session.worktree.is_some() || link_pill.is_some();
@@ -1590,6 +1613,7 @@ impl Desktop {
         let editing = self.dock_motion.rename.as_ref()
             .filter(|rename| rename.id == id && rename.spot == super::menu::RenameSpot::Row)
             .map(|rename| rename.input.clone());
+        let account = other_account(session.account_id.as_deref(), session.account_name.as_deref());
         // Web `input.dp-nm`: 22px, surface, radius 5, a 1px line2 ring, 4px sides pulled out by -4px.
         let title = match editing {
             Some(input) => {
@@ -1616,12 +1640,19 @@ impl Desktop {
                         desktop: cx.weak_entity(),
                     }).into_any_element()
             }
-            None => div().flex_1().min_w_0().truncate().text_size(ts(14.))
-                .child(session.name.clone()).into_any_element(),
+            None => div().flex_1().min_w_0().flex().items_center().gap(px(6.))
+                .child(div().min_w_0().truncate().text_size(ts(14.)).child(session.name.clone()))
+                .when(!crate::panels::pairing::controls(session).is_empty(), |title| {
+                    title.child(crate::panels::pairing::pair_icon().flex_none().text_color(p.muted))
+                })
+                .children(account.map(|name| account_mark(name, ts(13.), p))).into_any_element(),
         };
         let row = div().id((ElementId::from("sidebar-session"), gpui::SharedString::from(id.clone()))).role(Role::Button)
             .group("session-tile-row")
-            .aria_label(format!("{}, {status}", session.name)).aria_selected(selected).focusable().tab_stop(true)
+            .aria_label(match account {
+                Some(account) => format!("{}, {account}, {status}", session.name),
+                None => format!("{}, {status}", session.name),
+            }).aria_selected(selected).focusable().tab_stop(true)
             .relative().flex().items_start().gap(px(10.)).px(px(8.)).py(px(7.)).rounded(px(8.))
             .cursor_pointer()
             .when_some(fill, |row, fill| row.bg(fill))
@@ -1636,8 +1667,9 @@ impl Desktop {
                 .child(div().flex().items_center().gap(px(6.)).h(line(20.))
                     .child(title)
                     .children(session.remote.as_ref().map(|remote| remote_mark(&remote.state, p)))
-                    .child(div().max_w(px(105.)).truncate().flex_none()
-                        .text_size(ts(13.)).text_color(if needs { p.accent_text } else if unread { green } else if session.background || session.state == DockState::Working { p.muted } else { p.faint })
+                    .child(div().id((ElementId::from("sidebar-status"), gpui::SharedString::from(id.clone()))).max_w(px(105.)).truncate().flex_none()
+                        .text_size(ts(13.)).text_color(if needs { p.accent_text } else if stuck.is_some() { p.amber } else if unread { green } else if session.at_background() || session.state == DockState::Working { p.muted } else { p.faint })
+                        .when_some(background_tip, |status, tip| status.tooltip(move |window, cx| crate::theme::Tip::new(tip.clone()).build(window, cx)))
                         .child(status)))
                 .children(place.then(|| {
                     div().flex().h(line(18.)).items_center().gap(px(5.)).text_size(ts(13.)).text_color(p.faint)

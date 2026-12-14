@@ -2,7 +2,9 @@ import { tool, type HookCallback, type SdkMcpToolDefinition } from '@anthropic-a
 import { z } from 'zod';
 import { tr } from '../i18n.ts';
 import { say } from '../modelText.ts';
-import { LINK_WAKE_PREFIX } from '../protocol.ts';
+import { LINK_WAKE_PREFIX, PAIR_WAKE_PREFIX } from '../protocol.ts';
+import { plainReadOnly } from '../codeMode/gate.ts';
+import { CODE_TOOL } from '../tools.ts';
 import type { LinkBroker } from './manager.ts';
 
 export const LINK_TOOL_NAMES = ['mcp__app__remote_peers', 'mcp__app__remote_send', 'mcp__app__remote_inbox'];
@@ -23,17 +25,33 @@ ${say(`The user read the notes from ${peer}'s linked session in this message's c
 export const linkActMark = (peer: string) => tr("You sent {name}'s note to the agent", { name: peer });
 export const linkNoteMark = (peer: string) => tr('{name} sent a note', { name: peer });
 
+// Code Mode checks its shell calls individually inside the sandbox broker.
+const pairReads = new Set(['Read', 'Grep', 'Glob', CODE_TOOL, 'mcp__app__pair_read', 'mcp__app__session_read', 'mcp__app__pair_list']);
+export const pairWakePrompt = (names: string) => `${PAIR_WAKE_PREFIX}${names}">
+${say(`The full report from ${names} is in <session_output>. Tools are read-only this turn. Check the claims that matter with cheap local reads. Tell the user what came back, what you verified and what remains open. Ask what to do next.`,
+    `O relatório completo de ${names} está em <session_output>. Neste turno só é permitido ler. Confira os pontos importantes com leituras locais rápidas. Diga ao usuário o que voltou, o que você conferiu e o que ficou em aberto. Pergunte o que fazer a seguir.`)}
+</paired_session_wake>`;
+export const pairWakeMark = (names: string) => tr('{name} finished', { name: names });
+
 // The link row a wake or act prompt reads back as from any provider's history, or null for another prompt.
 export function linkWakeMark(text: string) {
+  if (text.startsWith(PAIR_WAKE_PREFIX)) return pairWakeMark(text.slice(PAIR_WAKE_PREFIX.length).split('"')[0]);
   if (!text.startsWith(LINK_WAKE_PREFIX)) return null;
   const peer = text.slice(LINK_WAKE_PREFIX.length).split('"')[0];
   return text.includes('" act="1">') ? linkActMark(peer) : linkNoteMark(peer);
 }
 
-// Listed first under PreToolUse with no matcher: while locked it denies every call, subagents' too, in every permission mode.
-export const wakeLockHook = (locked: () => boolean): HookCallback => async (input) => {
-  if (input.hook_event_name !== 'PreToolUse' || !locked()) return {};
-  return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: wakeLocked() } };
+export const wakeLockHook = (locked: () => boolean | 'pair', account: () => string): HookCallback => async (input) => {
+  const lock = locked();
+  if (input.hook_event_name !== 'PreToolUse' || !lock) return {};
+  if (lock === 'pair') {
+    if (pairReads.has(input.tool_name)) return {};
+    const args = input.tool_input as { command?: unknown; run_in_background?: unknown } | null;
+    if (input.tool_name === 'Bash' && typeof args?.command === 'string' && !args.run_in_background
+      && await plainReadOnly(args.command, input.cwd, account()).catch(() => false)) return {};
+  }
+  const reason = lock === 'pair' ? say('Only local reads are allowed this turn.', 'Neste turno só são permitidas leituras locais.') : wakeLocked();
+  return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
 };
 
 const said = (text: string) => ({ content: [{ type: 'text' as const, text }] });

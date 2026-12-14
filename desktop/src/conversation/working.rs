@@ -13,6 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::rc::Rc;
 
 const STRIP_HEIGHT: f32 = 64.;
+// Robot off: one 24px line with 6px above it and this gap above the composer (web: .rstrip.thin, --rsh 40px).
+const THIN_HEIGHT: f32 = 30.;
+const THIN_GAP: f32 = 10.;
 const ROBOT_SIZE: f32 = 34.;
 const STEP_HOLD: Duration = Duration::from_millis(700);
 const FLIP_HALF: f32 = 0.058;
@@ -21,14 +24,20 @@ const END_FADE: Duration = Duration::from_millis(160);
 
 impl Desktop {
     pub(crate) fn working_strip_height(&self) -> gpui::Pixels {
-        px(if self.store.active.transcript.rows.is_empty() { ROBOT_SIZE } else { STRIP_HEIGHT })
+        px(if self.panel_ui.preferences.hide_robot {
+            THIN_HEIGHT + THIN_GAP
+        } else if self.store.active.transcript.rows.is_empty() {
+            ROBOT_SIZE
+        } else {
+            STRIP_HEIGHT
+        })
     }
 
     pub(crate) fn render_working_slot(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let height = self.working_strip_height();
         // Keep the status line's top margin inside the fixed-height slot.
         div().flex().flex_col().flex_none().h(height)
-            .children((height == px(STRIP_HEIGHT)).then(|| self.render_working(false, cx)).flatten())
+            .children((height > px(ROBOT_SIZE)).then(|| self.render_working(false, cx)).flatten())
     }
 
     pub(crate) fn render_working(
@@ -80,6 +89,15 @@ impl Desktop {
             "Writing a prototype" => tr("Writing a prototype"),
             _ => step,
         };
+        // A call past its category's limit replaces the step: what hangs and for how long (web: .working.stuck).
+        let stuck = (online && !compacting && limits.is_none()).then(|| self.store.roster.iter()
+            .find(|row| row.id == *id).and_then(|row| row.stuck.clone())).flatten();
+        // How long first, so a long command cannot push it out of view.
+        let stuck_text = stuck.as_ref().map(|call| trf("Stuck for {time} · {label}", &[
+            ("time", &crate::state::run_for(call.since)), ("label", &call.label),
+        ]));
+        let display_step = stuck_text.as_deref().unwrap_or(display_step);
+        let amber = self.palette.amber;
         let started = (online && limits.is_none())
             .then(|| {
                 self.store
@@ -105,19 +123,34 @@ impl Desktop {
             inline,
         };
         let motion = !self.lite_mode() && !cx.reduce_motion() && self.window_visible;
+        let thin = self.panel_ui.preferences.hide_robot && !inline;
         let line = (running && (!asks || (inline && compacting)) && !handoff).then(|| {
-            style
-                .line(if online && !compacting && limits.is_none() { tr("Working") } else { display_step })
-                .child(style.text().child(WorkingBoard {
-                    source: BoardSource::Step(display_step.into()), style, motion,
-                }).children(
-                    limits.and_then(|limits| limits.resets_at).map(|until| ResetClock { until }),
-                ))
+            let reset = limits.and_then(|limits| limits.resets_at).map(|until| ResetClock { until });
+            let label = if online && !compacting && limits.is_none() && stuck.is_none() { tr("Working") } else { display_step };
+            let alert = || gpui_component::Icon::new(gpui_kit_assets::IconName::TriangleAlert).size(px(12.)).text_color(amber);
+            let line = if thin {
+                // The chat already shows each step, so only status words (offline, compacting, rate limit, stuck) show here.
+                style.thin_line(label, if stuck.is_some() { ThinMark::Stuck } else { ThinMark::Live }, motion)
+                    .when(!online || compacting || limits.is_some() || stuck.is_some(), |line| line.child(
+                        div().flex().gap(px(4.)).min_w_0().truncate().when(stuck.is_some(), |text| text.text_color(amber))
+                            .child(display_step.to_owned()).children(reset)))
+                    .children(started.map(|since| div().flex_none().font_family(CODE_FONT)
+                        .child(WorkingClock { since, stopwatch: true, tiles: None })))
+            } else {
+                // A stuck line ticks every second, so it is plain text instead of the flipping board.
+                style.line(label).children(stuck.is_some().then(alert)).child(if stuck.is_some() {
+                    style.text().text_color(amber).child(display_step.to_owned()).into_any_element()
+                } else {
+                    style.text().child(WorkingBoard {
+                        source: BoardSource::Step(display_step.to_owned().into()), style, motion,
+                    }).children(reset).into_any_element()
+                })
                 .children(started.map(|since| WorkingBoard {
                     source: BoardSource::Clock(since), style, motion,
                 }))
-                .when(online, |line| {
-                    line.child(
+            };
+            line.when(online, |line| {
+                    line.when(thin, |line| line.child(div().flex_1())).child(
                         super::action("stop-working", "Stop")
                             .h(px(24.))
                             .gap(px(4.))
@@ -151,15 +184,27 @@ impl Desktop {
         let background = self.store.panels.get(id).map_or(0, |panel| {
             panel.agents.iter().filter(|agent| !agent.main && agent.state == AgentState::Running).count()
         });
-        let delegating = !inline && !running && background > 0;
+        // Commands left running after the turn, dev servers left out; agents keep their own words.
+        let procs = (background == 0).then(|| self.store.roster.iter().find(|row| row.id == *id)
+            .and_then(|row| row.background_procs.clone())).flatten();
+        let delegating = !inline && !running && (background > 0 || procs.is_some());
         let delegation = delegating.then(|| {
             let led = crate::dock::led::Led::new(
-                "delegation-led", crate::dock::led::LedPattern::Swarm(background.min(8) as u8),
+                "delegation-led", crate::dock::led::LedPattern::Swarm(background.clamp(1, 8) as u8),
                 self.palette.accent, self.palette.line,
                 !self.lite_mode() && self.window_visible && !cx.reduce_motion(),
             ).in_slot(10.);
-            style.line("Agents running in the background")
-                .child(style.text().gap(px(8.)).child(led).child(tr("Agents running in the background"))).into_any_element()
+            let text = match &procs {
+                Some(procs) => {
+                    let key = if procs.count == 1. { "Background process · {name} · {time}" } else { "{n} background processes · {name} · {time}" };
+                    trf(key, &[("n", &(procs.count as i64)), ("name", &procs.name), ("time", &crate::state::run_for(procs.since))])
+                }
+                None => tr("Agents running in the background").to_owned(),
+            };
+            style.line(&text)
+                // Robot off: no robot to clear, so start at the thin line's edge.
+                .when(thin, |line| line.mt(px(6.)).ml(px(0.)).pl(px(8.)))
+                .child(style.text().gap(px(8.)).child(led).child(div().min_w_0().truncate().child(text))).into_any_element()
         });
         let calling = !inline && self.store.roster.iter().any(|row| row.id != *id && row.needs_you);
         let pose = if !online {
@@ -186,12 +231,22 @@ impl Desktop {
             interrupts: self.composer_ui.interrupt_count,
             hidden: inline && self.list.is_scrolled_to_end() == Some(false),
             motion,
+            thin,
             line,
             delegation,
             style,
             pose,
+            publish: thin.then(|| (self.thin_line(), cx.weak_entity())),
         })
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThinMark {
+    Live,
+    Done,
+    Error,
+    Stuck,
 }
 
 #[derive(Clone, Copy)]
@@ -212,6 +267,35 @@ impl WorkingStyle {
             .font_family(CODE_FONT)
     }
 
+    /// Robot off: a 24px row at the left edge, led by a pulsing dot or the ending's mark (web: .working.thin).
+    fn thin_line(self, label: &str, mark: ThinMark, motion: bool) -> gpui::Stateful<gpui::Div> {
+        let p = self.palette;
+        let slot = div().flex().items_center().justify_center().flex_none().size(px(16.));
+        let slot = match mark {
+            ThinMark::Live => {
+                let dot = div().size(px(7.)).rounded_full().bg(p.accent);
+                slot.child(if motion {
+                    dot.with_animation("thin-pulse", Animation::new(Duration::from_millis(1600))
+                        .repeat().with_max_fps(20.), |dot, t| {
+                            dot.opacity(0.72 + 0.28 * (std::f32::consts::TAU * t).cos())
+                        }).into_any_element()
+                } else {
+                    dot.into_any_element()
+                })
+            }
+            ThinMark::Done => slot.child(gpui_component::Icon::new(gpui_kit_assets::IconName::Check)
+                .size(px(12.)).text_color(p.appearance.color("--green").unwrap_or(p.ink))),
+            ThinMark::Error => slot.child(gpui_component::Icon::new(gpui_kit_assets::IconName::Close)
+                .size(px(12.)).text_color(p.red)),
+            ThinMark::Stuck => slot.child(gpui_component::Icon::new(gpui_kit_assets::IconName::TriangleAlert)
+                .size(px(12.)).text_color(p.amber)),
+        };
+        div().id("working-line").role(Role::Status).aria_label(label.to_owned())
+            .flex().flex_none().items_center().w_full().h(px(24.)).gap(px(8.)).pl(px(8.)).pr(px(4.))
+            .text_size(self.meta).text_color(p.muted)
+            .child(slot)
+    }
+
     fn text(self) -> gpui::Div {
         div().flex().gap(px(4.)).items_center().min_w_0().truncate()
             .text_size(self.body).text_color(self.palette.ink)
@@ -228,10 +312,13 @@ struct TurnLine {
     interrupts: u64,
     hidden: bool,
     motion: bool,
+    thin: bool,
     line: Option<AnyElement>,
     delegation: Option<AnyElement>,
     style: WorkingStyle,
     pose: RobotPose,
+    // Robot off: where this line says whether it shows, for the heads-ups above it.
+    publish: Option<(Rc<Cell<(bool, Option<Instant>)>>, gpui::WeakEntity<Desktop>)>,
 }
 
 struct TurnEnding {
@@ -295,6 +382,38 @@ impl RenderOnce for TurnLine {
             }
             state.end
         });
+        if self.thin {
+            // Done and error keep the line for the hold, then fade like the robot's line; Stopped clears it.
+            let end_line = ending.and_then(|(until, kind)| {
+                let (mark, text) = match kind {
+                    EndingKind::Done => (ThinMark::Done, tr("Done")),
+                    EndingKind::Error => (ThinMark::Error, tr("Stopped on an error")),
+                    EndingKind::Stopped => return None,
+                };
+                let p = self.style.palette;
+                let line = self.style.thin_line(text, mark, motion).child(div().min_w_0().truncate()
+                    .text_color(if kind == EndingKind::Error { p.red } else { p.ink }).child(text));
+                Some(if motion && Instant::now() >= until {
+                    line.with_animation("thin-ending-fade", Animation::new(END_FADE), |line, t| line.opacity(1. - t))
+                        .into_any_element()
+                } else {
+                    line.into_any_element()
+                })
+            });
+            let line = if ending.is_some() { end_line } else { self.line.or(self.delegation) };
+            if let Some((cell, desktop)) = self.publish {
+                let shown = !self.hidden && line.is_some();
+                if cell.get().0 != shown {
+                    cell.set((shown, Some(Instant::now())));
+                    cx.defer(move |cx| {
+                        let _ = desktop.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            }
+            return div().flex().flex_none().items_end().h(px(THIN_HEIGHT + THIN_GAP)).pb(px(THIN_GAP))
+                .when(!self.hidden, |strip| strip.children(line))
+                .into_any_element();
+        }
         if self.hidden {
             return div().into_any_element();
         }
@@ -1304,8 +1423,8 @@ impl Render for Board {
         }
         let p = self.style.palette;
         let (tile_top, tile_bottom, tile_hinge) = match p.appearance {
-            crate::theme::Appearance::Light => (0xefece4, 0xe8e4da, 0xd9d4c8),
-            crate::theme::Appearance::Dark => (0x2e2c28, 0x292723, 0x1a1916),
+            crate::theme::Appearance::Light | crate::theme::Appearance::Mist => (0xefece4, 0xe8e4da, 0xd9d4c8),
+            crate::theme::Appearance::Dark | crate::theme::Appearance::Forest | crate::theme::Appearance::Kanagawa | crate::theme::Appearance::Flexoki | crate::theme::Appearance::Gruvbox | crate::theme::Appearance::Nord => (0x2e2c28, 0x292723, 0x1a1916),
             crate::theme::Appearance::Carbon => (0x16181c, 0x121417, 0x08090a),
         };
         if let Some(next) = next {
@@ -1447,6 +1566,15 @@ impl RenderOnce for ResetClock {
 }
 
 impl Clock {
+    fn stopwatch(seconds: u64) -> String {
+        let minutes = seconds / 60;
+        if minutes < 60 {
+            format!("{minutes}:{:02}", seconds % 60)
+        } else {
+            format!("{}:{:02}:{:02}", minutes / 60, minutes % 60, seconds % 60)
+        }
+    }
+
     fn mount(self, window: &mut Window, cx: &mut App) -> gpui::Entity<Clock> {
         let key = (if self.countdown { "reset" } else { "elapsed" }, self.since.to_bits() as usize);
         window.use_keyed_state(key, cx, |_, _| self)
@@ -1481,10 +1609,8 @@ impl Render for Clock {
             } else {
                 format!("{}h {:02}m", minutes / 60, minutes % 60)
             }
-        } else if minutes < 60 {
-            format!("{minutes}:{:02}", seconds % 60)
         } else {
-            format!("{}:{:02}:{:02}", minutes / 60, minutes % 60, seconds % 60)
+            Self::stopwatch(seconds)
         };
         div().flex_none().when_some(self.tiles, |line, p| {
             line.flex().gap(px(1.)).children(text.chars().enumerate().map(|(i, digit)| {

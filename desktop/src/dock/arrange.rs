@@ -503,7 +503,7 @@ impl Desktop {
             .when(!current, |row| row.hover(|style| style.bg(p.soft)))
             .focus_visible(|style| style.border_2().border_color(p.accent))
             .tooltip(move |window, cx| {
-                gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+                crate::theme::Tip::new(tooltip.clone()).build(window, cx)
             })
             .child(
                 div()

@@ -29,7 +29,7 @@ const READS: &[&str] = &[
     "mention-find", "mention-list", "settings-load", "call-voices-load", "terminal-hooks-load",
     "folder-menu-load", "skills-load", "quit-check", "connect-check", "codex-check",
     "codex-models", "claude-models", "opencode-check", "opencode-models", "desktop-install-status",
-    "dev-urls", "list-dirs", "commander-log-read", "group-read", "codex-agent-fast",
+    "list-dirs", "group-read", "codex-agent-fast",
 ];
 const INTERACTIVE: &[&str] = &[
     "button", "push button", "toggle button", "entry", "password text", "page tab", "menu item",
@@ -86,8 +86,7 @@ pub(crate) fn allows(message: &ClientMessage, store: &Store) -> bool {
     {
         return false;
     }
-    if (kind == "commander-log-read" && guard.scenario == "dock.d2-commander")
-        || (kind == "group-read" && value["sessionId"].as_str().is_some_and(|id| id.starts_with("behave-dock-")))
+    if (kind == "group-read" && value["sessionId"].as_str().is_some_and(|id| id.starts_with("behave-dock-")))
         || (kind == "changes-load" && value["id"] == "behave-panel-diff")
         || (kind == "changes-index" && guard.scenario == "panel.files-change-row")
         || (matches!(kind.as_str(), "run-log" | "run-full-log") && value["id"] == "behave-service")
@@ -3035,7 +3034,7 @@ impl Runner<'_> {
                 cx.notify();
                 Ok(())
             })?,
-            "dock-tabs" | "dock-many" | "dock-group" | "dock-commander" => {
+            "dock-tabs" | "dock-many" | "dock-group" => {
                 let count = if name == "dock-many" { 14 } else { 3 };
                 self.access(|app, _, cx| -> Result {
                     use crate::protocol::{GroupMember, GroupState, SessionSummaryGroup};
@@ -3052,12 +3051,6 @@ impl Runner<'_> {
                         row.state = crate::protocol::DockState::Idle;
                         roster.push(row);
                     }
-                    if name == "dock-commander" {
-                        roster[1].kind = Some(crate::protocol::SessionKind::Commander);
-                        if let Some(settings) = &mut app.store.settings {
-                            settings.commander = Some(true);
-                        }
-                    }
                     if name == "dock-group" {
                         for row in &mut roster[1..3] {
                             row.cwd = format!("{}/dock-group-fixture", source.cwd);
@@ -3071,7 +3064,7 @@ impl Runner<'_> {
                             cwd: row.cwd.clone(), provider: row.provider.clone(), worktree: None,
                         };
                         app.store.groups.push(GroupState {
-                            id: "behave-dock-group".into(), main: member(&roster[1]),
+                            id: "behave-dock-group".into(), account_id: None, main: member(&roster[1]),
                             children: vec![member(&roster[2])], revision: 0., read: 0.,
                             touched_at: 0., unread: 0., cleanup_at: None, cleanup_notice: false,
                         });
@@ -3091,19 +3084,13 @@ impl Runner<'_> {
                     .filter(|id| id.starts_with("behave-dock-")).ok_or("No close request for a dock fixture")?;
                 self.access(|app, window, cx| {
                     let open = app.store.roster.iter().filter(|row| row.id != closed).cloned().collect();
-                    let message = crate::protocol::ServerMessage::Sessions { open, commander: None };
+                    let message = crate::protocol::ServerMessage::Sessions { open };
                     app.receive(crate::server::Incoming::Message(Box::new(message)), window, cx);
                     cx.notify();
                 })
             }
-            "dock-summary-reply" | "dock-commander-reply" => {
-                let frame = if name == "dock-summary-reply" {
-                    json!({ "type": "group-summary", "sessionId": "behave-dock-1", "text": "[behave-dock-1] Dock fixture decision" })
-                } else {
-                    json!({ "type": "commander-log", "entries": [
-                        { "id": "dock-log", "at": 0, "by": "commander", "text": "Dock fixture log entry", "open": false }
-                    ] })
-                };
+            "dock-summary-reply" => {
+                let frame = json!({ "type": "group-summary", "sessionId": "behave-dock-1", "text": "[behave-dock-1] Dock fixture decision" });
                 let message = serde_json::from_value(frame).map_err(|error| error.to_string())?;
                 self.access(|app, window, cx| {
                     app.receive(crate::server::Incoming::Message(Box::new(message)), window, cx);

@@ -27,6 +27,7 @@ const PREV_ICON: &str = "M12.5 8h-9M7 4 3 8l4 4";
 const NEXT_ICON: &str = "M3.5 8h9M9 4l4 4-4 4";
 const SEND_ICON: &str = "M8 2.5v7.2M4.9 6.6 8 9.7l3.1-3.1M3 13.2h10";
 const FULL_ICON: &str = "M7.5 1.5h3v3M10.5 1.5 7 5M4.5 10.5h-3v-3M1.5 10.5 5 7";
+const EXTERNAL_ICON: &str = "M12.5 9.5v4h-10v-10h4M9.5 2.5h4v4M13.5 2.5l-6 6";
 
 gpui::actions!(replay, [CloseReplay]);
 
@@ -217,6 +218,14 @@ fn absolute(url: &str, origin: Option<&str>) -> Option<String> {
     Some(format!("{}/{path}", origin?.trim_end_matches('/')))
 }
 
+fn browser_page(page: &ReplayPage, origin: Option<&str>, themed: bool, p: Palette) -> Option<String> {
+    let mut url = absolute(&page.url, origin)?;
+    if themed && live_frame::theme_name(p.appearance) != "light" && !url.starts_with("file://") {
+        url.push_str(if url.contains('?') { "&theme=dark" } else { "?theme=dark" });
+    }
+    Some(url)
+}
+
 fn composed(raw: &str, url: &str, theme: Option<crate::theme::Appearance>) -> Arc<str> {
     live_frame::compose_replay(raw, url, theme.map(live_frame::theme_name)).into()
 }
@@ -236,14 +245,14 @@ fn replay_text(info: &Info, pngs: &[(String, String)]) -> String {
 }
 
 fn dark(p: Palette) -> bool {
-    p.appearance != crate::theme::Appearance::Light
+    !p.appearance.is_light()
 }
 
 fn shadow(p: Palette) -> Vec<BoxShadow> {
     // Web .fv-chip: 0 8px 24px -12px rgb(var(--sh) / calc(.3 * var(--sha))).
     let color: Hsla = match p.appearance {
-        crate::theme::Appearance::Light => gpui::rgba(0x3c321e4d).into(),
-        crate::theme::Appearance::Dark => gpui::rgba(0x0000007a).into(),
+        crate::theme::Appearance::Light | crate::theme::Appearance::Mist => gpui::rgba(0x3c321e4d).into(),
+        crate::theme::Appearance::Dark | crate::theme::Appearance::Forest | crate::theme::Appearance::Kanagawa | crate::theme::Appearance::Flexoki | crate::theme::Appearance::Gruvbox | crate::theme::Appearance::Nord => gpui::rgba(0x0000007a).into(),
         crate::theme::Appearance::Carbon => gpui::rgba(0x00000099).into(),
     };
     vec![BoxShadow { color, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(-12.), inset: false }]
@@ -400,6 +409,14 @@ impl RenderOnce for ReplayCard {
         // Keep the replay actions visible on hover like the web card.
         let mut actions = Vec::new();
         if let Some(info) = info.clone().filter(|info| !info.pages.is_empty()) {
+            if let Some(url) = browser_page(&info.pages[start], origin.as_deref(), info.themed, p) {
+                let desktop = self.target.desktop.clone();
+                actions.push(header_button("replay-browser", EXTERNAL_ICON, 16, tr("Open in browser"), p)
+                    .on_click(move |_, _, cx| {
+                        let _ = desktop.update(cx, |app, _| app.request(ClientMessage::OpenUrl { url: url.clone() }));
+                    })
+                    .into_any_element());
+            }
             let text = replay_text(&info, &self.pngs);
             let target = self.target.clone();
             actions.push(
@@ -477,7 +494,7 @@ fn header_button(id: &'static str, path: &str, view_box: u8, label: &'static str
         .text_color(p.faint)
         .cursor_pointer()
         .hover(|s| s.bg(p.soft).text_color(p.ink))
-        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tr(label)).build(window, cx))
+        .tooltip(move |window, cx| crate::theme::Tip::new(tr(label)).build(window, cx))
         .child(icon(view_box, path, if view_box == 12 { 1.4 } else { 1.5 }).size(px(13.)))
 }
 
@@ -924,7 +941,7 @@ impl ReplayViewer {
                 }
                 let p = app.palette;
                 let id = self.key.split_once(':').map_or("", |(_, id)| id).to_owned();
-                let target = Target { id, session: self.session.clone(), desktop: self.desktop.clone() };
+                let target = Target { id, session: self.session.clone(), desktop: self.desktop.clone(), peer: false };
                 let alive = Rc::new(Cell::new(true));
                 cx.default_global::<Infos>().insert(self.key.clone(), Load::Loading(alive.clone()));
                 let key = self.key.clone();
@@ -1096,7 +1113,7 @@ fn bar_button(id: &'static str, path: &str, label: &'static str, p: Palette) -> 
         .text_color(p.muted)
         .cursor_pointer()
         .hover(|s| s.bg(p.soft).text_color(p.ink))
-        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tr(label)).build(window, cx))
+        .tooltip(move |window, cx| crate::theme::Tip::new(tr(label)).build(window, cx))
         .child(icon(16, path, 1.5).size(px(16.)))
 }
 
@@ -1151,7 +1168,7 @@ impl ReplayViewer {
                 .flex_col()
                 .items_center()
                 .child(message(p, &live_frame::failure_text(&error), true))
-                .child(Button::new("replay-retry").small().outline().label(tr("Retry"))
+                .child(Button::new("replay-retry").outline().label(tr("Retry"))
                     .on_click(cx.listener(|this, _, window, cx| this.retry(window, cx))))
                 .into_any_element(),
             (Some(k), None) => {
@@ -1230,6 +1247,7 @@ impl ReplayViewer {
         let Some(page) = self.info.pages.get(self.i) else { return div().into_any_element() };
         let png = self.pngs.iter().find(|(id, _)| *id == page.id).and_then(|(_, png)| crate::conversation::local_image_path(png));
         let session = self.session.clone();
+        let browser = browser_page(page, live_frame::origin(&self.desktop, cx).as_deref(), self.info.themed, p);
         div()
             .flex()
             .items_center()
@@ -1239,6 +1257,13 @@ impl ReplayViewer {
                 bar_button("replay-again", REPLAY_ICON, tr("Replay the page animation (r)"), p)
                     .on_click(cx.listener(|this, _, window, cx| this.replay(window, cx))),
             )
+            .children(browser.map(|url| {
+                let desktop = self.desktop.clone();
+                bar_button("replay-browser", EXTERNAL_ICON, tr("Open in browser"), p)
+                    .on_click(move |_, _, cx| {
+                        let _ = desktop.update(cx, |app, _| app.request(ClientMessage::OpenUrl { url: url.clone() }));
+                    })
+            }))
             .children(png.map(|png| {
                 let desktop = self.desktop.clone();
                 bar_button("replay-send-image", SEND_ICON, tr("Attach this page's picture to your message"), p).on_click(move |_, window, cx| {
@@ -1320,7 +1345,7 @@ impl ReplayViewer {
                     .text_color(p.on_fill)
                     .cursor_pointer()
                     .hover(|s| s.bg(color(p, "--fill-hover", p.fill)))
-                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if last { tr("Close (Esc)") } else { tr("Next page (n)") }).build(window, cx))
+                    .tooltip(move |window, cx| crate::theme::Tip::new(if last { tr("Close (Esc)") } else { tr("Next page (n)") }).build(window, cx))
                     .child(if last { tr("Done") } else { tr("Next") })
                     .when(!last, |el| el.child(icon(16, NEXT_ICON, 1.6).size(px(15.))))
                     .on_click(move |_, window, cx| {

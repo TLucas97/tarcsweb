@@ -62,14 +62,28 @@ async function recheck() {
 export const PANEL_PACKS = { playwright: 'playwright (panel)', devtools: 'devtools (panel)' } as const;
 export const PANEL_SERVERS = { playwright: 'panel-playwright', devtools: 'panel-devtools' } as const;
 const PLAYWRIGHT_OUT = join(CACHE_DIR, 'browser', 'playwright-output');
+// Per call, in ms. DevTools gets more room for Lighthouse runs and performance traces.
+export const PANEL_TIMEOUT = { playwright: 150_000, devtools: 300_000 } as const;
 
-function panelPacks(port: number): Pack[] {
+// McpMenu replaces its array on every edit. Keep the session with that exact menu, even for identical packs.
+const owners = new WeakMap<string[], string>();
+export function bindPanelSession(keys: string[], id: string) {
+  owners.set(keys, id);
+}
+
+function panelPacks(port: number, session = ''): Pack[] {
   const url = `http://127.0.0.1:${port}`;
-  const command = process.platform === 'win32' ? 'cmd' : 'npx';
-  const prefix = process.platform === 'win32' ? ['/c', 'npx'] : [];
+  const command = process.execPath;
+  const prefix = [join(import.meta.dirname, '../desktop/browser-host/adapter.mjs')];
+  const env = {
+    CW_PANEL_URL: `ws://127.0.0.1:${Number(process.env.CW_PORT) || 24817}/ws/browser`,
+    CW_PANEL_ORIGIN: (process.env.CW_ORIGINS ?? 'http://localhost:24816').split(',')[0].trim(),
+    CW_PANEL_KEY: browser.adapterKey, CW_PANEL_SESSION: session,
+  };
+  // The CLI's default MCP timeout is hours; a hung page (evaluate, resize) would freeze the turn without a word.
   return [
-    { key: PANEL_PACKS.playwright, servers: { [PANEL_SERVERS.playwright]: { type: 'stdio', command, args: [...prefix, '-y', '@playwright/mcp@latest', '--cdp-endpoint', url, '--caps', 'vision,devtools', '--output-dir', PLAYWRIGHT_OUT] } } },
-    { key: PANEL_PACKS.devtools, servers: { [PANEL_SERVERS.devtools]: { type: 'stdio', command, args: [...prefix, '-y', 'chrome-devtools-mcp@latest', '--browserUrl', url, '--no-usage-statistics', '--no-performance-crux'] } } },
+    { key: PANEL_PACKS.playwright, servers: { [PANEL_SERVERS.playwright]: { type: 'stdio', command, env, args: [...prefix, '@playwright/mcp@latest', '--cdp-endpoint', url, '--caps', 'vision,devtools', '--output-dir', PLAYWRIGHT_OUT], timeout: PANEL_TIMEOUT.playwright } } },
+    { key: PANEL_PACKS.devtools, servers: { [PANEL_SERVERS.devtools]: { type: 'stdio', command, env, args: [...prefix, 'chrome-devtools-mcp@latest', '--browserUrl', url, '--no-usage-statistics', '--no-performance-crux'], timeout: PANEL_TIMEOUT.devtools } } },
   ];
 }
 
@@ -130,7 +144,7 @@ export function serversFor(keys: string[], accountId = 'main'): Record<string, M
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
   }
-  const panel = Object.assign({}, ...panelPacks(browser.devtoolsPort).map((p) => p.servers));
+  const panel = Object.assign({}, ...panelPacks(browser.devtoolsPort, owners.get(keys)).map((p) => p.servers));
   for (const [name, def] of Object.entries(servers)) {
     const tool = browserOf(def);
     if (tool) servers[name] = panel[PANEL_SERVERS[tool]];
@@ -165,6 +179,7 @@ function capOldest(o: Record<string, unknown>, max: number) {
 export const savedMcp = (sessionId: string) => [...(saved[sessionId] ?? [])];
 
 export function saveMcp(sessionId: string, keys: string[]) {
+  bindPanelSession(keys, sessionId);
   if (!keys.length && !(sessionId in saved)) return;
   delete saved[sessionId];
   if (keys.length) saved[sessionId] = [...keys];

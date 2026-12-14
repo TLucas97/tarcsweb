@@ -21,14 +21,14 @@ import { IMAGE_COUNT_MAX, type ImageArgs } from './codex/images.ts';
 import { CODE_TOOL_NAME, codeDescription, type CodeBroker } from './codeMode/run.ts';
 import { codexAccount } from './codex/account.ts';
 import { codex as codexClient } from './codex/client.ts';
-import { checkImage, readImage, saveAsked } from './files.ts';
+import { keepSessionMedia, readImage, saveAsked } from './files.ts';
 import { oneLine } from './text.ts';
 import { say } from './modelText.ts';
 import { tr } from './i18n.ts';
 import { renderUi } from './modTools.ts';
-import type { LogArgs } from './commanderLog.ts';
 import type { LinkBroker } from './link/manager.ts';
 import { LINK_TOOL_NAMES, linkTools } from './link/tools.ts';
+import { contentNames, contentTools } from './content/tools.ts';
 
 export type RoundInput = { title?: string; questions: { title: string; options: { label: string }[]; kind?: string }[] };
 // extra: the round's optional free note, beside the per-question answers.
@@ -71,9 +71,24 @@ export type OpenCodeBroker = {
 // open: show_url's page in the Browser panel, for this session's user.
 // No handoff: the source's conversation is summarized for it. No model: the source's settings.
 // files: attachments for the new session's first message.
-export type SessionTransfer = { folder: string; instruction: string; handoff?: string; parent?: string; subsession?: boolean; worktree?: boolean; model?: string; effort?: Effort; files?: Upload[] };
+// pair: the new tab becomes this session's paired target; brief: its first message's, which an agent must give.
+// card: the open draft the user sent, which becomes the sent card.
+export type SessionTransfer = { folder: string; instruction: string; handoff?: string; subsession?: boolean; pair?: boolean; account?: string; worktree?: boolean; model?: string; effort?: Effort; files?: Upload[];
+  brief?: import('./protocol.ts').PairBrief; card?: import('./protocol.ts').PairDraft };
 export type ManageArgs = { action: 'list' | 'close' | 'archive' | 'unarchive' | 'delete'; session_id?: string; worktree?: boolean; limit?: number };
 export type SessionBroker = {
+  fileSessionId?: () => string | null;
+  pair?: {
+    list(): Promise<string>;
+    read(target: string, before?: number, agent?: string): Promise<string>;
+    guide(target?: string, model?: string): Promise<string>;
+    link(action: 'pair' | 'unpair', target: string, call: string | undefined, signal: AbortSignal): Promise<string>;
+    received(name: string): Upload | undefined;
+    send(target: string, text: string, files: Upload[], call?: string, brief?: import('./protocol.ts').PairBrief): Promise<string>;
+    overview(repo?: string, page?: number): Promise<string>;
+    // call: the tool call's id, so only the main thread can answer.
+    answer(target: string, askId: string, decision: 'allow' | 'deny' | 'leave', reason: string, call: string | undefined): Promise<string>;
+  };
   search?: (query: string) => Promise<string>;
   read?: (id: string) => Promise<string>;
   open: (args: SessionTransfer, signal?: AbortSignal) => Promise<string>;
@@ -81,20 +96,16 @@ export type SessionBroker = {
   message: (id: string, text: string, signal?: AbortSignal, files?: Upload[]) => Promise<string>;
   summary: (text?: string, report?: boolean) => Promise<string>;
   manage: (args: ManageArgs, signal?: AbortSignal) => Promise<string>;
-  // Only the commander session's broker has it: it swaps the session tools for the commander's set.
-  commander?: {
-    log: (args: LogArgs) => Promise<string>;
-    overview: (repo?: string, page?: number) => Promise<string>; read: (id: string, before?: number) => Promise<string>;
-    // callId: the tool call's id, so only the commander's main thread can answer.
-    answer: (sessionId: string, askId: string, decision: 'allow' | 'deny' | 'leave', reason: string, callId: string | undefined) => Promise<string>;
-  };
 };
 // browserChoice: sets the session's browser, or
 // asks the user once (ask), and returns what the model should know.
 export type Brokers = {
+  planCue?: (done: boolean) => string;
   guardFile?: (path: string, operation: 'Read' | 'Write', signal?: AbortSignal) => Promise<void>;
-  round: RoundBroker; upload: UploadBroker; prototype: ProtoBroker; checklist: ChecklistBroker; open: (url: string) => Promise<void>; codex: CodexBroker; claude?: ClaudeBroker; opencode?: OpenCodeBroker; sessions?: SessionBroker;
+  round: RoundBroker; upload: UploadBroker; prototype: ProtoBroker; checklist: ChecklistBroker; open: (url: string) => Promise<'chrome' | void>; codex: CodexBroker; claude?: ClaudeBroker; opencode?: OpenCodeBroker; sessions?: SessionBroker;
   browserChoice?: (choice: BrowserChoice | 'ask', signal: AbortSignal) => Promise<string>;
+  // Why the session's browser choice keeps it off the panel, or null.
+  panelRefusal?: () => string | null;
   // project_command: the session folder's run bar (runbar/index.ts agent()).
   commands?: (args: ProjectCommandArgs) => Promise<string>;
   // The session's ask_prototype checks, kept across its CLI restarts; without it they live as long as this server.
@@ -217,8 +228,8 @@ export function visualModeText(where: VisualWhere, kind: VisualKind, figure?: bo
 // Allowed without a prompt: a Codex agent asks for its own approvals under the tab's mode; browser_record and
 // browser_choice go through the session's browser choice card.
 // project_command only suggests; nothing runs until the user accepts and clicks. manage_session asks its own card before a delete.
-export const APP_TOOL_NAMES = [...Object.values(APP_TOOLS), ...Object.values(PRACTICE_TOOLS), ...Object.values(CODEX_TOOLS), ...Object.values(OPENCODE_TOOLS), BROWSER_RECORD, BROWSER_CHOICE, VISUAL_MODE, CODE_TOOL, 'mcp__app__open_session', 'mcp__app__session_message', 'mcp__app__group_summary', 'mcp__app__manage_session', 'mcp__app__project_command', 'mcp__app__session_overview', 'mcp__app__session_read', 'mcp__app__commander_log', ...LINK_TOOL_NAMES];
-// Added to the commander's allow list only; the tool refuses unless auto-approve is on.
+export const APP_TOOL_NAMES = [...Object.values(APP_TOOLS), ...Object.values(PRACTICE_TOOLS), ...Object.values(CODEX_TOOLS), ...Object.values(OPENCODE_TOOLS), BROWSER_RECORD, BROWSER_CHOICE, VISUAL_MODE, CODE_TOOL, 'mcp__app__open_session', 'mcp__app__session_message', 'mcp__app__group_summary', 'mcp__app__manage_session', 'mcp__app__project_command', 'mcp__app__session_overview', 'mcp__app__session_read', 'mcp__app__pair_list', 'mcp__app__pair_link', 'mcp__app__pair_read', 'mcp__app__pair_send', 'mcp__app__permission_answer', ...LINK_TOOL_NAMES, ...contentNames];
+// Refuses unless auto-approve handed the ask to this session's main thread in this turn.
 export const PERMISSION_ANSWER = 'mcp__app__permission_answer';
 
 const ENDED: Partial<Record<EndWhy, [en: string, pt: string]>> = {
@@ -262,11 +273,21 @@ function pageUrl(raw: string): URL | string {
   return scheme === 'http' || scheme === 'https' ? u : say(`Only http and https pages open in the Browser panel, not ${scheme}.`, `Só páginas http e https abrem no painel do navegador, não ${scheme}.`);
 }
 
-async function showImage(path: string) {
-  const r = await checkImage(path);
-  if (typeof r === 'string') return failed(`${r} (${oneLine(path, 300)})`);
-  // The first line is what tools.ts reads back (IMAGE_SHOWN) to sign the picture for the card, so it stays English.
-  return said(`Shown image: ${path}${r.w && r.h ? ` (${r.w}x${r.h})` : ''}\n${say('The user sees it in the chat.', 'O usuário a vê no chat.')}`);
+const SHOW_IMAGE_MAX = 12;
+
+// tools.ts reads the English result lines to re-sign the stored media on replay.
+async function showImage(id: string, paths: string[], signal: AbortSignal | undefined, denied: Set<string>) {
+  const checked = await Promise.all(paths.map(async (path) => ({
+    path, r: denied.has(path) ? 'Reading this file was not allowed.' : await keepSessionMedia(id, path, signal),
+  })));
+  const lines = checked.map(({ path, r }) => {
+    if (typeof r === 'string') return `Skipped: ${oneLine(path, 300)}: ${r}`;
+    const size = r.w && r.h ? ` (${r.w}x${r.h})` : '';
+    return `Shown ${r.kind}: ${path}${size} | stored: ${JSON.stringify(r.copy)}`;
+  });
+  if (checked.every(({ r }) => typeof r === 'string')) return failed(paths.length === 1 ? `${checked[0].r} (${oneLine(paths[0], 300)})` : lines.join('\n'));
+  const one = checked.filter(({ r }) => typeof r !== 'string').length === 1;
+  return said(`${lines.join('\n')}\n${one ? say('The user sees it in the chat.', 'O usuário a vê no chat.') : say('The user sees them in the chat, in this order.', 'O usuário as vê no chat, nesta ordem.')}`);
 }
 
 const NAMED_MIME: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
@@ -332,19 +353,38 @@ const opencodeAgentDef = () => ({
     cwd: agentFolder(),
   },
 });
+// The brief the user checks on a paired message's card; open_session takes it optional, since only pair needs it.
+const briefShape = () => ({
+  points: z.array(z.string().trim().min(1).max(500)).min(1).max(40)
+    .describe(say('Every point of the user\'s this message covers, one line each, in their words where they carry taste or degree.', 'Cada ponto do usuário que esta mensagem cobre, um por linha, nas palavras dele quando elas carregam gosto ou grau.')),
+  skills: z.array(z.object({ name: z.string().trim().min(1).max(100), why: z.string().trim().min(1).max(300) })).max(5)
+    .describe(say('The skills the message names, each with what it is for in this task. Empty when none fit.', 'As skills que a mensagem cita, cada uma com o papel dela nesta tarefa. Vazio quando nenhuma serve.')),
+  search: z.string().trim().min(1).max(800)
+    .describe(say('The technique_search queries you ran for this message and what came back (or that this session has no technique_search).', 'As consultas de technique_search que você rodou para esta mensagem e o que voltou (ou que esta sessão não tem technique_search).')),
+  added: z.array(z.string().trim().min(1).max(300)).max(20)
+    .describe(say('What the message adds on your own, not from the user, one line each, so the user can strike it.', 'O que a mensagem acrescenta por sua conta, que não veio do usuário, um por linha, para o usuário poder cortar.')),
+  eval: z.boolean().optional()
+    .describe(say('true only when the user chose eval for this handoff in your card: its report then comes back with this brief and a grading step. Leave it out otherwise.',
+      'true só quando o usuário escolheu eval para este handoff no seu card: o relatório volta com este brief e um passo de avaliação. Omita nos outros casos.')),
+});
 const openSessionDef = () => ({
-  description: say('Open a fresh tarcsweb tab ONLY when the user explicitly asks for a new session or sub-session, in the folder they name. Never initiate this yourself or choose a folder for them. A request for an agent or subagent is not a request for a session: use the Agent tool (or codex_agent) for that. Write a focused handoff of relevant status, decisions, constraints, files and next steps; do not copy raw messages or secrets. For each screenshot or prototype that matters, add one short sentence on what it shows and what the user decided about it; the app appends the files themselves. The handoff and user instruction start its first turn immediately. With subsession false (the default) the new tab is an independent session: it gets the handoff, but joins no group and shares no group summary with this one. For a standalone session sharing a repository, the app asks about a worktree on every call. For a sub-session sharing a repository, a separate worktree is mandatory. The main session coordinates and merges results. Returns the tab id for session_message.',
-    'Abre uma aba nova do tarcsweb SÓ quando o usuário pede explicitamente uma nova sessão ou subsessão, na pasta que ele citar. Nunca faça isso por iniciativa própria nem escolha uma pasta por ele. Um pedido de agente ou subagente não é um pedido de sessão: para isso, use a ferramenta Agent (ou codex_agent). Escreva um handoff focado, com status, decisões, restrições, arquivos e próximos passos relevantes; não copie mensagens cruas nem segredos. Para cada captura de tela ou protótipo que importa, acrescente uma frase curta sobre o que mostra e o que o usuário decidiu a respeito; o app anexa os arquivos. O handoff e a instrução do usuário iniciam o primeiro turno dela na hora. Com subsession false (o padrão), a aba nova é uma sessão independente: recebe o handoff, mas não entra em nenhum grupo nem compartilha resumo de grupo com esta. Para uma sessão independente no mesmo repositório, o app pergunta sobre um worktree a cada chamada. Para uma subsessão no mesmo repositório, um worktree separado é obrigatório. A sessão principal coordena e junta os resultados. Devolve o id da aba para session_message.'),
+  description: say('Open a new tarcsweb session (its own tab and agent) ONLY when the user explicitly asks for one, in the folder they name. Never initiate this yourself or choose a folder for them. A request for an agent or subagent is not a request for a session: use the Agent tool (or codex_agent) for that. A paired session and a sub-session are the same thing to the user: set pair true for either. A paired session reports back here: its final reply arrives when it finishes, its questions and plans show here, follow-ups go through pair_send, and both share group_summary. Leave pair out only when the user asks for an independent session that reports nothing back. With pair, the first message goes through the same steps as a pair_send: read pair_guide without a session (with model when the new session uses another one) and follow it, so the user sees the summary and skills and answers the open points in one card before you call; run technique_search; then call with points, skills, search and added. The user sends the draft unless Autopilot opens the session immediately. End your turn after the call. A call with pair but no brief, or with no technique_search since the last such draft, is refused. Write a focused handoff of relevant status, decisions, constraints, files and next steps; do not copy raw messages or secrets. For each screenshot or prototype that matters, add one short sentence on what it shows and what the user decided about it; the app appends the files themselves. The handoff and instruction start its first turn. Paired sessions share the folder by default. A worktree you propose needs confirmation on the card even with Autopilot.',
+    'Abre uma sessão nova do tarcsweb (aba e agente próprios) SÓ quando o usuário pede explicitamente uma, na pasta que ele citar. Nunca faça isso por iniciativa própria nem escolha uma pasta por ele. Um pedido de agente ou subagente não é um pedido de sessão: para isso, use a ferramenta Agent (ou codex_agent). Sessão pareada e subsessão são a mesma coisa para o usuário: defina pair true para as duas. Uma sessão pareada responde para cá: a resposta final dela chega quando termina, as perguntas e os planos dela aparecem aqui, as continuações vão por pair_send, e as duas compartilham o group_summary. Deixe pair de fora só quando o usuário pedir uma sessão independente, que não responde para cá. Com pair, a primeira mensagem passa pelos mesmos passos de um pair_send: leia o pair_guide sem session (com model quando a sessão nova usar outro) e siga-o, para o usuário ver o resumo e as skills e responder os pontos em aberto num card antes da chamada; rode o technique_search; depois chame com points, skills, search e added. O usuário envia o rascunho, salvo quando o modo automático abre a sessão na hora. Encerre seu turno após a chamada. Uma chamada com pair sem o brief, ou sem technique_search desde o último rascunho desse tipo, é recusada. Escreva um handoff focado, com status, decisões, restrições, arquivos e próximos passos relevantes; não copie mensagens cruas nem segredos. Para cada captura de tela ou protótipo que importa, acrescente uma frase curta sobre o que mostra e o que o usuário decidiu a respeito; o app anexa os arquivos. O handoff e a instrução iniciam o primeiro turno. Sessões pareadas compartilham a pasta por padrão. Uma worktree proposta por você exige confirmação no card mesmo no modo automático.'),
   shape: {
     folder: z.string().trim().min(1).max(4096).describe(say('Folder explicitly named by the user', 'Pasta citada explicitamente pelo usuário')),
     instruction: z.string().trim().min(1).max(16000).describe(say('The user request and focus for the new session', 'O pedido do usuário e o foco da nova sessão')),
     handoff: z.string().trim().min(1).max(100000).describe(say('Focused handoff written by this source session, never raw messages', 'Handoff focado escrito por esta sessão de origem, nunca mensagens cruas')),
-    subsession: z.boolean().optional().describe(say('True when the user asks for a sub-session in this session’s group. Only main sessions can create children. False or omitted: an independent session with no shared group summary.',
-      'true quando o usuário pede uma subsessão no grupo desta sessão. Só sessões principais podem criar filhas. false ou omitido: uma sessão independente, sem resumo de grupo compartilhado.')),
-    worktree: z.boolean().optional().describe(say('Use a separate worktree. Sub-sessions sharing a repository always require one.', 'Usa um worktree separado. Subsessões no mesmo repositório sempre exigem um.')),
+    pair: z.boolean().optional().describe(say('True for a paired session, which the user may call a sub-session: it reports back here.',
+      'true para uma sessão pareada, que o usuário pode chamar de subsessão: ela responde para cá.')),
+    account: z.string().trim().min(1).max(100).optional().describe(say(
+      'Paired sessions only. Claude account id or name chosen by the user. Omit to use the folder’s account. Another account always requires the user to send the card.',
+      'Só para sessões pareadas. Id ou nome da conta do Claude escolhida pelo usuário. Omita para usar a conta da pasta. Para outra conta, o usuário precisa enviar o card.')),
+    worktree: z.boolean().optional().describe(say('True when the user asks for a separate worktree.', 'true quando o usuário pede um worktree separado.')),
     model: z.string().trim().min(1).max(64).optional().describe(say(`Model for the new tab when the user asks for one; omit to keep this session's. Claude: ${MODEL_IDS.join(', ')}. Codex: "codex" for its default model, or a Codex model id.`,
       `Modelo da aba nova quando o usuário pedir um; omita para manter o desta sessão. Claude: ${MODEL_IDS.join(', ')}. Codex: "codex" para o modelo padrão dele, ou um id de modelo Codex.`)),
     effort: z.enum(CODEX_EFFORTS as [Effort, ...Effort[]]).optional().describe(say('Reasoning effort for that model; omit to keep this session\'s when it fits.', 'Esforço de raciocínio desse modelo; omita para manter o desta sessão quando servir.')),
+    // Required with pair; checked by the server.
+    ...(b => ({ points: b.points.optional(), skills: b.skills.optional(), search: b.search.optional(), added: b.added.optional(), eval: b.eval }))(briefShape()),
   },
 });
 const agentId = (tool: string) => z.string().describe(say(`The id ${tool} returned`, `O id que ${tool} devolveu`));
@@ -399,24 +439,34 @@ async function sentImages(paths: string[] = [], guardFile?: Brokers['guardFile']
   }));
 }
 
-// The commander's session tools: the same handlers as a normal tab's, described for a session whose job is to run the others.
-// approve adds permission_answer, which only the commander's own agent gets; a voice call's server never builds it.
-function commanderTools(sessions: SessionBroker, commander: NonNullable<SessionBroker['commander']>, approve: boolean, guardFile?: Brokers['guardFile']) {
+const PAIR_FILES_MAX = 10;
+// Files for a paired message: a local path, or the name of one the user attached in this conversation.
+async function pairFiles(list: string[] = [], received: (name: string) => Upload | undefined, guardFile?: Brokers['guardFile'], signal?: AbortSignal): Promise<Upload[]> {
+  return Promise.all(list.map(async (path) => {
+    if (!isAbsolute(path)) {
+      const file = received(path);
+      if (!file) throw new Error(say(`No attached file is named ${oneLine(path, 300)}. Give an absolute path.`, `Nenhum arquivo anexado se chama ${oneLine(path, 300)}. Dê um caminho absoluto.`));
+      return file;
+    }
+    if (/\.(?:png|jpe?g|gif|webp)$/i.test(path)) return (await sentImages([path], guardFile, signal))[0];
+    await guardFile?.(path, 'Read', signal);
+    const pdf = /\.pdf$/i.test(path);
+    const info = await stat(path);
+    if (!info.isFile()) throw new Error(say(`Not a file: ${oneLine(path, 300)}`, `Não é um arquivo: ${oneLine(path, 300)}`));
+    // Base64 adds a third to a PDF.
+    if (info.size > (pdf ? 22_000_000 : 2_000_000)) throw new Error(say(`Too large to attach: ${oneLine(path, 300)}`, `Grande demais para anexar: ${oneLine(path, 300)}`));
+    const bytes = await readFile(path);
+    if (!pdf && bytes.includes(0)) throw new Error(say(`Only images, PDFs and text files can be attached: ${oneLine(path, 300)}`, `Só imagens, PDFs e arquivos de texto podem ser anexados: ${oneLine(path, 300)}`));
+    const file: Upload = { name: basename(path), kind: pdf ? 'pdf' : 'text', mime: pdf ? 'application/pdf' : 'text/plain', data: bytes.toString(pdf ? 'base64' : 'utf8') };
+    const why = uploadProblem(file);
+    if (why) throw new Error(why);
+    return file;
+  }));
+}
+
+// A controlling session's view of the other sessions and its answer to auto-approve asks. A voice call's server never builds it.
+function ownerTools(pair: NonNullable<SessionBroker['pair']>) {
   return [
-    tool('commander_log',
-      say('Read or maintain short decisions and pointers to sessions, never transcripts. Read returns newest entries first. append requires text; session_id optionally names the session holding the detail. close, reopen and remove require an entry id from read. Confirm any current session state with session_overview or session_read in the same turn.',
-        'Lê ou mantém decisões curtas e indicações de sessões, nunca transcrições. read devolve as entradas das mais novas às mais antigas. append exige text; session_id nomeia, se quiser, a sessão que guarda o detalhe. close, reopen e remove exigem o id de uma entrada de read. Confirme qualquer estado atual de sessão com session_overview ou session_read no mesmo turno.'),
-      {
-        action: z.enum(['read', 'append', 'close', 'reopen', 'remove']),
-        query: z.string().optional().describe(say('Read: case-insensitive substring in text or session name', 'read: trecho do texto ou do nome da sessão, sem diferenciar maiúsculas')),
-        session_id: z.string().trim().min(1).max(200).optional(),
-        open_only: z.boolean().optional(),
-        limit: z.number().int().min(1).max(200).optional().describe(say('Read: maximum entries, default 30', 'read: máximo de entradas, padrão 30')),
-        text: z.string().trim().min(1).max(600).optional().describe(say('Append: one short entry, at most 600 characters', 'append: uma entrada curta, no máximo 600 caracteres')),
-        open: z.boolean().optional().describe(say('Append: pending decision or follow-up, default false', 'append: decisão ou continuação pendente, padrão false')),
-        id: z.string().optional().describe(say('Entry id to close, reopen or remove', 'Id da entrada a fechar, reabrir ou remover')),
-      },
-      async (args) => commander.log(args).then(said, failed), LOAD),
     tool('session_overview',
       say('Summarize every other open and parked session by repository, preserving session counts and BUSY evidence before row detail. Rows show id, name, folder, provider, state, group role, worktree, background agents or processes, last activity and latest reply. Working sessions come first, then sessions needing the user, background work, idle and parked. Omitted rows have instructions: pass the exact repository or folder path as repo and page through its rows. Without repo, page selects repository summaries if those alone exceed the reply cap; follow every summary page before deciding where work goes. Call before answering about sessions; it reads live state, not memory.',
         'Resume todas as outras sessões abertas e estacionadas por repositório, mantendo a contagem de sessões e os sinais de OCUPADO antes do detalhe das linhas. As linhas mostram id, nome, pasta, provedor, estado, papel no grupo, worktree, agentes ou processos em segundo plano, última atividade e última resposta. Vêm primeiro as sessões trabalhando, depois as que precisam do usuário, as com trabalho em segundo plano, as ociosas e as estacionadas. Linhas omitidas trazem instruções: passe o caminho exato do repositório ou da pasta em repo e avance pelas páginas de linhas. Sem repo, page escolhe resumos de repositórios se só eles já passarem do limite da resposta; siga todas as páginas de resumo antes de decidir para onde vai o trabalho. Chame antes de responder sobre sessões; ela lê o estado ao vivo, não a memória.'),
@@ -424,51 +474,17 @@ function commanderTools(sessions: SessionBroker, commander: NonNullable<SessionB
         repo: z.string().min(1).optional().describe(say('Exact repository or non-git folder path from the overview; expands its session rows', 'Caminho exato do repositório ou da pasta sem git, como no resumo; expande as linhas de sessão dele')),
         page: z.number().int().min(1).optional().describe(say('Page number, default 1; with repo pages its rows, otherwise repository summaries', 'Número da página, padrão 1; com repo, pagina as linhas dele; senão, os resumos de repositórios')),
       },
-      async ({ repo, page }) => commander.overview(repo, page).then(said, failed), LOAD),
-    tool('session_read',
-      say('Read one session by id. Without before it returns a digest: state, the pending ask with the tool and command it wants, the last user message, the last reply, the most recent steps and its subagents with status and task. With before (a cursor a previous reply gave) it returns one bounded page of older transcript events, oldest first, and says whether more exist. A parked Claude session reads a saved transcript snapshot on demand without waking it or starting a CLI or turn; live asks and subagent status are unavailable. Its first read indexes the snapshot; later pages use bounded disk reads. A parked Codex session reads its saved rollout the same way when one exists; without one it returns saved tab information only. Every reply is capped in size.',
-        'Lê uma sessão pelo id. Sem before, devolve um resumo: estado, o pedido pendente com a ferramenta e o comando que ele quer, a última mensagem do usuário, a última resposta, os passos mais recentes e os subagentes dela com status e tarefa. Com before (um cursor que uma resposta anterior deu), devolve uma página limitada de eventos mais antigos da transcrição, do mais antigo ao mais novo, e diz se há mais. Uma sessão Claude estacionada lê, sob demanda, um retrato salvo da transcrição, sem acordá-la nem iniciar uma CLI ou um turno; pedidos ao vivo e status de subagentes ficam indisponíveis. A primeira leitura indexa o retrato; as páginas seguintes usam leituras limitadas do disco. Uma sessão Codex estacionada lê o rollout salvo do mesmo jeito, quando existe um; sem ele, devolve só as informações salvas da aba. Toda resposta tem limite de tamanho.'),
-      {
-        session_id: z.string().trim().min(1).max(200).describe(say('An id from session_overview', 'Um id de session_overview')),
-        // Signed: events before a resume point have sequences at and below zero.
-        before: z.number().int().optional().describe(say('Cursor from a previous session_read reply: returns the page of transcript events older than it', 'Cursor de uma resposta anterior de session_read: devolve a página de eventos da transcrição mais antigos que ele')),
-      },
-      async (args) => commander.read(args.session_id, args.before).then(said, failed), LOAD),
-    tool('open_session',
-      say('Open a new tarcsweb session (a tab with its own agent) in a folder and start it on a task. Use it when work needs a session that no open one covers. You may open one session directly when the user\'s request needs it; before opening two or more, show the user the plan (folder, task and model for each) and wait for their ok. Write a focused handoff: the goal, relevant status, decisions, constraints, files and next steps, without raw messages or secrets. The handoff and instruction start its first turn immediately. Images the session must see go in images, which attaches them to that first message. Set parent to a session id when the user wants work organised inside that session; the new tab is its sub-session and sharing a repository requires a worktree. Without parent, it is independent and the app asks about a worktree when its repository already has a session. Returns the tab id for session_message and session_read.',
-        'Abre uma nova sessão do tarcsweb (uma aba com o próprio agente) em uma pasta e a inicia em uma tarefa. Use quando o trabalho precisa de uma sessão que nenhuma aberta cobre. Você pode abrir uma sessão direto quando o pedido do usuário precisa dela; antes de abrir duas ou mais, mostre ao usuário o plano (pasta, tarefa e modelo de cada uma) e espere o ok dele. Escreva um handoff focado: o objetivo, o status relevante, decisões, restrições, arquivos e próximos passos, sem mensagens cruas nem segredos. O handoff e a instrução iniciam o primeiro turno dela na hora. Imagens que a sessão precisa ver vão em images, que as anexa a essa primeira mensagem. Defina parent com o id de uma sessão quando o usuário quiser o trabalho organizado dentro dela; a aba nova é subsessão dela, e compartilhar um repositório exige um worktree. Sem parent, ela é independente, e o app pergunta sobre um worktree quando o repositório já tem uma sessão. Devolve o id da aba para session_message e session_read.'),
-      {
-        folder: z.string().trim().min(1).max(4096).describe(say('The project folder the session works in', 'A pasta do projeto em que a sessão trabalha')),
-        instruction: z.string().trim().min(1).max(16000).describe(say('The task for the new session', 'A tarefa da nova sessão')),
-        handoff: z.string().trim().min(1).max(100000).describe(say('Focused handoff you write for it, never raw messages', 'Handoff focado que você escreve para ela, nunca mensagens cruas')),
-        parent: z.string().trim().min(1).max(200).optional().describe(say('Parent session id from session_overview when the user wants work organised inside that session; omit for an independent session. Its settings are the defaults.',
-          'Id da sessão mãe, de session_overview, quando o usuário quiser o trabalho organizado dentro dela; omita para uma sessão independente. As configurações dela são o padrão.')),
-        model: z.string().trim().min(1).max(64).optional().describe(say(`Model for the new tab; omit to use the parent's model, or yours without parent. Claude: ${MODEL_IDS.join(', ')}. Codex: "codex" for its default model, or a Codex model id.`,
-          `Modelo da aba nova; omita para usar o modelo da mãe ou, sem parent, o seu. Claude: ${MODEL_IDS.join(', ')}. Codex: "codex" para o modelo padrão dele, ou um id de modelo Codex.`)),
-        effort: z.enum(CODEX_EFFORTS as [Effort, ...Effort[]]).optional().describe(say('Reasoning effort; omit to keep the parent default, or yours without parent, when it fits.', 'Esforço de raciocínio; omita para manter o padrão da mãe ou, sem parent, o seu, quando servir.')),
-        images: sentImagesArg(),
-      },
-      async ({ images, ...args }, extra) => sentImages(images, guardFile, callOf(extra).signal).then((files) => sessions.open({ ...args, files }, callOf(extra).signal)).then(said, failed), LOAD),
-    tool('session_message',
-      say('Submit a message to another session by id, open or parked. Use it to hand work to the session that owns a repository, to redirect it, or to ask it for a status that session_read does not show. The session sees it as coming from the commander. The receipt confirms acceptance, not delivery: a busy Claude session queues it, Codex may steer its running turn or start a new one, and preparation, handoff or compaction may hold it. A parked session loads to start a turn. Later delivery failures appear in the target tab. To pass on images (the user\'s attachments, a screenshot on disk), give their paths in images. When the target is a sub-session, the app also notes the message in its group\'s shared summary. This addresses sessions, not their subagents: to redirect a subagent, message the session that owns it.',
-        'Envia uma mensagem a outra sessão pelo id, aberta ou estacionada. Use para passar trabalho à sessão dona de um repositório, para redirecioná-la ou para pedir um status que session_read não mostra. A sessão a vê como vinda do comandante. O recibo confirma o aceite, não a entrega: uma sessão Claude ocupada a põe na fila, o Codex pode encaixá-la no turno em execução ou começar um novo, e preparação, handoff ou compactação podem segurá-la. Uma sessão estacionada carrega para começar um turno. Falhas de entrega posteriores aparecem na aba de destino. Para passar imagens adiante (anexos do usuário, uma captura de tela em disco), dê os caminhos em images. Quando o destino é uma subsessão, o app também anota a mensagem no resumo compartilhado do grupo. Isto fala com sessões, não com os subagentes delas: para redirecionar um subagente, mande mensagem à sessão dona dele.'),
-      { ...sessionMessageDef().shape, images: sentImagesArg() },
-      async (args, extra) => sentImages(args.images, guardFile, callOf(extra).signal).then((files) => sessions.message(args.session_id, args.message, undefined, files)).then(said, failed), LOAD),
-    tool('manage_session',
-      say('Close, archive, unarchive or delete sessions and sub-sessions. list shows open tabs (state, group role, worktree) and recent saved sessions (archived flag) with their ids; use it for sessions that are not open. close closes an open tab; its conversation stays saved. archive closes it if open and hides it from the session list; unarchive shows it again. delete removes the conversation for good: the app asks the user in a card and deletes only if they confirm. A busy session is refused, and you cannot close, archive or delete yourself.',
-        'Fecha, arquiva, desarquiva ou exclui sessões e subsessões. list mostra as abas abertas (estado, papel no grupo, worktree) e as sessões salvas recentes (marca de arquivada) com os ids delas; use-a para sessões que não estão abertas. close fecha uma aba aberta; a conversa continua salva. archive a fecha, se estiver aberta, e a esconde da lista de sessões; unarchive a mostra de novo. delete remove a conversa de vez: o app pergunta ao usuário em um card e só exclui se ele confirmar. Uma sessão ocupada é recusada, e você não pode fechar, arquivar ou excluir a si mesmo.'),
-      manageShape(),
-      async (args, extra) => sessions.manage(args, callOf(extra).signal).then(said, failed), LOAD),
-    ...(approve ? [tool('permission_answer',
-      say('Answer a permission ask waiting in another session, for the user, while auto-approve is on. Use it only in the turn an auto-approve message from the app starts, for the asks it lists. allow or deny settles the ask in that session as the user\'s buttons do, once, never as "always allow"; leave hands it back to the user with your reason on its pin. Refused when auto-approve is off, when the ask was not handed to you in this turn, when it is no longer waiting, when the app\'s checker holds it, and from a subagent.',
-        'Responde, pelo usuário, a um pedido de permissão esperando em outra sessão, enquanto a aprovação automática está ligada. Use só no turno que uma mensagem de aprovação automática do app inicia, para os pedidos que ela lista. allow ou deny resolve o pedido naquela sessão como os botões do usuário fazem, uma vez, nunca como "sempre permitir"; leave o devolve ao usuário com o seu motivo no pin dele. É recusada quando a aprovação automática está desligada, quando o pedido não foi entregue a você neste turno, quando ele não está mais esperando, quando o verificador do app o segura e quando vem de um subagente.'),
+      async ({ repo, page }) => pair.overview(repo, page).then(said, failed), LOAD),
+    tool('permission_answer',
+      say('Answer a permission ask waiting in one of your paired sessions, for the user, while the user has auto-approve on for it. Use it only in the turn an auto-approve message from the app starts, for the asks it lists. allow or deny settles the ask in that session as the user\'s buttons do, once, never as "always allow"; leave hands it back to the user with your reason on its pin. Refused when auto-approve is off for that session, when the ask was not handed to you in this turn, when it is no longer waiting, when the app\'s checker holds it, and from a subagent.',
+        'Responde, pelo usuário, a um pedido de permissão esperando em uma das suas sessões pareadas, enquanto o usuário deixa a aprovação automática ligada para ela. Use só no turno que uma mensagem de aprovação automática do app inicia, para os pedidos que ela lista. allow ou deny resolve o pedido naquela sessão como os botões do usuário fazem, uma vez, nunca como "sempre permitir"; leave o devolve ao usuário com o seu motivo no pin dele. É recusada quando a aprovação automática está desligada para aquela sessão, quando o pedido não foi entregue a você neste turno, quando ele não está mais esperando, quando o verificador do app o segura e quando vem de um subagente.'),
       {
         session_id: z.string().trim().min(1).max(200).describe(say('The session_id the auto-approve message gave', 'O session_id que a mensagem de aprovação automática deu')),
         ask_id: z.string().trim().min(1).max(400).describe(say('The ask_id the auto-approve message gave', 'O ask_id que a mensagem de aprovação automática deu')),
         decision: z.enum(['allow', 'deny', 'leave']),
         reason: z.string().trim().min(1).max(300).describe(say('One short sentence the user reads on the record line or the pin', 'Uma frase curta que o usuário lê na linha de registro ou no pin')),
       },
-      async (args, extra) => commander.answer(args.session_id, args.ask_id, args.decision, args.reason, callOf(extra).id).then(said, failed), LOAD)] : []),
+      async (args, extra) => pair.answer(args.session_id, args.ask_id, args.decision, args.reason, callOf(extra).id).then(said, failed), LOAD),
   ];
 }
 
@@ -656,7 +672,7 @@ export function callServer({ codex, claude, sessions, guardFile }: { guardFile?:
     name: 'app', version: '1.0.0', alwaysLoad: true, tools: [
       ...codexAgentTools(codex),
       ...(claude ? claudeTools(claude) : []),
-      ...(!sessions ? [] : sessions.commander ? commanderTools(sessions, sessions.commander, false, guardFile) : [
+      ...(!sessions ? [] : [
         tool('open_session', openSession.description, openSession.shape, async (args, extra) => sessions.open(args, callOf(extra).signal).then(said, failed), LOAD),
         tool('session_message', sessionMessage.description, sessionMessage.shape, async (args) => sessions.message(args.session_id, args.message).then(said, failed), LOAD),
       ]),
@@ -667,7 +683,7 @@ export function callServer({ codex, claude, sessions, guardFile }: { guardFile?:
 
 // The app's MCP server ("app"): in-process for Claude, over HTTP for Codex, which leaves out tools it has natively (omit).
 // The web UI renders the visuals' inputs, so their handlers only acknowledge.
-export function appServer({ guardFile, round, upload, prototype, checklist, open, codex, claude, opencode, sessions, browserChoice, commands, protoChecks = new Map(), visualMode, code, link, practice = NO_PRACTICE }: Brokers, omit: string[] = []) {
+export function appServer({ guardFile, round, upload, prototype, checklist, open, codex, claude, opencode, sessions, browserChoice, panelRefusal, commands, protoChecks = new Map(), visualMode, code, link, planCue, practice = NO_PRACTICE }: Brokers, omit: string[] = []) {
   const [openSession, sessionMessage] = [openSessionDef(), sessionMessageDef()];
   const cardTitle = () => z.string().optional().describe(say('Short title of the card', 'Título curto do card'));
   const canvasWidth = () => z.number().optional().describe(say('Canvas width in px, 320-1800 (default 960)', 'Largura da tela em px, 320 a 1800 (padrão 960)'));
@@ -677,19 +693,48 @@ export function appServer({ guardFile, round, upload, prototype, checklist, open
     alwaysLoad: true,
     tools: ([
       ...(link ? linkTools(link) : []),
+      ...contentTools(guardFile, callOf),
+      ...(sessions?.pair ? [
+        tool('pair_list', 'List paired sessions and their agents.', {}, () => sessions.pair!.list().then(said, failed), LOAD),
+        tool('pair_link', say('Pair an existing session with this one, or unpair one, ONLY when the user asks for that session. session: an id from manage_session list. A session of another Claude account asks the user in a card first.',
+          'Pareia uma sessão existente com esta, ou despareia uma, SÓ quando o usuário pedir por aquela sessão. session: um id de manage_session list. Uma sessão de outra conta Claude pergunta ao usuário num card antes.'),
+          { action: z.enum(['pair', 'unpair']), session: z.string().trim().min(1).max(200) },
+          (args, extra) => { const { id, signal } = callOf(extra); return sessions.pair!.link(args.action, args.session, id, signal ?? new AbortController().signal).then(said, failed); }, LOAD),
+        tool('pair_read', 'Read a paired session or its agent log.', { session: z.string(), before: z.number().int().optional(), agent: z.string().optional() }, args => sessions.pair!.read(args.session, args.before, args.agent).then(said, failed), LOAD),
+        tool('pair_guide', say('How to write the message for one paired session, fitted to its model. Read it once the user asks to pass work on, before pair_send; it stays valid for that model until this conversation is compacted. For a paired session not opened yet, leave session out and give model when it differs from yours; open_session with pair then drafts its first message.',
+          'Como escrever a mensagem para uma sessão pareada, ajustado ao modelo dela. Leia quando o usuário pedir para repassar o trabalho, antes de pair_send; vale para aquele modelo até esta conversa ser compactada. Para uma sessão pareada ainda não aberta, deixe session de fora e dê model quando ele for diferente do seu; o open_session com pair rascunha então a primeira mensagem dela.'),
+          { session: z.string().optional(), model: z.string().trim().min(1).max(64).optional() }, args => sessions.pair!.guide(args.session, args.model).then(said, failed), LOAD),
+        tool('pair_send', say('Draft a task. Autopilot or direct mode can send it immediately within the main account. Call it only when the user clearly asked to pass the work on now. Feedback, ideas and planning are not that: discuss them, keep the points, and when they seem complete ask in one line whether to pass them on or whether more is coming. Do not write the draft in chat either. Once asked, put every point not yet passed on into one message per session, keeping what the user asked for. Pass on images and other files with files, never as a path in text: the paired session may not be allowed to open it.',
+          'Rascunha uma tarefa. O modo automático ou direto pode enviar na hora dentro da conta principal. Chame só quando o usuário pedir com clareza para repassar o trabalho agora. Feedback, ideias e planejamento não são esse pedido: converse sobre eles, guarde os pontos e, quando parecerem completos, pergunte em uma linha se já é para repassar ou se vem mais coisa. Também não escreva o rascunho no chat. Com o pedido feito, junte todos os pontos ainda não repassados em uma mensagem por sessão, mantendo o que o usuário pediu. Repasse imagens e outros arquivos com files, nunca como um caminho no texto: a sessão pareada pode não ter permissão para abri-lo.'), {
+          session: z.string(), text: z.string().trim().min(1).max(16000),
+          ...briefShape(),
+          files: z.array(z.string().trim().min(1).max(4096)).max(PAIR_FILES_MAX).optional()
+            .describe(say(`Up to ${PAIR_FILES_MAX} images, PDFs or text files to attach; the paired session receives them as if the user attached them there. Absolute paths: for an image the user attached here, its [Image: source: <path>]. For a file the user attached here that has no path, its name.`,
+              `Até ${PAIR_FILES_MAX} imagens, PDFs ou arquivos de texto para anexar; a sessão pareada os recebe como se o usuário os anexasse lá. Caminhos absolutos: para uma imagem que o usuário anexou aqui, o caminho de [Image: source: <path>]. Para um arquivo anexado aqui que não tem caminho, o nome dele.`)),
+        }, async (args, extra) => {
+          const pair = sessions.pair!;
+          // Agents keep writing the path of the user's images instead of attaching them.
+          if (/\/claude-\d+\/\S+\/images(?:\/|\b)/.test(args.text)) return failed(new Error(say('Not drafted: text points at images the user attached here. List each image in files, refer to it in text by file name only, and call again.',
+            'Não rascunhado: text aponta para imagens que o usuário anexou aqui. Liste cada imagem em files, cite-a em text só pelo nome do arquivo e chame de novo.')));
+          const { id, signal } = callOf(extra);
+          const brief = { points: args.points, skills: args.skills, search: args.search, added: args.added, ...(args.eval && { eval: true }) };
+          return pairFiles(args.files, pair.received, guardFile, signal).then(files => pair.send(args.session, args.text, files, id, brief)).then(said, failed);
+        }, LOAD),
+      ] : []),
       ...(sessions?.search ? [tool('session_search', 'Search conversations in this session’s Claude account.', { query: z.string().trim().min(1).max(500) }, ({ query }) => sessions.search!(query).then(said, failed), LOAD)] : []),
-      ...(sessions?.read && !sessions.commander ? [tool('session_read', 'Read an open or parked conversation in this session’s Claude account.', { session_id: z.string().min(1).max(200) }, ({ session_id }) => sessions.read!(session_id).then(said, failed), LOAD)] : []),
-      ...(sessions?.commander ? commanderTools(sessions, sessions.commander, true, guardFile) : sessions ? [
+      ...(sessions?.read ? [tool('session_read', 'Read an open or parked conversation in this session’s Claude account.', { session_id: z.string().min(1).max(200) }, ({ session_id }) => sessions.read!(session_id).then(said, failed), LOAD)] : []),
+      ...(sessions?.pair ? ownerTools(sessions.pair) : []),
+      ...(sessions ? [
         tool('open_session', openSession.description, openSession.shape, async (args, extra) => sessions.open(args, callOf(extra).signal).then(said, failed), LOAD),
         tool('group_summary',
-          say('Read the shared group summary (never other transcripts), or append a short decision. Main sessions write the high-level summary; children append decisions. On completing the assigned task, append a short report with report=true: it reaches the main session only while that tab is open. The user reads the summary too: write Markdown with one sentence for the outcome, then short bullets (files and why, what was verified, what is left), never one dense paragraph.',
-            'Lê o resumo compartilhado do grupo (nunca outras transcrições) ou acrescenta uma decisão curta. Sessões principais escrevem o resumo geral; as filhas acrescentam decisões. Ao concluir a tarefa recebida, acrescente um relatório curto com report=true: ele só chega à sessão principal enquanto aquela aba está aberta. O usuário também lê o resumo: escreva em Markdown, com uma frase para o resultado e depois marcadores curtos (arquivos e por quê, o que foi verificado, o que falta), nunca um parágrafo denso.'),
+          say('Read the shared summary of this session and the sessions paired with it (never other transcripts), or append a short decision. The controlling session writes the high-level summary; paired sessions append decisions. A paired session\'s final reply already reaches its controller, so report is not needed there; a session in an older group sends report=true to its main session while that tab is open. The user reads the summary too: write Markdown with one sentence for the outcome, then short bullets (files and why, what was verified, what is left), never one dense paragraph.',
+            'Lê o resumo compartilhado desta sessão e das sessões pareadas a ela (nunca outras transcrições) ou acrescenta uma decisão curta. A sessão que controla escreve o resumo geral; as sessões pareadas acrescentam decisões. A resposta final de uma sessão pareada já chega a quem a controla, então report não é preciso nesse caso; uma sessão de um grupo antigo manda report=true à sessão principal enquanto aquela aba está aberta. O usuário também lê o resumo: escreva em Markdown, com uma frase para o resultado e depois marcadores curtos (arquivos e por quê, o que foi verificado, o que falta), nunca um parágrafo denso.'),
           { text: z.string().trim().min(1).max(16000).optional(), report: z.boolean().optional() },
           async (args) => sessions.summary(args.text, args.report).then(said, failed), LOAD),
         tool('session_message', sessionMessage.description, sessionMessage.shape, async (args) => sessions.message(args.session_id, args.message).then(said, failed), LOAD),
         tool('manage_session',
-          say("Close, archive, unarchive or delete tarcsweb sessions and sub-sessions, as the user does from the dock and the session list. Use ONLY when the user asks for that action on sessions they named; never tidy up on your own. list shows open tabs (state, group role, worktree) and recent saved sessions (archived flag) with their ids. close closes an open tab; its conversation stays saved. archive closes it if open and hides it from the session list; unarchive shows it again. delete removes the conversation for good: the app asks the user in a card and deletes only if they confirm. You cannot close, archive or delete your own session, or a busy one.",
-            'Fecha, arquiva, desarquiva ou exclui sessões e subsessões do tarcsweb, como o usuário faz pela dock e pela lista de sessões. Use SÓ quando o usuário pedir essa ação em sessões que ele citou; nunca arrume por conta própria. list mostra as abas abertas (estado, papel no grupo, worktree) e as sessões salvas recentes (marca de arquivada) com os ids delas. close fecha uma aba aberta; a conversa continua salva. archive a fecha, se estiver aberta, e a esconde da lista de sessões; unarchive a mostra de novo. delete remove a conversa de vez: o app pergunta ao usuário em um card e só exclui se ele confirmar. Você não pode fechar, arquivar ou excluir a sua própria sessão, nem uma ocupada.'),
+          say("Close, archive, unarchive or delete tarcsweb sessions, paired ones included, as the user does from the dock and the session list. Use ONLY when the user asks for that action on sessions they named; never tidy up on your own. list shows open tabs (state, group role, worktree) and recent saved sessions (archived flag) with their ids. close closes an open tab; its conversation stays saved. archive closes it if open and hides it from the session list; unarchive shows it again. delete removes the conversation for good: the app asks the user in a card and deletes only if they confirm, except with this session's Autopilot on, when it deletes at once. If the user did not say whether to delete for good or only archive, ask them first. You cannot close, archive or delete your own session, or a busy one.",
+            'Fecha, arquiva, desarquiva ou exclui sessões do tarcsweb, as pareadas inclusive, como o usuário faz pela dock e pela lista de sessões. Use SÓ quando o usuário pedir essa ação em sessões que ele citou; nunca arrume por conta própria. list mostra as abas abertas (estado, papel no grupo, worktree) e as sessões salvas recentes (marca de arquivada) com os ids delas. close fecha uma aba aberta; a conversa continua salva. archive a fecha, se estiver aberta, e a esconde da lista de sessões; unarchive a mostra de novo. delete remove a conversa de vez: o app pergunta ao usuário em um card e só exclui se ele confirmar, exceto com o Autopilot desta sessão ligado, quando exclui na hora. Se o usuário não disse se é para excluir de vez ou só arquivar, pergunte antes. Você não pode fechar, arquivar ou excluir a sua própria sessão, nem uma ocupada.'),
           manageShape(),
           async (args, extra) => sessions.manage(args, callOf(extra).signal).then(said, failed), LOAD),
       ] : []),
@@ -729,7 +774,12 @@ export function appServer({ guardFile, round, upload, prototype, checklist, open
           title: z.string().optional(),
           steps: z.array(z.object({ text: z.string(), status: z.enum(['todo', 'doing', 'done']) })).min(1),
         },
-        shown('plan', 'um plano', planCuts),
+        async args => {
+          const result = await shown('plan', 'um plano', planCuts)(args);
+          const cue = planCue?.(args.steps.every(s => s.status === 'done'));
+          if (cue) result.content.push({ type: 'text', text: cue });
+          return result;
+        },
         LOAD,
       ),
       tool(
@@ -798,7 +848,7 @@ export function appServer({ guardFile, round, upload, prototype, checklist, open
           + 'Without styles the page follows the app\'s light or dark theme: paint it with the base style\'s CSS variables (--bg, --ink, --muted, --faint, --line, --tint, --accent, --bad), never a hardcoded color, SVG fills and strokes included, and put --bg text on an --ink or --accent fill; the check PNG shows the dark theme. With styles the page keeps the project\'s own look on a light base, and the variables are still there. A page or screen of a product that has its own identity is a styles job even when the project ships no built CSS: write its tokens, fonts and logo colors to a .css file, pass it in styles and build the page in that look, instead of falling back to the theme variables.\n\n'
           + 'Check before you show: a card you replace with a fixed version flashes on the user\'s screen and makes them answer twice. First call with check: true; it renders the page (each variant) in the background, returns the PNG path, the problems (console errors, failed requests, content past the right edge) and a check_id, and shows no card. Read the PNG, fix, check again until it is right, then call once without check and without html or variants, passing from_check set to that check_id: the pages are not written twice, and the other params default to the checked call\'s values.\n\n'
           + 'Effort follows intent: a prototype the user wants to see as they imagine it is a fidelity job, so match it closely and take the time it needs; never simplify it just to finish sooner. Build the variants and states asked for, not extra ones, and load only the skills the request names. Within them hold nothing back: a page or screen carries its real identity (logo, type, color), a realistic amount of content, and the motion and visuals the request describes; a wireframe is not a prototype. '
-          + 'Never show a page with a defect you already know about: fix it and check again, as many rounds as it takes, until it matches what was asked.\n\n'
+          + 'Never show a page with a defect you already know about: fix it and check again, at most 2 rounds, stopping as soon as one is clean. A small single-state page you are sure of can skip the second round.\n\n'
           + 'For a full page or screen, write it to an .html file and pass path instead of html (per variant too): the file is read each time the page is drawn, so a fix is a small edit to the file and a new check, not the whole page sent again. Inside such a file, name other local files by absolute file:// URL; relative URLs do not load.',
           'Mostra um protótipo HTML em um card ao vivo e espera até o usuário ajustá-lo ou reagir a ele e clicar em Enviar; devolve os valores que ele definiu. Todo input, select e textarea com atributo name volta (range e number como números, checkbox como true/false, radio como o valor marcado, os demais como texto). Para qualquer outra coisa, como o caminho de um arraste, chame window.proto.set(key, value) da página com um valor JSON. Comece todo controle no seu melhor palpite. A tela tem width px por rows x 19 px e, ao contrário de uma imagem de render_ui, a página rola: rows é só a altura visível, então construa uma página ou tela inteira no tamanho real, com a quantidade real de conteúdo. O usuário também pode fixar comentários em elementos da página; eles voltam com um seletor CSS para cada elemento.\n\n'
           + 'Para 2 a 4 direções, passe variants em vez de html: abas mostram uma página de cada vez, na própria largura; o usuário escolhe uma. Os valores voltam com o rótulo dela como prefixo ("Quiet.speed"). Explore posições distintas nos eixos de layout, densidade, personalidade, movimento ou interação. Mudanças só de cor ou texto contam como uma direção; troque as duplicatas. Cada uma precisa funcionar por completo, com textos, nomes e números realistas do produto, sem lorem ipsum nem controles mortos. Mostre o entorno em tamanho real: o toast sobre a página, o card entre os vizinhos, o botão no formulário. Se as direções convergirem, corte uma e diga; duas direções distintas valem mais que três infladas. Antes do card, dê uma linha de prosa por variante no mesmo turno: quando escolhê-la e o que ela custa. Outra rodada depois de uma escolha diverge em torno daquela direção.\n\n'
@@ -806,7 +856,7 @@ export function appServer({ guardFile, round, upload, prototype, checklist, open
           + 'Sem styles, a página segue o tema claro ou escuro do app: pinte-a com as variáveis CSS do estilo base (--bg, --ink, --muted, --faint, --line, --tint, --accent, --bad), nunca com uma cor fixa, incluindo fills e strokes de SVG, e use texto --bg sobre um preenchimento --ink ou --accent; o PNG da verificação mostra o tema escuro. Com styles, a página mantém o visual do próprio projeto sobre uma base clara, e as variáveis continuam lá. Uma página ou tela de um produto com identidade própria é um caso de styles mesmo quando o projeto não entrega CSS compilado: escreva os tokens, as fontes e as cores do logo dele em um arquivo .css, passe-o em styles e construa a página com esse visual, em vez de recorrer às variáveis de tema.\n\n'
           + 'Verifique antes de mostrar: um card que você troca por uma versão corrigida pisca na tela do usuário e o faz responder duas vezes. Primeiro chame com check: true; isso renderiza a página (cada variante) em segundo plano, devolve o caminho do PNG, os problemas (erros de console, requisições que falharam, conteúdo além da borda direita) e um check_id, e não mostra card. Leia o PNG, corrija, verifique de novo até ficar certo e então chame uma vez sem check e sem html ou variants, passando from_check com esse check_id: as páginas não são escritas duas vezes, e os outros parâmetros assumem os valores da chamada verificada.\n\n'
           + 'O esforço segue a intenção: um protótipo que o usuário quer ver como imagina é um trabalho de fidelidade, então siga-o de perto e leve o tempo de que precisar; nunca o simplifique só para terminar antes. Construa as variantes e os estados pedidos, não outros, e carregue só as skills que o pedido nomear. Dentro deles, não economize: uma página ou tela leva a identidade real (logo, tipografia, cor), uma quantidade realista de conteúdo e o movimento e os visuais que o pedido descreve; um wireframe não é um protótipo. '
-          + 'Nunca mostre uma página com um defeito que você já conhece: corrija e verifique de novo, quantas rodadas forem precisas, até ela corresponder ao que foi pedido.\n\n'
+          + 'Nunca mostre uma página com um defeito que você já conhece: corrija e verifique de novo, no máximo 2 rodadas, parando assim que uma sair limpa. Uma página pequena, de um estado só, de que você tem certeza pode pular a segunda rodada.\n\n'
           + 'Para uma página ou tela inteira, escreva-a em um arquivo .html e passe path em vez de html (por variante também): o arquivo é lido a cada vez que a página é desenhada, então uma correção é uma edição pequena no arquivo e uma nova verificação, não a página inteira enviada de novo. Dentro desse arquivo, cite outros arquivos locais por URL file:// absoluta; URLs relativas não carregam.'),
         {
           html: z.string().optional().describe(say('A fragment or a full document, as for render_ui: inline <style>/<script>, CDN scripts and file:// URLs work. Required unless path, variants or from_check is given',
@@ -859,7 +909,13 @@ export function appServer({ guardFile, round, upload, prototype, checklist, open
             if (!(await stat(p).then((s) => s.isFile(), () => false))) return failed(say(`No such stylesheet: ${p}`, `Folha de estilos não encontrada: ${p}`));
           }
           if (args.check) {
-            const page = (h: string) => renderUi({ html: withStyles(h, styles), width: args.width, rows: args.rows, title: args.title, interactive: true, check: true, light: styles.length > 0 }, 'ask_prototype');
+            // The card gives the page window.proto (Prototype.tsx); this stub lets a page that calls proto.set on load check clean.
+            const shim = (h: string) => {
+              const m = /<head(\s[^>]*)?>/i.exec(h) ?? /<html(\s[^>]*)?>/i.exec(h);
+              const at = m ? m.index + m[0].length : 0;
+              return `${h.slice(0, at)}<script>(()=>{const own={};window.proto={set(k,v){own[String(k)]=v},get:(k)=>own[String(k)]}})()</script>${h.slice(at)}`;
+            };
+            const page = (h: string) => renderUi({ html: withStyles(shim(h), styles), width: args.width, rows: args.rows, title: args.title, interactive: true, check: true, light: styles.length > 0 }, 'ask_prototype');
             const checks = await Promise.all(sources.map(page));
             const id = `proto-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
             const { check: _, from_check: __, ...kept } = args;
@@ -905,9 +961,9 @@ export function appServer({ guardFile, round, upload, prototype, checklist, open
       ),
       tool(
         'visual_mode',
-        say('Call once before you build a render_ui picture, an ask_prototype page or a replay. It says where to build it: here in this turn, or in a background subagent so the chat stays free. It may ask the user first in a card. Follow its answer exactly. Not needed for ```ui blocks, for a call that only passes from_check, or inside a subagent that was asked to build a visual. '
+        say('Call once before you build an ambitious render_ui picture (a whole screen or page, several screens or design directions, an animation), an ask_prototype page or a replay. It says where to build it: here in this turn, or in a background subagent so the chat stays free. It may ask the user first in a card. Follow its answer exactly. Not needed for a simple picture (one component, one infographic or diagram, a short explanation), for ```ui blocks, for a call that only passes from_check, or inside a subagent that was asked to build a visual. '
           + 'Never load tarcsweb:iso-figure or anatomy on your own: offer the figure through figure: true and let the user pick.',
-          'Chame uma vez antes de construir uma imagem de render_ui, uma página de ask_prototype ou um replay. Ela diz onde construir: aqui, neste turno, ou em um subagente em segundo plano, para o chat ficar livre. Pode perguntar antes ao usuário em um card. Siga a resposta à risca. Não é preciso para blocos ```ui, para uma chamada que só passa from_check, nem dentro de um subagente a quem pediram para construir um visual. '
+          'Chame uma vez antes de construir uma imagem ambiciosa de render_ui (uma tela ou página inteira, várias telas ou direções de design, uma animação), uma página de ask_prototype ou um replay. Ela diz onde construir: aqui, neste turno, ou em um subagente em segundo plano, para o chat ficar livre. Pode perguntar antes ao usuário em um card. Siga a resposta à risca. Não é preciso para uma imagem simples (um componente, um infográfico ou diagrama, uma explicação curta), para blocos ```ui, para uma chamada que só passa from_check, nem dentro de um subagente a quem pediram para construir um visual. '
           + 'Nunca carregue tarcsweb:iso-figure ou anatomy por conta própria: ofereça a figura por figure: true e deixe o usuário escolher.'),
         {
           kind: z.enum(VISUAL_KINDS).describe(say('What you are about to build', 'O que você está prestes a construir')),
@@ -932,15 +988,31 @@ export function appServer({ guardFile, round, upload, prototype, checklist, open
       ),
       tool(
         'show_image',
-        say('Show a local image file in the conversation as a card the user can open full size. Use it for a picture the user should look at (a screenshot, a generated asset, a chart image). Returns only a confirmation, not the picture.',
-          'Mostra um arquivo de imagem local na conversa, como um card que o usuário pode abrir em tamanho real. Use para uma imagem que o usuário deve olhar (uma captura de tela, um asset gerado, a imagem de um gráfico). Devolve só uma confirmação, não a imagem.'),
+        say('Show local images, short videos, PDFs or audio (MP3 and WAV) in the conversation. A PDF opens as a page viewer with search. Pass related files in paths to show them in order in one gallery card. The response confirms what was shown and does not return file bytes.',
+          'Mostra imagens, vídeos curtos, PDFs ou áudios locais (MP3 e WAV) na conversa. Um PDF abre como um visualizador de páginas com busca. Passe arquivos relacionados em paths para exibi-los em ordem em um único card de galeria. A resposta confirma o que foi exibido sem devolver os bytes dos arquivos.'),
         {
-          path: z.string().describe(say('Absolute path of a png, jpg, gif or webp file', 'Caminho absoluto de um arquivo png, jpg, gif ou webp')),
-          caption: z.string().optional().describe(say('Short caption shown above the picture', 'Legenda curta mostrada acima da imagem')),
+          path: z.string().optional().describe(say('Absolute path of one png, jpg, gif, webp, mp4, webm, mov, pdf, mp3 or wav file', 'Caminho absoluto de um arquivo png, jpg, gif, webp, mp4, webm, mov, pdf, mp3 ou wav')),
+          paths: z.array(z.string()).min(1).max(SHOW_IMAGE_MAX).optional().describe(say(`Absolute paths of 1-${SHOW_IMAGE_MAX} related images, short videos, PDFs or audio files, in display order`,
+            `Caminhos absolutos de 1 a ${SHOW_IMAGE_MAX} imagens, vídeos curtos, PDFs ou áudios relacionados, na ordem de exibição`)),
+          caption: z.string().optional().describe(say('Short caption shown above the card', 'Legenda curta mostrada acima do card')),
         },
         async (args, extra) => {
-          await guardFile?.(args.path, 'Read', callOf(extra).signal);
-          return showImage(args.path);
+          const paths = [...new Set([...(args.path ? [args.path] : []), ...(args.paths ?? [])])].slice(0, SHOW_IMAGE_MAX);
+          if (!paths.length) return failed(say('Give path or paths.', 'Passe path ou paths.'));
+          const { signal } = callOf(extra);
+          // A refused path is skipped, so the rest still show.
+          const denied = new Set<string>();
+          for (const p of paths) {
+            try {
+              await guardFile?.(p, 'Read', signal);
+            } catch (err) {
+              if (signal?.aborted) throw err;
+              denied.add(p);
+            }
+          }
+          const id = sessions?.fileSessionId?.();
+          if (!id) return failed(say('The session is not available.', 'A sessão não está disponível.'));
+          return showImage(id, paths, signal, denied);
         },
         LOAD,
       ),
@@ -956,16 +1028,16 @@ export function appServer({ guardFile, round, upload, prototype, checklist, open
       ),
       tool(
         'show_url',
-        say('Open a web page in the Browser panel for the user to look at and use, such as a local dev server or a docs page. Nothing from the page comes back to you; to read or test a page, use the browser tools instead.',
-          'Abre uma página web no painel do navegador para o usuário olhar e usar, como um servidor de desenvolvimento local ou uma página de documentação. Nada da página volta para você; para ler ou testar uma página, use as ferramentas de navegador.'),
+        say("Open a web page in the Browser panel (in the user's own Chrome when the session uses My Chrome) for the user to look at and use, such as a local dev server or a docs page. Nothing from the page comes back to you; to read or test a page, use the browser tools instead.",
+          'Abre uma página web no painel do navegador (no Chrome do próprio usuário quando a sessão usa Meu Chrome) para o usuário olhar e usar, como um servidor de desenvolvimento local ou uma página de documentação. Nada da página volta para você; para ler ou testar uma página, use as ferramentas de navegador.'),
         { url: z.string().describe(say('Full http or https URL, e.g. http://localhost:5173', 'URL http ou https completa, ex.: http://localhost:5173')) },
         async (args) => {
           const u = pageUrl(args.url);
           if (typeof u === 'string') return failed(u);
           try {
-            await open(u.href);
+            if ((await open(u.href)) === 'chrome') return said(say(`Opened ${u.href} in the user's own Chrome.`, `${u.href} aberta no Chrome do próprio usuário.`));
           } catch (e) {
-            return failed(`${say('The Browser panel could not open the page', 'O painel do navegador não conseguiu abrir a página')}: ${e instanceof Error ? e.message : String(e)}`);
+            return failed(`${say('The browser could not open the page', 'O navegador não conseguiu abrir a página')}:${e instanceof Error ? e.message : String(e)}`);
           }
           return said(say(`Opened ${u.href} in the Browser panel.`, `${u.href} aberta no painel do navegador.`));
         },
@@ -1020,6 +1092,8 @@ export function appServer({ guardFile, round, upload, prototype, checklist, open
             if (args.action === 'start') {
               if (!browserChoice) return failed(say('Recording is not available here.', 'A gravação não está disponível aqui.'));
               await browserChoice('ask', callOf(extra).signal ?? new AbortController().signal);
+              const refused = panelRefusal?.();
+              if (refused) return failed(refused);
             }
             return await record(args.action, args.title);
           } catch (e) {

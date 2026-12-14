@@ -92,7 +92,7 @@ impl Desktop {
             if initial_focus.replace(false) {
                 command.update(cx, |state, cx| state.focus(window, cx));
             }
-            kit::compact_frame(dialog, 600., p, window)
+            kit::compact_frame(dialog, 600., p, window, cx)
                 .child(kit::titled_body(tr("Find in conversation"), p).child(view.clone()))
         });
     }

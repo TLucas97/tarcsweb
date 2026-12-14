@@ -3,9 +3,9 @@ import { homedir } from 'node:os';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { accountEnv, outsideAccountPath } from './claudeAccounts.ts';
 import { query, type HookCallback, type PreToolUseHookInput } from '@anthropic-ai/claude-agent-sdk';
-import { config, t } from './config.ts';
+import { config } from './config.ts';
 import { tr } from './i18n.ts';
-import { say } from './modelText.ts';
+import { forModel, say } from './modelText.ts';
 import { codexAccount } from './codex/account.ts';
 import { answerWithoutTools, cachedHelperModel } from './codex/helper.ts';
 import { CLAIMS_MODEL, claimAgent, type ClaimAgent, type ClaimChecker, type ClaimClosingVerdict, type ClaimVerdict } from './protocol.ts';
@@ -64,7 +64,7 @@ ${READ_ONLY_PT}
 
 Responda só com um array JSON, sem prosa e sem cerca de código: [{"claim": 1, "verdict": "resolved", "note": "..."}], exatamente um objeto por afirmação original. Cada nota tem no máximo 40 palavras.`);
 
-const LANGUAGE = () => t({
+const LANGUAGE = () => forModel({
   en: '\n\nWrite every note in plain English, with everyday words.',
   'pt-BR': '\n\nEscreva toda nota em português do Brasil simples, com palavras do dia a dia. Mantenha caminhos, código e comandos como estão. Nunca misture idiomas.',
 });

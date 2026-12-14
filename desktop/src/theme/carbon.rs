@@ -1,4 +1,5 @@
-use gpui::{Bounds, Corners, Pixels, RenderImage, Styled, Window, canvas};
+use super::backdrop::{Backdrop, Look};
+use gpui::{Bounds, Corners, ImageId, Pixels, RenderImage, Styled, Window, canvas};
 use image::{Frame, RgbaImage};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -16,18 +17,19 @@ pub(crate) struct CarbonBackground {
 struct Raster {
     bounds: Bounds<Pixels>,
     scale: f32,
+    backdrop: Backdrop,
     image: Arc<RenderImage>,
 }
 
 struct Fade {
     band: Bounds<Pixels>,
-    root: Bounds<Pixels>,
+    source: ImageId,
     scale: f32,
     image: Arc<RenderImage>,
 }
 
 impl CarbonBackground {
-    pub(crate) fn layer(&self) -> impl gpui::IntoElement {
+    pub(crate) fn layer(&self, backdrop: Backdrop) -> impl gpui::IntoElement {
         let cached = Rc::clone(&self.root);
         canvas(
             |_, _, _| (),
@@ -36,15 +38,15 @@ impl CarbonBackground {
                 let mut cached = cached.borrow_mut();
                 let hit = cached
                     .iter()
-                    .position(|raster| raster.bounds == bounds && raster.scale == scale);
+                    .position(|raster| raster.bounds == bounds && raster.scale == scale && raster.backdrop == backdrop);
                 if hit != Some(0) {
                     let next = match hit {
                         Some(index) => cached.remove(index),
                         None => {
-                            let Some(image) = raster(bounds, bounds, scale, None, None) else {
+                            let Some(image) = raster(bounds, bounds, scale, backdrop, None, None) else {
                                 return;
                             };
-                            Raster { bounds, scale, image }
+                            Raster { bounds, scale, backdrop, image }
                         }
                     };
                     if let Some(previous) = cached.first() {
@@ -81,13 +83,13 @@ impl CarbonBackground {
         let mut fades = self.fades.borrow_mut();
         if fades[slot]
             .as_ref()
-            .is_none_or(|fade| fade.band != band || fade.root != root || fade.scale != scale)
+            .is_none_or(|fade| fade.band != band || fade.source != current.image.id || fade.scale != scale)
         {
             let source = (current.scale == scale).then_some(&*current.image);
-            let Some(image) = raster(root, band, scale, Some(opaque_top), source) else {
+            let Some(image) = raster(root, band, scale, current.backdrop, Some(opaque_top), source) else {
                 return false;
             };
-            if let Some(previous) = fades[slot].replace(Fade { band, root, scale, image }) {
+            if let Some(previous) = fades[slot].replace(Fade { band, source: current.image.id, scale, image }) {
                 let _ = window.drop_image(previous.image);
             }
         }
@@ -104,6 +106,7 @@ fn raster(
     root: Bounds<Pixels>,
     area: Bounds<Pixels>,
     scale: f32,
+    backdrop: Backdrop,
     fade: Option<bool>,
     source: Option<&RenderImage>,
 ) -> Option<Arc<RenderImage>> {
@@ -148,9 +151,11 @@ fn raster(
     let (grain_x, grain_up) = 115_f32.to_radians().sin_cos();
     let base_length = base_x * width - base_up * height;
     let pixel = 1. / scale;
+    // Compose the texture here so the transcript fades can copy the finished surface.
+    let texture = backdrop.texture(Look::Carbon);
     let paint = move |column: u32, row: u32| {
-        let device_x = origin_x as u32 + column;
-        let device_y = origin_y as u32 + row;
+        let device_x = origin_x as i32 + column as i32;
+        let device_y = origin_y as i32 + row as i32;
         let x = (device_x as f32 + 0.5) * pixel;
         let y = (device_y as f32 + 0.5) * pixel;
         let base = (base_x * x - base_up * y) / base_length;
@@ -163,7 +168,8 @@ fn raster(
         let light = 0.07 * (1. - radius / 0.6).max(0.);
 
         // Dither each layer before the next blend to keep the faint ramps visible in 8 bits.
-        let dither = [[-0.375, 0.375], [0.125, -0.125]][device_y as usize % 2][device_x as usize % 2];
+        let dither = [[-0.375, 0.375], [0.125, -0.125]]
+            [device_y.rem_euclid(2) as usize][device_x.rem_euclid(2) as usize];
         let channel = |top: f32, middle: f32, bottom: f32, glow: f32| {
             let base = top + (middle - top) * before + (bottom - middle) * after;
             let mut color = (base + dither).round();
@@ -175,12 +181,16 @@ fn raster(
             }
             color as u8
         };
-        [
+        let mut bgra = [
             channel(20., 13., 16., 210.),
             channel(17., 11., 13., 190.),
             channel(15., 10., 12., 170.),
             alpha(row),
-        ]
+        ];
+        if let Some(texture) = texture {
+            texture.blend(&mut bgra, x, y, width, height);
+        }
+        bgra
     };
     // Bands of rows on every core: a full-window raster blocks the frame it is drawn in.
     let threads = std::thread::available_parallelism().map_or(1, usize::from).min(rows as usize);

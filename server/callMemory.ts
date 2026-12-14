@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { t } from './config.ts';
-import { say } from './modelText.ts';
+import { forModel, say } from './modelText.ts';
 import { tuning } from './profile.ts';
 import type { CallActivity } from './protocol.ts';
 import type { Session } from './session.ts';
@@ -113,7 +112,7 @@ export class CallSummaries {
       ].join('\n');
     }
     let usage: AskUsage | null = null;
-    const text = (await ask(input, (q) => (entry.asking = q), update ? t(SUMMARY_UPDATE) : system, {
+    const text = (await ask(input, (q) => (entry.asking = q), update ? forModel(SUMMARY_UPDATE) : system, {
       accountId: s.accountId, provider: s.provider, timeoutMs: tuning().callSummaryMs, maxTokens: 3000, usage: (u) => (usage = u),
     }))?.trim();
     // A failed update still has the older summary, with the latest messages next to it in the call.
@@ -159,7 +158,7 @@ export async function earlierCall(dir: string, room: number): Promise<string | n
   // Past the title and the date line, the lines are "**User:** …" and "**Codex:** …" blocks.
   const lines = (actsAt < 0 ? main : main.slice(0, actsAt)).split('\n\n').slice(2).join('\n\n')
     .split(/\n\n(?=\*\*(?:User|Codex):\*\* )/).map((l) => l.trim()).filter(Boolean);
-  const L = t(EARLIER);
+  const L = forModel(EARLIER);
   const parts = [L.lead(L.ago(Math.floor(age / 3600_000)))];
   let left = room - parts[0].length;
   const add = (label: string, text: string, max: number) => {

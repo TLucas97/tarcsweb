@@ -92,7 +92,9 @@ function Node({ n, path, sessionId, extra }: { n: UiNode; path: number[]; sessio
         const style = typeof like === 'object' && like.type !== 'Button' ? boxStyle(like.props ?? {}) : undefined;
         k.splice(i, 0, <div key="extra" className="plb-box" style={style}>{extra.node}</div>);
       }
-      return <div className="plb-box" style={boxStyle(p)}>{k}</div>;
+      // A row of only buttons wraps too, so a narrow column never pushes one past the edge (desktop: plugin.rs).
+      const buttons = !/column/.test(String(p.flexDirection ?? '')) && !!n.children?.length && n.children.every((c) => typeof c === 'object' && c.type === 'Button');
+      return <div className="plb-box" style={buttons ? { ...boxStyle(p), flexWrap: 'wrap' } : boxStyle(p)}>{k}</div>;
     }
     case 'Text':
     case 'span':

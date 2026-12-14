@@ -8,7 +8,7 @@ import { Check, CopyBtn, ExtIcon, GitBranchIcon, IssueIcon, PrIcon, XIcon, ago, 
 import { Led } from './led.tsx';
 import { restoreDraft } from './SendToChat.tsx';
 import { usePills } from './narrow.ts';
-import { setMin, useSide } from './sideState.ts';
+import { setFull, setMin, useSide } from './sideState.ts';
 import { useLite } from './perf.ts';
 import type { Gaps } from './diffs.ts';
 
@@ -900,6 +900,8 @@ function ChangesView({ entry, root, retry, full, listId, labelledBy, picked, pic
 }
 
 function ChangeTree({ ch, mode, root, full, picked, pick }: { ch: GhChanges; mode: Mode; root: string | null; full: boolean; picked: string | null; pick: (p: Picked) => void }) {
+  // The diff column needs full screen, which a narrow window lacks; a click opens the file there instead.
+  const diffs = !usePills();
   const nodes = useMemo(() => changeNodes(ch, mode), [ch, mode]);
   const [toggled, setToggled] = useState(() => new Set<string>());
   const [fresh, setFresh] = useState<string | null>(null);
@@ -924,7 +926,11 @@ function ChangeTree({ ch, mode, root, full, picked, pick }: { ch: GhChanges; mod
   const activate = (r: Row, from: HTMLElement) => {
     if (r.open !== undefined) return toggle(r);
     if (r.kind !== 'file' || !r.f) return;
-    if (full) return pick({ k: r.k, f: r.f, spec: r.spec!, where: r.where! });
+    if (diffs) {
+      pick({ k: r.k, f: r.f, spec: r.spec!, where: r.where! });
+      if (!full) setFull(true);
+      return;
+    }
     // Deleted files and new folders (listed as one "dir/" row when git lists too many new files) have nothing to open.
     if (r.f.status === 'deleted' || r.f.path.endsWith('/')) return;
     // Paths are relative to the repo's top folder; openFile resolves absolute ones against the session folder.
@@ -1020,8 +1026,8 @@ function ChangeTree({ ch, mode, root, full, picked, pick }: { ch: GhChanges; mod
         const dir = dirOf(f.path);
         const from = f.oldPath ? `${f.oldPath} → ` : '';
         const folder = f.path.endsWith('/');
-        const inert = !full && (f.status === 'deleted' || folder);
-        const open = full ? tr("Show the changes in") : f.status === 'deleted' ? tr("Deleted:") : folder ? tr("New folder:") : tr("Open##verb");
+        const inert = !diffs && (f.status === 'deleted' || folder);
+        const open = diffs ? tr("Show the changes in") : f.status === 'deleted' ? tr("Deleted:") : folder ? tr("New folder:") : tr("Open##verb");
         return (
           <div
             key={r.k} {...common} className={`${cls} ${f.status}`} aria-describedby={`${id}d`} aria-selected={full ? picked === r.k : undefined}

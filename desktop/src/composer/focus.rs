@@ -51,7 +51,11 @@ impl Element for MovingPrompt {
 }
 
 pub(super) const COMPACT_TEXT_MAX: f32 = 208.;
-pub(super) const TOGGLE_CLEAR: f32 = 38.;
+// The toggle is 22px at 4px from the corner; the text keeps clear of it.
+pub(super) const TOGGLE_CLEAR: f32 = 30.;
+pub(super) const TOGGLE_INSET: f32 = 4.;
+// Share of the window the focused composer takes (web `.input[data-focus]`), 30% under the old half.
+const FOCUS_HEIGHT: f32 = 0.35;
 pub(super) const SCRIM_LAYER: usize = 3;
 pub(super) const PANEL_LAYER: usize = 4;
 
@@ -188,7 +192,7 @@ impl Desktop {
         let viewport = window.viewport_size().height;
         let expanded = self.composer_focus_open();
         let target = if expanded {
-            (viewport * 0.5).min(viewport - px(96. + crate::theme::GAP))
+            (viewport * FOCUS_HEIGHT).min(viewport - px(96. + crate::theme::GAP))
         } else if compact {
             px(52.)
         } else {
@@ -264,16 +268,16 @@ impl Desktop {
             .accessibility_label(label)
             .tooltip(if expanded { tr("Exit focus mode (Esc)") } else { label })
             .small()
-            .size(px(32.))
+            .size(px(22.))
             .p_0()
-            .rounded(px(7.))
+            .rounded(px(6.))
             .custom(
                 ButtonCustomVariant::new(cx)
                     .foreground(palette.muted)
                     .hover(palette.soft)
                     .active(palette.soft),
             )
-            .child(gpui_component::Icon::empty().data(svg.as_bytes()).size(px(12.)))
+            .child(gpui_component::Icon::empty().data(svg.as_bytes()).size(px(11.)))
             .on_click(cx.listener(move |app, _, window, cx| {
                 if expanded {
                     app.dismiss_composer_focus(window, cx);
@@ -305,7 +309,7 @@ impl Desktop {
                     gpui::linear_color_stop(bottom.opacity(opacity), 1.),
                 )
             };
-            if p.appearance == crate::theme::Appearance::Dark {
+            if !p.appearance.is_light() && p.appearance != crate::theme::Appearance::Carbon {
                 div().size_full().bg(gradient(gpui::black().opacity(0.24), gpui::black().opacity(0.48)))
             } else {
                 let middle = p.bg.opacity(0.28);

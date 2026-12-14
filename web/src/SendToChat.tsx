@@ -2,6 +2,7 @@ import { tr } from './i18n.ts';
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { IMAGE_MIMES, type TextLink } from '../../server/protocol.ts';
 import { readFiles, type Pending } from './attach.ts';
+import { tip } from './Tip.ts';
 
 // The composer registers how it takes files; false means it has no room.
 type Sink = (files: Pending[]) => boolean;
@@ -145,7 +146,7 @@ function SendBtn({ className, title, job, onAdded, icon }: { className?: string;
   return (
     <button
       type="button" className={`stc-img${icon ? ' stc-ic' : ''}${className ? ` ${className}` : ''}${error ? ' bad' : state === 'added' ? ' done' : ''}`}
-      data-state={error ? 'error' : state} aria-busy={state === 'busy'} title={title}
+      data-state={error ? 'error' : state} aria-busy={state === 'busy'} {...(icon ? tip(title) : { title })}
       onClick={go}
     >
       {!error && (icon && state === 'added' ? <DoneIcon /> : <SendIcon />)}
@@ -194,7 +195,7 @@ export function fenced(body: string, lang = '') {
 
 // A GFM table; pipes and newlines in cells would break its rows.
 export function mdTable(columns: string[], rows: string[][], align: string[] = []) {
-  const cell = (c: string) => c.replace(/\|/g, '\\|').replace(/\s*\n\s*/g, ' ').trim();
+  const cell = (c: string) => c.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\s*[\r\n]+\s*/g, ' ').trim();
   const rule = columns.map((_, i) => (align[i] === 'right' ? '---:' : align[i] === 'center' ? ':---:' : '---'));
   return [columns, rule, ...rows.map((r) => columns.map((_, i) => r[i] ?? ''))].map((r, k) => `| ${(k === 1 ? r : r.map(cell)).join(' | ')} |`).join('\n');
 }

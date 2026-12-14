@@ -4,11 +4,19 @@ import { reduceMotion } from '../bits.tsx';
 import { FxBtn } from '../Focus.tsx';
 import { fenced, SendTextBtn } from '../SendToChat.tsx';
 import { EASE_OUT, useEntrance, type Stage } from './motion.ts';
+import './card-reading.css';
 
 // The block's source text: identifies it across remounts while the message streams.
 export const UiKey = createContext('');
 // True while the message holding the block still streams: entrances then skip main-thread effects.
 export const UiLive = createContext(false);
+
+// A drag that selects text in a clickable row still ends in a click; the row's action skips that click.
+// Enter and Space fire clicks with `detail` 0, so the keyboard always activates the row.
+export function selecting(e: { detail: number; currentTarget: Element }) {
+  const s = getSelection();
+  return e.detail > 0 && !!s && !s.isCollapsed && e.currentTarget.contains(s.anchorNode);
+}
 
 const REPLAY = (
   <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -45,7 +53,7 @@ export function Card({ title, label, head, stage, className, children }: {
   const live = useContext(UiLive);
   const { ref, replay } = useEntrance<HTMLDivElement>(key, stage, live);
   const name = title || label;
-  const send = <SendTextBtn text={() => fenced(key, 'ui')} what={tr('this visual')} />;
+  const send = <SendTextBtn icon text={() => fenced(key, 'ui')} what={tr('this visual')} />;
   return (
     <div ref={ref} className={`frame ub ${className}`}>
       {head === false && !title ? (

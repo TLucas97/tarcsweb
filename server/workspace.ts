@@ -2,7 +2,8 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { CACHE_DIR } from './config.ts';
-import { BROWSER_CHOICES, CODEX_EFFORTS, MODES, PROVIDERS, PROVIDER_EFFORTS, type BrowserChoice, type CodexSpeed, type Effort, type Mode, type Provider, type SessionKind } from './protocol.ts';
+import type { SavedRoot } from './session/workRoots.ts';
+import { BROWSER_CHOICES, CODEX_EFFORTS, MODES, PROVIDERS, PROVIDER_EFFORTS, type BrowserChoice, type CodexSpeed, type Effort, type Mode, type Provider } from './protocol.ts';
 
 // The tray can opt in on custom ports; spare-port test servers stay isolated by default.
 const LIVE_PORTS = [24817, 24816];
@@ -44,8 +45,8 @@ export type Tab = {
   cutTurn?: string;
   // Where its browser work goes; null asks on the next browser call. Absent from manifests older than the choice.
   browserChoice?: BrowserChoice | null;
-  // Absent for a normal tab.
-  kind?: SessionKind;
+  // Other checkouts it worked in (session/workRoots.ts).
+  workRoots?: SavedRoot[];
 };
 
 export function interruptNote(working: boolean, waiting: boolean, background: boolean): string | null {
@@ -68,10 +69,17 @@ function capTabs(tabs: Tab[]): Tab[] {
 const str = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 4096;
 const strOrNull = (v: unknown) => (str(v) ? v : null);
 
+function rootsOf(v: unknown): SavedRoot[] {
+  const list: Record<string, unknown>[] = Array.isArray(v) ? v.filter((r) => r && typeof r === 'object') : [];
+  return list.flatMap(({ path, at, strong }) => (str(path) && typeof at === 'number' ? [{ path, at, strong: strong === true }] : []));
+}
+
 function tabOf(v: unknown): Tab | null {
   if (!v || typeof v !== 'object') return null;
   const t = v as Record<string, unknown>;
   if (!str(t.id) || !str(t.cwd) || !str(t.name) || !str(t.model) || !PROVIDERS.includes(t.provider as Provider)) return null;
+  // The retired commander's tab is dropped.
+  if (t.kind === 'commander') return null;
   if (!MODES.includes(t.mode as Mode) || !CODEX_EFFORTS.includes(t.effort as Effort)) return null;
   return {
     id: t.id, cwd: t.cwd, name: t.name, branch: strOrNull(t.branch), provider: t.provider as Provider, transcriptId: strOrNull(t.transcriptId),
@@ -83,8 +91,8 @@ function tabOf(v: unknown): Tab | null {
     lastActive: typeof t.lastActive === 'number' ? t.lastActive : Date.now(), interrupted: strOrNull(t.interrupted),
     ...(str(t.cutTurn) ? { cutTurn: t.cutTurn } : {}),
     ...(str(t.spoken) ? { spoken: t.spoken as string } : {}),
-    ...(t.kind === 'commander' ? { kind: 'commander' as const } : {}),
     ...(t.browserChoice === null || BROWSER_CHOICES.includes(t.browserChoice as BrowserChoice) ? { browserChoice: t.browserChoice as BrowserChoice | null } : {}),
+    ...(t.workRoots ? { workRoots: rootsOf(t.workRoots) } : {}),
   };
 }
 

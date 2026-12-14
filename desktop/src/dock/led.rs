@@ -47,13 +47,13 @@ pub(crate) fn activity_of(step: Option<&str>) -> LedPattern {
                 .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
         })
     };
-    if starts(&["Reading", "Fetching"]) {
+    if starts(&["Reading", "Fetching", "Lendo", "Buscando"]) {
         LedPattern::Read
-    } else if starts(&["Searching"]) {
+    } else if starts(&["Searching", "Pesquisando"]) {
         LedPattern::Search
-    } else if starts(&["Editing", "Writing"]) {
+    } else if starts(&["Editing", "Writing", "Editando", "Escrevendo"]) {
         LedPattern::Edit
-    } else if starts(&["Running", "Stopping", "Starting"]) {
+    } else if starts(&["Running", "Stopping", "Starting", "Executando", "Parando", "Iniciando"]) {
         LedPattern::Run
     } else {
         LedPattern::Think
