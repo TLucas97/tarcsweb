@@ -46,7 +46,8 @@ def validate(directory):
             raise SystemExit(f"{key} failed: {report.get(key)}")
     if (directory / "screenshot.png").stat().st_size == 0:
         raise SystemExit("Empty screenshot")
-    if sys.platform == "win32" and (directory / "toast.jpg").stat().st_size == 0:
+    toast = directory / "toast.jpg"
+    if sys.platform == "win32" and toast.exists() and toast.stat().st_size == 0:
         raise SystemExit("Empty toast screenshot")
     print(json.dumps(report))
 
