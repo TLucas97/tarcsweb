@@ -290,7 +290,7 @@ kbd{font:var(--fs-caption) "CaskaydiaCove Nerd Font Mono",monospace;border:1px s
 /* conversation sits directly on the screen; the right padding is the gutter for the Read and ⤢ floats */
 /* 2px of left padding so the scroller doesn't clip the ring drawn outside user bubbles */
 .conv{position:fixed;left:14px;right:calc(var(--side) + var(--gap) * 3);top:56px;bottom:calc(var(--ch,54px) + var(--hh,0px) + 30px);overflow:auto;display:flex;flex-direction:column;padding:48px 64px 8px 2px;-webkit-mask:linear-gradient(transparent 0,#000 72px);scrollbar-width:none}
-.col{margin-top:auto;max-width:1080px;display:flex;flex-direction:column;gap:16px}
+.col{margin-top:auto;display:flex;flex-direction:column;gap:16px}
 /* Room under a sent message so it can sit at the top; Conversation.tsx sizes it */
 .conv-room{flex:none;height:0;pointer-events:none}
 .me{align-self:flex-start;max-width:760px;background:var(--soft);box-shadow:0 0 0 1px var(--line),0 1px 2px rgb(var(--sh) / calc(.06 * var(--sha)));border-radius:12px;padding:8px 14px;font-size:16px;line-height:1.5;text-wrap:pretty;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -6180,9 +6180,8 @@ button.vp-ic:not(:disabled):active{transform:scale(.94)}
   :root[data-dock-mode=side] .title{--tl:calc(var(--gap) * 2 + 44px);--tr:240px;left:max(var(--tl),var(--tr));right:max(var(--tl),var(--tr))}
   :root[data-dock-mode=side][data-dock-size=large] .title{--tl:calc(var(--gap) * 2 + var(--dw));left:max(var(--tl),var(--tr));right:max(var(--tl),var(--tr))}
 }
-/* With the large sidebar, the column (at most 1080px) centres on the window, so resizing the sidebar leaves it put. It moves
-   only to keep 48px from the sidebar, and its 64px control lane plus 16px before the card, or 240px for the commands pill
-   once the card is minimized. --cl/--cr are its edges; the desktop app (shell/mod.rs, ColumnInsets) matches them. */
+/* With the large sidebar, the column spans from 48px past the sidebar to its 64px control lane plus 16px before the card,
+   or 240px for the commands pill once the card is minimized. --cl/--cr are its edges; the desktop app (shell/mod.rs, ColumnInsets) matches them. */
 @media (min-width:1024px){
   .conv{right:calc(max(var(--side),var(--card) + var(--rail)) + var(--gap) * 3)}
   :root[data-dock-mode=side][data-dock-size=large] body{--ra:0px;--rmin:240px}
@@ -6190,12 +6189,12 @@ button.vp-ic:not(:disabled):active{transform:scale(.94)}
   :root[data-dock-mode=side][data-dock-size=large] .conv{padding-left:calc(var(--cl) - 14px);right:calc(var(--cr) - 64px)}
   :root[data-dock-mode=side][data-dock-size=large] .conv .col{width:100%;margin-inline:auto}
 }
-/* The composer, the robot's strip and the heads-ups sit on the conversation column (.conv's box less its padding, capped like .col),
+/* The composer, the robot's strip and the heads-ups sit on the conversation column (.conv's box less its padding),
    with --cl/--cr as its edges; the strip starts 4px early for the robot's body edge. Narrow windows keep the full-width composer. */
 @media (min-width:720px){
   :is(.input,.rstrip,.hus,.hin){--cl:16px;--cr:calc(var(--side) + var(--gap) * 3 + 64px)}
-  :is(.input,.hus){left:var(--cl);right:var(--cr);max-width:1080px}
-  .rstrip{left:calc(var(--cl) - 4px);right:var(--cr)}
+  :is(.input,.hus){left:var(--cl);right:var(--cr);max-width:none}
+  .rstrip{left:calc(var(--cl) - 4px);right:var(--cr);max-width:none}
   /* The header notices centre on the chat column, whatever the title row holds */
   .hin{left:var(--cl);right:var(--cr);max-width:none;align-items:center}
 }
@@ -6206,9 +6205,9 @@ button.vp-ic:not(:disabled):active{transform:scale(.94)}
 }
 @media (min-width:1024px){
   :is(.input,.rstrip,.hus,.hin){--cr:calc(max(var(--side),var(--card) + var(--rail)) + var(--gap) * 3 + 64px)}
-  /* Every dock mode centres the column (at most 1080px) on the window, the header title's axis. Near the dock or the Work card
-     it narrows on both sides instead of moving: 14px to the dock, the 64px lane plus three gaps to the card (ColumnInsets matches) */
-  :root :is(.conv,.input,.rstrip,.hus,.hin){--lmin:16px;--rmin:240px;--half:min(540px,50vw - var(--lmin),50vw - var(--rmin));--cw:calc(var(--half) * 2);--cl:calc(50vw - var(--half));--cr:var(--cl)}
+  /* Every dock mode fills the room between the dock and the Work card, with only side gutters: 14px to the dock,
+     the 64px lane plus three gaps to the card (ColumnInsets matches) */
+  :root :is(.conv,.input,.rstrip,.hus,.hin){--lmin:16px;--rmin:240px;--cl:var(--lmin);--cr:var(--rmin)}
   :root body:has(.scard:not([hidden]):not(.tucked),.brw:not(.full)) :is(.conv,.input,.rstrip,.hus,.hin){--rmin:calc(max(var(--side),var(--card) + var(--rail)) + var(--gap) * 3 + 64px)}
   :root[data-dock-mode=side] :is(.conv,.input,.rstrip,.hus,.hin){--lmin:calc(var(--gap) + 58px)}
   :root[data-dock-mode=side][data-dock-size=large] :is(.conv,.input,.rstrip,.hus,.hin){--lmin:calc(var(--dw) + 54px)}

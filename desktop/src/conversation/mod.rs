@@ -1057,7 +1057,7 @@ impl Desktop {
                     .pl(px(16.))
                     .pr(px(64.))
                     .py(px(8.))
-                    .child(div().w_full().max_w(px(1080.))
+                    .child(div().w_full()
                         .child(div().w_full().h(px(1.)).mt(px(16.)).mb(px(8.)).bg(self.palette.line))
                         .child(self.render_user(&outgoing.message, index, card_width, entity, Some(outgoing), cx)))
                     .into_any_element(),
@@ -1441,7 +1441,6 @@ impl Desktop {
             )
             .child(
                 div()
-                    .max_w(px(1080.))
                     .w_full()
                     .flex()
                     .flex_col()
